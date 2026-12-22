@@ -7,7 +7,7 @@ type CoreMCPToolDef struct {
 	InputSchema map[string]any `json:"inputSchema"`
 }
 
-// IsReadOnlyTool reports whether name is one of the 21 read-only Core MCP tools
+// IsReadOnlyTool reports whether name is one of the 24 read-only Core MCP tools
 // permitted under the `mixtape:read` OAuth scope (explicit fail-closed allowlist).
 func IsReadOnlyTool(name string) bool {
 	switch name {
@@ -31,14 +31,17 @@ func IsReadOnlyTool(name string) bool {
 		"read_artifact_file",
 		"list_artifact_comments",
 		"list_subagents",
-		"read_subagent":
+		"read_subagent",
+		"board_status",
+		"board_read_context",
+		"board_actions":
 		return true
 	default:
 		return false
 	}
 }
 
-// IsWriteTool reports whether name is one of the 16 mutating Core MCP tools
+// IsWriteTool reports whether name is one of the 18 mutating Core MCP tools
 // requiring write access (`mixtape:write` or a paired machine gateway token).
 func IsWriteTool(name string) bool {
 	switch name {
@@ -57,7 +60,9 @@ func IsWriteTool(name string) bool {
 		"promote_artifact",
 		"reply_artifact_comment",
 		"upsert_subagent",
-		"delete_subagent":
+		"delete_subagent",
+		"board_reply",
+		"board_workflow_action":
 		return true
 	default:
 		return false
@@ -91,21 +96,23 @@ func intProp(desc string, minVal int) map[string]any {
 	return map[string]any{"type": "integer", "minimum": minVal, "description": desc}
 }
 
-// AllCoreMCPTools returns the complete catalog of all 37 built-in Core MCP
-// tools (26 base + 7 artifacts + 4 subagents).
+// AllCoreMCPTools returns the complete catalog of all 42 built-in Core MCP
+// tools (26 base + 5 board + 7 artifacts + 4 subagents).
 func AllCoreMCPTools() []CoreMCPToolDef {
-	tools := make([]CoreMCPToolDef, 0, 37)
+	tools := make([]CoreMCPToolDef, 0, 42)
 	tools = append(tools, baseCoreMCPTools()...)
+	tools = append(tools, boardCoreMCPTools()...)
 	tools = append(tools, artifactCoreMCPTools()...)
 	tools = append(tools, subagentCoreMCPTools()...)
 	return tools
 }
 
-// CoreMCPToolsForScope filters the 37 built-in tools by feature flags and
+// CoreMCPToolsForScope filters the 42 built-in tools by feature flags and
 // read/write OAuth scope.
 func CoreMCPToolsForScope(artifactsEnabled, subagentsEnabled, canWrite bool) []CoreMCPToolDef {
-	candidates := make([]CoreMCPToolDef, 0, 37)
+	candidates := make([]CoreMCPToolDef, 0, 42)
 	candidates = append(candidates, baseCoreMCPTools()...)
+	candidates = append(candidates, boardCoreMCPTools()...)
 	if artifactsEnabled {
 		candidates = append(candidates, artifactCoreMCPTools()...)
 	}
@@ -115,7 +122,7 @@ func CoreMCPToolsForScope(artifactsEnabled, subagentsEnabled, canWrite bool) []C
 	if canWrite {
 		return candidates
 	}
-	out := make([]CoreMCPToolDef, 0, 21)
+	out := make([]CoreMCPToolDef, 0, 24)
 	for _, t := range candidates {
 		if IsReadOnlyTool(t.Name) {
 			out = append(out, t)

@@ -380,3 +380,58 @@ Deletes a subagent definition (`<knowledge>/agents/<name>.md`) in one git commit
 | Argument | Type | Required | Description |
 |---|---|---|---|
 | `name` | `string` | Yes | Subagent slug to delete. |
+
+## Live Work Board tools
+
+These five tools expose the hub's [Live Work Board](/board/) over MCP. All returned snapshots and thread contexts are redacted before storage and delivery. The three read tools (`board_status`, `board_read_context`, `board_actions`) are permitted under read-only OAuth scope (`mixtape:read`). The two write tools (`board_reply`, `board_workflow_action`) require write access (`mixtape:write` or a paired machine gateway token), are audited in the gateway log, refuse secret-shaped payloads, and strictly honor each machine's `board_remote_actions` opt-in (`remote_actions_enabled = true` in `client.toml`).
+
+### `board_status`
+
+*(Read-only — allowed under `mixtape:read`.)* Returns the redacted cross-machine Live Work Board snapshot: `machines`, `projects`, `threads` (including pull requests, blockers, previews, and `context_ref`), `waiting_on_you` (with choices and workflow wait metadata), `workstreams`, `recent_done`, and `recent_results`.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `machine` | `string` | No | Filter by machine ID or name (case-insensitive). |
+| `project` | `string` | No | Filter by project ID, title, or repo name (case-insensitive). |
+
+### `board_read_context`
+
+*(Read-only — allowed under `mixtape:read`.)* Reads a redacted multi-turn `ThreadContext` excerpt by `sha256` digest or `thread_id`. Auto-resolves `machine_id` and/or `sha256` from the board snapshot when unambiguous; fails cleanly if missing or ambiguous across multiple machines.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `sha256` | `string` | One of | 64-character hex SHA-256 context digest. |
+| `thread_id` | `string` | One of | T3 thread ID whose latest `context_ref` should be read. |
+| `machine_id` | `string` | No | Machine ID to disambiguate when a thread or digest appears on multiple machines. |
+
+### `board_actions`
+
+*(Read-only — allowed under `mixtape:read`.)* Lists `pending`, `claimed`, and `recent_results` remote Live Work Board actions, pruning expired leases and queued actions accurately.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `machine_id` | `string` | No | Optional machine ID filter. |
+
+### `board_reply`
+
+*(Write — requires `mixtape:write` or paired machine gateway token.)* Queues a `reply_thread` remote action targeting a T3 Code thread. Refuses any message containing secrets or credentials and rejects machines where `remote_actions_enabled` is `false`.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `thread_id` | `string` | Yes | Target T3 thread ID. |
+| `message` | `string` | Yes | Reply message text (secrets refused). |
+| `machine_id` | `string` | No | Target machine ID; auto-resolved from the board snapshot when unambiguous. |
+
+### `board_workflow_action`
+
+*(Write — requires `mixtape:write` or paired machine gateway token.)* Queues a typed workflow action (`signal_workflow`, `resume_workflow`, or `withdraw_workflow`) on a machine with `remote_actions_enabled = true`. Refuses secret-shaped payloads and validates all IDs and RFC 8259 JSON payloads strictly.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `action` | `string` | Yes | `"signal_workflow"`, `"resume_workflow"`, or `"withdraw_workflow"`. |
+| `workflow_run_id` | `string` | Yes | Target workflow run ID. |
+| `wait_name` | `string` | Conditional | Required for `signal_workflow`; optional for `withdraw_workflow` when unambiguous in the board snapshot. |
+| `value_json` | `string` | Conditional | RFC 8259 JSON payload for `signal_workflow` (mutually exclusive with `message`). |
+| `message` | `string` | Conditional | Plain-text payload for `signal_workflow` (JSON-encoded as a string) or withdrawal reason alias for `withdraw_workflow`. |
+| `reason` | `string` | No | Optional withdrawal reason for `withdraw_workflow`. |
+| `machine_id` | `string` | No | Target machine ID; auto-resolved from the board snapshot when unambiguous. |

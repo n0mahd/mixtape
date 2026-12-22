@@ -19,7 +19,6 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"github.com/n0mahd/mixtape/internal/board"
 	"github.com/n0mahd/mixtape/internal/cookies"
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/overlay"
@@ -62,7 +61,7 @@ const AdminUsage = `  mxtp skills list|show|add|edit|toggle|machines|scope|outsi
   mxtp settings show|set|artifacts on|off
   mxtp sync status|pause
   mxtp cookies enable|disable|status|doctor|sync|discover|launch|list|revoke|off|revoke-all
-  mxtp board status|reply|remote-actions|sync
+  mxtp board status|reply|signal|resume|withdraw|context|previews|actions|remote-actions|sync
   mxtp agents list|show|connect|sync|remove
   mxtp t3-overlay enable|disable|status|serve
   mxtp herdr-overlay enable|disable|status
@@ -233,6 +232,9 @@ func RunAdminNoun(ctx context.Context, httpClient *HubHTTPClient, hub string, to
 	if noun == "skills" && len(raw) > 0 && raw[0] == "machines" {
 		return r.runSkillsMachinesRaw(ctx, raw[1:])
 	}
+	if noun == "board" {
+		return r.runBoardRaw(ctx, raw)
+	}
 	a, err := parseAdminArgs(raw)
 	if err != nil {
 		return err
@@ -265,8 +267,6 @@ func RunAdminNoun(ctx context.Context, httpClient *HubHTTPClient, hub string, to
 		return r.runCookies(ctx, a, verb)
 	case "artifacts":
 		return r.runArtifacts(ctx, a, verb)
-	case "board":
-		return r.runBoard(ctx, a, verb)
 	case "agents":
 		return r.runAgents(ctx, a, verb)
 	default:
@@ -2312,34 +2312,6 @@ func jsonStrList(raw any) []string {
 	return out
 }
 
-func (r *adminRunner) runBoard(ctx context.Context, a parsedAdminArgs, verb string) error {
-	switch verb {
-	case "", "status":
-		v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", "/api/admin/board", nil)
-		if err != nil {
-			return err
-		}
-		return r.printResp(a, v, "")
-	case "reply":
-		threadID := a.word(1)
-		msg := a.word(2)
-		if threadID == "" || msg == "" {
-			return errors.New("usage: mxtp board reply <thread_id> <message> [--machine M] [--json]")
-		}
-		body := map[string]any{"thread_id": threadID, "message": msg}
-		if m := a.values["--machine"]; m != "" {
-			body["machine"] = m
-		}
-		v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", "/api/admin/board/reply", body)
-		if err != nil {
-			return err
-		}
-		return r.printResp(a, v, "Queued remote reply.")
-	default:
-		return fmt.Errorf("unknown command: mxtp board %s", verb)
-	}
-}
-
 func defaultOrValue(v, def string) string {
 	if v != "" {
 		return v
@@ -2683,78 +2655,7 @@ func runLocalCookiesCLI(ctx context.Context, paths Paths, args []string, stdout 
 }
 
 func runLocalBoardCLI(ctx context.Context, paths Paths, args []string, stdout, stderr io.Writer) error {
-	if len(args) == 0 {
-		args = []string{"status"}
-	}
-	switch args[0] {
-	case "remote-actions":
-		sub := "status"
-		if len(args) > 1 {
-			sub = args[1]
-		}
-		switch sub {
-		case "enable", "disable":
-			enabled := sub == "enable"
-			if _, err := board.UpdateBoardRemoteActions(paths.Config, enabled); err != nil {
-				return err
-			}
-			state := "disabled"
-			if enabled {
-				state = "enabled"
-			}
-			writeFmt(stdout, "Work Board remote actions %s on this machine.\n", state)
-			return nil
-		case "status":
-			s, err := board.ReadClientSettings(paths.Config)
-			if err != nil {
-				return err
-			}
-			state := "disabled"
-			if s.BoardRemoteActions {
-				state = "enabled"
-			}
-			writeFmt(stdout, "Work Board remote actions: %s\n", state)
-			return nil
-		default:
-			return errors.New("usage: mxtp board remote-actions enable|disable|status")
-		}
-	case "sync":
-		cfg, err := LoadConfig(paths.Config)
-		if err != nil {
-			return err
-		}
-		hubClient := NewBoardHubClient(cfg.Hub, cfg.Token)
-		st := &board.SyncState{}
-		_, sErr := board.SyncOnce(ctx, board.SyncConfig{RemoteActionsEnabled: cfg.BoardRemoteActions}, hubClient, st, board.DefaultCollectorConfig(paths.Home, cfg.Machine), board.DefaultActionRunnerConfig(paths.Home), true)
-		if sErr != nil {
-			return sErr
-		}
-		writeLine(stdout, "Synced Work Board snapshot to hub.")
-		return nil
-	case "status":
-		if slices.Contains(args[1:], "--local") {
-			name := defaultMachineName()
-			if cfg, err := LoadConfig(paths.Config); err == nil && cfg.Machine != "" {
-				name = cfg.Machine
-			}
-			rep, err := board.CollectMachineBoard(ctx, board.DefaultCollectorConfig(paths.Home, name))
-			if err != nil {
-				return err
-			}
-			return writePrettyJSON(stdout, rep)
-		}
-		cli, err := LoadCLIConfig(paths.CLI)
-		if err != nil {
-			return err
-		}
-		return RunAdminNoun(ctx, defaultHubHTTP, cli.Hub, cli.Token, "board", args, strings.NewReader(""), stdout, stderr)
-	default:
-		cli, err := LoadCLIConfig(paths.CLI)
-		if err != nil {
-			return err
-		}
-		return RunAdminNoun(ctx, defaultHubHTTP, cli.Hub, cli.Token, "board", args, strings.NewReader(""), stdout, stderr)
-	}
+	return runBoardCLI(ctx, paths, args, stdout, stderr)
 }
 
 const t3OverlayUsage = "usage: mxtp t3-overlay [serve] [--port N] | enable [--configure-t3-desktop] [--port N] | disable | status [--json]"

@@ -88,6 +88,8 @@ func RegisterRoutes(mux *http.ServeMux, s *State) {
 	mux.HandleFunc("GET /api/board/preview/{machine_id}/{file}", s.HandleBoardPreview)
 	mux.HandleFunc("GET /board/preview/{machine_id}/{file}", s.HandleBoardPreview)
 	mux.HandleFunc("GET /api/admin/board", s.HandleAdminBoard)
+	mux.HandleFunc("GET /api/admin/board/contexts/{machine_id}/{sha256}", s.HandleAdminBoardContext)
+	mux.HandleFunc("GET /api/admin/board/actions", s.HandleAdminBoardActions)
 	mux.HandleFunc("POST /api/admin/board/action", s.HandleAdminBoardAction)
 
 	// Artifacts Machine & Admin APIs

@@ -2,10 +2,175 @@ package board
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"github.com/n0mahd/mixtape/internal/core/secret"
 )
+
+// ErrActionContainsSecret is returned when a board action payload appears to
+// contain a secret or credential.
+var ErrActionContainsSecret = errors.New("refused: board action appears to contain a secret or credential")
+
+// TextHasSecret reports whether text appears to contain a secret or credential.
+func TextHasSecret(text string) bool {
+	if text == "" {
+		return false
+	}
+	if textHasSecret(text) {
+		return true
+	}
+	return strings.Count(RedactText(text), secret.Hidden) > strings.Count(text, secret.Hidden)
+}
+
+func jsonValueHasSecret(v any) bool {
+	switch val := v.(type) {
+	case string:
+		return TextHasSecret(val)
+	case []any:
+		for _, elem := range val {
+			if jsonValueHasSecret(elem) {
+				return true
+			}
+		}
+	case map[string]any:
+		for k, elem := range val {
+			if TextHasSecret(k) || jsonValueHasSecret(elem) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func jsonHasSecret(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	if TextHasSecret(raw) {
+		return true
+	}
+	var decoded any
+	if err := json.Unmarshal([]byte(raw), &decoded); err == nil {
+		return jsonValueHasSecret(decoded)
+	}
+	return false
+}
+
+// HasSecret reports whether any free-text or JSON field in the action appears
+// to contain a secret or credential (including unicode-escaped JSON strings).
+func (a Action) HasSecret() bool {
+	switch v := a.Value.(type) {
+	case ActionReplyThread:
+		return TextHasSecret(v.Message)
+	case ActionSignalWorkflow:
+		if jsonHasSecret(v.ValueJSON) {
+			return true
+		}
+		return v.IdempotencyKey != nil && TextHasSecret(*v.IdempotencyKey)
+	case ActionWithdrawWorkflow:
+		return v.Reason != nil && TextHasSecret(*v.Reason)
+	case ActionCancelWorkflow:
+		return v.Reason != nil && TextHasSecret(*v.Reason)
+	case ActionResumeWorkflow:
+		return false
+	default:
+		return false
+	}
+}
+
+func redactJSONValue(v any) any {
+	switch val := v.(type) {
+	case string:
+		return RedactText(val)
+	case []any:
+		out := make([]any, len(val))
+		for i, elem := range val {
+			out[i] = redactJSONValue(elem)
+		}
+		return out
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, elem := range val {
+			rk := k
+			if TextHasSecret(k) {
+				rk = secret.Hidden
+			}
+			out[rk] = redactJSONValue(elem)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func redactJSONString(raw string, maxBytes int) string {
+	if raw == "" {
+		return ""
+	}
+	var decoded any
+	if err := json.Unmarshal([]byte(raw), &decoded); err == nil {
+		redacted := redactJSONValue(decoded)
+		if encoded, mErr := json.Marshal(redacted); mErr == nil {
+			out := string(encoded)
+			if len(out) <= maxBytes && !jsonHasSecret(out) {
+				return out
+			}
+		}
+	}
+	return redactAndCap(raw, maxBytes)
+}
+
+// Redacted returns a copy of a with free-text fields redacted so persisted
+// actions can never leak secrets over read endpoints.
+func (a Action) Redacted() Action {
+	switch v := a.Value.(type) {
+	case ActionReplyThread:
+		v.Message = redactAndCap(v.Message, MaxActionMessageBytes)
+		return Action{Value: v}
+	case ActionSignalWorkflow:
+		v.ValueJSON = redactJSONString(v.ValueJSON, MaxActionMessageBytes)
+		v.IdempotencyKey = redactOptAndCap(v.IdempotencyKey, MaxHeadlineBytes)
+		return Action{Value: v}
+	case ActionWithdrawWorkflow:
+		v.Reason = redactOptAndCap(v.Reason, MaxSnippetBytes)
+		return Action{Value: v}
+	case ActionCancelWorkflow:
+		v.Reason = redactOptAndCap(v.Reason, MaxSnippetBytes)
+		return Action{Value: v}
+	case ActionResumeWorkflow:
+		return a
+	default:
+		return a
+	}
+}
+
+// Redacted returns a copy of req with its Action free-text fields redacted.
+func (req ActionRequest) Redacted() ActionRequest {
+	req.Action = req.Action.Redacted()
+	return req
+}
+
+// Redacted returns a copy of snap with all pending, claimed, and recent result
+// free-text fields redacted.
+func (snap ActionsSnapshot) Redacted() ActionsSnapshot {
+	out := ActionsSnapshot{
+		Pending:       make([]ActionRequest, len(snap.Pending)),
+		Claimed:       make([]ActionRequest, len(snap.Claimed)),
+		RecentResults: make([]ActionResult, len(snap.RecentResults)),
+	}
+	for i, req := range snap.Pending {
+		out.Pending[i] = req.Redacted()
+	}
+	for i, req := range snap.Claimed {
+		out.Claimed[i] = req.Redacted()
+	}
+	for i, res := range snap.RecentResults {
+		res.Sanitize()
+		out.RecentResults[i] = res
+	}
+	return out
+}
 
 // RedactText redacts secrets from arbitrary free text while keeping safe surrounding
 // prose intact, guaranteeing secret.FirstLine(RedactText(input)) returns (_, false).
