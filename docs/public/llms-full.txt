@@ -1817,7 +1817,7 @@ Depending on the provider and what the external agent maintains on disk or in it
 
 - **Instructions & identity:** `INSTRUCTIONS.md`, `SOUL.md`, `IDENTITY.md`, `USER.md`, `AGENTS.md`, `TOOLS.md`
 - **Memory & channels:** `MEMORY.md`, `memory/*.md`, `channels/*.md`
-- **Routines:** `routines/*.md` (`workspaces/<slug>/routines/*.md`) — agent and channel routines with their schedules, triggers, status, and sanitized prompts/instructions
+- **Routines:** `routines/*.md` (`workspaces/<slug>/routines/*.md`) — agent and channel routines with their schedules, triggers, status, and sanitized prompts/instructions (also browsable in the unified [Routines](/routines/) view alongside T3 Code scheduled tasks)
 - **Skills & MCP inventory:** `skills.md` / `skills/*.md` and a sanitized `mcp-servers.md` (or `mcp.md`) rendering `Name`, `Transport`, sanitized `Endpoint / Command` (with userinfo/query/fragment stripped and zero credentials), `Enabled`, and `Status`
 
 **What is NEVER synced or committed:**
@@ -1854,6 +1854,64 @@ data_dir = "~/.openbot"
 ```
 
 Sync state (`last_sync_at`, sanitized `last_error`, file SHA-256 baselines, and conflict metadata) is kept outside git in `<state_dir>/agents/<slug>.json` on the hub so routine syncs never pollute your git history unless a backed-up file actually changed.
+
+---
+
+# Routines & Scheduled Tasks
+
+> Back up T3 Code scheduled tasks and browse global and agent routines in your git-backed Hub — read-only, secret-free, and zero-terminal.
+
+Source: https://docs.mxtp.dev/routines/
+
+**Routines** backs up recurring scheduled tasks and automated routines — such as **T3 Code** `scheduled_tasks` alongside **OpenBot** workspace routines (`workspaces/<agent>/routines/*.md`) and manual routines — into your git-backed Knowledge repository so prompts, schedules, execution modes, model preferences, and optional gate scripts stay versioned, browsable, and secret-free.
+
+Routines sync is strictly **backup-only**: T3 Code and external agents remain the source of truth for their own runtime databases, Mixtape never patches a harness database, and local hand-edits in git are never silently overwritten.
+
+## Git layout & unified view
+
+Mixtape reads routines from two locations under your Knowledge repository:
+
+- **Global routines (`<knowledge>/routines/<slug>/`):** Backed-up T3 Code scheduled tasks (`source = "t3"`) and manual routines (`source = "manual"`). Each folder contains:
+  - `routine.toml` (schema v1): title, source, machine, schedule (`interval`, `fixed_time`, `once`, `cron`, `webhook`, `event`), execution modes, workspace strategy, model selection, and boolean flags (`has_gate_script`, `has_webhook_trigger`, `schedule.has_signature`).
+  - `PROMPT.md`: the routine's Markdown prompt, scanned by Mixtape's content scanner (`FormatMarkdown`).
+  - `gate.sh` *(optional)*: stored strictly **non-executable (`0644`)** as a backup copy only, scanned as code (`FormatCode`), and never executed by Mixtape.
+- **Agent workspace routines (`<knowledge>/workspaces/<agent>/routines/*.md`):** Backed-up Markdown routine definitions from connected [Agent Workspaces](/agent-workspaces/) (such as OpenBot), visible alongside global routines through `mxtp routines list` / `show` and the `list_routines` / `read_routine` MCP tools.
+
+Deterministic slugs for synced T3 tasks take the form `<machine-slug>-<title-slug>-<short-id6>` (clamped to 64 characters) so tasks across multiple machines never collide.
+
+## Opt-in backup & zero-terminal Hub toggle
+
+T3 scheduled task backup is **off by default** (`t3_backup = false`). You can enable it across all paired machines from the Hub without editing config files on each machine:
+
+- **Hub-wide toggle (`<knowledge>/mixtape/routines.toml`):** Controlled via `GET`/`PATCH /api/admin/routines/settings` (and the Hub UI toggle):
+  ```toml
+  schema = 1
+  t3_backup = true
+  ```
+- **Per-machine override (`~/.config/mixtape/client.toml`):** Optional `[routines]` table lets any individual machine opt in or opt out locally regardless of the Hub default:
+  ```toml
+  [routines]
+  # Omit t3_backup to follow Hub-synced mixtape/routines.toml;
+  # set true or false to override locally on this machine.
+  t3_backup = true
+  # Optional overrides:
+  # t3_userdata_dir = "~/.t3/userdata"
+  # interval_secs = 300
+  ```
+
+When enabled, `mxtp daemon` gates routine collection on cheap non-following metadata stamps (`statev2.sqlite` + `statev2.sqlite-wal` size and mtime) so idle machines perform **zero SQLite forks**, and `mxtp run` performs a one-shot backup when T3's database is present.
+
+## What is backed up — and what is never queried or stored
+
+- **Strict closed SQL allowlist:** Local T3 collection opens `~/.t3/userdata/statev2.sqlite` read-only (`PRAGMA query_only = ON`, symlink and `-wal`/`-shm`/`-journal` sidecar refusal) and queries only 18 allowlisted non-secret columns on `scheduled_tasks` plus sanitized project titles from `projection_projects` (never raw filesystem paths).
+- **Explicitly excluded:** `webhook_token`, `webhook_secret`, `last_run_error`, `last_run_webhook_delivery_id`, `scheduled_task_webhook_*`, `workflow_hooks`, `task_folders`, `workflow_triggers`, and ephemeral run counters are never queried or sent.
+- **Independent secret refusal:** Prompts and gate scripts are scrubbed fail-closed on collection, and the Hub independently runs `secret.FirstLine` during reconciliation (`SkipSecretRefused`), refusing any secret-bearing routine without blocking clean routines in the same snapshot.
+- **No silent overwrites or deletions:** Local hand-edits are preserved as `local_drift` or recorded as a three-way `conflict` in `<state_dir>/routines/<source-key>.json` (mode `0600`, out of git). Removing a task in T3 marks `remote_removed = true` in sync state while keeping its git backup intact until you remove it explicitly (`mxtp routines remove <slug>`).
+
+## CLI & MCP reference
+
+- **CLI:** See [Routines & scheduled tasks (`mxtp routines`)](/cli/#routines-scheduled-tasks-mxtp-routines) for `mxtp routines list`, `show`, `sync` (including `--dry-run`), and `remove`.
+- **MCP:** Agents on paired machines and read-only `mixtape:read` OAuth apps can inspect routines with [`list_routines`](/mcp-tools/#listroutines) and [`read_routine`](/mcp-tools/#readroutine).
 
 ---
 
@@ -1991,6 +2049,24 @@ Reads an external agent workspace's metadata, sync state, and file listing — o
 |---|---|---|---|
 | `slug` | `string` | Yes | Agent workspace slug (lowercase letters, digits, single hyphens). |
 | `file` | `string` | No | Optional workspace-relative file path (e.g. `"INSTRUCTIONS.md"`, `"memory/notes.md"`, `"mcp-servers.md"`, `"skills.md"`). Omit to return metadata, sync state, and file listing. |
+
+### `list_routines`
+
+Lists backed-up global routines (`<knowledge>/routines/<slug>/`) and external agent workspace routines (`<knowledge>/workspaces/<agent>/routines/*.md`) with schedule metadata, scanner flags, and sync status (never secret values). Permitted under read-only `mixtape:read` OAuth scope.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `scope` | `string` | No | Filter by `"all"` (default), `"global"`, or `"agent:<slug>"`. |
+| `source` | `string` | No | Filter by `"all"` (default), `"t3"`, `"openbot"`, or `"manual"`. |
+
+### `read_routine`
+
+Reads a backed-up global routine (`routine.toml` metadata, `PROMPT.md`, optional `gate.sh` clearly marked as a non-executable `0644` backup, and content-scanner flags) or an agent workspace routine (`<knowledge>/workspaces/<agent>/routines/<slug>.md`). Never returns raw credentials. Permitted under read-only `mixtape:read` OAuth scope.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `slug` | `string` | Yes | Routine slug (or filename stem for an agent workspace routine). |
+| `agent` | `string` | No | Optional agent workspace slug to read `<knowledge>/workspaces/<agent>/routines/<slug>.md`. |
 
 ### `list_skills`
 
@@ -2652,6 +2728,19 @@ mxtp agents remove <slug> [--json]
 
 `list`, `show`, `connect`, and `remove` use your saved CLI token (`/api/admin/agents*`). `sync` runs locally on a paired machine using `client.toml` (`POST /api/agents/sync`) to read an OpenBot install read-only and push a secret-scrubbed backup snapshot to the hub. When an OpenBot workspace is connected on `/agents` with this machine selected, both `mxtp daemon` and `mxtp agents sync` automatically discover standard local OpenBot directories (`$XDG_CONFIG_HOME/OpenBot`, `~/.config/OpenBot`, `~/Library/Application Support/OpenBot`, or `~/.openbot`, symlink-safe) with zero `client.toml` edits and zero overhead when unused. Add optional `[[agents]]` entries (`slug`, `provider`, `data_dir`, optional `workspace_dir`, `external_id`, `interval_secs`) to `~/.config/mixtape/client.toml` only when overriding custom paths or poll intervals.
 
+### Routines & scheduled tasks (`mxtp routines`)
+
+See [Routines & Scheduled Tasks](/routines/). Inspect backed-up global routines (`<knowledge>/routines/<slug>/`) and external agent workspace routines (`<knowledge>/workspaces/<agent>/routines/*.md`), trigger an immediate read-only T3 Code backup from a paired machine, or remove a backed-up routine cleanly under git history:
+
+```sh
+mxtp routines list [--scope all|global|agent:<slug>] [--source t3|openbot|manual] [--json]
+mxtp routines show <slug> [--agent <agent-slug>] [--json]
+mxtp routines sync [--t3-dir <dir>] [--dry-run] [--json]
+mxtp routines remove <slug> [--json]
+```
+
+`list`, `show`, and `remove` use your saved CLI token (`/api/admin/routines*`). `sync` runs locally on a paired machine using `client.toml` (`POST /api/routines/sync`) to collect T3 Code `scheduled_tasks` read-only (refusing symlinks and excluding webhook/secret/error columns) and push a secret-free backup snapshot to the hub; `--dry-run` previews collected routines without contacting the hub. Background backup is opt-in via Hub-managed `<knowledge>/mixtape/routines.toml` (`GET`/`PATCH /api/admin/routines/settings`) or per-machine `[routines]` overrides (`t3_backup`, `t3_userdata_dir`, `interval_secs`) in `~/.config/mixtape/client.toml`, and is WAL-mtime-gated in `mxtp daemon` for zero idle SQLite forks.
+
 ## `mxtp hub` — hub server commands (macOS & Linux)
 
 Run directly on the hub machine (uses `~/.config/mixtape/hub.toml` or `MIXTAPE_HUB_CONFIG`):
@@ -2938,6 +3027,14 @@ Mixtape scans skills, instructions, memory, hooks, and incoming proposals for pr
 - **Keystore-only credentials:** `workspace.toml` stores only an optional keystore key name (`secret_key`), never raw tokens or URL passwords. Validation errors on `/agents` never echo secret-shaped input back in HTML, and rendered sync errors are scrubbed of secrets, URL userinfo, and local paths.
 - **SSRF & cleartext endpoint guard:** Public cleartext `http://`, link-local, and cloud metadata endpoints are rejected; `allow_tailnet = true` permits cleartext `http://` strictly for Tailscale IP literals (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`), while hostnames (including `*.ts.net`) always require `https://`.
 - **Read-only collection & fail-closed redaction:** Local OpenBot collection opens `openbot.db` strictly read-only, refuses symlinks on the database and its `-wal`/`-shm`/`-journal` sidecars, backs up routine definitions into `workspaces/<slug>/routines/*.md` using strict non-secret column allowlists, explicitly excludes all OpenBot webhook tables (`projection_routine_webhooks`, `projection_channel_routine_webhooks`, `projection_webhook_*`) and webhook/MCP credential columns (`webhook_token`, `webhook_secret`, `headers_json`, `env_json`, `args_json`), and redacts secret-shaped lines, multiline continuations/heredocs/quotes, and PEM private keys fail-closed via `secret.RedactFailClosed` before commit.
+
+## Routines
+
+[Routines](/routines/) (scheduled task backups) enforces strict isolation between runtime task databases and git-backed Knowledge files:
+
+- **Closed SQL & JSON allowlists:** Local T3 Code collection opens `statev2.sqlite` strictly read-only (`PRAGMA query_only = ON`), refuses symlinks on the directory, database, and `-wal`/`-shm`/`-journal` sidecars, and queries only 18 allowlisted non-secret columns on `scheduled_tasks` plus sanitized project titles from `projection_projects`. It never queries `webhook_token`, `webhook_secret`, `last_run_error`, `last_run_webhook_delivery_id`, `scheduled_task_webhook_*`, `workflow_hooks`, `task_folders`, or `workflow_triggers`, reduces `schedule_json.signature` to boolean `has_signature` only, and strips unknown JSON keys.
+- **Machine binding & independent Hub secret refusal:** `POST /api/routines/sync` requires paired-client authentication, caps payloads at 4 MiB, enforces `snapshot.machine == client.machine` (refusing spoofed machine names), and independently runs `secret.FirstLine` on `routine.toml`, `PROMPT.md`, and `gate.sh` (`SkipSecretRefused`) alongside `scan.Scan` (`FormatMarkdown` / `FormatCode`).
+- **Non-executable `gate.sh` & backup-only reconciliation:** Optional `gate.sh` backups are always written mode `0644` (never executable, refused by the store loader if execute bits are set) and never run by Mixtape. Local hand-edits are preserved without silent overwrites, and remote deletions never delete git backups.
 
 ## Release provenance
 

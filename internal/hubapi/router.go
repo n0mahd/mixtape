@@ -69,6 +69,14 @@ func RegisterRoutes(mux *http.ServeMux, s *State) {
 	mux.HandleFunc("GET /api/admin/agents/{slug}", s.HandleAdminAgentGet)
 	mux.HandleFunc("DELETE /api/admin/agents/{slug}", s.HandleAdminAgentDelete)
 
+	// Routines (Scheduled Tasks Backup) Sync & Admin APIs
+	mux.HandleFunc("POST /api/routines/sync", s.HandleAPIRoutinesSync)
+	mux.HandleFunc("GET /api/admin/routines/settings", s.HandleAdminRoutinesSettingsGet)
+	mux.HandleFunc("PATCH /api/admin/routines/settings", s.HandleAdminRoutinesSettingsPatch)
+	mux.HandleFunc("GET /api/admin/routines", s.HandleAdminRoutinesList)
+	mux.HandleFunc("GET /api/admin/routines/{slug}", s.HandleAdminRoutineGet)
+	mux.HandleFunc("DELETE /api/admin/routines/{slug}", s.HandleAdminRoutineDelete)
+
 	// Cookie Sync Machine & Admin APIs
 	mux.HandleFunc("GET /api/cookies/policy", s.HandleAPICookiesPolicy)
 	mux.HandleFunc("POST /api/cookies/sync", s.HandleAPICookiesSync)

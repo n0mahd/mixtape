@@ -16,8 +16,10 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
+	coreroutines "github.com/n0mahd/mixtape/internal/core/routines"
 	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/git"
+	"github.com/n0mahd/mixtape/internal/routines"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/signer"
 	"github.com/n0mahd/mixtape/internal/store"
@@ -393,6 +395,7 @@ type State struct {
 	Cookies       *CookieHub
 	Board         *store.FSBoardStore
 	AgentStates   *agents.FileStateStore
+	RoutineStates coreroutines.StateStore
 	Artifacts     artifacts.ArtifactStore
 	PasskeyOnly   bool
 	UIEvents      *webauth.UIEvents
@@ -400,8 +403,10 @@ type State struct {
 	GitHubAPIBase string
 	HTTPClient    *http.Client
 
-	agentLocksMu sync.Mutex
-	agentLocks   map[kernel.Slug]*agentSlugLock
+	agentLocksMu   sync.Mutex
+	agentLocks     map[kernel.Slug]*agentSlugLock
+	routineLocksMu sync.Mutex
+	routineLocks   map[kernel.Slug]*agentSlugLock
 }
 
 // Hub is an alias for State so callers can refer to either Hub or State cleanly.
@@ -412,11 +417,12 @@ type Hub = State
 func NewState(sources store.Sources, hubName string, others []string, writer *Writer) *State {
 	uiEvents := webauth.NewUIEvents()
 	var (
-		gw          *gateway.Gateway
-		cookieHub   *CookieHub
-		boardStore  *store.FSBoardStore
-		agentStates *agents.FileStateStore
-		stateDir    string
+		gw            *gateway.Gateway
+		cookieHub     *CookieHub
+		boardStore    *store.FSBoardStore
+		agentStates   *agents.FileStateStore
+		routineStates coreroutines.StateStore
+		stateDir      string
 	)
 	if writer != nil {
 		stateDir = writer.StateDir
@@ -434,6 +440,9 @@ func NewState(sources store.Sources, hubName string, others []string, writer *Wr
 		}
 		if openedAgents, err := agents.OpenFileStateStore(writer.StateDir); err == nil {
 			agentStates = openedAgents
+		}
+		if openedRoutines, err := routines.OpenFileStateStore(writer.StateDir); err == nil {
+			routineStates = openedRoutines
 		}
 	}
 	hubUpdater := webauth.NewHubUpdater(webauth.HubUpdaterConfig{
@@ -454,6 +463,7 @@ func NewState(sources store.Sources, hubName string, others []string, writer *Wr
 		Cookies:       cookieHub,
 		Board:         boardStore,
 		AgentStates:   agentStates,
+		RoutineStates: routineStates,
 		UIEvents:      uiEvents,
 		HubUpdater:    hubUpdater,
 		GitHubAPIBase: "https://api.github.com",
@@ -515,6 +525,12 @@ func (s *State) githubFetchClient() *http.Client {
 // WithArtifacts attaches an ArtifactStore implementation to the Hub state.
 func (s *State) WithArtifacts(st artifacts.ArtifactStore) *State {
 	s.Artifacts = st
+	return s
+}
+
+// WithRoutineStates attaches a routine StateStore implementation to the Hub state.
+func (s *State) WithRoutineStates(st coreroutines.StateStore) *State {
+	s.RoutineStates = st
 	return s
 }
 

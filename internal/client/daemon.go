@@ -341,6 +341,15 @@ func RunDaemon(ctx context.Context, paths Paths, out, errOut writerPair) (int, e
 		runAgentSyncLoop(daemonCtx, paths)
 	}()
 
+	// Cooperative background scheduled-task/routine backup sync loop (opt-in via
+	// Hub mixtape/routines.toml or client.toml [routines]; WAL-mtime-gated for
+	// zero SQLite forks when idle).
+	bgWG.Add(1)
+	go func() {
+		defer bgWG.Done()
+		runRoutineSyncLoop(daemonCtx, paths)
+	}()
+
 	// Optional zero-fork overlay proxy when opted in via [t3] overlay = true or Herdr overlay.
 	if t3, t3Err := LoadT3Config(paths.Config); t3Err == nil && (t3.Overlay || overlay.IsHerdrOverlayEnabled(paths.OverlayPaths())) {
 		bgWG.Add(1)

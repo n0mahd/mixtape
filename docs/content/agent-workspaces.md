@@ -46,7 +46,7 @@ Depending on the provider and what the external agent maintains on disk or in it
 
 - **Instructions & identity:** `INSTRUCTIONS.md`, `SOUL.md`, `IDENTITY.md`, `USER.md`, `AGENTS.md`, `TOOLS.md`
 - **Memory & channels:** `MEMORY.md`, `memory/*.md`, `channels/*.md`
-- **Routines:** `routines/*.md` (`workspaces/<slug>/routines/*.md`) — agent and channel routines with their schedules, triggers, status, and sanitized prompts/instructions
+- **Routines:** `routines/*.md` (`workspaces/<slug>/routines/*.md`) — agent and channel routines with their schedules, triggers, status, and sanitized prompts/instructions (also browsable in the unified [Routines](/routines/) view alongside T3 Code scheduled tasks)
 - **Skills & MCP inventory:** `skills.md` / `skills/*.md` and a sanitized `mcp-servers.md` (or `mcp.md`) rendering `Name`, `Transport`, sanitized `Endpoint / Command` (with userinfo/query/fragment stripped and zero credentials), `Enabled`, and `Status`
 
 **What is NEVER synced or committed:**

@@ -47,6 +47,24 @@ Reads an external agent workspace's metadata, sync state, and file listing — o
 | `slug` | `string` | Yes | Agent workspace slug (lowercase letters, digits, single hyphens). |
 | `file` | `string` | No | Optional workspace-relative file path (e.g. `"INSTRUCTIONS.md"`, `"memory/notes.md"`, `"mcp-servers.md"`, `"skills.md"`). Omit to return metadata, sync state, and file listing. |
 
+### `list_routines`
+
+Lists backed-up global routines (`<knowledge>/routines/<slug>/`) and external agent workspace routines (`<knowledge>/workspaces/<agent>/routines/*.md`) with schedule metadata, scanner flags, and sync status (never secret values). Permitted under read-only `mixtape:read` OAuth scope.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `scope` | `string` | No | Filter by `"all"` (default), `"global"`, or `"agent:<slug>"`. |
+| `source` | `string` | No | Filter by `"all"` (default), `"t3"`, `"openbot"`, or `"manual"`. |
+
+### `read_routine`
+
+Reads a backed-up global routine (`routine.toml` metadata, `PROMPT.md`, optional `gate.sh` clearly marked as a non-executable `0644` backup, and content-scanner flags) or an agent workspace routine (`<knowledge>/workspaces/<agent>/routines/<slug>.md`). Never returns raw credentials. Permitted under read-only `mixtape:read` OAuth scope.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `slug` | `string` | Yes | Routine slug (or filename stem for an agent workspace routine). |
+| `agent` | `string` | No | Optional agent workspace slug to read `<knowledge>/workspaces/<agent>/routines/<slug>.md`. |
+
 ### `list_skills`
 
 Lists all Global (`private` and `public`) and project skills with scope, description, supporting files, and placement exceptions.
