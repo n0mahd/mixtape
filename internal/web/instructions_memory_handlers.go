@@ -1,6 +1,8 @@
 package web
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
 	"html/template"
 	"net/http"
@@ -3167,6 +3169,173 @@ func proposalNeedsConfirmGrant(prop hubapi.StoredProposal) bool {
 	}
 }
 
+// proposalProvenanceLabel returns the human-readable origin label for a proposal
+// matching v0.1.4 proposal_review::provenance_label.
+func proposalProvenanceLabel(p hubapi.StoredProposal) string {
+	if p.IsAgent() {
+		if app, ok := strings.CutPrefix(p.Machine, "oauth:"); ok {
+			return "Agent via " + app
+		}
+		if p.Machine != "" {
+			return "Agent on " + p.Machine
+		}
+		return "Agent"
+	}
+	return p.Machine
+}
+
+// buildHookProposalDetails parses a staged hook proposal's manifest, checks
+// whether hooks/<slug>/hook.toml already exists in Knowledge, computes file
+// diffs against the live hook when editing, and returns a non-nil
+// HookProposalDetails plus fallback description and any blocking error.
+func (s *Server) buildHookProposalDetails(p hubapi.StoredProposal, files []hubapi.DecodedProposalFile, decodeErr error) (*webviews.HookProposalDetails, string, string) {
+	details := &webviews.HookProposalDetails{
+		Provenance: proposalProvenanceLabel(p),
+	}
+	if decodeErr != nil {
+		return details, "", "Proposal files could not be decoded."
+	}
+	slug, slugErr := kernel.NewSlug(p.Proposal.Name)
+	if slugErr != nil {
+		return details, "", "Hook name isn't a valid slug."
+	}
+
+	var (
+		liveRoot *safefs.Root
+		blocked  string
+	)
+	if s.state != nil && s.state.Sources.Knowledge != "" {
+		hooksRoot := filepath.Join(s.state.Sources.Knowledge, store.HooksDir)
+		candDir := filepath.Join(hooksRoot, string(slug))
+		if store.IsRealDir(hooksRoot) && store.IsRealDir(candDir) {
+			if root, rErr := safefs.OpenRootNoSymlinkAncestors(candDir); rErr == nil {
+				if _, mErr := root.ReadFileCapped(store.HookManifestName, store.MaxHookBytes); mErr == nil {
+					details.IsEdit = true
+					liveRoot = root
+				} else {
+					ignoreErr(root.Close())
+				}
+			}
+		}
+	}
+	if liveRoot != nil {
+		defer func() { ignoreErr(liveRoot.Close()) }()
+	}
+	if p.HookBase != nil && *p.HookBase != "" {
+		details.IsEdit = true
+		if liveRoot == nil {
+			blocked = fmt.Sprintf("hooks/%s no longer exists in Mixtape.", slug)
+		} else if cur, rErr := store.ReadHook(s.state.Sources.Knowledge, slug); rErr == nil && cur.Base != *p.HookBase {
+			blocked = fmt.Sprintf("hooks/%s changed since this proposal was staged. Reject it and ask again, or edit the hook directly.", slug)
+		}
+	}
+
+	var (
+		manifestBytes []byte
+		hasManifest   bool
+	)
+	fileByPath := make(map[string]hubapi.DecodedProposalFile, len(files))
+	for _, f := range files {
+		if pErr := catalog.CheckProposalPath(f.Path); pErr != nil && blocked == "" {
+			blocked = pErr.Error()
+		}
+		fileByPath[f.Path] = f
+		if f.Path == store.HookManifestName {
+			manifestBytes = f.Data
+			hasManifest = true
+		}
+	}
+	if !hasManifest {
+		return details, "", "The hook proposal has no hook.toml."
+	}
+	if !utf8.Valid(manifestBytes) {
+		return details, "", "hook.toml isn't valid UTF-8."
+	}
+	manifest, mErr := store.ParseHookManifest(string(manifestBytes))
+	if mErr != nil {
+		return details, "", fmt.Sprintf("hook.toml isn't valid: %v", mErr)
+	}
+
+	details.Event = manifest.Event.Label()
+	details.EventID = manifest.Event.ID()
+	details.Run = manifest.Run
+	if manifest.Matcher != nil && strings.TrimSpace(*manifest.Matcher) != "" {
+		details.Matcher = strings.TrimSpace(*manifest.Matcher)
+	} else if manifest.Event.TakesMatcher() {
+		details.Matcher = "Any tool"
+	}
+	if manifest.Timeout != nil {
+		details.Timeout = fmt.Sprintf("%ds", *manifest.Timeout)
+	} else {
+		details.Timeout = "Default"
+	}
+	if len(manifest.Harnesses) == 0 {
+		details.Harnesses = "every agent with this event"
+	} else {
+		details.Harnesses = webviews.JoinNames(manifest.Harnesses)
+	}
+	if len(manifest.Machines) == 0 {
+		details.Machines = "All machines"
+	} else {
+		details.Machines = strings.Join(manifest.Machines, ", ")
+	}
+
+	if details.IsEdit && liveRoot != nil {
+		for _, f := range files {
+			if !utf8.Valid(f.Data) || catalog.CheckProposalPath(f.Path) != nil {
+				continue
+			}
+			oldBytes, rErr := liveRoot.ReadFileCapped(f.Path, int64(catalog.ProposalMaxBytes))
+			var oldText string
+			isNew := false
+			switch {
+			case rErr == nil:
+				if bytes.Equal(oldBytes, f.Data) || !utf8.Valid(oldBytes) {
+					continue
+				}
+				oldText = string(oldBytes)
+			case errors.Is(rErr, os.ErrNotExist):
+				isNew = true
+			default:
+				continue
+			}
+			diffLines := interleavedLineDiff(oldText, string(f.Data))
+			added, removed := 0, 0
+			for _, ln := range diffLines {
+				switch ln.Class {
+				case "add":
+					added++
+				case "del":
+					removed++
+				}
+			}
+			if added == 0 && removed == 0 {
+				continue
+			}
+			details.Diffs = append(details.Diffs, webviews.ProposalDiffBlock{
+				Path:    f.Path,
+				IsNew:   isNew,
+				Added:   added,
+				Removed: removed,
+				Lines:   diffLines,
+			})
+		}
+	}
+
+	if blocked == "" {
+		if rErr := store.CheckHookRun(manifest.Run); rErr != nil {
+			blocked = rErr.Error()
+		} else if scriptFile, hasScript := fileByPath[manifest.Run]; !hasScript {
+			blocked = fmt.Sprintf("The hook proposal is missing its script %s.", manifest.Run)
+		} else if !utf8.Valid(scriptFile.Data) {
+			blocked = fmt.Sprintf("%s isn't valid UTF-8.", manifest.Run)
+		} else if sErr := store.CheckHookScript(string(scriptFile.Data)); sErr != nil {
+			blocked = sErr.Error()
+		}
+	}
+	return details, manifest.Description, blocked
+}
+
 func (s *Server) proposalsSectionFor(_ http.Header, filterKind, back string) webviews.ProposalsSection {
 	if s.state == nil || s.state.Writer == nil {
 		return webviews.ProposalsSection{All: filterKind == "", Back: back}
@@ -3191,6 +3360,8 @@ func (s *Server) proposalsSectionFor(_ http.Header, filterKind, back string) web
 		var binaryFiles []string
 		var flags []scan.Flag
 		var previewHTML template.HTML
+		var hookDetails *webviews.HookProposalDetails
+		blocked := ""
 		title := p.Proposal.Name
 		desc := ""
 		if p.Summary != nil {
@@ -3205,7 +3376,8 @@ func (s *Server) proposalsSectionFor(_ http.Header, filterKind, back string) web
 			project = string(*p.Proposal.Project)
 			scopeLabel = project
 		}
-		if files, dErr := p.DecodeFiles(); dErr == nil {
+		files, dErr := p.DecodeFiles()
+		if dErr == nil {
 			several := len(files) > 1
 			for _, f := range files {
 				if p.Proposal.Kind == catalog.ProposalSkill {
@@ -3319,6 +3491,16 @@ func (s *Server) proposalsSectionFor(_ http.Header, filterKind, back string) web
 				}
 			}
 		}
+		if p.Proposal.Kind == catalog.ProposalHook {
+			if dest == "" {
+				dest = filepath.ToSlash(filepath.Join("hooks", p.Proposal.Name))
+			}
+			var hookDesc string
+			hookDetails, hookDesc, blocked = s.buildHookProposalDetails(p, files, dErr)
+			if desc == "" {
+				desc = hookDesc
+			}
+		}
 		foundStr := p.Proposal.Found
 		if foundStr == "" {
 			foundStr = formatDay(p.ReceivedAt)
@@ -3342,6 +3524,8 @@ func (s *Server) proposalsSectionFor(_ http.Header, filterKind, back string) web
 			Same:        same,
 			IsAgent:     p.IsAgent(),
 			NeedsTap:    proposalNeedsConfirmGrant(p),
+			Blocked:     blocked,
+			Hook:        hookDetails,
 		})
 	}
 	return webviews.ProposalsSection{
@@ -3369,6 +3553,16 @@ func (s *Server) handleProposalApprove(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	var mode hubapi.HookApproveMode
+	switch strings.TrimSpace(form.Get("mode")) {
+	case "", "enable":
+		mode = hubapi.ApproveModeEnable
+	case "paused":
+		mode = hubapi.ApproveModePaused
+	default:
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Choose Approve & Enable or Approve Paused.")
+		return
+	}
 	id := r.PathValue("id")
 	if prop, exists := s.state.Writer.Proposals.Get(id); exists && prop.State == catalog.ProposalWaiting && proposalNeedsConfirmGrant(prop) {
 		if !s.state.Writer.Auth.UseGrant(form.Get("grant"), sessKey, confirmApprovePrefix+id) {
@@ -3376,7 +3570,7 @@ func (s *Server) handleProposalApprove(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if _, _, err := hubapi.ApproveProposal(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), id); err != nil {
+	if _, _, err := hubapi.ApproveProposalWithMode(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), id, mode); err != nil {
 		hubapi.WriteChangeError(w, r, err)
 		return
 	}
