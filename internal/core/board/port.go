@@ -374,11 +374,11 @@ func (s *MemoryStore) ListActions(machineID string, now uint64, recentLimit int)
 		}
 	}
 
-	return ActionsSnapshot{
+	return (ActionsSnapshot{
 		Pending:       pending,
 		Claimed:       claimed,
 		RecentResults: recent,
-	}
+	}).Redacted()
 }
 
 func compareActionRequests(a, b ActionRequest) int {

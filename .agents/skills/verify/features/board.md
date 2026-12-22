@@ -6,12 +6,15 @@ Multi-machine Live Work Board on the Hub (`/board`) — a **Full-Page Thread Rea
 - `GET /board` (`?tab=needs|running|done&project=...&machine=...`)
 - `POST /board/action` (JSON `{ ok, id, target_machine_id, expires_at }` when `Accept: application/json` or `X-Requested-With`, `303 /board?queued=1` for plain HTML POST)
 - `GET /board/preview/{machine_id}/{file}`
+- `GET /api/board/preview/{machine_id}/{file}` (CLI / client token or passkey session)
 - `POST /api/board/report`
 - `PUT /api/board/previews/{file}`
 - `PUT /api/board/contexts/{sha256}`
 - `POST /api/board/actions/{id}/result`
 - `GET /api/admin/board`
 - `POST /api/admin/board/action`
+- `GET /api/admin/board/contexts/{machine_id}/{sha256}`
+- `GET /api/admin/board/actions` (`?machine=<id>`)
 
 ## Sub-features
 - **Top-level Board nav item & `/` Overview banner**: Cyan-striped **Board** key in the left rail / mobile drawer with a quiet amber badge count when `Needs you > 0` (hidden when `0`). Hub Home (`/`) renders a compact **Needs you** banner at the top ONLY when `Needs you > 0`, linking straight to `/board`.
@@ -23,14 +26,17 @@ Multi-machine Live Work Board on the Hub (`/board`) — a **Full-Page Thread Rea
 - **Done tab**: Holds **Done (recent)**, **Recent replies**, and the quiet **Machines** reporting sheet (`Live`/`Quiet`/`Offline`, counts, `Remote replies on`/`Read-only`, `Enable` link on Desktop v2, queued count).
 - **T3 Code Overlay Home Work Board & iOS default Board tab**: `mxtp t3-overlay` mounts a top-left `MIXTAPE` Home button (`⌘⇧H` / `Ctrl+⇧H`) opening a main-pane Home Work Board (see `t3-overlay.md`). The iOS app opens directly to the **Board** tab (`Board → Hub → Safari Sync`), allowlists `/board/preview/*` subframes on the paired origin, and blocks passkey IPC on `/board/preview*` (see `ios.md`).
 - **Ephemeral security & isolation (`REV-135b`)**: Paired-machine identity uses collision-free `canonical_machine_id`; `HubBoardStore` caps previews at 64 files / 32 MiB per machine and stores content-addressed multi-turn thread contexts under `<state_dir>/board/contexts/<machine_id>/<sha256>.json` (128 KiB per blob, 64 files / 16 MiB per machine); `POST /api/board/actions/{id}/result` ALWAYS stamps `finished_at` from Hub server clock; unpairing purges reports, previews, contexts, and actions immediately.
-- **CLI parity**: `mxtp board status [--local] [--json]`, `mxtp board reply <thread_id> <message> [--machine <name>] [--json]`, `mxtp board remote-actions enable|disable|status [--json]`, `mxtp board sync`.
+- **CLI & Core MCP parity**:
+  - CLI (`mxtp board`): `status [--local] [--machine M] [--project P] [--json]`, `reply <thread_id> <message> [--machine M] [--json]`, `signal <workflow_run_id> <wait_name> (--value <json> | --message <text>) [--idempotency-key K] [--machine M] [--json]`, `resume <workflow_run_id> [--machine M] [--json]`, `withdraw <workflow_run_id> [wait_name] [--wait <wait_name>] [--reason <text>] [--machine M] [--json]`, `context <sha256|thread_id> [--machine M] [--json]`, `previews list [--thread <id>] [--machine M] [--json]`, `previews fetch (<machine_id> <file> | --thread <id> [--index N]) [--out <path>] [--json]`, `actions [--machine M] [--json]`, `remote-actions [status|enable|disable] [--json]`, `sync [--json]`.
+  - Core MCP (`/gateway/mixtape` and OAuth `/mcp`): read-only tools `board_status`, `board_read_context`, `board_actions` (`mixtape:read`), and write tools `board_reply`, `board_workflow_action` (`mixtape:write` / paired gateway). All enqueue paths centrally refuse secrets (including unicode-escaped JSON strings) and read endpoints redact free-text fields on returned action snapshots.
 
 ## How to get to it (user POV)
 - Left side banner (or mobile nav drawer) → **Board** (`/board`).
 - Hub Overview (`/`) → compact **Needs you** banner → **Open board** (when `Needs you > 0`).
 - T3 Code Desktop (`mxtp t3-overlay`) → top-left `MIXTAPE` Home brand button (`⌘⇧H` / `Ctrl+⇧H`).
 - iOS Companion App → default **Board** tab.
-- Terminal: `mxtp board status|reply|remote-actions|sync`.
+- Terminal: `mxtp board status|reply|signal|resume|withdraw|context|previews|actions|remote-actions|sync`.
+- Agents (Core MCP): `board_status`, `board_read_context`, `board_actions`, `board_reply`, `board_workflow_action`.
 
 ## Driving it with control-mixtape
 
@@ -45,6 +51,8 @@ Preconditions:
 - `internal/webviews/markdown_test.go` — `RenderBoardMarkdown` strict sanitizer, external-image stripping, `target`/`rel` enforcement, and linear-time tests.
 - `internal/web/board_test.go` — `handleBoardPage` context hydration, fallback, `?tab`/`?project`/`?machine` filters, and `handleBoardAction` JSON vs 303 redirect parity.
 - `internal/board/board_test.go` — T3 SQLite collector, allowlisted `t3` runner, and WAL sync.
+- `internal/hubapi/board_mcp_test.go` — Admin context/actions APIs, Core MCP board tools, OAuth scopes, secret refusal, redaction, and Gateway audit logging.
+- `internal/client/board_cli_test.go` — `mxtp board` CLI end-to-end coverage (status, reply, signal, resume, withdraw, context, previews, actions, collision-suffix resolution, secret refusal).
 - `ios/MixtapeTests/BoardTabTests.swift` — iOS default `.board` tab & `/board/preview/*` security policy.
 
 ## Gotchas

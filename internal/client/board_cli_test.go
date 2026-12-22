@@ -489,3 +489,160 @@ func TestBoardCLILocalRemoteActionsAndStatusJSON(t *testing.T) {
 		t.Fatalf("expected machine_name=local-box, got %q", rep.MachineName)
 	}
 }
+
+func TestBoardCLISecretRefusalCollisionMachineAndNits(t *testing.T) {
+	w := newBoardCLITestWorld(t)
+
+	// 1. CLI secret refusal (reply, signal raw, signal unicode-escaped, withdraw reason).
+	syntheticGH := "ghp_" + strings.Repeat("b", 36)
+	unicodeGH := `{"tok":"\u0067hp_` + strings.Repeat("b", 36) + `"}`
+	if _, err := w.runBoard("reply", "thr-1", "token "+syntheticGH, "--machine", "workstation"); err == nil || !strings.Contains(err.Error(), "secret") {
+		t.Fatalf("expected CLI reply secret refusal, got: %v", err)
+	}
+	if _, err := w.runBoard("signal", "wf-1", "deploy-wait", "--value", `{"tok":"`+syntheticGH+`"}`, "--machine", "workstation"); err == nil || !strings.Contains(err.Error(), "secret") {
+		t.Fatalf("expected CLI signal raw secret refusal, got: %v", err)
+	}
+	if _, err := w.runBoard("signal", "wf-1", "deploy-wait", "--value", unicodeGH, "--machine", "workstation"); err == nil || !strings.Contains(err.Error(), "secret") {
+		t.Fatalf("expected CLI signal unicode secret refusal, got: %v", err)
+	}
+	if _, err := w.runBoard("withdraw", "wf-1", "deploy-wait", "--reason", "leak "+syntheticGH, "--machine", "workstation"); err == nil || !strings.Contains(err.Error(), "secret") {
+		t.Fatalf("expected CLI withdraw secret refusal, got: %v", err)
+	}
+
+	// 2. Nit 4: validateSafeOutPath rejects non-regular existing targets (e.g. /dev/null).
+	if err := validateSafeOutPath("/dev/null"); err == nil || !strings.Contains(err.Error(), "non-regular") {
+		t.Fatalf("expected non-regular file rejection for /dev/null, got: %v", err)
+	}
+
+	// 3. Nit 1: --machine matching a MachineName whose canonical MachineID has a collision suffix.
+	clA, err := w.state.Writer.Clients.Pair("macbook", "user-a", "")
+	if err != nil {
+		t.Fatalf("pair macbook A: %v", err)
+	}
+	if _, pairErr := w.state.Writer.Clients.Pair("macbook", "user-b", ""); pairErr != nil {
+		t.Fatalf("pair macbook B: %v", pairErr)
+	}
+	canonicalID := hubapi.CanonicalMachineID(w.state.Writer.Clients.List(), hubapi.Client{ID: clA.ID, Machine: clA.Machine})
+	if canonicalID == "macbook" {
+		t.Fatalf("expected collision suffix on canonical ID, got %q", canonicalID)
+	}
+	ctxObj := coreboard.ThreadContext{
+		ThreadID:   "thr-mac",
+		Messages:   []coreboard.ThreadContextMessage{{ID: "m1", Role: "user", Text: "hello mac", CreatedAt: "2026-06-01T10:00:00Z"}},
+		TotalTurns: 1,
+	}
+	ctxBytes, err := json.Marshal(ctxObj)
+	if err != nil {
+		t.Fatalf("marshal ctx: %v", err)
+	}
+	ctxSum := sha256.Sum256(ctxBytes)
+	ctxSHA := hex.EncodeToString(ctxSum[:])
+	repBytes, err := json.Marshal(coreboard.MachineReport{
+		SchemaVersion:        coreboard.SchemaVersion,
+		MachineID:            "macbook",
+		MachineName:          "macbook",
+		CollectedAt:          uint64(time.Now().Unix()), // #nosec G115 -- current time is positive
+		RemoteActionsEnabled: true,
+		Threads: []coreboard.Thread{{
+			ThreadID:  "thr-mac",
+			ProjectID: "p-mac",
+			Title:     "Mac thread",
+			Status:    coreboard.ThreadWaitingOnYou,
+			UpdatedAt: "2026-06-01T10:00:00Z",
+			Blockers: []coreboard.Blocker{{
+				Kind:             coreboard.BlockerWorkflowWait,
+				Headline:         "Wait on mac",
+				WorkflowRunID:    strPtrTest("wf-mac"),
+				WorkflowWaitName: strPtrTest("wait-mac"),
+			}},
+			ContextRef: &coreboard.ThreadContextRef{SHA256: ctxSHA, MessageCount: 1, ByteLen: len(ctxBytes)},
+		}},
+	})
+	if err != nil {
+		t.Fatalf("marshal mac report: %v", err)
+	}
+	postAuth := func(method, path string, body []byte) {
+		req, rErr := http.NewRequestWithContext(context.Background(), method, w.server.URL+path, bytes.NewReader(body))
+		if rErr != nil {
+			t.Fatalf("req: %v", rErr)
+		}
+		req.Header.Set("Authorization", "Bearer "+clA.Token)
+		resp, dErr := w.server.Client().Do(req)
+		if dErr != nil {
+			t.Fatalf("%s %s: %v", method, path, dErr)
+		}
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			t.Errorf("close body: %v", closeErr)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s %s status=%d", method, path, resp.StatusCode)
+		}
+	}
+	postAuth(http.MethodPost, "/api/board/report", repBytes)
+	postAuth(http.MethodPut, "/api/board/contexts/"+ctxSHA, ctxBytes)
+
+	// Passing --machine macbook (MachineName) resolves to canonicalID across reply/signal/resume/withdraw/context/actions.
+	for _, args := range [][]string{
+		{"reply", "thr-mac", "hi mac", "--machine", "macbook", "--json"},
+		{"signal", "wf-mac", "wait-mac", "--value", `true`, "--machine", "macbook", "--json"},
+		{"resume", "wf-mac", "--machine", "macbook", "--json"},
+		{"withdraw", "wf-mac", "wait-mac", "--machine", "macbook", "--json"},
+	} {
+		out, rErr := w.runBoard(args...)
+		if rErr != nil {
+			t.Fatalf("mxtp board %v failed: %v", args, rErr)
+		}
+		var resp coreboard.ActionEnqueueResponse
+		if uErr := json.Unmarshal([]byte(out), &resp); uErr != nil || resp.TargetMachineID != canonicalID {
+			t.Fatalf("mxtp board %v: want target_machine_id=%q, got %s (err=%v)", args, canonicalID, out, uErr)
+		}
+	}
+	if ctxOut, rErr := w.runBoard("context", ctxSHA, "--machine", "macbook", "--json"); rErr != nil || !strings.Contains(ctxOut, `"thr-mac"`) {
+		t.Fatalf("context with colliding --machine failed: err=%v out=%s", rErr, ctxOut)
+	}
+	actOut, rErr := w.runBoard("actions", "--machine", "macbook", "--json")
+	if rErr != nil {
+		t.Fatalf("actions with colliding --machine failed: %v", rErr)
+	}
+	var actSnap coreboard.ActionsSnapshot
+	if uErr := json.Unmarshal([]byte(actOut), &actSnap); uErr != nil || len(actSnap.Pending) != 4 {
+		t.Fatalf("expected 4 pending actions for canonical %q, got %d (err=%v)", canonicalID, len(actSnap.Pending), uErr)
+	}
+
+	// 4. Nit 3: multiple context digests on a single machine suggest passing <sha256> directly.
+	sha1 := strings.Repeat("a", 64)
+	sha2 := strings.Repeat("b", 64)
+	multiRepBytes, err := json.Marshal(coreboard.MachineReport{
+		SchemaVersion:        coreboard.SchemaVersion,
+		MachineID:            "macbook",
+		MachineName:          "macbook",
+		CollectedAt:          uint64(time.Now().Unix()), // #nosec G115 -- current time is positive
+		RemoteActionsEnabled: true,
+		Threads: []coreboard.Thread{{
+			ThreadID:   "thr-multi",
+			ProjectID:  "p-mac",
+			Title:      "Multi digest",
+			Status:     coreboard.ThreadWaitingOnYou,
+			UpdatedAt:  "2026-06-01T10:01:00Z",
+			ContextRef: &coreboard.ThreadContextRef{SHA256: sha1, MessageCount: 1, ByteLen: 16},
+		}},
+		WaitingOnYou: []coreboard.NeedItem{{
+			ID:           "need-m",
+			MachineID:    canonicalID,
+			MachineName:  "macbook",
+			ProjectTitle: "mac",
+			ThreadID:     "thr-multi",
+			Headline:     "Check",
+			Kind:         coreboard.BlockerWorkflowWait,
+			ContextRef:   &coreboard.ThreadContextRef{SHA256: sha2, MessageCount: 2, ByteLen: 32},
+			UpdatedAt:    "2026-06-01T10:01:00Z",
+		}},
+	})
+	if err != nil {
+		t.Fatalf("marshal multi digest report: %v", err)
+	}
+	postAuth(http.MethodPost, "/api/board/report", multiRepBytes)
+	if _, rErr := w.runBoard("context", "thr-multi"); rErr == nil || !strings.Contains(rErr.Error(), "pass <sha256>") {
+		t.Fatalf("expected <sha256> disambiguation hint, got: %v", rErr)
+	}
+}

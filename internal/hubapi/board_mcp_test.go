@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -502,12 +504,19 @@ func TestBoardMCPToolsScopesRedactionAndGuards(t *testing.T) {
 		"thread_id": "thr-alpha",
 		"message":   "Use " + syntheticGH,
 	})
-	// Secret in board_workflow_action refused.
+	// Secret in board_workflow_action refused (including unicode-escaped JSON).
 	expectToolErr("secret in signal", "board_workflow_action", map[string]any{
 		"action":          "signal_workflow",
 		"workflow_run_id": "wf-run-1",
 		"wait_name":       "prod-gate",
 		"message":         "API_KEY = \"" + syntheticKey + "\"",
+	})
+	unicodeEscapedGH := `{"tok":"\u0067hp_` + strings.Repeat("a", 36) + `"}`
+	expectToolErr("unicode secret in signal value_json", "board_workflow_action", map[string]any{
+		"action":          "signal_workflow",
+		"workflow_run_id": "wf-run-1",
+		"wait_name":       "prod-gate",
+		"value_json":      unicodeEscapedGH,
 	})
 	// Ambiguous thread across two machines without machine_id refused.
 	expectToolErr("ambiguous thread", "board_reply", map[string]any{
@@ -589,5 +598,223 @@ func TestBoardMCPToolsScopesRedactionAndGuards(t *testing.T) {
 	pending := mustSlice(t, actPayload["pending"], "pending")
 	if len(pending) != 4 {
 		t.Fatalf("expected 4 pending actions, got %d: %+v", len(pending), pending)
+	}
+
+	// 6. Gateway audit log assertions: allowed, mixtape:read-denied, and secret-refused calls.
+	entries := th.state.Gateway.Log.Recent(200)
+	var sawAllowed, sawReadOnlyDenied, sawSecretRefused bool
+	for _, e := range entries {
+		if e.Tool == "board_reply" && e.Allowed && e.Reason == "" {
+			sawAllowed = true
+		}
+		if e.Tool == "board_reply" && !e.Allowed && e.Reason == "read-only scope" {
+			sawReadOnlyDenied = true
+		}
+		if e.Tool == "board_workflow_action" && !e.Allowed && e.Reason == "secret refused" {
+			sawSecretRefused = true
+		}
+	}
+	if !sawAllowed || !sawReadOnlyDenied || !sawSecretRefused {
+		t.Fatalf("expected gateway audit entries for allowed=%v read_only_denied=%v secret_refused=%v; entries=%+v",
+			sawAllowed, sawReadOnlyDenied, sawSecretRefused, entries)
+	}
+}
+
+func TestBoardSecretRefusalRedactionAndNits(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+	enabledTok, _, gwTok, ctxSHA := seedBoardFixtures(t, th)
+	syntheticGH := "ghp_" + strings.Repeat("z", 36)
+	unicodeEscapedGH := `{"tok":"\u0067hp_` + strings.Repeat("z", 36) + `"}`
+
+	// 1. POST /api/admin/board/action refuses secrets across all action variants.
+	secretActions := []struct {
+		name string
+		act  board.Action
+	}{
+		{"reply", board.Action{Value: board.ActionReplyThread{ThreadID: "thr-alpha", Message: "token " + syntheticGH}}},
+		{"signal raw", board.Action{Value: board.ActionSignalWorkflow{RunID: "wf-run-1", WaitName: "prod-gate", ValueJSON: `{"tok":"` + syntheticGH + `"}`}}},
+		{"signal unicode", board.Action{Value: board.ActionSignalWorkflow{RunID: "wf-run-1", WaitName: "prod-gate", ValueJSON: unicodeEscapedGH}}},
+		{"signal idempotency_key", board.Action{Value: board.ActionSignalWorkflow{RunID: "wf-run-1", WaitName: "prod-gate", ValueJSON: `true`, IdempotencyKey: strPtr(syntheticGH)}}},
+		{"withdraw reason", board.Action{Value: board.ActionWithdrawWorkflow{RunID: "wf-run-1", WaitName: "prod-gate", Reason: strPtr("leak " + syntheticGH)}}},
+		{"cancel reason", board.Action{Value: board.ActionCancelWorkflow{RunID: "wf-run-1", Reason: strPtr("leak " + syntheticGH)}}},
+	}
+	for _, tc := range secretActions {
+		body := mustMarshalJSON(t, board.ActionEnqueueRequest{
+			TargetMachineID: "box-enabled",
+			Action:          tc.act,
+		})
+		req := newReq(http.MethodPost, "/api/admin/board/action", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+th.cliToken)
+		rec := th.do(req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: expected 400 secret refusal, got %d body=%s", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. Pre-existing raw secrets persisted directly in state.json (pending + claimed)
+	//    are redacted on GET /api/admin/board/actions and MCP board_actions.
+	now := nowUnix()
+	if err := th.state.Board.EnqueueAction(board.ActionRequest{
+		ID:              "act-legacy-claimed",
+		TargetMachineID: "box-enabled",
+		Action:          board.Action{Value: board.ActionReplyThread{ThreadID: "thr-alpha", Message: "legacy " + syntheticGH}},
+		CreatedAt:       now,
+		ExpiresAt:       now + 300,
+	}); err != nil {
+		t.Fatalf("seed legacy claimed action: %v", err)
+	}
+	claimReq := newReq(http.MethodGet, "/api/board/actions", nil)
+	claimReq.Header.Set("Authorization", "Bearer "+enabledTok)
+	if rec := th.do(claimReq); rec.Code != http.StatusOK {
+		t.Fatalf("claim legacy action: %d", rec.Code)
+	}
+	if err := th.state.Board.EnqueueAction(board.ActionRequest{
+		ID:              "act-legacy-pending",
+		TargetMachineID: "box-enabled",
+		Action:          board.Action{Value: board.ActionSignalWorkflow{RunID: "wf-run-1", WaitName: "prod-gate", ValueJSON: unicodeEscapedGH}},
+		CreatedAt:       now,
+		ExpiresAt:       now + 300,
+	}); err != nil {
+		t.Fatalf("seed legacy pending action: %v", err)
+	}
+
+	actReq := newReq(http.MethodGet, "/api/admin/board/actions?machine=box-enabled", nil)
+	actReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	actRec := th.do(actReq)
+	if actRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/admin/board/actions status=%d", actRec.Code)
+	}
+	if strings.Contains(actRec.Body.String(), syntheticGH) || strings.Contains(actRec.Body.String(), `\u0067hp_`) {
+		t.Fatalf("SECURITY VIOLATION: raw secret leaked in GET /api/admin/board/actions: %s", actRec.Body.String())
+	}
+	if !strings.Contains(actRec.Body.String(), secret.Hidden) {
+		t.Fatalf("expected redacted marker in GET /api/admin/board/actions: %s", actRec.Body.String())
+	}
+
+	_, mcpActResp := th.mcpCall("/gateway/mixtape", gwTok, "tools/call", map[string]any{
+		"name":      "board_actions",
+		"arguments": map[string]any{"machine_id": "box-enabled"},
+	})
+	mcpActRaw := string(mustMarshalJSON(t, extractToolJSON(t, mcpActResp)))
+	if strings.Contains(mcpActRaw, syntheticGH) || strings.Contains(mcpActRaw, `\u0067hp_`) {
+		t.Fatalf("SECURITY VIOLATION: raw secret leaked in MCP board_actions: %s", mcpActRaw)
+	}
+	if !strings.Contains(mcpActRaw, secret.Hidden) {
+		t.Fatalf("expected redacted marker in MCP board_actions: %s", mcpActRaw)
+	}
+
+	// 3. Blocking #4: toolBoardReadContext sanitizes OS read errors (never leaks hub path).
+	ctxFile := filepath.Join(th.stateDir, "board", "contexts", "box-enabled", ctxSHA+".json")
+	if err := os.Remove(ctxFile); err != nil {
+		t.Fatalf("remove ctx file: %v", err)
+	}
+	if err := os.Mkdir(ctxFile, 0o700); err != nil {
+		t.Fatalf("replace ctx file with dir: %v", err)
+	}
+	_, badReadResp := th.mcpCall("/gateway/mixtape", gwTok, "tools/call", map[string]any{
+		"name":      "board_read_context",
+		"arguments": map[string]any{"machine_id": "box-enabled", "sha256": ctxSHA},
+	})
+	badReadRaw := string(mustMarshalJSON(t, badReadResp))
+	if strings.Contains(badReadRaw, th.stateDir) || strings.Contains(badReadRaw, "is a directory") {
+		t.Fatalf("SECURITY VIOLATION: raw OS path/error leaked in board_read_context: %s", badReadRaw)
+	}
+	if !strings.Contains(badReadRaw, "Failed to read thread context.") {
+		t.Fatalf("expected sanitized read error, got: %s", badReadRaw)
+	}
+
+	// 4. Nit 3: multiple context digests on a single machine suggest passing sha256.
+	shaA := strings.Repeat("1", 64)
+	shaB := strings.Repeat("2", 64)
+	repMultiCtx := board.MachineReport{
+		SchemaVersion:        board.SchemaVersion,
+		MachineID:            "box-enabled",
+		MachineName:          "box-enabled",
+		CollectedAt:          nowUnix(),
+		RemoteActionsEnabled: true,
+		Threads: []board.Thread{{
+			ThreadID:   "thr-multi-ctx",
+			ProjectID:  "proj-mixtape",
+			Title:      "Multi ctx",
+			Status:     board.ThreadWaitingOnYou,
+			UpdatedAt:  "2026-06-01T10:05:00Z",
+			ContextRef: &board.ThreadContextRef{SHA256: shaA, MessageCount: 1, ByteLen: 32},
+		}},
+		WaitingOnYou: []board.NeedItem{{
+			ID:           "need-multi",
+			MachineID:    "box-enabled",
+			MachineName:  "box-enabled",
+			ProjectTitle: "mixtape",
+			ThreadID:     "thr-multi-ctx",
+			Headline:     "Check",
+			Kind:         board.BlockerWorkflowWait,
+			ContextRef:   &board.ThreadContextRef{SHA256: shaB, MessageCount: 2, ByteLen: 64},
+			UpdatedAt:    "2026-06-01T10:05:00Z",
+		}},
+	}
+	postRep := newReq(http.MethodPost, "/api/board/report", bytes.NewReader(mustMarshalJSON(t, repMultiCtx)))
+	postRep.Header.Set("Authorization", "Bearer "+enabledTok)
+	if rec := th.do(postRep); rec.Code != http.StatusOK {
+		t.Fatalf("post multi-ctx report: %d %s", rec.Code, rec.Body.String())
+	}
+	_, ambigResp := th.mcpCall("/gateway/mixtape", gwTok, "tools/call", map[string]any{
+		"name":      "board_read_context",
+		"arguments": map[string]any{"thread_id": "thr-multi-ctx"},
+	})
+	ambigRaw := string(mustMarshalJSON(t, ambigResp))
+	if !strings.Contains(ambigRaw, "pass sha256") || strings.Contains(ambigRaw, "pass machine_id") {
+		t.Fatalf("expected sha256 disambiguation hint for single-machine multi-digest, got: %s", ambigRaw)
+	}
+
+	// 5. Nit 2: board_status merges recent_results across multiple matched MachineIDs.
+	clDup1, err := th.state.Writer.Clients.Pair("dup-node", "user-a", "")
+	if err != nil {
+		t.Fatalf("pair dup-node 1: %v", err)
+	}
+	clDup2, err := th.state.Writer.Clients.Pair("dup-node", "user-b", "")
+	if err != nil {
+		t.Fatalf("pair dup-node 2: %v", err)
+	}
+	for _, cl := range []Paired{clDup1, clDup2} {
+		rep := board.MachineReport{
+			SchemaVersion:        board.SchemaVersion,
+			MachineID:            "dup-node",
+			MachineName:          "dup-node",
+			CollectedAt:          nowUnix(),
+			RemoteActionsEnabled: true,
+		}
+		r := newReq(http.MethodPost, "/api/board/report", bytes.NewReader(mustMarshalJSON(t, rep)))
+		r.Header.Set("Authorization", "Bearer "+cl.Token)
+		if rec := th.do(r); rec.Code != http.StatusOK {
+			t.Fatalf("report %s: %d", cl.ID, rec.Code)
+		}
+		cid := CanonicalMachineID(th.state.Writer.Clients.List(), Client{ID: cl.ID, Machine: cl.Machine})
+		enqResp, _, enqErr := EnqueueBoardAction(th.state, cid, board.Action{Value: board.ActionResumeWorkflow{RunID: "wf-" + cl.ID[:6]}})
+		if enqErr != nil {
+			t.Fatalf("enqueue on %s: %v", cid, enqErr)
+		}
+		cr := newReq(http.MethodGet, "/api/board/actions", nil)
+		cr.Header.Set("Authorization", "Bearer "+cl.Token)
+		if rec := th.do(cr); rec.Code != http.StatusOK {
+			t.Fatalf("claim on %s: %d", cid, rec.Code)
+		}
+		rr := newReq(http.MethodPost, "/api/board/actions/"+enqResp.ID+"/result", bytes.NewReader(mustMarshalJSON(t, board.ActionResult{
+			ID:      enqResp.ID,
+			OK:      true,
+			Message: "done on " + cid,
+		})))
+		rr.Header.Set("Authorization", "Bearer "+cl.Token)
+		if rec := th.do(rr); rec.Code != http.StatusOK {
+			t.Fatalf("result on %s: %d", cid, rec.Code)
+		}
+	}
+	_, dupStatus := th.mcpCall("/gateway/mixtape", gwTok, "tools/call", map[string]any{
+		"name":      "board_status",
+		"arguments": map[string]any{"machine": "dup-node"},
+	})
+	dupPayload := extractToolJSON(t, dupStatus)
+	dupResults := mustSlice(t, dupPayload["recent_results"], "recent_results")
+	if len(dupResults) != 2 {
+		t.Fatalf("expected 2 merged recent_results across both dup-node machines, got %d: %+v", len(dupResults), dupResults)
 	}
 }

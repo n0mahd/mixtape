@@ -582,11 +582,11 @@ func (s *FSBoardStore) ListActions(machineID string, now uint64, recentLimit int
 		}
 	}
 
-	return board.ActionsSnapshot{
+	return (board.ActionsSnapshot{
 		Pending:       pending,
 		Claimed:       claimed,
 		RecentResults: recent,
-	}
+	}).Redacted()
 }
 
 // StorePreview verifies expectedSHA256 (when non-empty), enforces per-machine 64-file

@@ -109,6 +109,9 @@ func EnqueueBoardAction(s *State, targetMachineRaw string, action board.Action) 
 	if s == nil || s.Board == nil {
 		return board.ActionEnqueueResponse{}, http.StatusForbidden, errors.New("this hub is read-only")
 	}
+	if action.HasSecret() {
+		return board.ActionEnqueueResponse{}, http.StatusBadRequest, board.ErrActionContainsSecret
+	}
 	rawTrimmed := strings.TrimSpace(targetMachineRaw)
 	if !board.IsValidMachineID(rawTrimmed) {
 		return board.ActionEnqueueResponse{}, http.StatusBadRequest, errors.New("invalid target machine id")
@@ -584,6 +587,6 @@ func (s *State) HandleAdminBoardActions(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusBadRequest, "Invalid machine id.")
 		return
 	}
-	snap := s.Board.ListActions(machineID, nowUnix(), board.MaxRecentResults)
+	snap := s.Board.ListActions(machineID, nowUnix(), board.MaxRecentResults).Redacted()
 	writeJSON(w, http.StatusOK, snap)
 }

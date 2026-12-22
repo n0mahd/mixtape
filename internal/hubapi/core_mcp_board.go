@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/n0mahd/mixtape/internal/core/board"
-	"github.com/n0mahd/mixtape/internal/core/secret"
 	"github.com/n0mahd/mixtape/internal/webauth"
 )
 
@@ -104,19 +103,6 @@ func optionalStrArg(args map[string]any, key string) (string, error) {
 		return "", fmt.Errorf("argument %q must be a string", key)
 	}
 	return s, nil
-}
-
-func boardTextHasSecret(text string) bool {
-	if text == "" {
-		return false
-	}
-	if _, found := secret.FirstLine(text); found {
-		return true
-	}
-	if !strings.Contains(text, secret.Hidden) && strings.Contains(board.RedactText(text), secret.Hidden) {
-		return true
-	}
-	return false
 }
 
 func boardMachineMatches(rep board.MachineReport, filter string) bool {
@@ -302,10 +288,30 @@ func (s *State) toolBoardStatus(args map[string]any) ToolOutcome {
 
 	recentResults := snap.RecentResults
 	if machineFilter != "" {
-		if len(matchedMachineIDs) == 1 {
-			recentResults = s.Board.ListActions(matchedMachineIDs[0], nowUnix(), 20).RecentResults
-		} else {
+		switch len(matchedMachineIDs) {
+		case 0:
 			recentResults = []board.ActionResult{}
+		case 1:
+			recentResults = s.Board.ListActions(matchedMachineIDs[0], nowUnix(), 20).RecentResults
+		default:
+			now := nowUnix()
+			merged := make([]board.ActionResult, 0)
+			for _, mid := range matchedMachineIDs {
+				merged = append(merged, s.Board.ListActions(mid, now, 20).RecentResults...)
+			}
+			slices.SortStableFunc(merged, func(a, b board.ActionResult) int {
+				if a.FinishedAt > b.FinishedAt {
+					return -1
+				}
+				if a.FinishedAt < b.FinishedAt {
+					return 1
+				}
+				return strings.Compare(a.ID, b.ID)
+			})
+			if len(merged) > 20 {
+				merged = merged[:20]
+			}
+			recentResults = merged
 		}
 	}
 	if recentResults == nil {
@@ -428,12 +434,20 @@ func (s *State) toolBoardReadContext(args map[string]any) ToolOutcome {
 			resolvedSHA = matches[0].sha256
 		default:
 			mids := make([]string, 0, len(matches))
+			shas := make([]string, 0, len(matches))
 			for _, m := range matches {
 				if !slices.Contains(mids, m.machineID) {
 					mids = append(mids, m.machineID)
 				}
+				if !slices.Contains(shas, m.sha256) {
+					shas = append(shas, m.sha256)
+				}
 			}
 			slices.Sort(mids)
+			slices.Sort(shas)
+			if len(mids) == 1 {
+				return toolErr("ambiguous", fmt.Sprintf("Context matches multiple digests on machine %s (%s); pass sha256 to disambiguate.", mids[0], strings.Join(shas, ", ")))
+			}
 			return toolErr("ambiguous", fmt.Sprintf("Context matches multiple machines (%s); pass machine_id to disambiguate.", strings.Join(mids, ", ")))
 		}
 	}
@@ -443,7 +457,11 @@ func (s *State) toolBoardReadContext(args map[string]any) ToolOutcome {
 		if errors.Is(err, os.ErrNotExist) {
 			return toolErr("not found", "Thread context blob is not stored on the hub.")
 		}
-		return toolErr("read error", err.Error())
+		var se board.StoreError
+		if errors.As(err, &se) && se.Kind == board.StoreErrInvalid {
+			return toolErr("invalid input", se.Error())
+		}
+		return toolErr("read error", "Failed to read thread context.")
 	}
 	if threadID != "" && ctxObj.ThreadID != threadID {
 		return toolErr("not found", fmt.Sprintf("Stored context %s belongs to a different thread.", resolvedSHA))
@@ -474,7 +492,7 @@ func (s *State) toolBoardActions(args map[string]any) ToolOutcome {
 	if machineID != "" && !board.IsValidMachineID(machineID) {
 		return toolErr("invalid input", "Invalid machine_id.")
 	}
-	snap := s.Board.ListActions(machineID, nowUnix(), board.MaxRecentResults)
+	snap := s.Board.ListActions(machineID, nowUnix(), board.MaxRecentResults).Redacted()
 	return toolOK(snap)
 }
 
@@ -617,7 +635,7 @@ func (s *State) toolBoardReply(args map[string]any) ToolOutcome {
 	if machineID != "" && !board.IsValidMachineID(machineID) {
 		return toolErr("invalid input", "Invalid machine_id.")
 	}
-	if boardTextHasSecret(message) {
+	if board.TextHasSecret(message) {
 		return toolErr("secret refused", "Refused: reply message appears to contain a secret or credential.")
 	}
 	act := board.Action{
@@ -625,6 +643,9 @@ func (s *State) toolBoardReply(args map[string]any) ToolOutcome {
 			ThreadID: threadID,
 			Message:  message,
 		},
+	}
+	if act.HasSecret() {
+		return toolErr("secret refused", board.ErrActionContainsSecret.Error())
 	}
 	if vErr := act.Validate(); vErr != nil {
 		return toolErr("invalid input", vErr.Error())
@@ -641,6 +662,9 @@ func (s *State) toolBoardReply(args map[string]any) ToolOutcome {
 
 	resp, _, eErr := EnqueueBoardAction(s, targetMachine, act)
 	if eErr != nil {
+		if errors.Is(eErr, board.ErrActionContainsSecret) {
+			return toolErr("secret refused", eErr.Error())
+		}
 		return toolErr("refused", eErr.Error())
 	}
 	if s.UIEvents != nil {
@@ -696,7 +720,7 @@ func (s *State) toolBoardWorkflowAction(args map[string]any) ToolOutcome {
 	if machineID != "" && !board.IsValidMachineID(machineID) {
 		return toolErr("invalid input", "Invalid machine_id.")
 	}
-	if boardTextHasSecret(valueJSON) || boardTextHasSecret(message) || boardTextHasSecret(reason) {
+	if board.TextHasSecret(valueJSON) || board.TextHasSecret(message) || board.TextHasSecret(reason) {
 		return toolErr("secret refused", "Refused: workflow action payload appears to contain a secret or credential.")
 	}
 
@@ -785,8 +809,14 @@ func (s *State) toolBoardWorkflowAction(args map[string]any) ToolOutcome {
 	if vErr := act.Validate(); vErr != nil {
 		return toolErr("invalid input", vErr.Error())
 	}
+	if act.HasSecret() {
+		return toolErr("secret refused", board.ErrActionContainsSecret.Error())
+	}
 	resp, _, eErr := EnqueueBoardAction(s, targetMachine, act)
 	if eErr != nil {
+		if errors.Is(eErr, board.ErrActionContainsSecret) {
+			return toolErr("secret refused", eErr.Error())
+		}
 		return toolErr("refused", eErr.Error())
 	}
 	if s.UIEvents != nil {

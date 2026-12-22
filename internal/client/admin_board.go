@@ -509,6 +509,47 @@ func resolveMachineArgOrFail(raw string) (string, error) {
 	return m, nil
 }
 
+// resolveMachineFromSnapshot resolves a --machine flag against snap so a
+// MachineName whose canonical MachineID has a collision suffix (e.g. "laptop"
+// -> "laptop-a1b2c3") resolves to rep.MachineID.
+func resolveMachineFromSnapshot(snap coreboard.AdminSnapshot, raw string) (string, error) {
+	m, err := resolveMachineArgOrFail(raw)
+	if err != nil {
+		return "", err
+	}
+	var matches []string
+	for _, rep := range snap.Reports {
+		if strings.EqualFold(rep.MachineID, m) {
+			return rep.MachineID, nil
+		}
+		if matchBoardMachineFilter(rep.MachineID, rep.MachineName, m) {
+			if !slices.Contains(matches, rep.MachineID) {
+				matches = append(matches, rep.MachineID)
+			}
+		}
+	}
+	switch len(matches) {
+	case 1:
+		return matches[0], nil
+	case 0:
+		return m, nil
+	default:
+		slices.Sort(matches)
+		return "", fmt.Errorf("machine %q matches multiple machines (%s); pass the canonical machine id", raw, strings.Join(matches, ", "))
+	}
+}
+
+func (r *adminRunner) resolveMachineFlag(ctx context.Context, raw string) (string, error) {
+	if _, err := resolveMachineArgOrFail(raw); err != nil {
+		return "", err
+	}
+	snap, err := r.fetchBoardSnapshot(ctx)
+	if err != nil {
+		return "", err
+	}
+	return resolveMachineFromSnapshot(snap, raw)
+}
+
 func resolveMachineForThreadSnapshot(snap coreboard.AdminSnapshot, threadID string) (string, error) {
 	matches := make([]string, 0)
 	for _, rep := range snap.Reports {
@@ -584,7 +625,7 @@ func resolveWorkflowTargetFromSnapshot(snap coreboard.AdminSnapshot, runID, wait
 
 	resolvedMachine = ""
 	if machineFilter != "" {
-		m, mErr := resolveMachineArgOrFail(machineFilter)
+		m, mErr := resolveMachineFromSnapshot(snap, machineFilter)
 		if mErr != nil {
 			return "", "", mErr
 		}
@@ -633,6 +674,9 @@ func (r *adminRunner) enqueueBoardActionCLI(ctx context.Context, a parsedBoardAr
 	if err := act.Validate(); err != nil {
 		return err
 	}
+	if act.HasSecret() {
+		return coreboard.ErrActionContainsSecret
+	}
 	req := coreboard.ActionEnqueueRequest{
 		TargetMachineID: targetMachine,
 		Action:          act,
@@ -665,7 +709,7 @@ func (r *adminRunner) runBoardReply(ctx context.Context, a parsedBoardArgs) erro
 	}
 	var targetMachine string
 	if mRaw := strings.TrimSpace(a.values["--machine"]); mRaw != "" {
-		m, err := resolveMachineArgOrFail(mRaw)
+		m, err := r.resolveMachineFlag(ctx, mRaw)
 		if err != nil {
 			return err
 		}
@@ -724,7 +768,7 @@ func (r *adminRunner) runBoardSignal(ctx context.Context, a parsedBoardArgs) err
 
 	var targetMachine string
 	if mRaw := strings.TrimSpace(a.values["--machine"]); mRaw != "" {
-		m, err := resolveMachineArgOrFail(mRaw)
+		m, err := r.resolveMachineFlag(ctx, mRaw)
 		if err != nil {
 			return err
 		}
@@ -762,7 +806,7 @@ func (r *adminRunner) runBoardResume(ctx context.Context, a parsedBoardArgs) err
 
 	var targetMachine string
 	if mRaw := strings.TrimSpace(a.values["--machine"]); mRaw != "" {
-		m, err := resolveMachineArgOrFail(mRaw)
+		m, err := r.resolveMachineFlag(ctx, mRaw)
 		if err != nil {
 			return err
 		}
@@ -805,7 +849,7 @@ func (r *adminRunner) runBoardWithdraw(ctx context.Context, a parsedBoardArgs) e
 	machineRaw := strings.TrimSpace(a.values["--machine"])
 	targetMachine := ""
 	if machineRaw != "" && waitName != "" {
-		m, err := resolveMachineArgOrFail(machineRaw)
+		m, err := r.resolveMachineFlag(ctx, machineRaw)
 		if err != nil {
 			return err
 		}
@@ -860,7 +904,11 @@ func (r *adminRunner) runBoardContext(ctx context.Context, a parsedBoardArgs) er
 
 	var resolvedMachine, resolvedSHA string
 	if isSHA && machineRaw != "" {
-		resolvedMachine = machineRaw
+		m, err := r.resolveMachineFlag(ctx, machineRaw)
+		if err != nil {
+			return err
+		}
+		resolvedMachine = m
 		resolvedSHA = strings.ToLower(target)
 	} else {
 		snap, err := r.fetchBoardSnapshot(ctx)
@@ -932,12 +980,20 @@ func (r *adminRunner) runBoardContext(ctx context.Context, a parsedBoardArgs) er
 			resolvedSHA = matches[0].sha256
 		default:
 			mids := make([]string, 0, len(matches))
+			shas := make([]string, 0, len(matches))
 			for _, m := range matches {
 				if !slices.Contains(mids, m.machineID) {
 					mids = append(mids, m.machineID)
 				}
+				if !slices.Contains(shas, m.sha256) {
+					shas = append(shas, m.sha256)
+				}
 			}
 			slices.Sort(mids)
+			slices.Sort(shas)
+			if len(mids) == 1 {
+				return fmt.Errorf("context for %q matches multiple digests on machine %s (%s); pass <sha256> directly", target, mids[0], strings.Join(shas, ", "))
+			}
 			return fmt.Errorf("context for %q matches multiple machines (%s); pass --machine <name>", target, strings.Join(mids, ", "))
 		}
 	}
@@ -1087,6 +1143,9 @@ func validateSafeOutPath(outPath string) error {
 		if info.IsDir() {
 			return fmt.Errorf("--out path %q is a directory", outPath)
 		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("refusing non-regular file at --out path %q", outPath)
+		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -1203,7 +1262,7 @@ func (r *adminRunner) runBoardPreviewsFetch(ctx context.Context, a parsedBoardAr
 func (r *adminRunner) runBoardActions(ctx context.Context, a parsedBoardArgs) error {
 	path := "/api/admin/board/actions"
 	if mRaw := strings.TrimSpace(a.values["--machine"]); mRaw != "" {
-		m, err := resolveMachineArgOrFail(mRaw)
+		m, err := r.resolveMachineFlag(ctx, mRaw)
 		if err != nil {
 			return err
 		}
