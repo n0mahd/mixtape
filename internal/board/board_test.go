@@ -1740,7 +1740,7 @@ INSERT INTO projection_projects VALUES ('p-notable', 'NoTableProj', '%s', '2026-
 	}
 	//nolint:gosec // G204: test seeds a temporary sqlite3 database inside t.TempDir().
 	sidecarSeed := exec.CommandContext(ctx, sqlite3Bin, filepath.Join(sidecarDir, "coord.db"))
-	sidecarSeed.Stdin = strings.NewReader(seedCoordSQL)
+	sidecarSeed.Stdin = strings.NewReader(seedCoordSQL + "\nPRAGMA wal_checkpoint(TRUNCATE);\n")
 	if out, seedErr := sidecarSeed.CombinedOutput(); seedErr != nil {
 		t.Fatalf("seed sidecar coord.db failed: %v: %s", seedErr, string(out))
 	}
@@ -1749,6 +1749,9 @@ INSERT INTO projection_projects VALUES ('p-notable', 'NoTableProj', '%s', '2026-
 		t.Fatal(writeErr)
 	}
 	walLink := filepath.Join(sidecarDir, "coord.db-wal")
+	if rmErr := os.Remove(walLink); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		t.Fatal(rmErr)
+	}
 	if symErr := os.Symlink(sidecarTarget, walLink); symErr != nil {
 		t.Fatal(symErr)
 	}
@@ -1759,6 +1762,9 @@ INSERT INTO projection_projects VALUES ('p-notable', 'NoTableProj', '%s', '2026-
 		t.Fatal(rmErr)
 	}
 	shmLink := filepath.Join(sidecarDir, "coord.db-shm")
+	if rmErr := os.Remove(shmLink); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		t.Fatal(rmErr)
+	}
 	if symErr := os.Symlink(sidecarTarget, shmLink); symErr != nil {
 		t.Fatal(symErr)
 	}
