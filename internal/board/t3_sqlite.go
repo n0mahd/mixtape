@@ -414,13 +414,13 @@ func appendThreadQueries(sql *strings.Builder, tables map[string]bool) {
 	if tables["orchestration_v2_projection_subagents"] {
 		sql.WriteString(activeCTE)
 		sql.WriteString(
-			"SELECT 'subagent_counts' AS _k, thread_id, " +
-				"SUM(CASE WHEN status IN ('running', 'queued', 'preparing', 'starting', 'waiting', 'pending') THEN 1 ELSE 0 END) AS running, " +
-				"SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed, " +
-				"SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed, " +
+			"SELECT 'subagent_counts' AS _k, s.thread_id, " +
+				"SUM(CASE WHEN lower(s.status) IN ('running', 'queued', 'preparing', 'starting', 'waiting', 'pending') THEN 1 ELSE 0 END) AS running, " +
+				"SUM(CASE WHEN lower(s.status) = 'completed' THEN 1 ELSE 0 END) AS completed, " +
+				"SUM(CASE WHEN lower(s.status) = 'failed' THEN 1 ELSE 0 END) AS failed, " +
 				"COUNT(*) AS total " +
-				"FROM orchestration_v2_projection_subagents " +
-				"WHERE thread_id IN (SELECT thread_id FROM active_threads) GROUP BY thread_id;\n",
+				"FROM orchestration_v2_projection_subagents s " +
+				"WHERE s.thread_id IN (SELECT thread_id FROM active_threads) GROUP BY s.thread_id;\n",
 		)
 	}
 
@@ -522,7 +522,7 @@ func appendAssistantMessageQuery(sql *strings.Builder, tables map[string]bool) {
 		notRunningClause += " AND NOT EXISTS (" +
 			"SELECT 1 FROM orchestration_v2_projection_subagents s " +
 			"WHERE s.thread_id = t.thread_id " +
-			"AND s.status IN ('running', 'queued', 'preparing', 'starting', 'waiting', 'pending'))"
+			"AND lower(s.status) IN ('running', 'queued', 'preparing', 'starting', 'waiting', 'pending'))"
 	}
 
 	activeWhere := sqlActiveThreadWhere()

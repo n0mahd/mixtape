@@ -1027,14 +1027,14 @@ const board = {
       thread_id: "thr-waiting",
       project_id: "p1",
       title: "Waiting thread",
-      status: "waiting",
+      status: "WAITING",
       updated_at: "2026-12-20T01:11:00Z",
     },
     {
       thread_id: "thr-waiting-children",
       project_id: "p1",
       title: "Waiting for children thread",
-      status: "waiting_for_children",
+      status: "Waiting_For_Children",
       updated_at: "2026-12-20T01:12:00Z",
     },
     {

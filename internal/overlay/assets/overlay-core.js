@@ -1328,10 +1328,11 @@ export function groupBoardWork(board, { projectFilter = "all", nowMs = Date.now(
   const workRank = (it) => {
     if (it.isFailed) return 0;
     if (it.isBlocked) return 1;
+    const st = String(it.status || "").toLowerCase();
     if (
-      it.status === "active" ||
-      it.status === "waiting" ||
-      it.status === "waiting_for_children" ||
+      st === "active" ||
+      st === "waiting" ||
+      st === "waiting_for_children" ||
       Number((it.subagentCounts && it.subagentCounts.running) || 0) > 0
     ) {
       return 2;

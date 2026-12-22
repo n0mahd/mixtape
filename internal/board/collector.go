@@ -240,7 +240,15 @@ type threadIndexes struct {
 	threadMsgsByThread     map[string][]*RawThreadMessage
 }
 
-func indexSnapshot(snap *T3SqliteSnapshot) threadIndexes {
+const maxSubagentAncestorHops = 16
+
+func isEligibleBoardThread(raw *RawThread, nowISO string) bool {
+	return coreboard.IsValidT3ID(raw.ThreadID) &&
+		!coreboard.IsThreadSettled(raw.SettledOverride, raw.SettledAt, raw.UnsettledAt) &&
+		!coreboard.IsActivelySnoozed(raw.SnoozedUntil, nowISO)
+}
+
+func indexSnapshot(snap *T3SqliteSnapshot, nowISO string) threadIndexes {
 	idx := threadIndexes{
 		latestRuns:             make(map[string]string, len(snap.LatestRuns)),
 		subagentCounts:         make(map[string]coreboard.SubagentCounts, len(snap.SubagentCounts)),
@@ -262,14 +270,45 @@ func indexSnapshot(snap *T3SqliteSnapshot) threadIndexes {
 			Total:     s.Total,
 		}
 	}
+	eligibleByID := make(map[string]*RawThread, len(snap.Threads))
 	for i := range snap.Threads {
-		child := &snap.Threads[i]
-		if child.ParentThreadID == nil || !coreboard.IsValidT3ID(*child.ParentThreadID) {
+		t := &snap.Threads[i]
+		if !isEligibleBoardThread(t, nowISO) {
 			continue
 		}
-		if runStatus, hasRun := idx.latestRuns[child.ThreadID]; mapRunStatus(runStatus, hasRun) == coreboard.ThreadActive ||
-			idx.subagentCounts[child.ThreadID].Running > 0 {
-			idx.parentsWithActiveChild[*child.ParentThreadID] = true
+		if _, exists := eligibleByID[t.ThreadID]; !exists {
+			eligibleByID[t.ThreadID] = t
+		}
+	}
+	for i := range snap.Threads {
+		child := &snap.Threads[i]
+		if !isEligibleBoardThread(child, nowISO) {
+			continue
+		}
+		if runStatus, hasRun := idx.latestRuns[child.ThreadID]; mapRunStatus(runStatus, hasRun) != coreboard.ThreadActive &&
+			idx.subagentCounts[child.ThreadID].Running == 0 {
+			continue
+		}
+		visited := map[string]bool{child.ThreadID: true}
+		cur := child
+		for hops := 0; hops < maxSubagentAncestorHops; hops++ {
+			if cur.Relationship != nil && *cur.Relationship != "subagent" {
+				break
+			}
+			if cur.ParentThreadID == nil {
+				break
+			}
+			parentID := *cur.ParentThreadID
+			if !coreboard.IsValidT3ID(parentID) || parentID == cur.ThreadID || visited[parentID] {
+				break
+			}
+			parent, ok := eligibleByID[parentID]
+			if !ok {
+				break
+			}
+			idx.parentsWithActiveChild[parentID] = true
+			visited[parentID] = true
+			cur = parent
 		}
 	}
 	for i := range snap.RuntimeRequests {
@@ -296,7 +335,7 @@ func indexSnapshot(snap *T3SqliteSnapshot) threadIndexes {
 }
 
 func collectThreads(snap *T3SqliteSnapshot, attDir string, projectHasBoard map[string]bool, nowISO string) ([]coreboard.Thread, map[string][]byte) {
-	idx := indexSnapshot(snap)
+	idx := indexSnapshot(snap, nowISO)
 	threads := []coreboard.Thread{}
 	contexts := make(map[string][]byte)
 	seen := make(map[string]bool)
@@ -304,9 +343,7 @@ func collectThreads(snap *T3SqliteSnapshot, attDir string, projectHasBoard map[s
 	for i := range snap.Threads {
 		raw := &snap.Threads[i]
 		if len(threads) >= coreboard.MaxThreads ||
-			!coreboard.IsValidT3ID(raw.ThreadID) ||
-			coreboard.IsThreadSettled(raw.SettledOverride, raw.SettledAt, raw.UnsettledAt) ||
-			coreboard.IsActivelySnoozed(raw.SnoozedUntil, nowISO) ||
+			!isEligibleBoardThread(raw, nowISO) ||
 			seen[raw.ThreadID] {
 			continue
 		}
