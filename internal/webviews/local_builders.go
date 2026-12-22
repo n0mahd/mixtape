@@ -3,8 +3,10 @@
 package webviews
 
 import (
+	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -12,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -20,8 +23,10 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	coreroutines "github.com/n0mahd/mixtape/internal/core/routines"
+	"github.com/n0mahd/mixtape/internal/core/secret"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
+	"golang.org/x/sys/unix"
 )
 
 const localMaxSkillFileBytes int64 = 1024 * 1024
@@ -2474,15 +2479,25 @@ func BuildAgentDetailView(in LocalInput, slug kernel.Slug, fileParam string) (Ag
 			}
 			raw = diskRaw
 		}
+		bodyWithheld := false
+		sizeLabel := ""
+		var bodyHTML template.HTML
+		if _, hasSec := secret.FirstLine(raw); hasSec {
+			bodyWithheld = true
+		} else {
+			sizeLabel = HumanDecimalBytes(uint64(len(raw)))
+			bodyHTML = RenderMarkdownWithBase(raw, nil, page.Base)
+		}
 		preview = &AgentFilePreview{
-			RelPath:   matched.RelPath,
-			Name:      matched.Name,
-			KindLabel: AgentFileKindLabel(*matched),
-			SizeLabel: HumanDecimalBytes(uint64(len(raw))),
-			BodyHTML:  RenderMarkdownWithBase(raw, nil, page.Base),
-			Risk:      RiskOf(matched.Flags),
-			Href:      AgentFileHref(string(slug), matched.RelPath),
-			Path:      ShortenHome(in.HomeDir, matched.Path),
+			RelPath:      matched.RelPath,
+			Name:         matched.Name,
+			KindLabel:    AgentFileKindLabel(*matched),
+			SizeLabel:    sizeLabel,
+			BodyHTML:     bodyHTML,
+			BodyWithheld: bodyWithheld,
+			Risk:         RiskOf(matched.Flags),
+			Href:         AgentFileHref(string(slug), matched.RelPath),
+			Path:         ShortenHome(in.HomeDir, matched.Path),
 		}
 	}
 
@@ -2550,7 +2565,7 @@ func ReadRoutineFilesSafe(knowledgeDir string, slug kernel.Slug) (promptText, ga
 
 	gInfo, gErr := rtRoot.Lstat(coreroutines.GateScriptFile)
 	if gErr != nil {
-		if os.IsNotExist(gErr) {
+		if errors.Is(gErr, os.ErrNotExist) {
 			return promptText, "", false, nil
 		}
 		return "", "", false, gErr
@@ -2564,14 +2579,63 @@ func ReadRoutineFilesSafe(knowledgeDir string, slug kernel.Slug) (promptText, ga
 	if gInfo.Mode().Perm()&0o111 != 0 {
 		return "", "", false, fmt.Errorf("refused executable gate.sh backup (must be 0644)")
 	}
-	gateData, err := rtRoot.ReadFileCapped(coreroutines.GateScriptFile, int64(coreroutines.MaxGateScriptBytes))
-	if err != nil {
-		return "", "", false, err
+	if gInfo.Size() > int64(coreroutines.MaxGateScriptBytes) {
+		return "", "", false, fmt.Errorf("%w: %s exceeds %d bytes", safefs.ErrTooLarge, coreroutines.GateScriptFile, coreroutines.MaxGateScriptBytes)
+	}
+
+	gf, openErr := rtRoot.OpenFile(coreroutines.GateScriptFile, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if openErr != nil {
+		if errors.Is(openErr, unix.ELOOP) {
+			return "", "", false, fmt.Errorf("%w: %s", safefs.ErrSymlink, coreroutines.GateScriptFile)
+		}
+		return "", "", false, openErr
+	}
+	defer func() {
+		if closeErr := gf.Close(); closeErr != nil && err == nil {
+			err = closeErr
+		}
+	}()
+
+	finfo, fErr := gf.Stat()
+	if fErr != nil {
+		return "", "", false, fErr
+	}
+	if !finfo.Mode().IsRegular() {
+		return "", "", false, fmt.Errorf("%w: %s", safefs.ErrNotRegular, coreroutines.GateScriptFile)
+	}
+	if !sameDeviceInode(gInfo, finfo) {
+		return "", "", false, fmt.Errorf("%w: %s", safefs.ErrChanged, coreroutines.GateScriptFile)
+	}
+	if finfo.Mode().Perm()&0o111 != 0 {
+		return "", "", false, fmt.Errorf("refused executable gate.sh backup (must be 0644)")
+	}
+	if finfo.Size() > int64(coreroutines.MaxGateScriptBytes) {
+		return "", "", false, fmt.Errorf("%w: %s exceeds %d bytes", safefs.ErrTooLarge, coreroutines.GateScriptFile, coreroutines.MaxGateScriptBytes)
+	}
+
+	gateData, readErr := io.ReadAll(io.LimitReader(gf, int64(coreroutines.MaxGateScriptBytes)+1))
+	if readErr != nil {
+		return "", "", false, readErr
+	}
+	if int64(len(gateData)) > int64(coreroutines.MaxGateScriptBytes) {
+		return "", "", false, fmt.Errorf("%w: %s exceeds %d bytes", safefs.ErrTooLarge, coreroutines.GateScriptFile, coreroutines.MaxGateScriptBytes)
 	}
 	if !utf8.Valid(gateData) || strings.ContainsRune(string(gateData), 0) {
 		return "", "", false, fmt.Errorf("file %q is not valid UTF-8", coreroutines.GateScriptFile)
 	}
 	return promptText, string(gateData), true, nil
+}
+
+func sameDeviceInode(a, b os.FileInfo) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	sa, okA := a.Sys().(*syscall.Stat_t)
+	sb, okB := b.Sys().(*syscall.Stat_t)
+	if !okA || !okB || sa == nil || sb == nil {
+		return false
+	}
+	return sa.Dev == sb.Dev && sa.Ino == sb.Ino
 }
 
 // BuildLocalRoutinesList projects local read-only routines (Global/Machine + Agent)
@@ -2637,18 +2701,17 @@ func BuildLocalRoutineDetail(in LocalInput, slug kernel.Slug) (RoutineDetailPage
 		hasGate = diskHasGate
 	}
 
-	page := BuildLocalPage(in, "/routines", rv.Config.EffectiveTitle(), "global", false)
+	base := NormalizeBase(in.Base)
+	v := BuildRoutineDetailViewModel(rv, promptText, gateText, hasGate, nil, in.HomeDir, base, nil)
+
+	page := BuildLocalPage(in, "/routines", v.Title, "global", false)
 	page.IsDetail = true
 	page.BackHref = "/routines"
-	page.Totals = FormatRoutineSchedule(rv.Config.Schedule)
+	page.Totals = v.ScheduleText
 	if page.HubOrigin != "" {
 		page.LiveHref = HubURL(page.HubOrigin, "/routines/"+url.PathEscape(string(slug))+"?live=1")
 	}
 
-	v := BuildRoutineDetailViewModel(rv, promptText, gateText, hasGate, nil, in.HomeDir, page.Base, nil)
-	if v.ConfigWithheld {
-		page.Title = string(slug)
-	}
 	return RoutineDetailPage{
 		Page: page,
 		V:    v,

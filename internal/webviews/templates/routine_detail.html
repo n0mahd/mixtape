@@ -132,7 +132,7 @@
           <dt>Source</dt><dd>{{.V.Source}}</dd>
           {{if .V.Machine}}<dt>Machine</dt><dd class="mono">{{.V.Machine}}</dd>{{end}}
           {{if .V.Project}}<dt>Project</dt><dd>{{.V.Project}}</dd>{{end}}
-          <dt>Schedule</dt><dd>{{.V.ScheduleText}}{{if .V.Timezone}} <span class="muted">({{.V.Timezone}})</span>{{end}}</dd>
+          <dt>Schedule</dt><dd>{{if .V.ScheduleText}}{{.V.ScheduleText}}{{else}}{{.V.ScheduleType}}{{end}}{{if .V.Timezone}} <span class="muted">({{.V.Timezone}})</span>{{end}}</dd>
           <dt>Enabled</dt><dd>{{if .V.Enabled}}Enabled{{else}}Paused{{end}}</dd>
           {{if .V.ExecutionSummary}}<dt>Execution mode</dt><dd class="mono">{{.V.ExecutionSummary}}</dd>{{end}}
           {{if .V.WorkspaceSummary}}<dt>Workspace strategy</dt><dd class="mono">{{.V.WorkspaceSummary}}</dd>{{end}}

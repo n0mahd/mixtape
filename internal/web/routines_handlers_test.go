@@ -7,7 +7,9 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	coreroutines "github.com/n0mahd/mixtape/internal/core/routines"
@@ -474,5 +476,145 @@ func TestHubRoutineDetailWithholdsSecretsAndRefusesSymlinks(t *testing.T) {
 	symResp, symBody := env.do(http.MethodGet, "/routines/secret-bearing-task-999999", nil, nil)
 	if symResp.StatusCode == http.StatusOK || strings.Contains(symBody, "OUTSIDE_SYMLINK_DATA") {
 		t.Fatalf("symlinked PROMPT.md was not refused: status=%d", symResp.StatusCode)
+	}
+}
+
+func TestHubRoutineRemoveCrossReferencedSourceKeysNoDeadlock(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+	if env.state.RoutineStates == nil {
+		env.state.WithRoutineStates(coreroutines.NewMemoryStateStore())
+	}
+
+	for round := range 5 {
+		slugA := kernel.Slug("alpha-cross-ref-" + string(rune('a'+round)))
+		slugB := kernel.Slug("beta-cross-ref-" + string(rune('a'+round)))
+
+		// Cross-reference routine.toml source keys:
+		// slugA's routine.toml points at beta-box (sourceKey B) while state A tracks slugA.
+		// slugB's routine.toml points at alpha-box (sourceKey A) while state B tracks slugB.
+		seedGlobalRoutine(t, env, coreroutines.RoutineConfig{
+			Schema:   coreroutines.SchemaVersion,
+			Slug:     slugA,
+			Source:   coreroutines.SourceT3,
+			Machine:  "beta-box",
+			Title:    "Alpha Cross Ref",
+			Enabled:  true,
+			Schedule: coreroutines.ScheduleSpec{Type: coreroutines.ScheduleInterval, EveryMS: 60000},
+		}, "Prompt A.\n", "")
+		seedGlobalRoutine(t, env, coreroutines.RoutineConfig{
+			Schema:   coreroutines.SchemaVersion,
+			Slug:     slugB,
+			Source:   coreroutines.SourceT3,
+			Machine:  "alpha-box",
+			Title:    "Beta Cross Ref",
+			Enabled:  true,
+			Schedule: coreroutines.ScheduleSpec{Type: coreroutines.ScheduleInterval, EveryMS: 60000},
+		}, "Prompt B.\n", "")
+
+		if err := env.state.RoutineStates.Save(coreroutines.SyncState{
+			SourceKey:  "t3-alpha-box",
+			Source:     coreroutines.SourceT3,
+			Machine:    "alpha-box",
+			LastSyncAt: 1700003000,
+			Routines: map[kernel.Slug]coreroutines.RoutineSyncEntry{
+				slugA: {Slug: slugA, LastSyncedAt: 1700003000},
+			},
+		}); err != nil {
+			t.Fatalf("save t3-alpha-box: %v", err)
+		}
+		if err := env.state.RoutineStates.Save(coreroutines.SyncState{
+			SourceKey:  "t3-beta-box",
+			Source:     coreroutines.SourceT3,
+			Machine:    "beta-box",
+			LastSyncAt: 1700003000,
+			Routines: map[kernel.Slug]coreroutines.RoutineSyncEntry{
+				slugB: {Slug: slugB, LastSyncedAt: 1700003000},
+			},
+		}); err != nil {
+			t.Fatalf("save t3-beta-box: %v", err)
+		}
+
+		start := make(chan struct{})
+		done := make(chan struct{})
+		var wg sync.WaitGroup
+		for _, slug := range []kernel.Slug{slugA, slugB} {
+			wg.Add(1)
+			go func(target kernel.Slug) {
+				defer wg.Done()
+				<-start
+				resp, body := env.postForm("/routines/"+string(target)+"/remove", url.Values{})
+				if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusSeeOther {
+					t.Errorf("round %d POST remove %s: status=%d body=%s", round, target, resp.StatusCode, body)
+				}
+			}(slug)
+		}
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		close(start)
+
+		select {
+		case <-done:
+		case <-time.After(15 * time.Second):
+			t.Fatalf("round %d deadlocked during concurrent cross-referenced handleRoutineRemove", round)
+		}
+
+		for _, key := range []kernel.Slug{"t3-alpha-box", "t3-beta-box"} {
+			st, ok, err := env.state.RoutineStates.Load(key)
+			if err != nil || !ok {
+				t.Fatalf("round %d load %s: ok=%v err=%v", round, key, ok, err)
+			}
+			for _, slug := range []kernel.Slug{slugA, slugB} {
+				if _, exists := st.Routines[slug]; exists {
+					t.Fatalf("round %d slug %s still tracked in %s", round, slug, key)
+				}
+			}
+		}
+	}
+}
+
+func TestHubRoutinesCSRFHeaderFallback(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	seedGlobalRoutine(t, env, coreroutines.RoutineConfig{
+		Schema:   coreroutines.SchemaVersion,
+		Slug:     "header-csrf-task-111111",
+		Source:   coreroutines.SourceManual,
+		Title:    "Header CSRF Task",
+		Enabled:  true,
+		Schedule: coreroutines.ScheduleSpec{Type: coreroutines.ScheduleInterval, EveryMS: 60000},
+	}, "Check header CSRF.\n", "")
+
+	// POST /routines/settings with CSRF in X-Mixtape-CSRF header only (omitting form "csrf").
+	setResp, setBody := env.do(http.MethodPost, "/routines/settings", strings.NewReader(url.Values{
+		"t3_backup": {"true"},
+	}.Encode()), map[string]string{
+		"Content-Type":   "application/x-www-form-urlencoded",
+		"Origin":         env.origin,
+		"Accept":         "application/json",
+		"X-Mixtape-CSRF": env.csrf,
+	})
+	if setResp.StatusCode != http.StatusOK && setResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /routines/settings with X-Mixtape-CSRF: status=%d body=%s", setResp.StatusCode, setBody)
+	}
+	if !hubapi.ReadRoutineSettings(env.state.Sources.Knowledge).T3Backup {
+		t.Fatalf("expected t3_backup=true after X-Mixtape-CSRF POST")
+	}
+
+	// POST /routines/{slug}/remove with CSRF in X-Mixtape-CSRF header only (omitting form "csrf").
+	rmResp, rmBody := env.do(http.MethodPost, "/routines/header-csrf-task-111111/remove", strings.NewReader(""), map[string]string{
+		"Content-Type":   "application/x-www-form-urlencoded",
+		"Origin":         env.origin,
+		"Accept":         "application/json",
+		"X-Mixtape-CSRF": env.csrf,
+	})
+	if rmResp.StatusCode != http.StatusOK && rmResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /routines/{slug}/remove with X-Mixtape-CSRF: status=%d body=%s", rmResp.StatusCode, rmBody)
+	}
+	if _, statErr := os.Stat(filepath.Join(env.state.Sources.Knowledge, "routines", "header-csrf-task-111111")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected routine folder removed via X-Mixtape-CSRF, stat err=%v", statErr)
 	}
 }

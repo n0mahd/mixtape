@@ -99,7 +99,7 @@ func (s *Server) handleRoutinesSettings(w http.ResponseWriter, r *http.Request) 
 	next.Schema = hubapi.RoutineSettingsSchema
 	next.T3Backup = enabled
 
-	_, changeErr := hubapi.SaveRoutineSettings(s.state, hubapi.OwnerActor(r.Header, formVals.Get("csrf")), next)
+	_, changeErr := hubapi.SaveRoutineSettings(s.state, hubapi.OwnerActor(r.Header, resolvedFormCSRF(formVals, r.Header)), next)
 	if changeErr != nil {
 		hubapi.WriteChangeError(w, r, changeErr)
 		return
@@ -177,10 +177,14 @@ func (s *Server) handleRoutineRemove(w http.ResponseWriter, r *http.Request) {
 		lockedKey kernel.Slug
 		unlock    func()
 	)
+	defer func() {
+		if unlock != nil {
+			unlock()
+		}
+	}()
 	if cfg, okCfg := readRoutineConfigForLock(s.state.Sources.Knowledge, slug); okCfg && cfg.Source.Valid() {
 		lockedKey = hubapi.RoutineSourceKey(cfg.Source, cfg.Machine)
 		unlock = s.state.LockRoutineSource(lockedKey)
-		defer unlock()
 	}
 
 	rtParent := filepath.Join(s.state.Sources.Knowledge, coreroutines.RoutinesDir)
@@ -215,7 +219,7 @@ func (s *Server) handleRoutineRemove(w http.ResponseWriter, r *http.Request) {
 		Paths:   []string{rtRelDir},
 		Message: fmt.Sprintf("Remove %s routine backup", slug),
 	}}
-	_, changeErr := hubapi.CommitChange(s.state, r.Header, formVals.Get("csrf"), repos, func() error {
+	_, changeErr := hubapi.CommitChange(s.state, r.Header, resolvedFormCSRF(formVals, r.Header), repos, func() error {
 		rtRoot, rErr := safefs.OpenRootNoSymlinkAncestors(rtParent)
 		if rErr != nil {
 			return rErr
@@ -236,8 +240,22 @@ func (s *Server) handleRoutineRemove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.state.PruneRoutineFromStates(slug, lockedKey)
+	if lockedKey != "" {
+		s.state.PruneRoutineFromStates(slug, lockedKey)
+	}
+	if unlock != nil {
+		unlock()
+		unlock = nil
+	}
+	s.state.PruneRoutineFromStates(slug, "")
 	s.finishSave(w, r, "/routines?removed="+url.QueryEscape(string(slug)))
+}
+
+func resolvedFormCSRF(form url.Values, h http.Header) string {
+	if tok := form.Get("csrf"); tok != "" {
+		return tok
+	}
+	return csrfHeader(h)
 }
 
 func readRoutineConfigForLock(knowledge string, slug kernel.Slug) (coreroutines.RoutineConfig, bool) {

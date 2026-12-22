@@ -1555,6 +1555,18 @@ type = "webhook"
 		t.Fatalf("localui /routines/{slug} failed to withhold secret")
 	}
 
+	// 5b. Hand-committed secret in workspaces/<agent>/routines/secret-routine.md is withheld on /agents/<agent>?file=routines/secret-routine.md.
+	mustWriteFile(t, filepath.Join(wsDir, "routines", "secret-routine.md"),
+		[]byte("# Secret Routine\n\ntoken="+fakeSecret+"\n"), 0o644)
+	srv.NotifySynced()
+	agentSecResp := doReq(t, client, http.MethodGet, srv.LocalURL("/agents/openbot-ops?file=routines%2Fsecret-routine.md"), nil, "")
+	if agentSecResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET secret-bearing agent routine in localui = %d", agentSecResp.StatusCode)
+	}
+	if strings.Contains(agentSecResp.Body, fakeSecret) || !strings.Contains(agentSecResp.Body, "File withheld:") {
+		t.Fatalf("localui /agents/openbot-ops?file=routines/secret-routine.md failed to withhold secret")
+	}
+
 	// 6. Symlinked PROMPT.md is refused cleanly in localui.
 	outside := filepath.Join(t.TempDir(), "outside.txt")
 	mustWriteFile(t, outside, []byte("OUTSIDE_LOCALUI_SECRET"), 0o600)

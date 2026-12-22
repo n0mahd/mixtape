@@ -550,14 +550,30 @@ func BuildRoutinesListView(
 		if isWebhook {
 			webhookNote = WebhookBackupNotice
 		}
+		configWithheld := false
+		if err := rv.Config.Validate(); err != nil {
+			configWithheld = true
+		} else if _, err := coreroutines.FormatRoutineConfig(rv.Config); err != nil {
+			configWithheld = true
+		}
+		title := string(rv.Config.Slug)
+		machine := ""
+		project := ""
+		scheduleText := "Withheld"
+		if !configWithheld {
+			title = rv.Config.EffectiveTitle()
+			machine = rv.Config.Machine
+			project = rv.Config.Project
+			scheduleText = FormatRoutineSchedule(rv.Config.Schedule)
+		}
 		allGlobal = append(allGlobal, RoutineRow{
 			Slug:              string(rv.Config.Slug),
-			Title:             rv.Config.EffectiveTitle(),
+			Title:             title,
 			Source:            rv.Config.Source.DisplayName(),
 			SourceID:          rv.Config.Source.ID(),
-			Machine:           rv.Config.Machine,
-			Project:           rv.Config.Project,
-			ScheduleText:      FormatRoutineSchedule(rv.Config.Schedule),
+			Machine:           machine,
+			Project:           project,
+			ScheduleText:      scheduleText,
 			Enabled:           rv.Config.Enabled,
 			HasGateScript:     rv.GateScript != nil || rv.Config.HasGateScript,
 			HasWebhookTrigger: isWebhook,
@@ -751,8 +767,8 @@ func BuildRoutineDetailViewModel(
 	machine := ""
 	project := ""
 	externalID := ""
-	scheduleText := FormatRoutineSchedule(rv.Config.Schedule)
-	scheduleType := rv.Config.Schedule.Type.DisplayName()
+	scheduleText := ""
+	scheduleType := "Withheld"
 	timezone := ""
 	execSummary := ""
 	wsSummary := ""
@@ -765,6 +781,8 @@ func BuildRoutineDetailViewModel(
 		machine = rv.Config.Machine
 		project = rv.Config.Project
 		externalID = rv.Config.ExternalID
+		scheduleText = FormatRoutineSchedule(rv.Config.Schedule)
+		scheduleType = rv.Config.Schedule.Type.DisplayName()
 		timezone = rv.Config.Schedule.Timezone
 		execSummary = FormatRoutineExecution(rv.Config.Execution)
 		wsSummary = FormatRoutineWorkspaceStrategy(rv.Config.WorkspaceStrategy)

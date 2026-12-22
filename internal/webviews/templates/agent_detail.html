@@ -50,18 +50,24 @@
         <div class="section-head">
           <h2 class="mono agent-preview-title">{{.RelPath}}</h2>
           <span class="badge badge-muted">{{.KindLabel}}</span>
-          <span class="count">{{.SizeLabel}}</span>
+          {{if .SizeLabel}}<span class="count">{{.SizeLabel}}</span>{{end}}
           <span class="badge badge-muted agent-ro-badge">Synced backup (read-only)</span>
         </div>
-        {{if not .Risk.IsEmpty}}
-        <div class="agent-risk-wrap">
-          {{template "risk.html" (riskPartial $.Page .Risk)}}
+        {{if .BodyWithheld}}
+        <div class="routine-withheld-box" role="alert">
+          <strong>File withheld:</strong> <code class="mono">{{.RelPath}}</code> appears to contain a secret and is not rendered in HTML.
         </div>
+        {{else}}
+          {{if not .Risk.IsEmpty}}
+          <div class="agent-risk-wrap">
+            {{template "risk.html" (riskPartial $.Page .Risk)}}
+          </div>
+          {{end}}
+          <article class="prose agent-prose">{{.BodyHTML}}</article>
+          <div class="agent-preview-foot">
+            <span class="mono muted">{{breakable .Path}}</span>
+          </div>
         {{end}}
-        <article class="prose agent-prose">{{.BodyHTML}}</article>
-        <div class="agent-preview-foot">
-          <span class="mono muted">{{breakable .Path}}</span>
-        </div>
       </section>
       {{else}}
       <section class="section agent-preview-section">
