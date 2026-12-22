@@ -480,7 +480,7 @@ func (s *Server) readPersistedAutoReview() ([]persistedAutoReviewItem, time.Time
 		return nil, time.Time{}
 	}
 	var modTime time.Time
-	if info, sErr := os.Stat(reviewPath); sErr == nil {
+	if info, sErr := os.Lstat(reviewPath); sErr == nil && info.Mode().IsRegular() {
 		modTime = info.ModTime().UTC()
 	}
 	return items, modTime
@@ -599,6 +599,7 @@ func homeDoneFlash(q map[string][]string) string {
 }
 
 func buildProposalHomeNotices(waiting []hubapi.StoredProposal) []webviews.Notice {
+	waiting = dedupePendingProposals(waiting)
 	if len(waiting) == 0 {
 		return nil
 	}

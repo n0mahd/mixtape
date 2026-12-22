@@ -1059,7 +1059,7 @@ func (s *Server) handleSkillsPageInner(w http.ResponseWriter, r *http.Request) {
 	remoteImportable := 0
 	if s.state.Writer != nil {
 		keepItems := snap.Catalog.Placements.Keep.Items
-		waitingSkills := s.state.Writer.Proposals.Waiting()
+		waitingSkills := dedupePendingProposals(s.state.Writer.Proposals.Waiting())
 		for _, cl := range s.state.Writer.Clients.List() {
 			if cl.Report == nil || strings.EqualFold(cl.Machine, s.state.HubName) {
 				continue

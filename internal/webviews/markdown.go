@@ -149,22 +149,25 @@ func RenderMarkdown(source string, memoryNames map[string]struct{}) template.HTM
 
 // RenderMarkdownWithBase converts untrusted Markdown to sanitized HTML, turning
 // [[name]] wiki-links into prefix-safe links to <base>/memory/<name> when name
-// exists in memoryNames.
+// exists in memoryNames, and demoting headings by one level (h1->h2..h5->h6) so
+// rendered Markdown never introduces a second <h1> alongside the page title.
 func RenderMarkdownWithBase(source string, memoryNames map[string]struct{}, base string) template.HTML {
 	linked := linkWikiNamesWithBase(source, memoryNames, NormalizeBase(base))
-	return toCleanHTML(linked)
+	return toCleanHTML(linked, true)
 }
 
-// RenderArtifactMarkdown renders an artifact's Markdown without wiki-link rewriting,
-// keeping relative links intact and sanitizing all HTML.
+// RenderArtifactMarkdown renders an artifact's standalone Markdown document
+// without wiki-link rewriting or heading demotion, keeping relative links
+// intact and sanitizing all HTML.
 func RenderArtifactMarkdown(text string) template.HTML {
-	return toCleanHTML(text)
+	return toCleanHTML(text, false)
 }
 
 // RenderBoardMarkdown converts untrusted agent/thread Markdown for the Live Work Board
 // using a dedicated strict Bluemonday policy that strips <img> and all active/embedded
-// elements, enforces target="_blank" rel="noopener noreferrer" on http/https/mailto
-// links, and wraps tables in a horizontally scrollable container for narrow viewports.
+// elements, demotes headings by one level (h1->h2..h5->h6) so /board keeps a single <h1>,
+// enforces target="_blank" rel="noopener noreferrer" on http/https/mailto links, and
+// wraps tables in a horizontally scrollable container for narrow viewports.
 func RenderBoardMarkdown(text string) template.HTML {
 	if strings.TrimSpace(text) == "" {
 		return ""
@@ -176,6 +179,7 @@ func RenderBoardMarkdown(text string) template.HTML {
 		return template.HTML(template.HTMLEscapeString(text)) //nolint:gosec // G203: explicitly HTML-escaped fallback.
 	}
 	clean := md.boardSanitizer.Sanitize(buf.String())
+	clean = demoteHeadings(clean)
 	clean = enforceBoardLinkAttrs(clean)
 	clean = wrapBoardTables(clean)
 	// Safe: clean has just passed through the strict board Bluemonday allowlist sanitizer.
@@ -313,7 +317,7 @@ func RenderPreviewMarkdown(raw string, memoryNames map[string]struct{}) template
 	return RenderMarkdown(body, memoryNames)
 }
 
-func toCleanHTML(text string) template.HTML {
+func toCleanHTML(text string, demote bool) template.HTML {
 	md := getMarkdown()
 	var buf bytes.Buffer
 	buf.Grow(len(text) * 3 / 2)
@@ -323,9 +327,108 @@ func toCleanHTML(text string) template.HTML {
 		return template.HTML(template.HTMLEscapeString(text)) //nolint:gosec // G203: explicitly HTML-escaped fallback.
 	}
 	clean := md.sanitizer.Sanitize(buf.String())
+	if demote {
+		clean = demoteHeadings(clean)
+	}
 	clean = enforceLinkRelNoopener(clean)
 	// Safe: clean has just passed through bluemonday's strict allowlist sanitizer.
 	return template.HTML(clean) //nolint:gosec // G203: output of bluemonday sanitizer; covered by XSS sanitizer tests.
+}
+
+// demoteHeadings shifts sanitized HTML heading tags down by one level
+// (h1->h2, h2->h3, h3->h4, h4->h5, h5->h6; h6 stays h6) whenever the document
+// contains any <h1> tag, in O(N) time, so rendered Markdown never emits a
+// second <h1> alongside the page's single <h1> while documents that already
+// start at <h2>/<h3> keep their natural outline without skipping heading levels.
+func demoteHeadings(cleanHTML string) string {
+	if !hasHTMLH1(cleanHTML) {
+		return cleanHTML
+	}
+	var out strings.Builder
+	out.Grow(len(cleanHTML))
+	i := 0
+	n := len(cleanHTML)
+	for i < n {
+		rel := strings.IndexByte(cleanHTML[i:], '<')
+		if rel < 0 {
+			out.WriteString(cleanHTML[i:])
+			break
+		}
+		out.WriteString(cleanHTML[i : i+rel])
+		i += rel
+
+		tagEnd := findHTMLTagEnd(cleanHTML, i)
+		if tagEnd < 0 {
+			out.WriteString(cleanHTML[i:])
+			break
+		}
+		tag := cleanHTML[i : tagEnd+1]
+		switch {
+		case len(tag) >= 4 && (tag[1] == 'h' || tag[1] == 'H') && tag[2] >= '1' && tag[2] <= '5' && isHTMLTagBoundary(tag[3]):
+			out.WriteByte('<')
+			out.WriteByte(tag[1])
+			out.WriteByte(tag[2] + 1)
+			out.WriteString(tag[3:])
+		case len(tag) >= 5 && tag[1] == '/' && (tag[2] == 'h' || tag[2] == 'H') && tag[3] >= '1' && tag[3] <= '5' && isHTMLTagBoundary(tag[4]):
+			out.WriteString("</")
+			out.WriteByte(tag[2])
+			out.WriteByte(tag[3] + 1)
+			out.WriteString(tag[4:])
+		default:
+			out.WriteString(tag)
+		}
+		i = tagEnd + 1
+	}
+	return out.String()
+}
+
+func hasHTMLH1(cleanHTML string) bool {
+	if !strings.Contains(cleanHTML, "<") {
+		return false
+	}
+	i := 0
+	n := len(cleanHTML)
+	for i < n {
+		rel := strings.IndexByte(cleanHTML[i:], '<')
+		if rel < 0 {
+			return false
+		}
+		i += rel
+		tagEnd := findHTMLTagEnd(cleanHTML, i)
+		if tagEnd < 0 {
+			return false
+		}
+		tag := cleanHTML[i : tagEnd+1]
+		if len(tag) >= 4 && (tag[1] == 'h' || tag[1] == 'H') && tag[2] == '1' && isHTMLTagBoundary(tag[3]) {
+			return true
+		}
+		if len(tag) >= 5 && tag[1] == '/' && (tag[2] == 'h' || tag[2] == 'H') && tag[3] == '1' && isHTMLTagBoundary(tag[4]) {
+			return true
+		}
+		i = tagEnd + 1
+	}
+	return false
+}
+
+func findHTMLTagEnd(s string, start int) int {
+	var quote byte
+	for i := start + 1; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+			continue
+		}
+		if c == '>' {
+			return i
+		}
+	}
+	return -1
 }
 
 // enforceLinkRelNoopener ensures every sanitized <a> tag with an href carries

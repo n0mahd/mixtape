@@ -728,8 +728,10 @@ func (s *Server) handleSkillUpdatesAllPage(w http.ResponseWriter, r *http.Reques
 	var rows []webviews.UpdatesAllRow
 	applicable, conflicts, flagged, errs := 0, 0, 0, 0
 	idxCounter := 0
+	seenKeys := make(map[string]struct{}, len(cached))
 	for _, k := range order {
 		entry := cached[k]
+		seenKeys[k] = struct{}{}
 		if entry.Status == "up_to_date" || entry.Status == "up_to_date_edited" {
 			continue
 		}
@@ -764,6 +766,64 @@ func (s *Server) handleSkillUpdatesAllPage(w http.ResponseWriter, r *http.Reques
 		}
 		rows = append(rows, row)
 	}
+
+	if persistedItems, _ := s.readPersistedAutoReview(); len(persistedItems) > 0 {
+		if snap, sErr := s.state.Snapshot(); sErr == nil && snap != nil && snap.Catalog != nil {
+			liveSkills := make(map[string]catalog.Skill, len(snap.Catalog.Skills))
+			for _, sk := range snap.Catalog.Skills {
+				liveSkills[skillHomeKey(sk.Home)+"/"+sk.Name.String()] = sk
+			}
+			var globalLock *store.LockFile
+			var persistedRows []webviews.UpdatesAllRow
+			for _, it := range persistedItems {
+				k := it.HomeKey + "/" + it.Name
+				if _, exists := seenKeys[k]; exists {
+					continue
+				}
+				sk, live := liveSkills[k]
+				if !live {
+					continue
+				}
+				seenKeys[k] = struct{}{}
+				src := strings.TrimSpace(it.Source)
+				if src == "" && sk.Source != nil {
+					src = *sk.Source
+				}
+				if src == "" {
+					if globalLock == nil {
+						globalLock, _ = s.loadGlobalLock()
+					}
+					if rec, okL := s.skillLockRecord(sk, globalLock); okL {
+						src = rec.Source
+					}
+				}
+				detail := strings.TrimSpace(it.Reason)
+				if detail == "" {
+					detail = "Held for review"
+				}
+				homeStr := skillHomeKey(sk.Home)
+				persistedRows = append(persistedRows, webviews.UpdatesAllRow{
+					Key:        k,
+					Name:       sk.Name.String(),
+					ClassLabel: "Flagged",
+					Detail:     detail,
+					Source:     normalizeGitHubSourceDisplay(src),
+					Short:      "Flagged",
+					Href:       fmt.Sprintf("/skills/%s/%s/update", homeStr, sk.Name.String()),
+					Flags:      it.Flags,
+				})
+				flagged++
+			}
+			if len(persistedRows) > 0 {
+				sort.Slice(persistedRows, func(i, j int) bool {
+					return persistedRows[i].Key < persistedRows[j].Key
+				})
+				rows = append(rows, persistedRows...)
+				checked = true
+			}
+		}
+	}
+
 	syncOn := page.Sync != nil && page.Sync.On()
 	s.renderPage(w, "updates_all.html", webviews.UpdatesAllPage{
 		Page:       page,

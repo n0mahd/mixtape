@@ -2954,6 +2954,13 @@
     "this-machine.js": true
   };
 
+  // Explicit allowlist of same-origin /static/ page scripts safe to lazy-load on PJAX
+  // navigation (each re-initializes idempotently via mixtape:pjax / document delegation).
+  var PJAX_LOADABLE_SCRIPTS = {
+    "agents.js": true,
+    "artifacts.js": true
+  };
+
   var pjaxScriptPromises = Object.create(null);
 
   var cache = new Map();
@@ -3244,8 +3251,11 @@
     if (!pathname || isPageBoundScript(pathname)) return false;
     var stripped = stripBase(pathname);
     if (stripped === null) return false;
-    var clean = stripped.split("?")[0].split("#")[0];
-    return clean.indexOf("/static/") === 0 && clean.slice(-3).toLowerCase() === ".js";
+    var parsed = normalizeRoutePath(stripped);
+    if (!parsed || parsed.segments.length < 2 || parsed.segments.length > 3) return false;
+    if (parsed.segments[0] !== "static") return false;
+    var base = parsed.segments[parsed.segments.length - 1];
+    return !!PJAX_LOADABLE_SCRIPTS[base];
   }
 
   function ensureScriptsLoaded(scriptPaths) {
@@ -3805,7 +3815,7 @@
         ensureScriptsLoaded(missing).then(function () {
           if (seq === navSeq) dispatchPjax();
         }, function () {
-          if (seq === navSeq) dispatchPjax();
+          if (seq === navSeq) fallback(result.finalUrl || u.href);
         });
       } else {
         dispatchPjax();

@@ -3,6 +3,7 @@ package web
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -723,7 +724,7 @@ func (s *Server) remoteOwnInstructionRows(snap *hubapi.Snapshot) ([]webviews.Rem
 		globalText = string(raw)
 	}
 	var waiting []hubapi.StoredProposal
-	for _, p := range s.state.Writer.Proposals.Waiting() {
+	for _, p := range dedupePendingProposals(s.state.Writer.Proposals.Waiting()) {
 		if p.Proposal.Kind != catalog.ProposalInstruction {
 			continue
 		}
@@ -2560,7 +2561,7 @@ func (s *Server) buildRemoteOutsideNotes(snap *hubapi.Snapshot, projectSlug stri
 		return nil, 0, 0
 	}
 	keepItems := snap.Catalog.Placements.Keep.Items
-	waiting := s.state.Writer.Proposals.Waiting()
+	waiting := dedupePendingProposals(s.state.Writer.Proposals.Waiting())
 	type seenKey struct {
 		machine string
 		shown   string
@@ -4016,34 +4017,94 @@ func summarizeInstructionProposal(text string) string {
 
 func proposalDedupeKey(p hubapi.StoredProposal, files []hubapi.DecodedProposalFile) string {
 	h := sha256.New()
-	_, _ = h.Write([]byte(p.Proposal.Kind))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(p.Machine))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(p.Proposal.Name))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(p.Proposal.Found))
-	_, _ = h.Write([]byte{0})
+	var lenBuf [8]byte
+	writeBytes := func(b []byte) {
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(b)))
+		_, _ = h.Write(lenBuf[:])
+		_, _ = h.Write(b)
+	}
+	writeStr := func(s string) {
+		writeBytes([]byte(s))
+	}
+	writeBool := func(v bool) {
+		if v {
+			_, _ = h.Write([]byte{1})
+		} else {
+			_, _ = h.Write([]byte{0})
+		}
+	}
+
+	writeStr(string(p.Proposal.Kind))
+	writeStr(p.Machine)
+	writeStr(p.Proposal.Name)
+	writeStr(p.Proposal.Found)
+	if p.Proposal.Project != nil {
+		writeBool(true)
+		writeStr(string(*p.Proposal.Project))
+	} else {
+		writeBool(false)
+	}
+	if p.EditTarget != nil {
+		writeBool(true)
+		writeStr(p.EditTarget.Repo)
+		writeStr(string(p.EditTarget.Project))
+	} else {
+		writeBool(false)
+	}
+	if p.HookBase != nil {
+		writeBool(true)
+		writeStr(*p.HookBase)
+	} else {
+		writeBool(false)
+	}
+	writeBool(p.IsAgent())
+
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(files)))
+	_, _ = h.Write(lenBuf[:])
 	for _, f := range files {
-		_, _ = h.Write([]byte(f.Path))
-		_, _ = h.Write([]byte{0})
-		_, _ = h.Write(f.Data)
-		_, _ = h.Write([]byte{0})
+		writeStr(f.Path)
+		writeBytes(f.Data)
+		writeBool(f.Executable)
 	}
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// dedupePendingProposals sorts waiting proposals newest-first and collapses
+// identical duplicates (same kind, machine, name, found path, project, edit
+// target, hook base, agent origin, and decoded file paths/contents/exec bits).
+// Used consistently by Home notices and section proposal lists so waiting counts
+// always match rendered rows.
+func dedupePendingProposals(waiting []hubapi.StoredProposal) []hubapi.StoredProposal {
+	if len(waiting) == 0 {
+		return nil
+	}
+	sorted := make([]hubapi.StoredProposal, len(waiting))
+	copy(sorted, waiting)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return sorted[i].ReceivedAt > sorted[j].ReceivedAt
+	})
+	out := make([]hubapi.StoredProposal, 0, len(sorted))
+	seen := make(map[string]struct{}, len(sorted))
+	for _, p := range sorted {
+		files, dErr := p.DecodeFiles()
+		if dErr == nil {
+			dKey := proposalDedupeKey(p, files)
+			if _, dup := seen[dKey]; dup {
+				continue
+			}
+			seen[dKey] = struct{}{}
+		}
+		out = append(out, p)
+	}
+	return out
 }
 
 func (s *Server) proposalsSectionFor(_ http.Header, filterKind, back string) webviews.ProposalsSection {
 	if s.state == nil || s.state.Writer == nil {
 		return webviews.ProposalsSection{All: filterKind == "", Back: back}
 	}
-	waiting := s.state.Writer.Proposals.Waiting()
-	// Sort newest-first so identical duplicate proposals keep the most recent timestamp.
-	sort.SliceStable(waiting, func(i, j int) bool {
-		return waiting[i].ReceivedAt > waiting[j].ReceivedAt
-	})
+	waiting := dedupePendingProposals(s.state.Writer.Proposals.Waiting())
 	rows := make([]webviews.ProposalRow, 0, len(waiting))
-	seenIdentical := make(map[string]struct{}, len(waiting))
 	want := strings.ToLower(filterKind)
 	if want == "memory" {
 		want = "note"
@@ -4080,11 +4141,6 @@ func (s *Server) proposalsSectionFor(_ http.Header, filterKind, back string) web
 		}
 		files, dErr := p.DecodeFiles()
 		if dErr == nil {
-			dKey := proposalDedupeKey(p, files)
-			if _, dup := seenIdentical[dKey]; dup {
-				continue
-			}
-			seenIdentical[dKey] = struct{}{}
 			several := len(files) > 1
 			for _, f := range files {
 				if p.Proposal.Kind == catalog.ProposalSkill {

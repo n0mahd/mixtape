@@ -421,8 +421,24 @@
     }
   }
 
+  function clearOpenReaderKey(key, isDone) {
+    if (isDone) {
+      if (openDoneReaderKey === key) {
+        openDoneReaderKey = null;
+        syncReaderState();
+      }
+    } else if (openReaderKey === key) {
+      openReaderKey = null;
+      syncReaderState();
+    }
+  }
+
   function loadReaderSheetOnDemand(key, isDone) {
-    if (!key || !window.fetch || !window.DOMParser) return;
+    if (!key) return;
+    if (!window.fetch || !window.DOMParser) {
+      clearOpenReaderKey(key, isDone);
+      return;
+    }
     var flightKey = (isDone ? "done:" : "run:") + key;
     if (readerInFlight[flightKey]) return;
     readerInFlight[flightKey] = true;
@@ -437,7 +453,11 @@
       return res.ok ? res.text() : null;
     }).then(function (html) {
       delete readerInFlight[flightKey];
-      if (!root.isConnected || !html) return;
+      if (!root.isConnected) return;
+      if (!html) {
+        clearOpenReaderKey(key, isDone);
+        return;
+      }
       var doc = new DOMParser().parseFromString(html, "text/html");
       doc.querySelectorAll("script").forEach(function (s) { s.remove(); });
       var attr = isDone ? "data-done-reader-sheet" : "data-reader-sheet";
@@ -446,9 +466,11 @@
       doc.querySelectorAll("[" + attr + "]").forEach(function (s) {
         if (s.getAttribute(attr) === key) fresh = s;
       });
-      if (!fresh) return;
       var host = root.querySelector(hostSel);
-      if (!host) return;
+      if (!fresh || !host) {
+        clearOpenReaderKey(key, isDone);
+        return;
+      }
       var existing = null;
       host.querySelectorAll("[" + attr + "]").forEach(function (s) {
         if (s.getAttribute(attr) === key) existing = s;
@@ -461,6 +483,7 @@
       if (sBody) sBody.scrollTop = 0;
     }).catch(function () {
       delete readerInFlight[flightKey];
+      if (root.isConnected) clearOpenReaderKey(key, isDone);
     });
   }
 

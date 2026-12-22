@@ -29,8 +29,11 @@ func TestMarkdownSanitizer(t *testing.T) {
 		}, "\n")
 
 		got := string(RenderMarkdown(src, nil))
-		if !strings.Contains(got, "<h1>Security Heading</h1>") {
-			t.Fatalf("expected heading preserved, got: %s", got)
+		if !strings.Contains(got, "<h2>Security Heading</h2>") {
+			t.Fatalf("expected demoted heading preserved, got: %s", got)
+		}
+		if strings.Contains(got, "<h1") {
+			t.Fatalf("RenderMarkdown must not emit <h1>, got: %s", got)
 		}
 		if !strings.Contains(got, "Styled paragraph") {
 			t.Fatalf("expected paragraph text preserved, got: %s", got)
@@ -86,8 +89,8 @@ func TestMarkdownSanitizer(t *testing.T) {
 
 		got := string(RenderMarkdown(src, nil))
 		wantParts := []string{
-			"<h1>Heading One</h1>",
-			"<h2>Heading Two</h2>",
+			"<h2>Heading One</h2>",
+			"<h3>Heading Two</h3>",
 			"<strong>bold</strong>",
 			"<em>italic</em>",
 			"<del>strike</del>",
@@ -136,8 +139,11 @@ func TestMarkdownSanitizer(t *testing.T) {
 		names := map[string]struct{}{"deploy": {}}
 		raw := "---\nname: demo\ndescription: A demo\n---\n# Title\n\nSee [[deploy]] and <script>alert(1)</script>.\n"
 		got := string(RenderPreviewMarkdown(raw, names))
-		if !strings.Contains(got, "<h1>Title</h1>") {
-			t.Errorf("expected title in preview: %s", got)
+		if !strings.Contains(got, "<h2>Title</h2>") {
+			t.Errorf("expected demoted title in preview: %s", got)
+		}
+		if strings.Contains(got, "<h1") {
+			t.Errorf("RenderPreviewMarkdown must not emit <h1>: %s", got)
 		}
 		if strings.Contains(got, "description: A demo") {
 			t.Errorf("frontmatter leaked into preview: %s", got)
@@ -157,9 +163,12 @@ func TestMarkdownSanitizer(t *testing.T) {
 		}
 	})
 
-	t.Run("RenderArtifactMarkdown keeps relative links without wiki-link rewriting", func(t *testing.T) {
+	t.Run("RenderArtifactMarkdown keeps relative links and h1 without wiki-link rewriting", func(t *testing.T) {
 		t.Parallel()
-		got := string(RenderArtifactMarkdown("See [[known]] and [guide](./guide.html) <script>bad()</script>"))
+		got := string(RenderArtifactMarkdown("# Artifact Title\n\nSee [[known]] and [guide](./guide.html) <script>bad()</script>"))
+		if !strings.Contains(got, "<h1>Artifact Title</h1>") {
+			t.Errorf("standalone artifact markdown should preserve h1: %s", got)
+		}
 		if !strings.Contains(got, "[[known]]") {
 			t.Errorf("artifact markdown should not rewrite wiki links: %s", got)
 		}
@@ -168,6 +177,49 @@ func TestMarkdownSanitizer(t *testing.T) {
 		}
 		if strings.Contains(got, "<script") {
 			t.Errorf("artifact markdown must sanitize scripts: %s", got)
+		}
+	})
+
+	t.Run("demotes h1..h5 by one level without touching h6, attributes, or code blocks", func(t *testing.T) {
+		t.Parallel()
+		src := strings.Join([]string{
+			"# L1",
+			"## L2",
+			"### L3",
+			"#### L4",
+			"##### L5",
+			"###### L6",
+			`<h1 title="<h1>">Raw H1</h1>`,
+			`<a href="https://example.com" title="<h1>keep</h1>">Link</a>`,
+			"",
+			"`<h1>code</h1>`",
+		}, "\n")
+		got := string(RenderMarkdown(src, nil))
+		if strings.Contains(got, "<h1") || strings.Contains(got, "</h1") {
+			// Check only outside attribute values: title="<h1>keep</h1>" is HTML-escaped or quoted.
+			if strings.Contains(got, "<h1>L1") || strings.Contains(got, "<h1>Raw H1") {
+				t.Fatalf("unexpected undemoted <h1> in:\n%s", got)
+			}
+		}
+		for _, want := range []string{
+			"<h2>L1</h2>",
+			"<h3>L2</h3>",
+			"<h4>L3</h4>",
+			"<h5>L4</h5>",
+			"<h6>L5</h6>",
+			"<h6>L6</h6>",
+			">Raw H1</h2>",
+			`<code>&lt;h1&gt;code&lt;/h1&gt;</code>`,
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("missing %q in:\n%s", want, got)
+			}
+		}
+
+		// Documents already starting at ## / ### without any <h1> keep their levels intact.
+		noH1 := string(RenderMarkdown("## Section\n\n### Subsection\n", nil))
+		if !strings.Contains(noH1, "<h2>Section</h2>") || !strings.Contains(noH1, "<h3>Subsection</h3>") {
+			t.Errorf("expected h2/h3 preserved when no h1 present, got:\n%s", noH1)
 		}
 	})
 
@@ -255,7 +307,10 @@ func TestRenderBoardMarkdown(t *testing.T) {
 
 		got := string(RenderBoardMarkdown(src))
 		if !strings.Contains(got, "<h2>Summary</h2>") {
-			t.Fatalf("expected heading preserved, got:\n%s", got)
+			t.Fatalf("expected heading preserved when no h1 present, got:\n%s", got)
+		}
+		if strings.Contains(got, "<h1") {
+			t.Fatalf("RenderBoardMarkdown must not emit <h1>, got:\n%s", got)
 		}
 		if !strings.Contains(got, "Safe text here") {
 			t.Fatalf("expected safe paragraph text preserved, got:\n%s", got)
@@ -323,8 +378,8 @@ func TestRenderBoardMarkdown(t *testing.T) {
 
 		got := string(RenderBoardMarkdown(src))
 		wantParts := []string{
-			"<h1>H1</h1>",
-			"<h3>H3</h3>",
+			"<h2>H1</h2>",
+			"<h4>H3</h4>",
 			"<strong>bold</strong>",
 			"<em>italic</em>",
 			"<del>strike</del>",

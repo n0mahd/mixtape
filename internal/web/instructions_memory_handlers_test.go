@@ -1,6 +1,7 @@
 package web
 
 import (
+	"encoding/base64"
 	"net/http"
 	"net/url"
 	"os"
@@ -536,5 +537,102 @@ func TestInstructionReadoutsBridgeHintAndOfferClaude(t *testing.T) {
 	}
 	if !strings.Contains(respConfirm.body, "CLAUDE.local.md") || !strings.Contains(respConfirm.body, `name="claude"`) {
 		t.Fatalf("GET to-agents confirm missing OfferClaude checkbox/message")
+	}
+}
+
+func TestProposalDedupeKeyAndConsistentWaitingCounts(t *testing.T) {
+	t.Parallel()
+
+	mkProposal := func(id string, receivedAt uint64, project *kernel.Slug, editTarget *hubapi.EditTargetRepo, hookBase *string, isAgent bool, execBit bool) hubapi.StoredProposal {
+		clientID := "client-1"
+		if isAgent {
+			clientID = hubapi.AgentClientPrefix + "claude"
+		}
+		return hubapi.StoredProposal{
+			ID:            id,
+			ClientID:      clientID,
+			Machine:       "workstation",
+			ReceivedAt:    receivedAt,
+			State:         catalog.ProposalWaiting,
+			AgentProposed: isAgent,
+			EditTarget:    editTarget,
+			HookBase:      hookBase,
+			Proposal: catalog.NewProposal{
+				Key:     "k-" + id,
+				Kind:    catalog.ProposalSkill,
+				Name:    "deploy-check",
+				Found:   "~/.claude/skills/deploy-check",
+				Project: project,
+				Files: []catalog.ProposalFile{
+					{
+						Path:       "run.sh",
+						Content:    base64.StdEncoding.EncodeToString([]byte("#!/bin/sh\necho ok\n")),
+						Executable: execBit,
+					},
+				},
+			},
+		}
+	}
+
+	projA := kernel.Slug("alpha")
+	projB := kernel.Slug("beta")
+	baseOne := "sha-one"
+	baseTwo := "sha-two"
+	targetKnowledge := hubapi.KnowledgeEditTarget()
+	targetPublic := hubapi.PublicSkillsEditTarget()
+
+	// 1. Two proposals differing ONLY in Project must NOT collapse.
+	pGlobal := mkProposal("p-global", 100, nil, nil, nil, false, false)
+	pProjA := mkProposal("p-proj-a", 101, &projA, nil, nil, false, false)
+	pProjB := mkProposal("p-proj-b", 102, &projB, nil, nil, false, false)
+	gotProj := dedupePendingProposals([]hubapi.StoredProposal{pGlobal, pProjA, pProjB})
+	if len(gotProj) != 3 {
+		t.Fatalf("proposals differing only in Project collapsed: got %d want 3", len(gotProj))
+	}
+
+	// 2. Two proposals differing ONLY in f.Executable must NOT collapse.
+	pNonExec := mkProposal("p-non-exec", 100, nil, nil, nil, false, false)
+	pExec := mkProposal("p-exec", 101, nil, nil, nil, false, true)
+	gotExec := dedupePendingProposals([]hubapi.StoredProposal{pNonExec, pExec})
+	if len(gotExec) != 2 {
+		t.Fatalf("proposals differing only in f.Executable collapsed: got %d want 2", len(gotExec))
+	}
+
+	// 3. Proposals differing ONLY in EditTarget, HookBase, or IsAgent() must NOT collapse.
+	pEditK := mkProposal("p-edit-k", 100, nil, &targetKnowledge, nil, false, false)
+	pEditP := mkProposal("p-edit-p", 101, nil, &targetPublic, nil, false, false)
+	if len(dedupePendingProposals([]hubapi.StoredProposal{pEditK, pEditP})) != 2 {
+		t.Fatalf("proposals differing only in EditTarget must not collapse")
+	}
+	pHook1 := mkProposal("p-hook-1", 100, nil, nil, &baseOne, false, false)
+	pHook2 := mkProposal("p-hook-2", 101, nil, nil, &baseTwo, false, false)
+	if len(dedupePendingProposals([]hubapi.StoredProposal{pHook1, pHook2})) != 2 {
+		t.Fatalf("proposals differing only in HookBase must not collapse")
+	}
+	pHuman := mkProposal("p-human", 100, nil, nil, nil, false, false)
+	pAgent := mkProposal("p-agent", 101, nil, nil, nil, true, false)
+	if len(dedupePendingProposals([]hubapi.StoredProposal{pHuman, pAgent})) != 2 {
+		t.Fatalf("proposals differing only in IsAgent() must not collapse")
+	}
+
+	// 4. True identical duplicates collapse to the newest entry, and Home notices count matches!
+	dupOld := mkProposal("p-dup-old", 100, &projA, nil, nil, false, false)
+	dupNew := mkProposal("p-dup-new", 200, &projA, nil, nil, false, false)
+	deduped := dedupePendingProposals([]hubapi.StoredProposal{dupOld, dupNew})
+	if len(deduped) != 1 {
+		t.Fatalf("identical duplicates did not collapse: got %d want 1", len(deduped))
+	}
+	if deduped[0].ID != "p-dup-new" {
+		t.Fatalf("expected newest duplicate p-dup-new kept, got %q", deduped[0].ID)
+	}
+	notices := buildProposalHomeNotices([]hubapi.StoredProposal{dupOld, dupNew})
+	if len(notices) != 1 || notices[0].Text != "1 skill from workstation waits to come in" {
+		t.Fatalf("buildProposalHomeNotices drifted from deduplicated count: %+v", notices)
+	}
+
+	// Two non-identical proposals (differing only in f.Executable) report count 2 on Home notices.
+	notices2 := buildProposalHomeNotices([]hubapi.StoredProposal{pNonExec, pExec})
+	if len(notices2) != 1 || notices2[0].Text != "2 skills from workstation wait to come in" {
+		t.Fatalf("buildProposalHomeNotices for distinct exec proposals: %+v", notices2)
 	}
 }

@@ -24,6 +24,32 @@ import (
 	"github.com/n0mahd/mixtape/internal/webviews"
 )
 
+func isItalicOpenBoundary(s string, i int) bool {
+	if i == 0 {
+		return true
+	}
+	prev, _ := utf8.DecodeLastRuneInString(s[:i])
+	return unicode.IsSpace(prev) || strings.ContainsRune("([{\"'“‘—–·>", prev)
+}
+
+func isItalicCloseBoundary(s string, j int) bool {
+	if j+1 >= len(s) {
+		return true
+	}
+	next, size := utf8.DecodeRuneInString(s[j+1:])
+	if unicode.IsSpace(next) || strings.ContainsRune(")]}\"'”’!?,;:—–·…", next) {
+		return true
+	}
+	if next == '.' {
+		if j+1+size >= len(s) {
+			return true
+		}
+		afterDot, _ := utf8.DecodeRuneInString(s[j+1+size:])
+		return unicode.IsSpace(afterDot) || strings.ContainsRune(")]}\"'”’!?,;:—–·…", afterDot)
+	}
+	return false
+}
+
 func stripInlineMarkdown(s string) string {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -64,15 +90,18 @@ func stripInlineMarkdown(s string) string {
 		end += start + 2
 		s = s[:start] + s[start+2:end] + s[end+2:]
 	}
-	// Strip paired *...* italic markers when not separated by spaces at opener/closer.
+	// Strip paired *...* italic markers only on word/whitespace/punctuation boundaries
+	// so glob/path substrings like foo*bar*baz or skills/*/SKILL.md stay intact.
 	var b strings.Builder
 	b.Grow(len(s))
 	for i := 0; i < len(s); {
-		if s[i] == '*' && i+1 < len(s) && s[i+1] != ' ' && s[i+1] != '\t' && s[i+1] != '*' {
+		if s[i] == '*' && i+1 < len(s) && s[i+1] != ' ' && s[i+1] != '\t' && s[i+1] != '*' && isItalicOpenBoundary(s, i) {
 			end := -1
 			for j := i + 1; j < len(s); j++ {
-				if s[j] == '*' && s[j-1] != ' ' && s[j-1] != '\t' {
-					end = j
+				if s[j] == '*' {
+					if s[j-1] != ' ' && s[j-1] != '\t' && s[j-1] != '*' && isItalicCloseBoundary(s, j) {
+						end = j
+					}
 					break
 				}
 			}
@@ -572,7 +601,6 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 		ctxRef       *board.ThreadContextRef
 		previewRefs  []board.PreviewRef
 		sharedThread bool
-		hasOwnCtxRef bool
 	}
 
 	var (
@@ -1011,7 +1039,6 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 					prNum          *int
 					subagentsLbl   string
 					ctxRef         = item.ContextRef
-					hasOwnCtxRef   = item.ContextRef != nil
 					linkedPreviews []board.PreviewRef
 				)
 				if item.ThreadID != "" {
@@ -1056,7 +1083,6 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 					ctxRef:       ctxRef,
 					previewRefs:  previewRefs,
 					sharedThread: item.ThreadID != "" && threadNeedCount[item.ThreadID] > 1,
-					hasOwnCtxRef: hasOwnCtxRef,
 					item: webviews.BoardNeedItem{
 						ID:                   item.ID,
 						ProjectSlug:          pTitle,
@@ -2696,18 +2722,25 @@ func homeAsTilde(text string) string {
 }
 
 func extractBacktickCommand(text string) (clean string, cmd string) {
-	start := strings.IndexByte(text, '`')
-	if start < 0 {
+	if !strings.ContainsRune(text, '`') {
 		return text, ""
 	}
-	end := strings.IndexByte(text[start+1:], '`')
-	if end < 0 {
-		return strings.ReplaceAll(text, "`", ""), ""
-	}
-	end += start + 1
-	cand := strings.TrimSpace(text[start+1 : end])
-	if strings.Contains(cand, "chmod ") || strings.Contains(cand, "rm ") || strings.Contains(cand, "mxtp ") {
-		cmd = cand
+	rest := text
+	for {
+		start := strings.IndexByte(rest, '`')
+		if start < 0 {
+			break
+		}
+		after := rest[start+1:]
+		end := strings.IndexByte(after, '`')
+		if end < 0 {
+			break
+		}
+		cand := strings.TrimSpace(after[:end])
+		if cmd == "" && (strings.Contains(cand, "chmod ") || strings.Contains(cand, "rm ") || strings.Contains(cand, "mxtp ")) {
+			cmd = cand
+		}
+		rest = after[end+1:]
 	}
 	clean = stripInlineMarkdown(text)
 	return clean, cmd
