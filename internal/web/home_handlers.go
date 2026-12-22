@@ -16,6 +16,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/hubapi"
+	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/signer"
 	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/webauth"
@@ -134,11 +135,14 @@ func (s *Server) handleOverviewInner(w http.ResponseWriter, r *http.Request) {
 
 	var flagged []webviews.FlaggedItem
 	for _, sk := range cat.Skills {
-		homeStr := skillHomeKey(sk.Home)
-		key := "skill:" + homeStr + ":" + sk.Name.String()
-		if _, dismissed := snap.DismissedFlags[key]; dismissed || len(sk.Flags) == 0 {
+		if len(sk.Flags) == 0 {
 			continue
 		}
+		key := (hubapi.AckTarget{Kind: hubapi.AckKindSkill, SkillHome: sk.Home, Name: sk.Name}).Key()
+		if _, dismissed := snap.DismissedFlags[key]; dismissed {
+			continue
+		}
+		homeStr := skillHomeKey(sk.Home)
 		risk := webviews.RiskOf(sk.Flags)
 		flagged = append(flagged, webviews.FlaggedItem{
 			What:    "Skill",
@@ -147,9 +151,34 @@ func (s *Server) handleOverviewInner(w http.ResponseWriter, r *http.Request) {
 			Href:    fmt.Sprintf("/skills/%s/%s", homeStr, sk.Name.String()),
 		})
 	}
+	for _, inst := range cat.Instructions {
+		if len(inst.Flags) == 0 {
+			continue
+		}
+		key := (hubapi.AckTarget{Kind: hubapi.AckKindInstruction, Scope: inst.Scope, FileName: inst.FileName}).Key()
+		if _, dismissed := snap.DismissedFlags[key]; dismissed {
+			continue
+		}
+		scopeKey := scopeURLKey(inst.Scope)
+		displayName := "Global " + inst.FileName
+		if !inst.Scope.IsGlobal() {
+			displayName = scopeKey + " · " + inst.FileName
+		}
+		risk := webviews.RiskOf(inst.Flags)
+		flagged = append(flagged, webviews.FlaggedItem{
+			What:    "Instructions",
+			Name:    displayName,
+			Summary: risk.Summary,
+			Href:    fmt.Sprintf("/instructions/%s/%s", scopeKey, inst.FileName),
+		})
+	}
 	for _, n := range cat.Memory {
-		key := "memory:" + n.Name
-		if _, dismissed := snap.DismissedFlags[key]; dismissed || len(n.Flags) == 0 {
+		if len(n.Flags) == 0 {
+			continue
+		}
+		claudeLocal := n.KeptBy != nil && *n.KeptBy == kernel.HarnessClaudeCode
+		key := (hubapi.AckTarget{Kind: hubapi.AckKindMemory, Scope: n.Scope, ClaudeLocal: claudeLocal, File: n.File}).Key()
+		if _, dismissed := snap.DismissedFlags[key]; dismissed {
 			continue
 		}
 		risk := webviews.RiskOf(n.Flags)
@@ -158,6 +187,23 @@ func (s *Server) handleOverviewInner(w http.ResponseWriter, r *http.Request) {
 			Name:    n.Name,
 			Summary: risk.Summary,
 			Href:    "/memory/" + n.Name,
+		})
+	}
+	for _, h := range cat.Hooks {
+		if len(h.Flags) == 0 {
+			continue
+		}
+		key := (hubapi.AckTarget{Kind: hubapi.AckKindHook, Scope: h.Scope, Name: h.Name}).Key()
+		if _, dismissed := snap.DismissedFlags[key]; dismissed {
+			continue
+		}
+		sk := scopeURLKey(h.Scope)
+		risk := webviews.RiskOf(h.Flags)
+		flagged = append(flagged, webviews.FlaggedItem{
+			What:    "Hook",
+			Name:    h.Name.String(),
+			Summary: risk.Summary,
+			Href:    fmt.Sprintf("/hooks?open=%s/%s#hook-%s-%s", sk, h.Name.String(), sk, h.Name.String()),
 		})
 	}
 
@@ -388,6 +434,7 @@ func (s *Server) handleOverviewInner(w http.ResponseWriter, r *http.Request) {
 
 	machineName, pairErr := hubPairedMachineName(s.state.HubName, s.state.PairedMachines())
 	repairs := hookRepairRows(s.cachedWrappedHooks(cat), machineName, pairErr)
+	held := s.overviewHeldUpdates(snap)
 
 	s.renderPageForRequest(w, r, "overview.html", page, webviews.OverviewPage{
 		Page: page,
@@ -401,7 +448,124 @@ func (s *Server) handleOverviewInner(w http.ResponseWriter, r *http.Request) {
 		BoardNeeds: boardBanner,
 		Start:      startGuide,
 		SyncNotice: syncNotice,
+		Held:       held,
 	})
+}
+
+const (
+	autoReviewFileName = "auto-review.json"
+	maxAutoReviewBytes = 1024 * 1024
+)
+
+type persistedAutoReviewItem struct {
+	HomeKey string   `json:"home_key"`
+	Name    string   `json:"name"`
+	Source  string   `json:"source"`
+	Reason  string   `json:"reason"`
+	Flags   []string `json:"flags"`
+	Href    string   `json:"href"`
+}
+
+func (s *Server) overviewHeldUpdates(snap *hubapi.Snapshot) []webviews.HeldUpdate {
+	if snap == nil || snap.Catalog == nil {
+		return nil
+	}
+	liveSkills := make(map[string]catalog.Skill, len(snap.Catalog.Skills))
+	for _, sk := range snap.Catalog.Skills {
+		liveSkills[skillHomeKey(sk.Home)+"/"+sk.Name.String()] = sk
+	}
+	seen := make(map[string]struct{})
+	var out []webviews.HeldUpdate
+
+	if s.state != nil && s.state.Writer != nil && s.state.Writer.StateDir != "" {
+		reviewPath := filepath.Join(s.state.Writer.StateDir, autoReviewFileName)
+		if raw, err := safefs.ReadBoundedRegular(reviewPath, maxAutoReviewBytes); err == nil {
+			var items []persistedAutoReviewItem
+			if json.Unmarshal(raw, &items) == nil {
+				for _, it := range items {
+					k := it.HomeKey + "/" + it.Name
+					if _, live := liveSkills[k]; !live {
+						continue
+					}
+					if _, dup := seen[k]; dup {
+						continue
+					}
+					seen[k] = struct{}{}
+					href := it.Href
+					if href == "" {
+						href = fmt.Sprintf("/skills/%s/%s/update", it.HomeKey, it.Name)
+					}
+					out = append(out, webviews.HeldUpdate{
+						Name:   it.Name,
+						Href:   href,
+						Reason: it.Reason,
+						Source: it.Source,
+						Flags:  it.Flags,
+					})
+				}
+			}
+		}
+	}
+
+	if s.skillUpdates != nil {
+		s.skillUpdates.mu.Lock()
+		order := append([]string(nil), s.skillUpdates.order...)
+		rows := make(map[string]skillUpdateEntry, len(s.skillUpdates.rows))
+		for k, v := range s.skillUpdates.rows {
+			rows[k] = v
+		}
+		s.skillUpdates.mu.Unlock()
+		if len(order) == 0 && len(rows) > 0 {
+			for k := range rows {
+				order = append(order, k)
+			}
+			sort.Strings(order)
+		}
+		for _, k := range order {
+			if _, dup := seen[k]; dup {
+				continue
+			}
+			entry := rows[k]
+			if entry.Status != "flagged" && entry.Status != "conflict" {
+				continue
+			}
+			sk, live := liveSkills[k]
+			if !live {
+				continue
+			}
+			sc := kernel.GlobalScope()
+			if sk.Home.Kind == catalog.SkillHomeProject {
+				sc = kernel.ProjectScope(sk.Home.Project)
+			}
+			if !snap.Catalog.Placements.AutoUpdatesSkill(sc, sk.Name) {
+				continue
+			}
+			reason := entry.Detail
+			if reason == "" {
+				if entry.Status == "flagged" {
+					reason = "Flagged by content scanner"
+				} else {
+					reason = "Edited locally"
+				}
+			}
+			seen[k] = struct{}{}
+			out = append(out, webviews.HeldUpdate{
+				Name:   entry.Name.String(),
+				Href:   fmt.Sprintf("/skills/%s/%s/update", entry.HomeKey, entry.Name.String()),
+				Reason: reason,
+				Source: entry.Source,
+				Flags:  entry.Flags,
+			})
+		}
+	}
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		return out[i].Href < out[j].Href
+	})
+	return out
 }
 
 func homeDoneFlash(q map[string][]string) string {

@@ -206,7 +206,7 @@ func (s *Server) buildSkillPlace(page webviews.Page, sk catalog.Skill, cat *cata
 		})
 	}
 	return webviews.SkillPlace{
-		DOM:       strings.ReplaceAll(key, "/", "-"),
+		DOM:       homeStr + "--" + sk.Name.String(),
 		Name:      sk.Name.String(),
 		Key:       key,
 		Action:    fmt.Sprintf("/skills/%s/%s", homeStr, sk.Name.String()),
@@ -546,10 +546,147 @@ func formatSkillToolName(raw string) string {
 	}
 }
 
+var genericSkillBins = map[string]struct{}{
+	"sh": {}, "bash": {}, "zsh": {}, "fish": {}, "dash": {}, "ash": {}, "env": {},
+	"git": {}, "curl": {}, "wget": {}, "python": {}, "python3": {}, "pip": {}, "pip3": {},
+	"node": {}, "npm": {}, "npx": {}, "jq": {}, "awk": {}, "sed": {}, "grep": {}, "find": {},
+	"xargs": {}, "tar": {}, "gzip": {}, "unzip": {}, "zip": {}, "ssh": {}, "make": {},
+	"cat": {}, "ls": {}, "rm": {}, "cp": {}, "mv": {}, "mkdir": {}, "chmod": {}, "date": {},
+	"mktemp": {}, "diff": {}, "patch": {}, "base64": {}, "tr": {},
+}
+
+func domainSkillBinary(req string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(req), "/")
+	base := trimmed
+	if idx := strings.LastIndexByte(trimmed, '/'); idx >= 0 {
+		base = trimmed[idx+1:]
+	}
+	base = strings.TrimSpace(base)
+	if base == "" || base == "." || base == ".." {
+		return ""
+	}
+	if _, generic := genericSkillBins[strings.ToLower(base)]; generic {
+		return ""
+	}
+	return base
+}
+
+func catalogHasMCPServer(cat *catalog.StoreCatalog, name string) bool {
+	if cat == nil {
+		return false
+	}
+	for _, s := range cat.MCPServers {
+		if s.Name.String() == name {
+			return true
+		}
+	}
+	for _, g := range cat.MCPGateway {
+		if g.Name.String() == name {
+			return true
+		}
+	}
+	return false
+}
+
+func deriveSkillToolTag(cat *catalog.StoreCatalog, sk catalog.Skill, displaySource string, grouped bool) string {
+	if catalogHasMCPServer(cat, sk.Name.String()) {
+		return "MCP · " + sk.Name.String()
+	}
+	for _, req := range sk.Requires {
+		if bin := domainSkillBinary(req); bin != "" && catalogHasMCPServer(cat, bin) {
+			return "MCP · " + bin
+		}
+	}
+	for _, req := range sk.Requires {
+		if bin := domainSkillBinary(req); bin != "" {
+			return bin
+		}
+	}
+	if !grouped && displaySource != "" {
+		return displaySource
+	}
+	return ""
+}
+
+func buildSkillRowMarks(pl catalog.Placement, presentSet map[kernel.HarnessKind]struct{}) (bool, []webviews.AgentMark, []webviews.AgentState) {
+	var eligible []kernel.HarnessKind
+	for _, k := range kernel.AllHarnesses() {
+		if k == kernel.HarnessT3 || k == kernel.HarnessHerdr || k == kernel.HarnessClaudeDesktop {
+			continue
+		}
+		if len(presentSet) > 0 {
+			if _, ok := presentSet[k]; !ok {
+				continue
+			}
+		}
+		eligible = append(eligible, k)
+	}
+	allOn := true
+	var marks []webviews.AgentMark
+	var states []webviews.AgentState
+	for _, k := range eligible {
+		if pl.Wants(k) {
+			marks = append(marks, webviews.AgentMark{
+				Icon:  webviews.AgentMarkSVG(k),
+				Label: webviews.ShortHarnessName(k),
+			})
+			states = append(states, webviews.AgentState{
+				Icon:  webviews.AgentMarkSVG(k),
+				Name:  webviews.ShortHarnessName(k),
+				State: "enabled",
+				Class: "ok",
+			})
+		} else {
+			allOn = false
+			states = append(states, webviews.AgentState{
+				Icon:  webviews.AgentMarkSVG(k),
+				Name:  webviews.ShortHarnessName(k),
+				State: "off",
+				Class: "muted",
+			})
+		}
+	}
+	if len(eligible) > 0 && allOn {
+		return true, []webviews.AgentMark{{Icon: webviews.AllAgentsMarkSVG(), Label: "Every agent"}}, states
+	}
+	return false, marks, states
+}
+
+func buildSkillsListHref(scope, q string, attention, selectMode bool) string {
+	var parts []string
+	if scope != "" && scope != "global" {
+		parts = append(parts, "scope="+url.QueryEscape(scope))
+	}
+	if strings.TrimSpace(q) != "" {
+		parts = append(parts, "q="+url.QueryEscape(strings.TrimSpace(q)))
+	}
+	if attention {
+		parts = append(parts, "attention=1")
+	}
+	if selectMode {
+		parts = append(parts, "select=1")
+	}
+	if len(parts) == 0 {
+		return "/skills"
+	}
+	return "/skills?" + strings.Join(parts, "&")
+}
+
+func buildSkillsDrawerQuery(scope string, attention bool) string {
+	var parts []string
+	if scope != "" && scope != "global" {
+		parts = append(parts, "scope="+url.QueryEscape(scope))
+	}
+	if attention {
+		parts = append(parts, "attention=1")
+	}
+	return strings.Join(parts, "&")
+}
+
 func (s *Server) buildSkillRow(sk catalog.Skill, snap *hubapi.Snapshot, globalLock *store.LockFile, clients []hubapi.Client) webviews.SkillRow {
 	homeStr := skillHomeKey(sk.Home)
 	href := fmt.Sprintf("/skills/%s/%s", homeStr, sk.Name.String())
-	ackKey := "skill:" + homeStr + ":" + sk.Name.String()
+	ackKey := (hubapi.AckTarget{Kind: hubapi.AckKindSkill, SkillHome: sk.Home, Name: sk.Name}).Key()
 	risk := webviews.RiskForItem(sk.Flags, ackKey, href, snap.DismissedFlags)
 	src := ""
 	if sk.Source != nil {
@@ -582,24 +719,77 @@ func (s *Server) buildSkillRow(sk catalog.Skill, snap *hubapi.Snapshot, globalLo
 		scopeLabel = "Global"
 	}
 	pl := snap.Catalog.Placements.Of(sk.Home, sk.Name)
+	allOn, marks, agentStates := buildSkillRowMarks(pl, s.presentHarnessSet())
 	machineMeta, drawerMachines := buildRowMachineCopy(pl, sk.Name.String(), sk.Requires, href, clients, s.state.HubName)
+
+	alsoGlobal := false
+	conflict := false
+	var conflictOthers []string
+	myBytes, myErr := s.readSkillMDBytes(sk.Path)
+	for _, other := range snap.Catalog.Skills {
+		if other.Name != sk.Name || other.Home == sk.Home {
+			continue
+		}
+		if sk.Home.Kind == catalog.SkillHomeProject && other.Home.Kind != catalog.SkillHomeProject {
+			alsoGlobal = true
+		}
+		if myErr == nil {
+			if otherBytes, oErr := s.readSkillMDBytes(other.Path); oErr == nil && string(otherBytes) != string(myBytes) {
+				conflict = true
+				otherShown := strings.TrimSuffix(s.shortenHome(other.Path), "/SKILL.md")
+				if !slices.Contains(conflictOthers, otherShown) {
+					conflictOthers = append(conflictOthers, otherShown)
+				}
+			}
+		}
+	}
+
+	reasons := make([]string, 0, len(risk.Items)+3)
+	for _, it := range risk.Items {
+		reasons = append(reasons, fmt.Sprintf("%s: %s — %s", it.Place, it.Label, it.Reason))
+	}
+	if conflict && len(conflictOthers) > 0 {
+		switch len(conflictOthers) {
+		case 1:
+			reasons = append(reasons, "Conflict with "+conflictOthers[0])
+		case 2:
+			reasons = append(reasons, "Conflict with "+conflictOthers[0]+" and "+conflictOthers[1])
+		default:
+			reasons = append(reasons, fmt.Sprintf("Conflict with %s and %d more", conflictOthers[0], len(conflictOthers)-1))
+		}
+	}
+	if sk.DeclaredName != nil && strings.TrimSpace(*sk.DeclaredName) != "" && *sk.DeclaredName != sk.Name.String() {
+		reasons = append(reasons, fmt.Sprintf("Its SKILL.md names it “%s”, not %s", *sk.DeclaredName, sk.Name.String()))
+	}
+	if strings.TrimSpace(sk.Description) == "" {
+		reasons = append(reasons, "No description, so agents can't tell when to use it")
+	}
+
+	toolTag := deriveSkillToolTag(snap.Catalog, sk, src, false)
+
 	return webviews.SkillRow{
 		Name:           sk.Name.String(),
 		Home:           homeStr,
 		Href:           href,
 		Description:    sk.Description,
 		ScopeLabel:     scopeLabel,
+		ToolTag:        toolTag,
 		Source:         src,
 		DisplaySource:  src,
 		Author:         author,
 		Homepage:       homepage,
 		Path:           s.shortenHome(sk.Path),
 		Files:          len(sk.Files),
+		AlsoGlobal:     alsoGlobal,
+		Conflict:       conflict,
 		Flag:           flag,
+		Reasons:        reasons,
 		Risk:           risk,
+		Marks:          marks,
+		Agents:         agentStates,
 		MachineMeta:    machineMeta,
 		DrawerMachines: drawerMachines,
-		All:            true,
+		All:            allOn,
 	}
 }
 
@@ -676,14 +866,18 @@ func (s *Server) handleSkillsPageInner(w http.ResponseWriter, r *http.Request) {
 		}
 		totalInScope++
 		row := s.buildSkillRow(sk, snap, globalLock, clients)
-		if row.Flag != "" {
+		needsAttention := len(row.Reasons) > 0 || row.Flag != "" || !row.Risk.IsEmpty() || row.Conflict
+		if needsAttention {
 			attentionCount++
 		}
-		if attention && row.Flag == "" {
+		if attention && !needsAttention {
 			continue
 		}
-		if q != "" && !strings.Contains(strings.ToLower(row.Name+" "+row.Description), strings.ToLower(q)) {
-			continue
+		if q != "" {
+			hay := strings.ToLower(row.Name + " " + row.Description + " " + row.ToolTag + " " + row.DisplaySource + " " + row.Author)
+			if !strings.Contains(hay, strings.ToLower(q)) {
+				continue
+			}
 		}
 		pl := s.buildSkillPlace(page, sk, snap.Catalog, "list", presentHarnesses)
 		placeRows[row.Href] = &pl
@@ -959,14 +1153,13 @@ func (s *Server) handleSkillsPageInner(w http.ResponseWriter, r *http.Request) {
 
 	newHref := "/skills/new"
 	addGitHubHref := "/skills/add-github"
-	backURL := "/skills"
 	if activeScope != "global" {
 		newHref = "/skills/new?scope=" + url.QueryEscape(activeScope)
-		backURL = "/skills?scope=" + url.QueryEscape(activeScope)
 		if activeScope != "all" {
 			addGitHubHref = "/skills/add-github?scope=" + url.QueryEscape(activeScope)
 		}
 	}
+	backURL := buildSkillsListHref(activeScope, "", attention, false)
 	var bulkAgents []webviews.Choice
 	for _, k := range kernel.AllHarnesses() {
 		if k == kernel.HarnessT3 || k == kernel.HarnessHerdr || k == kernel.HarnessClaudeDesktop {
@@ -987,14 +1180,15 @@ func (s *Server) handleSkillsPageInner(w http.ResponseWriter, r *http.Request) {
 		Q:              q,
 		Attention:      attention,
 		AttentionCount: attentionCount,
-		AttentionHref:  "/skills?attention=1",
+		AttentionHref:  buildSkillsListHref(activeScope, q, !attention, selectMode),
 		Select:         selectMode,
-		SelectHref:     "/skills?select=1",
+		SelectHref:     buildSkillsListHref(activeScope, q, attention, !selectMode),
 		NewHref:        newHref,
 		Agents:         bulkAgents,
 		Destinations:   bulkDests,
 		Back:           backURL,
 		BackEnc:        url.QueryEscape(backURL),
+		DrawerQuery:    buildSkillsDrawerQuery(activeScope, attention),
 	}
 	tidyText := ""
 	dupsCount := len(hubapi.FindTidyDuplicates(snap.Catalog))
@@ -1587,10 +1781,7 @@ func (s *Server) handleSkillAgents(w http.ResponseWriter, r *http.Request) {
 		commitMsg = fmt.Sprintf("Turn %s %s for %s in Mixtape", name.String(), stateWord, who)
 	}
 	if _, cErr := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), commitMsg, func(pl *catalog.Placements) error {
-		if pl.Global == nil {
-			pl.Global = make(map[kernel.Slug]catalog.Placement)
-		}
-		rule := pl.Global[name]
+		rule := pl.Of(home, name)
 		if onParam != "" {
 			wantOn := onParam == "1" || onParam == "true" || onParam == "on"
 			if agentParam == "all" {
@@ -1640,7 +1831,7 @@ func (s *Server) handleSkillAgents(w http.ResponseWriter, r *http.Request) {
 				rule.Off = off
 			}
 		}
-		pl.Global[name] = rule
+		pl.Set(home, name, rule)
 		return nil
 	}); cErr != nil {
 		hubapi.WriteChangeError(w, r, cErr)
@@ -2787,6 +2978,19 @@ func (s *Server) handleTidyPage(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
+	byProjSwitchedOff := make(map[string][]webviews.TidyCheckRow)
+	for _, sw := range snap.Outside.SwitchedOff {
+		pStr := sw.Project.String()
+		projNamesSet[pStr] = true
+		for _, agent := range sw.Agents {
+			byProjSwitchedOff[pStr] = append(byProjSwitchedOff[pStr], webviews.TidyCheckRow{
+				ID:   fmt.Sprintf("%s/%s/%s", pStr, sw.Name.String(), agent.ID()),
+				Name: sw.Name.String(),
+				Note: "Off for " + webviews.ShortHarnessName(agent),
+			})
+		}
+	}
+
 	projNames := make([]string, 0, len(projNamesSet))
 	for pn := range projNamesSet {
 		projNames = append(projNames, pn)
@@ -2799,10 +3003,11 @@ func (s *Server) handleTidyPage(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, pname := range projNames {
 		projSections = append(projSections, webviews.TidyProjectSection{
-			Num:        romanNum(romanIdx),
-			Name:       pname,
-			Duplicates: byProjDups[pname],
-			ClaudeOnly: byProjClaude[pname],
+			Num:         romanNum(romanIdx),
+			Name:        pname,
+			Duplicates:  byProjDups[pname],
+			ClaudeOnly:  byProjClaude[pname],
+			SwitchedOff: byProjSwitchedOff[pname],
 		})
 		romanIdx++
 	}
@@ -2995,12 +3200,34 @@ func (s *Server) handleTidyRun(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	needPlacements := len(leaveKeys) > 0 || len(dropHomes) > 0
+	type reenableItem struct {
+		project kernel.Slug
+		name    kernel.Slug
+		agent   kernel.HarnessKind
+	}
+	var onItems []reenableItem
+	for _, v := range form["on"] {
+		parts := strings.Split(v, "/")
+		if len(parts) != 3 {
+			continue
+		}
+		pSlug, pErr := kernel.NewSlug(parts[0])
+		nSlug, nErr := kernel.NewSlug(parts[1])
+		hk, hErr := kernel.ParseHarnessKind(parts[2])
+		if pErr == nil && nErr == nil && hErr == nil {
+			onItems = append(onItems, reenableItem{project: pSlug, name: nSlug, agent: hk})
+		}
+	}
+
+	needPlacements := len(leaveKeys) > 0 || len(dropHomes) > 0 || len(onItems) > 0
 	if len(leaveKeys) > 0 {
 		kParts = append(kParts, fmt.Sprintf("leave %s outside", webviews.Plural(len(leaveKeys), "skill", "skills")))
 	}
 	if len(dropHomes) > 0 {
 		kParts = append(kParts, fmt.Sprintf("forget %s", webviews.Plural(len(dropHomes), "dropped copy", "dropped copies")))
+	}
+	if len(onItems) > 0 {
+		kParts = append(kParts, fmt.Sprintf("turn %s back on", webviews.Plural(len(onItems), "skill", "skills")))
 	}
 	if needPlacements {
 		kPaths = append(kPaths, catalog.PlacementsFile)
@@ -3111,6 +3338,18 @@ func (s *Server) handleTidyRun(w http.ResponseWriter, r *http.Request) {
 				}
 				for _, dh := range dropHomes {
 					pl.Remove(dh.home, dh.name)
+				}
+				for _, oi := range onItems {
+					home := catalog.ProjectHome(oi.project)
+					rule := pl.Of(home, oi.name)
+					filtered := make([]kernel.HarnessKind, 0, len(rule.Off))
+					for _, existing := range rule.Off {
+						if existing != oi.agent {
+							filtered = append(filtered, existing)
+						}
+					}
+					rule.Off = filtered
+					pl.Set(home, oi.name, rule)
 				}
 				return nil
 			}); pErr != nil {
@@ -3299,9 +3538,17 @@ func (s *Server) findOutsideSkillByKey(snap *hubapi.Snapshot, key string) *store
 }
 
 func (s *Server) importOutsideSkill(w http.ResponseWriter, r *http.Request, replace bool) {
-	form, _, ok := s.requireOwnerForm(w, r)
+	form, sessKey, ok := s.requireOwnerForm(w, r)
 	if !ok {
 		return
+	}
+	allowToolVal := strings.TrimSpace(form.Get("allow_tool"))
+	allowTool := allowToolVal == "1" || allowToolVal == "true" || allowToolVal == "on"
+	if allowTool {
+		if !s.state.Writer.Auth.UseGrant(form.Get("grant"), sessKey, webauth.ConfirmImportToolSkill) {
+			s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Confirm with a passkey to copy a tool-managed skill into Mixtape.")
+			return
+		}
 	}
 	key := strings.TrimSpace(form.Get("key"))
 	snap, err := s.state.Snapshot()
@@ -3312,6 +3559,23 @@ func (s *Server) importOutsideSkill(w http.ResponseWriter, r *http.Request, repl
 	chosen := s.findOutsideSkillByKey(snap, key)
 	if chosen == nil {
 		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Outside skill not found.")
+		return
+	}
+	if chosen.Blocked != "" {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, chosen.Blocked+"; Mixtape doesn't bring it in.")
+		return
+	}
+	if chosen.Place.Kind == store.PlaceClaudePlugin || chosen.Place.Kind == store.PlaceCodexSystem {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "Built-in agent skill; Mixtape doesn't bring it in.")
+		return
+	}
+	if chosen.Place.Kind == store.PlaceTool && !allowTool {
+		toolName := formatSkillToolName(chosen.Place.Tool)
+		msg := "Installed by a tool; Mixtape doesn't bring it in."
+		if toolName != "" {
+			msg = fmt.Sprintf("Installed by %s; Mixtape doesn't bring it in.", toolName)
+		}
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, msg)
 		return
 	}
 	slug, sErr := kernel.NewSlug(chosen.Name)

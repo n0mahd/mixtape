@@ -4,6 +4,8 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -13,10 +15,14 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
+	"github.com/n0mahd/mixtape/internal/core/scan"
+	"github.com/n0mahd/mixtape/internal/core/secret"
+	"github.com/n0mahd/mixtape/internal/harness"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
@@ -352,30 +358,761 @@ func (s *Server) handleHookCreate(w http.ResponseWriter, r *http.Request) {
 	s.saveHookFromForm(w, r, form, slug, true)
 }
 
+const (
+	hookStarterScript = "#!/bin/sh\nset -eu\n\n"
+	maxImportedHooks  = 50
+)
+
+type hookImportError struct {
+	secret  bool
+	reflect bool
+	message string
+}
+
+type hookEventSpec struct {
+	event          catalog.HookEvent
+	defaultMatcher string
+	harnessHint    kernel.HarnessKind
+	format         string
+	msTimeout      bool
+}
+
+type rawImportedHook struct {
+	explicitName string
+	description  string
+	event        catalog.HookEvent
+	matcher      string
+	timeout      *uint32
+	harnesses    []kernel.HarnessKind
+	command      string
+	format       string
+	notes        []string
+}
+
+type importedHook struct {
+	name           string
+	description    string
+	event          catalog.HookEvent
+	matcher        string
+	timeout        *uint32
+	harnesses      []kernel.HarnessKind
+	run            string
+	script         string
+	format         string
+	commandPreview string
+	notes          []string
+	warnings       []string
+}
+
+func parseImportEventKey(raw string) (hookEventSpec, bool) {
+	trimmed := strings.TrimSpace(raw)
+	switch trimmed {
+	case "PreToolUse":
+		return hookEventSpec{event: catalog.HookPreToolUse, format: "Claude Code JSON"}, true
+	case "PostToolUse":
+		return hookEventSpec{event: catalog.HookPostToolUse, format: "Claude Code JSON"}, true
+	case "UserPromptSubmit":
+		return hookEventSpec{event: catalog.HookUserPrompt, format: "Claude Code JSON"}, true
+	case "SessionStart":
+		return hookEventSpec{event: catalog.HookSessionStart, format: "Claude Code JSON"}, true
+	case "Stop":
+		return hookEventSpec{event: catalog.HookStop, format: "Claude Code JSON"}, true
+	case "BeforeTool":
+		return hookEventSpec{event: catalog.HookPreToolUse, format: "Hook JSON", msTimeout: true}, true
+	case "AfterTool":
+		return hookEventSpec{event: catalog.HookPostToolUse, format: "Hook JSON", msTimeout: true}, true
+	case "BeforeAgent":
+		return hookEventSpec{event: catalog.HookUserPrompt, format: "Hook JSON", msTimeout: true}, true
+	case "AfterAgent":
+		return hookEventSpec{event: catalog.HookStop, format: "Hook JSON", msTimeout: true}, true
+	case "preToolUse":
+		return hookEventSpec{event: catalog.HookPreToolUse, harnessHint: kernel.HarnessCopilot, format: "Copilot CLI JSON"}, true
+	case "postToolUse":
+		return hookEventSpec{event: catalog.HookPostToolUse, harnessHint: kernel.HarnessCopilot, format: "Copilot CLI JSON"}, true
+	case "userPromptSubmitted":
+		return hookEventSpec{event: catalog.HookUserPrompt, harnessHint: kernel.HarnessCopilot, format: "Copilot CLI JSON"}, true
+	case "sessionStart":
+		return hookEventSpec{event: catalog.HookSessionStart, harnessHint: kernel.HarnessCopilot, format: "Copilot CLI JSON"}, true
+	case "stop":
+		return hookEventSpec{event: catalog.HookStop, format: "Hook JSON"}, true
+	case "pre_run_command":
+		return hookEventSpec{event: catalog.HookPreToolUse, defaultMatcher: "Bash", harnessHint: kernel.HarnessAntigravity, format: "Antigravity JSON"}, true
+	case "post_run_command":
+		return hookEventSpec{event: catalog.HookPostToolUse, defaultMatcher: "Bash", harnessHint: kernel.HarnessAntigravity, format: "Antigravity JSON"}, true
+	case "pre_write_code":
+		return hookEventSpec{event: catalog.HookPreToolUse, defaultMatcher: "Write|Edit", harnessHint: kernel.HarnessAntigravity, format: "Antigravity JSON"}, true
+	case "post_write_code":
+		return hookEventSpec{event: catalog.HookPostToolUse, defaultMatcher: "Write|Edit", harnessHint: kernel.HarnessAntigravity, format: "Antigravity JSON"}, true
+	case "pre_read_code":
+		return hookEventSpec{event: catalog.HookPreToolUse, defaultMatcher: "Read", harnessHint: kernel.HarnessAntigravity, format: "Antigravity JSON"}, true
+	case "post_read_code":
+		return hookEventSpec{event: catalog.HookPostToolUse, defaultMatcher: "Read", harnessHint: kernel.HarnessAntigravity, format: "Antigravity JSON"}, true
+	case "pre_mcp_tool_use":
+		return hookEventSpec{event: catalog.HookPreToolUse, harnessHint: kernel.HarnessAntigravity, format: "Antigravity JSON"}, true
+	case "post_mcp_tool_use":
+		return hookEventSpec{event: catalog.HookPostToolUse, harnessHint: kernel.HarnessAntigravity, format: "Antigravity JSON"}, true
+	case "pre_user_prompt", "pre_invocation", "PreInvocation":
+		return hookEventSpec{event: catalog.HookUserPrompt, harnessHint: kernel.HarnessAntigravity, format: "Antigravity JSON"}, true
+	case "post_agent_response":
+		return hookEventSpec{event: catalog.HookStop, harnessHint: kernel.HarnessAntigravity, format: "Antigravity JSON"}, true
+	default:
+		if ev, err := catalog.ParseHookEvent(trimmed); err == nil {
+			return hookEventSpec{event: ev, format: "Hook JSON"}, true
+		}
+		return hookEventSpec{}, false
+	}
+}
+
+func slugifyHookImport(raw string) string {
+	var b strings.Builder
+	prevDash := true
+	for _, r := range strings.ToLower(raw) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+			prevDash = false
+		case !prevDash:
+			b.WriteByte('-')
+			prevDash = true
+		}
+		if b.Len() >= 64 {
+			break
+		}
+	}
+	out := strings.TrimRight(b.String(), "-")
+	if _, err := kernel.NewSlug(out); err != nil {
+		return ""
+	}
+	return out
+}
+
+func suggestHookImportSlug(explicitName, markerName string, ev catalog.HookEvent, command string) string {
+	if s := slugifyHookImport(explicitName); s != "" {
+		return s
+	}
+	if s := slugifyHookImport(markerName); s != "" {
+		return s
+	}
+	firstLine := command
+	for _, line := range strings.Split(command, "\n") {
+		t := strings.TrimSpace(line)
+		if t != "" && !strings.HasPrefix(t, "#") {
+			firstLine = t
+			break
+		}
+	}
+	rawWords := strings.Fields(firstLine)
+	words := make([]string, 0, len(rawWords))
+	for _, w := range rawWords {
+		words = append(words, strings.Trim(w, `"'`))
+	}
+	skipBins := func(stem string) bool {
+		switch stem {
+		case "sh", "bash", "zsh", "env", "python", "python3", "node", "exec":
+			return true
+		default:
+			return false
+		}
+	}
+	for _, w := range words {
+		if !strings.ContainsAny(w, "/.") {
+			continue
+		}
+		base := w
+		if idx := strings.LastIndexByte(w, '/'); idx >= 0 {
+			base = w[idx+1:]
+		}
+		stem := base
+		if dot := strings.IndexByte(base, '.'); dot >= 0 {
+			stem = base[:dot]
+		}
+		if skipBins(stem) {
+			continue
+		}
+		if s := slugifyHookImport(stem); s != "" {
+			return s
+		}
+	}
+	if len(words) > 0 {
+		if s := slugifyHookImport(words[0]); s != "" && !skipBins(s) {
+			return s
+		}
+	}
+	return ev.ID() + "-hook"
+}
+
+func oneLineHookPreview(text string, maxChars int) string {
+	first := ""
+	for _, line := range strings.Split(text, "\n") {
+		t := strings.TrimSpace(line)
+		if t != "" && !strings.HasPrefix(t, "#") {
+			first = t
+			break
+		}
+	}
+	if first == "" {
+		for _, line := range strings.Split(text, "\n") {
+			if t := strings.TrimSpace(line); t != "" {
+				first = t
+				break
+			}
+		}
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range first {
+		if unicode.IsControl(r) {
+			r = ' '
+		}
+		if count >= maxChars-1 && utf8.RuneCountInString(first) > maxChars {
+			b.WriteRune('…')
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return b.String()
+}
+
+func jsonNumberU64(v any) (uint64, bool) {
+	switch n := v.(type) {
+	case float64:
+		if n < 0 || n != float64(uint64(n)) {
+			return 0, false
+		}
+		return uint64(n), true
+	case int:
+		if n < 0 {
+			return 0, false
+		}
+		return uint64(n), true
+	case int64:
+		if n < 0 {
+			return 0, false
+		}
+		return uint64(n), true
+	default:
+		return 0, false
+	}
+}
+
+func parseImportTimeout(handler map[string]any, msDefault bool, notes *[]string) *uint32 {
+	var raw uint64
+	explicitMS := false
+	switch {
+	case handler["timeout_ms"] != nil:
+		v, ok := jsonNumberU64(handler["timeout_ms"])
+		if !ok {
+			return nil
+		}
+		raw, explicitMS = v, true
+	case handler["timeoutMs"] != nil:
+		v, ok := jsonNumberU64(handler["timeoutMs"])
+		if !ok {
+			return nil
+		}
+		raw, explicitMS = v, true
+	case handler["timeoutSec"] != nil:
+		v, ok := jsonNumberU64(handler["timeoutSec"])
+		if !ok {
+			return nil
+		}
+		raw = v
+	case handler["timeout"] != nil:
+		v, ok := jsonNumberU64(handler["timeout"])
+		if !ok {
+			return nil
+		}
+		raw, explicitMS = v, msDefault
+	default:
+		return nil
+	}
+	if raw == 0 {
+		return nil
+	}
+	maxSec := uint64(store.MaxHookTimeout)
+	var secs uint64
+	switch {
+	case explicitMS || (raw > maxSec && raw%1000 == 0):
+		converted := (raw + 999) / 1000
+		if converted < 1 {
+			converted = 1
+		}
+		if converted > maxSec {
+			converted = maxSec
+		}
+		*notes = append(*notes, fmt.Sprintf("Converted timeout from %d ms to %d s.", raw, converted))
+		secs = converted
+	case raw > maxSec:
+		*notes = append(*notes, fmt.Sprintf("Clamped timeout to %d s (maximum allowed).", maxSec))
+		secs = maxSec
+	default:
+		secs = raw
+	}
+	val := uint32(secs) // #nosec G115 -- clamped to store.MaxHookTimeout (3600)
+	return &val
+}
+
+func parseImportHandlerHarnesses(obj map[string]any) []kernel.HarnessKind {
+	arr, ok := obj["harnesses"].([]any)
+	if !ok {
+		return nil
+	}
+	allowed := store.HookHarnesses()
+	var out []kernel.HarnessKind
+	for _, item := range arr {
+		s, okStr := item.(string)
+		if !okStr {
+			continue
+		}
+		hk, err := kernel.ParseHarnessKind(strings.TrimSpace(s))
+		if err == nil && slices.Contains(allowed, hk) && !slices.Contains(out, hk) {
+			out = append(out, hk)
+		}
+	}
+	return out
+}
+
+func collectHookHandlersForEvent(spec hookEventSpec, outerName string, val any, out *[]rawImportedHook) {
+	var items []map[string]any
+	switch v := val.(type) {
+	case []any:
+		for _, elem := range v {
+			if m, ok := elem.(map[string]any); ok {
+				items = append(items, m)
+			}
+		}
+	case map[string]any:
+		items = []map[string]any{v}
+	default:
+		return
+	}
+	strField := func(m map[string]any, key string) string {
+		if s, ok := m[key].(string); ok {
+			return strings.TrimSpace(s)
+		}
+		return ""
+	}
+	matcherOf := func(m map[string]any) string {
+		s := strField(m, "matcher")
+		if s == "*" {
+			return ""
+		}
+		return s
+	}
+	commandOf := func(m map[string]any) string {
+		if s := strField(m, "command"); s != "" {
+			return s
+		}
+		return strField(m, "bash")
+	}
+	for _, group := range items {
+		groupMatcher := matcherOf(group)
+		groupDesc := strField(group, "description")
+		groupName := strField(group, "name")
+		var handlers []map[string]any
+		if arr, ok := group["hooks"].([]any); ok {
+			for _, elem := range arr {
+				if m, okM := elem.(map[string]any); okM {
+					handlers = append(handlers, m)
+				}
+			}
+		} else {
+			handlers = []map[string]any{group}
+		}
+		for _, h := range handlers {
+			if len(*out) >= maxImportedHooks {
+				return
+			}
+			if typ := strField(h, "type"); typ != "" &&
+				!strings.EqualFold(typ, "command") &&
+				!strings.EqualFold(typ, "shell") &&
+				!strings.EqualFold(typ, "bash") {
+				continue
+			}
+			cmd := commandOf(h)
+			if cmd == "" {
+				continue
+			}
+			var notes []string
+			timeout := parseImportTimeout(h, spec.msTimeout, &notes)
+			rawMatcher := groupMatcher
+			if rawMatcher == "" {
+				rawMatcher = matcherOf(h)
+			}
+			if rawMatcher == "" {
+				rawMatcher = spec.defaultMatcher
+			}
+			matcher := ""
+			if spec.event.TakesMatcher() {
+				matcher = rawMatcher
+			}
+			harnesses := parseImportHandlerHarnesses(h)
+			if len(harnesses) == 0 {
+				harnesses = parseImportHandlerHarnesses(group)
+			}
+			if len(harnesses) == 0 && spec.harnessHint != "" {
+				harnesses = []kernel.HarnessKind{spec.harnessHint}
+			}
+			explicitName := strField(h, "name")
+			if explicitName == "" {
+				explicitName = groupName
+			}
+			if explicitName == "" && outerName != "" {
+				explicitName = strings.TrimPrefix(outerName, "mixtape:")
+			}
+			desc := strField(h, "description")
+			if desc == "" {
+				desc = groupDesc
+			}
+			*out = append(*out, rawImportedHook{
+				explicitName: explicitName,
+				description:  desc,
+				event:        spec.event,
+				matcher:      matcher,
+				timeout:      timeout,
+				harnesses:    harnesses,
+				command:      cmd,
+				format:       spec.format,
+				notes:        notes,
+			})
+		}
+	}
+}
+
+func collectHookEventMap(m map[string]any, outerName, formatOverride string, harnessOverride kernel.HarnessKind, out *[]rawImportedHook) bool {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	matched := false
+	for _, k := range keys {
+		spec, ok := parseImportEventKey(k)
+		if !ok {
+			continue
+		}
+		matched = true
+		if formatOverride != "" {
+			spec.format = formatOverride
+		}
+		if harnessOverride != "" && spec.harnessHint == "" {
+			spec.harnessHint = harnessOverride
+		}
+		collectHookHandlersForEvent(spec, outerName, m[k], out)
+	}
+	return matched
+}
+
+func collectHookWithDefaultEvent(val any, fallbackFormat string, out *[]rawImportedHook) {
+	spec := hookEventSpec{event: catalog.HookPreToolUse, format: fallbackFormat}
+	defaulted := true
+	if obj, ok := val.(map[string]any); ok {
+		if evStr, okEv := obj["event"].(string); okEv {
+			if parsed, okP := parseImportEventKey(evStr); okP {
+				spec = parsed
+				defaulted = false
+			}
+		}
+	}
+	before := len(*out)
+	collectHookHandlersForEvent(spec, "", val, out)
+	if defaulted {
+		for i := before; i < len(*out); i++ {
+			(*out)[i].notes = append((*out)[i].notes, "Event wasn't named in the JSON; defaulted to Before a tool.")
+		}
+	}
+}
+
+func extractHooksFromJSON(val any) ([]rawImportedHook, *hookImportError) {
+	var out []rawImportedHook
+	switch v := val.(type) {
+	case map[string]any:
+		if hooksVal, ok := v["hooks"]; ok {
+			if hooksMap, okM := hooksVal.(map[string]any); okM {
+				if collectHookEventMap(hooksMap, "", "", "", &out) && len(out) > 0 {
+					return out, nil
+				}
+			} else if _, okA := hooksVal.([]any); okA {
+				collectHookWithDefaultEvent(v, "Hook JSON", &out)
+				if len(out) > 0 {
+					return out, nil
+				}
+			}
+		}
+		if collectHookEventMap(v, "", "", "", &out) && len(out) > 0 {
+			return out, nil
+		}
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, hookKey := range keys {
+			if innerMap, okM := v[hookKey].(map[string]any); okM {
+				collectHookEventMap(innerMap, hookKey, "Antigravity JSON", kernel.HarnessAntigravity, &out)
+			}
+		}
+		if len(out) > 0 {
+			return out, nil
+		}
+		if v["command"] != nil || v["bash"] != nil {
+			collectHookWithDefaultEvent(v, "Hook JSON", &out)
+			if len(out) > 0 {
+				return out, nil
+			}
+		}
+	case []any:
+		for _, elem := range v {
+			collectHookWithDefaultEvent(elem, "Hook JSON", &out)
+		}
+		if len(out) > 0 {
+			return out, nil
+		}
+	}
+	return nil, &hookImportError{
+		reflect: true,
+		message: "No command hooks were found in that JSON. Paste a Claude Code, Codex, Gemini CLI, or Antigravity hooks block, or a shell command.",
+	}
+}
+
+func looksLikeHookJSON(trimmed string) bool {
+	if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+		return true
+	}
+	return (strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "/*")) &&
+		(strings.Contains(trimmed, "{") || strings.Contains(trimmed, "["))
+}
+
+func parseHookSnippet(raw string) ([]importedHook, *hookImportError) {
+	if len(raw) > store.MaxHookBytes {
+		return nil, &hookImportError{
+			reflect: false,
+			message: fmt.Sprintf("That snippet is larger than %d KB.", store.MaxHookBytes/1024),
+		}
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, &hookImportError{
+			reflect: true,
+			message: "Paste a hook JSON snippet or shell command first.",
+		}
+	}
+	if line, found := secret.FirstLine(trimmed); found {
+		return nil, &hookImportError{
+			secret:  true,
+			reflect: false,
+			message: fmt.Sprintf("Line %d looks like a key, token or password; secrets never go in git. Replace it with an environment variable such as \"$MY_TOKEN\" before importing.", line),
+		}
+	}
+	if strings.ContainsRune(trimmed, 0) {
+		return nil, &hookImportError{
+			reflect: false,
+			message: "The pasted snippet holds a NUL character; paste plain text.",
+		}
+	}
+
+	var rawItems []rawImportedHook
+	if looksLikeHookJSON(trimmed) {
+		stripped := harness.StripJSONC(trimmed)
+		var parsed any
+		if err := json.Unmarshal([]byte(stripped), &parsed); err != nil {
+			return nil, &hookImportError{
+				reflect: true,
+				message: "That looks like JSON, but it isn't valid JSON. Check brackets, quotes and commas.",
+			}
+		}
+		var exErr *hookImportError
+		rawItems, exErr = extractHooksFromJSON(parsed)
+		if exErr != nil {
+			return nil, exErr
+		}
+	} else {
+		fmtLabel := "Shell command"
+		if strings.HasPrefix(trimmed, "#!") {
+			fmtLabel = "Shell script"
+		}
+		rawItems = []rawImportedHook{{
+			event:   catalog.HookPreToolUse,
+			command: trimmed,
+			format:  fmtLabel,
+			notes:   []string{"Defaulted event to Before a tool — pick when it should run below."},
+		}}
+	}
+
+	usedNames := make(map[string]bool)
+	out := make([]importedHook, 0, len(rawItems))
+	for _, item := range rawItems {
+		cleanCmd := strings.TrimSpace(strings.ReplaceAll(item.command, "\r\n", "\n"))
+		markerSlug, _ := harness.HookManagedName(cleanCmd)
+		script := cleanCmd + "\n"
+		if !strings.HasPrefix(cleanCmd, "#!") {
+			script = "#!/bin/sh\n" + cleanCmd + "\n"
+		}
+		baseName := suggestHookImportSlug(item.explicitName, markerSlug, item.event, cleanCmd)
+		name := baseName
+		for n := 2; usedNames[name]; n++ {
+			suffix := fmt.Sprintf("-%d", n)
+			prefix := baseName
+			if len(prefix) > 64-len(suffix) {
+				prefix = strings.TrimRight(prefix[:64-len(suffix)], "-")
+			}
+			name = prefix + suffix
+		}
+		usedNames[name] = true
+		cmdPreview := oneLineHookPreview(cleanCmd, 72)
+		desc := strings.TrimSpace(item.description)
+		if desc == "" {
+			if item.matcher != "" {
+				desc = fmt.Sprintf("Run %s (%s)", name, item.matcher)
+			} else {
+				desc = fmt.Sprintf("Imported %s hook (%s)", strings.ToLower(item.event.Label()), name)
+			}
+		}
+		var matcherPtr *string
+		if item.matcher != "" && item.event.TakesMatcher() {
+			m := item.matcher
+			matcherPtr = &m
+		}
+		fields := store.HookFields{
+			Description: desc,
+			Event:       item.event,
+			Matcher:     matcherPtr,
+			Run:         store.HookScriptName,
+			Timeout:     item.timeout,
+			Harnesses:   item.harnesses,
+			Enabled:     true,
+		}
+		manifestText, mErr := store.HookManifestText(fields)
+		if mErr != nil {
+			return nil, &hookImportError{reflect: true, message: mErr.Error()}
+		}
+		if sErr := store.CheckHookScript(script); sErr != nil {
+			return nil, &hookImportError{reflect: true, message: sErr.Error()}
+		}
+		if sErr := hubapi.NoSecret("hook.toml", manifestText); sErr != nil {
+			return nil, &hookImportError{secret: true, reflect: false, message: sErr.Error()}
+		}
+		if sErr := hubapi.NoSecret(store.HookScriptName, script); sErr != nil {
+			return nil, &hookImportError{secret: true, reflect: false, message: sErr.Error()}
+		}
+		var warnings []string
+		for _, fl := range scan.Scan(script, scan.FormatOf(store.HookScriptName)) {
+			warnings = append(warnings, fmt.Sprintf("Line %d: %s — %s", fl.Line, fl.Label, fl.Reason))
+		}
+		for _, fl := range scan.Scan(manifestText, scan.FormatOf(store.HookManifestName)) {
+			line := fmt.Sprintf("Hook config line %d: %s — %s", fl.Line, fl.Label, fl.Reason)
+			if !slices.Contains(warnings, line) {
+				warnings = append(warnings, line)
+			}
+		}
+		out = append(out, importedHook{
+			name:           name,
+			description:    desc,
+			event:          item.event,
+			matcher:        item.matcher,
+			timeout:        item.timeout,
+			harnesses:      item.harnesses,
+			run:            store.HookScriptName,
+			script:         script,
+			format:         item.format,
+			commandPreview: cmdPreview,
+			notes:          item.notes,
+			warnings:       warnings,
+		})
+	}
+	return out, nil
+}
+
 func (s *Server) handleHookImportSnippet(w http.ResponseWriter, r *http.Request) {
 	form, _, ok := s.requireOwnerForm(w, r)
 	if !ok {
 		return
 	}
+	snippet := form.Get("snippet")
+	pick := 0
+	if rawPick := strings.TrimSpace(form.Get("pick")); rawPick != "" {
+		if n, err := strconv.Atoi(rawPick); err == nil && n >= 0 {
+			pick = n
+		}
+	}
 	frame := s.frameOrEmpty()
 	page := s.buildFramePage(r.Header, "/hooks", "New hook", frame)
 	page.BackHref = "/hooks"
+	f := webviews.HookForm{
+		New:            true,
+		Action:         "/hooks/new",
+		Enabled:        true,
+		Run:            "run.sh",
+		Events:         s.hookEventOptions(catalog.HookPreToolUse),
+		MaxDescription: 200,
+		MaxTimeout:     store.MaxHookTimeout,
+		Mode:           "all",
+		Agents:         s.hookAgentChoices(nil),
+	}
+	hooks, parseErr := parseHookSnippet(snippet)
+	if parseErr != nil {
+		f.Import.Open = true
+		if parseErr.reflect && !parseErr.secret && len(snippet) <= store.MaxHookBytes && !strings.ContainsRune(snippet, 0) {
+			f.Import.Snippet = snippet
+		}
+		f.Import.Error = parseErr.message
+		s.renderPageStatus(w, http.StatusConflict, "hook_form.html", webviews.HookFormPage{
+			Page:       page,
+			F:          f,
+			SendOnSave: page.Sync != nil && page.Sync.On(),
+		})
+		return
+	}
+	idx := pick
+	if idx >= len(hooks) {
+		idx = len(hooks) - 1
+	}
+	total := len(hooks)
+	chosen := hooks[idx]
+	f.Name = chosen.name
+	f.Description = chosen.description
+	f.Events = s.hookEventOptions(chosen.event)
+	f.Matcher = chosen.matcher
+	f.Run = chosen.run
+	if chosen.timeout != nil {
+		f.Timeout = strconv.FormatUint(uint64(*chosen.timeout), 10)
+	}
+	if len(chosen.harnesses) > 0 {
+		f.Mode = "only"
+		f.Agents = s.hookAgentChoices(chosen.harnesses)
+	}
+	f.Script = chosen.script
+	f.Import.Snippet = snippet
+	f.Import.Open = total > 1
+	summary := fmt.Sprintf("Loaded %s into the form — no secrets found. Review below and click Create.", chosen.name)
+	if total > 1 {
+		summary = fmt.Sprintf("Loaded hook %d of %d (%s) — no secrets found. Review below and click Create.", idx+1, total, chosen.name)
+	}
+	f.Import.Banner = &webviews.HookImportBanner{
+		Format:   chosen.format,
+		Summary:  summary,
+		Notes:    chosen.notes,
+		Warnings: chosen.warnings,
+	}
+	if total > 1 {
+		choices := make([]webviews.HookImportChoice, 0, total)
+		for i, h := range hooks {
+			choices = append(choices, webviews.HookImportChoice{
+				Index:          i,
+				Name:           h.name,
+				EventLabel:     hookEventFormLabel(h.event),
+				Matcher:        h.matcher,
+				CommandPreview: h.commandPreview,
+				HasWarnings:    len(h.warnings) > 0,
+				Selected:       i == idx,
+			})
+		}
+		f.Import.Choices = choices
+	}
 	s.renderPage(w, "hook_form.html", webviews.HookFormPage{
-		Page: page,
-		F: webviews.HookForm{
-			New:            true,
-			Action:         "/hooks/new",
-			Enabled:        true,
-			Events:         s.hookEventOptions(catalog.HookPreToolUse),
-			MaxDescription: 200,
-			MaxTimeout:     300,
-			Mode:           "all",
-			Agents:         s.hookAgentChoices(nil),
-			Import: webviews.HookImportState{
-				Open:    true,
-				Snippet: form.Get("snippet"),
-			},
-		},
+		Page:       page,
+		F:          f,
 		SendOnSave: page.Sync != nil && page.Sync.On(),
 	})
 }
@@ -385,6 +1122,10 @@ func (s *Server) handleHookEditForm(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scopeStr := r.PathValue("scope")
+	if scopeStr != "global" {
+		s.handleNotFound(w, r)
+		return
+	}
 	slug, err := kernel.NewSlug(r.PathValue("name"))
 	if err != nil {
 		s.handleNotFound(w, r)
@@ -410,12 +1151,20 @@ func (s *Server) handleHookEditForm(w http.ResponseWriter, r *http.Request) {
 	if len(loaded.Manifest.Harnesses) > 0 {
 		mode = "only"
 	}
+	replacesStr := ""
+	if loaded.Manifest.Replaces != nil {
+		replacesStr = *loaded.Manifest.Replaces
+	}
+	scriptText := loaded.Script
+	if loaded.ScriptMissing {
+		scriptText = hookStarterScript
+	}
 	s.renderPage(w, "hook_form.html", webviews.HookFormPage{
 		Page: page,
 		F: webviews.HookForm{
 			New:            false,
 			Action:         fmt.Sprintf("/hooks/%s/%s/edit", scopeStr, slug.String()),
-			Base:           store.HookBaseOf(loaded.ManifestText, loaded.Script),
+			Base:           loaded.Base,
 			Name:           slug.String(),
 			Description:    loaded.Manifest.Description,
 			MaxDescription: 200,
@@ -423,11 +1172,13 @@ func (s *Server) handleHookEditForm(w http.ResponseWriter, r *http.Request) {
 			Events:         s.hookEventOptions(loaded.Manifest.Event),
 			Matcher:        matcherStr,
 			Timeout:        timeoutStr,
-			MaxTimeout:     300,
+			MaxTimeout:     store.MaxHookTimeout,
 			Mode:           mode,
 			Agents:         s.hookAgentChoices(loaded.Manifest.Harnesses),
+			Machines:       strings.Join(loaded.Manifest.Machines, ", "),
+			Replaces:       replacesStr,
 			Run:            loaded.Manifest.Run,
-			Script:         loaded.Script,
+			Script:         scriptText,
 		},
 		SendOnSave: page.Sync != nil && page.Sync.On(),
 	})
@@ -436,6 +1187,10 @@ func (s *Server) handleHookEditForm(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleHookSave(w http.ResponseWriter, r *http.Request) {
 	form, _, ok := s.requireOwnerForm(w, r)
 	if !ok {
+		return
+	}
+	if r.PathValue("scope") != "global" {
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Hook not found.")
 		return
 	}
 	slug, err := kernel.NewSlug(r.PathValue("name"))
@@ -453,19 +1208,34 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 		}
 		return ""
 	}
+	var existing *store.LoadedHook
+	if !isNew {
+		loaded, rErr := store.ReadHook(s.state.Sources.Knowledge, slug)
+		if rErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, rErr.Error())
+			return
+		}
+		existing = &loaded
+	}
+
+	var problems []string
 	ev, evErr := catalog.ParseHookEvent(get("event"))
 	if evErr != nil {
 		ev = catalog.HookPreToolUse
+		problems = append(problems, "Pick when the hook runs.")
 	}
 	var timeoutPtr *uint32
 	if rawT := strings.TrimSpace(get("timeout")); rawT != "" {
-		if n, err := strconv.ParseUint(rawT, 10, 32); err == nil && n > 0 && n <= 300 {
+		n, err := strconv.ParseUint(rawT, 10, 32)
+		if err != nil || n == 0 || n > uint64(store.MaxHookTimeout) {
+			problems = append(problems, fmt.Sprintf("The timeout is a whole number of seconds, from 1 to %d.", store.MaxHookTimeout))
+		} else {
 			v := uint32(n)
 			timeoutPtr = &v
 		}
 	}
 	var matcherPtr *string
-	if m := strings.TrimSpace(get("matcher")); m != "" {
+	if m := strings.TrimSpace(get("matcher")); m != "" && ev.TakesMatcher() {
 		matcherPtr = &m
 	}
 	mode := strings.TrimSpace(get("mode"))
@@ -489,15 +1259,34 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 				}
 			}
 		}
+		if len(chosenHarnesses) == 0 {
+			problems = append(problems, "Pick at least one agent, or choose Every agent.")
+		}
 	}
 	runFile := strings.TrimSpace(get("run"))
-	if runFile == "" && !isNew {
-		if existing, rErr := store.ReadHook(s.state.Sources.Knowledge, slug); rErr == nil && existing.Manifest.Run != "" {
-			runFile = existing.Manifest.Run
-		}
+	if !isNew && existing != nil {
+		runFile = existing.Manifest.Run
 	}
 	if runFile == "" {
 		runFile = "run.sh"
+	}
+	defaultEnabled := true
+	if !isNew && existing != nil {
+		defaultEnabled = existing.Manifest.Enabled
+	}
+	enabled := defaultEnabled
+	if get("has_enabled") == "1" {
+		enVal := get("enabled")
+		enabled = enVal == "1" || enVal == "on" || enVal == "true"
+	} else if isNew && get("enabled") != "" {
+		enVal := get("enabled")
+		enabled = enVal == "1" || enVal == "on" || enVal == "true"
+	}
+	var carriedMachines []string
+	var carriedReplaces *string
+	if !isNew && existing != nil {
+		carriedMachines = slices.Clone(existing.Manifest.Machines)
+		carriedReplaces = existing.Manifest.Replaces
 	}
 	fields := store.HookFields{
 		Description: strings.TrimSpace(get("description")),
@@ -505,18 +1294,19 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 		Matcher:     matcherPtr,
 		Timeout:     timeoutPtr,
 		Harnesses:   chosenHarnesses,
+		Machines:    carriedMachines,
+		Replaces:    carriedReplaces,
 		Run:         runFile,
-		Enabled:     get("enabled") == "" || get("enabled") == "1" || get("enabled") == "on" || get("enabled") == "true",
+		Enabled:     enabled,
 	}
 	manifestText, mErr := store.HookManifestText(fields)
-	script := get("script")
-	capitalizeFirst := func(s string) string {
-		if s == "" {
-			return s
+	script := strings.ReplaceAll(get("script"), "\r\n", "\n")
+	capitalizeFirst := func(str string) string {
+		if str == "" {
+			return str
 		}
-		return strings.ToUpper(s[:1]) + s[1:]
+		return strings.ToUpper(str[:1]) + str[1:]
 	}
-	var problems []string
 	if isNew && slug.String() == "" {
 		problems = append(problems, "Name the hook with lowercase letters, digits and hyphens.")
 	}
@@ -533,6 +1323,56 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 		problems = append(problems, capitalizeFirst(sErr.Error()))
 	}
 
+	reqBase := strings.TrimSpace(get("base"))
+	if !isNew && existing != nil && get("intent") != "preview" && len(problems) == 0 {
+		if reqBase != existing.Base {
+			problems = append(problems, fmt.Sprintf("hooks/%s changed since you opened it. Copy what you need and reload.", slug.String()))
+		}
+	}
+
+	renderHookForm := func(status int, errLine string, prev *webviews.HookFormPreview) {
+		frame := s.frameOrEmpty()
+		action := "/hooks/new"
+		title := "New hook"
+		nameVal := strings.TrimSpace(get("name"))
+		if !isNew {
+			action = fmt.Sprintf("/hooks/global/%s/edit", slug.String())
+			title = "Edit " + slug.String()
+			nameVal = slug.String()
+		}
+		page := s.buildFramePage(r.Header, "/hooks", title, frame)
+		page.BackHref = "/hooks"
+		replacesStr := ""
+		if carriedReplaces != nil {
+			replacesStr = *carriedReplaces
+		}
+		s.renderPageStatus(w, status, "hook_form.html", webviews.HookFormPage{
+			Page: page,
+			F: webviews.HookForm{
+				New:            isNew,
+				Action:         action,
+				Base:           reqBase,
+				Name:           nameVal,
+				Description:    fields.Description,
+				MaxDescription: 200,
+				Enabled:        fields.Enabled,
+				Events:         s.hookEventOptions(ev),
+				Matcher:        strings.TrimSpace(get("matcher")),
+				Timeout:        strings.TrimSpace(get("timeout")),
+				MaxTimeout:     store.MaxHookTimeout,
+				Mode:           mode,
+				Agents:         s.hookAgentChoices(chosenHarnesses),
+				Machines:       strings.Join(carriedMachines, ", "),
+				Replaces:       replacesStr,
+				Run:            runFile,
+				Script:         script,
+				Error:          errLine,
+				Preview:        prev,
+			},
+			SendOnSave: page.Sync != nil && page.Sync.On(),
+		})
+	}
+
 	if get("intent") == "preview" || len(problems) > 0 {
 		firstProblem := ""
 		if len(problems) > 0 {
@@ -542,50 +1382,14 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 			writeJSONError(w, http.StatusConflict, firstProblem)
 			return
 		}
-		frame := s.frameOrEmpty()
-		action := "/hooks/new"
-		title := "New hook"
-		if !isNew {
-			action = fmt.Sprintf("/hooks/global/%s/edit", slug.String())
-			title = "Edit " + slug.String()
-		}
-		page := s.buildFramePage(r.Header, "/hooks", title, frame)
-		page.BackHref = "/hooks"
-		status := http.StatusOK
-		errLine := ""
-		var prev *webviews.HookFormPreview
 		if get("intent") == "preview" {
-			prev = &webviews.HookFormPreview{
+			renderHookForm(http.StatusOK, "", &webviews.HookFormPreview{
 				Problems: problems,
 				Manifest: manifestText,
-			}
-		} else {
-			status = http.StatusConflict
-			errLine = firstProblem
+			})
+			return
 		}
-		s.renderPageStatus(w, status, "hook_form.html", webviews.HookFormPage{
-			Page: page,
-			F: webviews.HookForm{
-				New:            isNew,
-				Action:         action,
-				Base:           get("base"),
-				Name:           strings.TrimSpace(get("name")),
-				Description:    fields.Description,
-				MaxDescription: 200,
-				Enabled:        fields.Enabled,
-				Events:         s.hookEventOptions(ev),
-				Matcher:        strings.TrimSpace(get("matcher")),
-				Timeout:        strings.TrimSpace(get("timeout")),
-				MaxTimeout:     300,
-				Mode:           mode,
-				Agents:         s.hookAgentChoices(chosenHarnesses),
-				Run:            runFile,
-				Script:         script,
-				Error:          errLine,
-				Preview:        prev,
-			},
-			SendOnSave: page.Sync != nil && page.Sync.On(),
-		})
+		renderHookForm(http.StatusConflict, firstProblem, nil)
 		return
 	}
 
@@ -597,12 +1401,24 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 	if isNew {
 		actionWord = "Create"
 	}
+	var conflictMsg string
 	if _, cErr := hubapi.CommitChange(s.state, r.Header, get("csrf"), []store.RepoChange{{
 		Kind:    catalog.RepoKnowledge{},
 		Root:    s.state.Sources.Knowledge,
 		Paths:   []string{manifestRel, scriptRel},
 		Message: fmt.Sprintf("%s hook %s in Mixtape", actionWord, slug.String()),
 	}}, func() error {
+		if !isNew {
+			nowLoaded, rErr := store.ReadHook(s.state.Sources.Knowledge, slug)
+			if rErr != nil {
+				conflictMsg = rErr.Error()
+				return rErr
+			}
+			if nowLoaded.Base != reqBase || nowLoaded.Manifest.Run != runFile {
+				conflictMsg = fmt.Sprintf("hooks/%s changed since you opened it. Copy what you need and reload.", slug.String())
+				return errors.New("hook changed since open")
+			}
+		}
 		if mkErr := os.MkdirAll(folderFull, 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree hook folder constrained by validated kernel.Slug
 			return mkErr
 		}
@@ -611,10 +1427,35 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 		}
 		return safefs.WriteAtomicPath(filepath.Join(folderFull, runFile), []byte(script), 0o755)
 	}); cErr != nil {
+		if conflictMsg != "" {
+			if wantsJSON(r.Header) {
+				writeJSONError(w, http.StatusConflict, conflictMsg)
+				return
+			}
+			renderHookForm(http.StatusConflict, conflictMsg, nil)
+			return
+		}
 		hubapi.WriteChangeError(w, r, cErr)
 		return
 	}
-	s.finishSave(w, r, "/hooks")
+	s.finishSave(w, r, "/hooks#hook-global-"+slug.String())
+}
+
+func (s *Server) resolveHookRepoScope(scope string) (catalog.RepoKind, string, string, string) {
+	if scope == "global" {
+		for _, p := range s.state.Sources.Projects {
+			if p.Name.String() == "global" {
+				return nil, "", "", "A project is named global, so Mixtape can't tell which hook this is; edit it by hand."
+			}
+		}
+		return catalog.RepoKnowledge{}, s.state.Sources.Knowledge, store.HooksDir, ""
+	}
+	for _, p := range s.state.Sources.Projects {
+		if p.Name.String() == scope {
+			return catalog.RepoProject{Slug: p.Name}, p.Root, store.ProjectHooksDir, ""
+		}
+	}
+	return nil, "", "", "That isn't a project Mixtape knows."
 }
 
 func (s *Server) handleHookSetEnabled(w http.ResponseWriter, r *http.Request) {
@@ -622,37 +1463,71 @@ func (s *Server) handleHookSetEnabled(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	scope := r.PathValue("scope")
 	slug, err := kernel.NewSlug(r.PathValue("name"))
 	if err != nil {
 		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Hook not found.")
 		return
 	}
-	loaded, rErr := store.ReadHook(s.state.Sources.Knowledge, slug)
+	var enabled bool
+	switch strings.TrimSpace(form.Get("on")) {
+	case "1", "true", "on":
+		enabled = true
+	case "0", "false", "off":
+		enabled = false
+	default:
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "Choose on or off for this hook.")
+		return
+	}
+	repoKind, repoRoot, hooksDir, scopeErrMsg := s.resolveHookRepoScope(scope)
+	if scopeErrMsg != "" {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, scopeErrMsg)
+		return
+	}
+	loaded, rErr := store.ReadHookIn(repoRoot, hooksDir, slug)
 	if rErr != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Hook not found.")
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, rErr.Error())
+		return
+	}
+	next := strings.TrimSpace(form.Get("back"))
+	if next == "" {
+		next = fmt.Sprintf("/hooks#hook-%s-%s", scope, slug.String())
+	} else {
+		next = webauth.SafeNext(next)
+	}
+	if loaded.Manifest.Enabled == enabled {
+		s.finishSave(w, r, next)
 		return
 	}
 	fields := store.HookFieldsOf(loaded.Manifest)
-	fields.Enabled = form.Get("enabled") == "1" || form.Get("enabled") == "true" || form.Get("enabled") == "on"
+	fields.Enabled = enabled
 	manifestText, mErr := store.HookManifestText(fields)
 	if mErr != nil {
 		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, mErr.Error())
 		return
 	}
-	manifestRel := store.HookFolderRel(slug) + "/hook.toml"
-	full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(manifestRel))
+	manifestRel := store.HookFolderRelIn(hooksDir, slug) + "/hook.toml"
+	full := filepath.Join(repoRoot, filepath.FromSlash(manifestRel))
+	verb := "Pause"
+	if enabled {
+		verb = "Enable"
+	}
+	msg := fmt.Sprintf("%s hook %s in Mixtape", verb, slug.String())
+	if scope != "global" {
+		msg = fmt.Sprintf("%s hook %s in %s", verb, slug.String(), scope)
+	}
 	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
+		Kind:    repoKind,
+		Root:    repoRoot,
 		Paths:   []string{manifestRel},
-		Message: fmt.Sprintf("Toggle hook %s", slug.String()),
+		Message: msg,
 	}}, func() error {
 		return safefs.WriteAtomicPath(full, []byte(manifestText), 0o644)
 	}); cErr != nil {
 		hubapi.WriteChangeError(w, r, cErr)
 		return
 	}
-	s.finishSave(w, r, "/hooks")
+	s.finishSave(w, r, next)
 }
 
 func (s *Server) handleHookDelete(w http.ResponseWriter, r *http.Request) {
@@ -1083,8 +1958,22 @@ func (s *Server) handleImportHook(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 	}
-	if chosen == nil || chosen.MixtapeEvent == nil {
+	if chosen == nil {
 		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Outside hook not found.")
+		return
+	}
+	allowToolVal := strings.TrimSpace(form.Get("allow_tool"))
+	allowTool := allowToolVal == "1" || allowToolVal == "true" || allowToolVal == "on"
+	blocked := chosen.Blocked()
+	if allowTool {
+		blocked = chosen.HardBlocked()
+	}
+	if blocked != "" {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, blocked+"; Mixtape doesn't bring it in.")
+		return
+	}
+	if chosen.MixtapeEvent == nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "That hook event isn't supported by Mixtape.")
 		return
 	}
 	rawName := strings.TrimSpace(form.Get("name"))
@@ -1095,6 +1984,12 @@ func (s *Server) handleImportHook(w http.ResponseWriter, r *http.Request) {
 	if sErr != nil {
 		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Hook name must be a lowercase slug.")
 		return
+	}
+	for _, h := range snap.Catalog.Hooks {
+		if h.Scope.IsGlobal() && h.Name == slug {
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, fmt.Sprintf("Mixtape has a hook called %s already; pick another name.", slug.String()))
+			return
+		}
 	}
 	var timeoutPtr *uint32
 	if chosen.Timeout != nil && *chosen.Timeout > 0 && *chosen.Timeout <= 300 {
@@ -1312,7 +2207,8 @@ func (s *Server) handleImportAllHooks(w http.ResponseWriter, r *http.Request) {
 	keepItems := snap.Catalog.Placements.Keep.Items
 	for _, oh := range snap.Outside.Hooks {
 		kKey := canonicalHookKeepKey(oh.Kind, s.shortenHome(oh.Config), oh.Event, oh.Matcher, oh.Command, oh.Timeout, oh.Key)
-		if oh.Kept || oh.MixtapeEvent == nil || existingReplaces[oh.Command] || slices.Contains(keepItems, kKey) || (oh.Key != "" && slices.Contains(keepItems, oh.Key)) {
+		_, isTool := oh.ToolOwner()
+		if oh.Kept || isTool || oh.MixtapeEvent == nil || existingReplaces[oh.Command] || slices.Contains(keepItems, kKey) || (oh.Key != "" && slices.Contains(keepItems, oh.Key)) {
 			continue
 		}
 		baseName := oh.Name
