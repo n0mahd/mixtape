@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -11,6 +12,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/core/scan"
 	"github.com/n0mahd/mixtape/internal/git"
+	"github.com/n0mahd/mixtape/internal/harness"
 )
 
 const (
@@ -49,13 +51,14 @@ type DiffLine struct {
 
 // HookChange describes a new, modified, or unreadable hook or frontmatter hook in an update.
 type HookChange struct {
-	Name  string
-	Place string
-	New   bool
-	When  string
-	Link  string
-	Files []HookFile
-	Diff  []DiffLine
+	Name        string
+	Place       string
+	New         bool
+	When        string
+	Link        string
+	NotRunnable bool
+	Files       []HookFile
+	Diff        []DiffLine
 }
 
 // KeyChange describes an added or removed owner signing key.
@@ -408,31 +411,20 @@ func reviewSourceRepo(repo *git.Repo, id kernel.SourceID, base, head string, rev
 		return
 	}
 
-	var changedPaths []string
-	if base == "" {
-		paths, err := repo.PathsInCommit(head)
-		if err != nil {
-			rev.Hooks = append(rev.Hooks, unreadableRepoChange(id))
-			return
-		}
-		changedPaths = paths
-	} else {
-		if !repo.HasCommit(base) {
-			rev.Hooks = append(rev.Hooks, unreadableRepoChange(id))
-			return
-		}
-		cp, err := repo.ChangedPaths(base, head)
-		if err != nil {
-			rev.Hooks = append(rev.Hooks, unreadableRepoChange(id))
-			return
-		}
-		for _, c := range cp {
-			changedPaths = append(changedPaths, c.Path)
-		}
+	if base != "" && !repo.HasCommit(base) {
+		rev.Hooks = append(rev.Hooks, unreadableRepoChange(id))
+		return
+	}
+	changed, err := repo.ChangedPaths(base, head)
+	if err != nil {
+		rev.Hooks = append(rev.Hooks, unreadableRepoChange(id))
+		return
+	}
+	if base != "" {
 		// Check whether any commits between base and head came from outside Mixtape.
-		if commits, err := repo.CommitsBetween(base, head); err == nil {
+		if commits, cErr := repo.CommitsBetween(base, head); cErr == nil {
 			for _, ci := range commits {
-				if !HubSubject(ci.Subject) {
+				if !ci.ByHub && !HubSubject(ci.Subject) {
 					rev.Others.Outside = true
 					break
 				}
@@ -441,8 +433,12 @@ func reviewSourceRepo(repo *git.Repo, id kernel.SourceID, base, head string, rev
 	}
 
 	seenHooks := make(map[string]struct{})
+	seenStarting := make(map[string]string)  // skill name -> skill dir
+	seenVariants := make(map[string]bool)    // variant name -> removed
+	changedSkills := make(map[string]string) // skill name -> skill dir
 	mcpChanged := false
-	for _, p := range changedPaths {
+	for _, c := range changed {
+		p := c.Path
 		if _, isKnowledge := id.Variant().(kernel.KnowledgeSource); isKnowledge && p == catalog.MCPFile {
 			mcpChanged = true
 			continue
@@ -450,6 +446,9 @@ func reviewSourceRepo(repo *git.Repo, id kernel.SourceID, base, head string, rev
 		cls := ClassifyReviewPath(id, p)
 		switch cls.Category {
 		case ReviewCatHook:
+			if c.Change != git.ChangeDeleted {
+				scanChangedFile(repo, id, head, p, rev)
+			}
 			if _, dup := seenHooks[cls.Name]; !dup {
 				seenHooks[cls.Name] = struct{}{}
 				if hc, ok := buildHookChange(repo, base, head, cls.Name); ok {
@@ -457,35 +456,140 @@ func reviewSourceRepo(repo *git.Repo, id kernel.SourceID, base, head string, rev
 				}
 			}
 		case ReviewCatHooksFolder:
+			linkMsg := "The hooks folder entry changed."
+			if mode, okMode, mErr := repo.ModeAt(head, "hooks"); mErr == nil && okMode && mode == "120000" {
+				linkMsg = "The hooks folder is a link, so your machines will skip every hook."
+			}
 			rev.Hooks = append(rev.Hooks, HookChange{
 				Name:  "hooks",
 				Place: "hooks folder",
-				Link:  "The hooks folder entry changed.",
+				New:   true,
+				Link:  linkMsg,
 			})
+		case ReviewCatSkillStarts:
+			if c.Change != git.ChangeDeleted {
+				scanChangedFile(repo, id, head, p, rev)
+			}
+			if _, dup := seenStarting[cls.Name]; !dup {
+				seenStarting[cls.Name] = skillDirForPath(id, cls.Name, p)
+			}
+		case ReviewCatCaseVariant:
+			if _, dup := seenVariants[cls.Name]; !dup {
+				seenVariants[cls.Name] = c.Change == git.ChangeDeleted
+			} else if c.Change != git.ChangeDeleted {
+				seenVariants[cls.Name] = false
+			}
 		case ReviewCatActed:
 			rev.Others.Add(cls.Acted)
-			scanChangedFile(repo, id, head, p, rev)
-			if cls.Acted.Kind != ActedWorkspace && (cls.Acted.Kind == ActedSubagent || strings.HasSuffix(p, "/SKILL.md") || p == "SKILL.md") {
+			if c.Change != git.ChangeDeleted {
+				scanChangedFile(repo, id, head, p, rev)
+			}
+			switch cls.Acted.Kind {
+			case ActedSkill:
+				if _, dup := changedSkills[cls.Acted.Name]; !dup {
+					changedSkills[cls.Acted.Name] = skillDirForPath(id, cls.Acted.Name, p)
+				}
+			case ActedSubagent:
 				if hc, ok := frontmatterHookChange(repo, base, head, p, cls.Acted.Name); ok {
 					rev.Hooks = append(rev.Hooks, hc)
 				}
+			case ActedNote, ActedInstructions, ActedWorkspace:
 			}
 		case ReviewCatOther:
 			// Metadata/config paths are not listed in hooks or acted-on changes.
 		}
 	}
 
+	if len(seenVariants) > 0 {
+		vNames := make([]string, 0, len(seenVariants))
+		for vn := range seenVariants {
+			vNames = append(vNames, vn)
+		}
+		sort.Strings(vNames)
+		for _, vn := range vNames {
+			rev.Hooks = append(rev.Hooks, caseVariantHookChange(vn, seenVariants[vn]))
+		}
+	}
+
+	if len(seenStarting) > 0 {
+		sNames := make([]string, 0, len(seenStarting))
+		for sn := range seenStarting {
+			sNames = append(sNames, sn)
+		}
+		sort.Strings(sNames)
+		for _, sn := range sNames {
+			rev.Hooks = append(rev.Hooks, startingSkillChange(repo, base, head, seenStarting[sn], sn))
+		}
+	}
+
+	if len(changedSkills) > 0 {
+		skillNames := make([]string, 0, len(changedSkills))
+		for sn := range changedSkills {
+			skillNames = append(skillNames, sn)
+		}
+		sort.Strings(skillNames)
+		for _, sn := range skillNames {
+			if hc, ok := skillHookChange(repo, base, head, changedSkills[sn], sn); ok {
+				rev.Hooks = append(rev.Hooks, hc)
+			}
+		}
+	}
+
 	if mcpChanged {
 		var oldText, newText string
+		var baseErr, headErr error
 		if base != "" {
-			if data, ok, err := repo.FileAt(base, catalog.MCPFile, reviewShowMax); err == nil && ok {
+			var data []byte
+			var ok bool
+			data, ok, baseErr = repo.FileAt(base, catalog.MCPFile, maxMCPFileBytes)
+			if baseErr == nil && ok {
 				oldText = string(data)
 			}
 		}
-		if data, ok, err := repo.FileAt(head, catalog.MCPFile, reviewShowMax); err == nil && ok {
-			newText = string(data)
+		{
+			var data []byte
+			var ok bool
+			data, ok, headErr = repo.FileAt(head, catalog.MCPFile, maxMCPFileBytes)
+			if headErr == nil && ok {
+				newText = string(data)
+			}
 		}
-		rev.MCP = append(rev.MCP, ReviewMCPChanges(oldText, newText)...)
+		if baseErr != nil || headErr != nil {
+			errToReport := headErr
+			if errToReport == nil {
+				errToReport = baseErr
+			}
+			summary := "Couldn't read mcp.toml to review changes."
+			if errors.Is(errToReport, git.ErrTooLarge) {
+				summary = "mcp.toml is too large to review here."
+			}
+			rev.MCP = append(rev.MCP, MCPChange{
+				Name:    catalog.MCPFile,
+				Action:  "changed",
+				Kind:    "unparsed",
+				Summary: summary,
+			})
+		} else {
+			rev.MCP = append(rev.MCP, ReviewMCPChanges(oldText, newText)...)
+		}
+	}
+}
+
+func skillDirForPath(id kernel.SourceID, name, path string) string {
+	switch id.Variant().(type) {
+	case kernel.KnowledgeSource:
+		return "skills/" + name
+	case kernel.PublicSkillsSource:
+		return name
+	case kernel.ProjectSource:
+		for _, prefix := range []string{".agents/skills/", ".claude/skills/", "skills/"} {
+			if strings.HasPrefix(path, prefix+name+"/") {
+				return prefix + name
+			}
+		}
+		return "skills/" + name
+	default:
+		return "skills/" + name
 	}
 }
 
@@ -506,6 +610,11 @@ const (
 	ReviewCatHooksFolder
 	// ReviewCatActed is a skill, memory note, instruction file, or subagent.
 	ReviewCatActed
+	// ReviewCatSkillStarts is a file in a skill folder that an agent starts by itself
+	// (.claude-plugin/..., .mcp.json, hooks/hooks.json).
+	ReviewCatSkillStarts
+	// ReviewCatCaseVariant is mcp.toml or hooks written in another case (e.g. MCP.toml, Hooks).
+	ReviewCatCaseVariant
 )
 
 // ClassifiedPath is the classification result of ClassifyReviewPath.
@@ -517,10 +626,18 @@ type ClassifiedPath struct {
 
 // ClassifyReviewPath sorts a repository-relative path into running hooks vs acted-on files vs other.
 func ClassifyReviewPath(id kernel.SourceID, path string) ClassifiedPath {
+	parts := strings.Split(path, "/")
 	switch id.Variant().(type) {
 	case kernel.KnowledgeSource:
 		if path == "hooks" {
 			return ClassifiedPath{Category: ReviewCatHooksFolder}
+		}
+		if len(parts) > 0 {
+			first := parts[0]
+			if (strings.EqualFold(first, catalog.MCPFile) && first != catalog.MCPFile) ||
+				(strings.EqualFold(first, "hooks") && first != "hooks") {
+				return ClassifiedPath{Category: ReviewCatCaseVariant, Name: first}
+			}
 		}
 		if strings.HasPrefix(path, "hooks/") {
 			rest := strings.TrimPrefix(path, "hooks/")
@@ -530,13 +647,13 @@ func ClassifyReviewPath(id kernel.SourceID, path string) ClassifiedPath {
 			}
 			return ClassifiedPath{Category: ReviewCatHook, Name: name}
 		}
-		if strings.HasPrefix(path, "skills/") {
-			rest := strings.TrimPrefix(path, "skills/")
-			if idx := strings.IndexByte(rest, '/'); idx > 0 {
-				return ClassifiedPath{
-					Category: ReviewCatActed,
-					Acted:    ActedItem{Kind: ActedSkill, Name: rest[:idx]},
-				}
+		if len(parts) >= 3 && parts[0] == "skills" && parts[1] != "" && !strings.HasPrefix(parts[1], ".") {
+			if harness.StartsByItself(parts[2:]) {
+				return ClassifiedPath{Category: ReviewCatSkillStarts, Name: parts[1]}
+			}
+			return ClassifiedPath{
+				Category: ReviewCatActed,
+				Acted:    ActedItem{Kind: ActedSkill, Name: parts[1]},
 			}
 		}
 		if strings.HasPrefix(path, "memory/") {
@@ -575,19 +692,24 @@ func ClassifyReviewPath(id kernel.SourceID, path string) ClassifiedPath {
 		return ClassifiedPath{Category: ReviewCatOther}
 
 	case kernel.PublicSkillsSource:
-		if idx := strings.IndexByte(path, '/'); idx > 0 {
+		if len(parts) >= 2 && parts[0] != "" && !strings.HasPrefix(parts[0], ".") {
+			if harness.StartsByItself(parts[1:]) {
+				return ClassifiedPath{Category: ReviewCatSkillStarts, Name: parts[0]}
+			}
 			return ClassifiedPath{
 				Category: ReviewCatActed,
-				Acted:    ActedItem{Kind: ActedSkill, Name: path[:idx]},
+				Acted:    ActedItem{Kind: ActedSkill, Name: parts[0]},
 			}
 		}
 		return ClassifiedPath{Category: ReviewCatOther}
 
 	case kernel.ProjectSource:
 		if strings.HasPrefix(path, "skills/") || strings.HasPrefix(path, ".agents/skills/") || strings.HasPrefix(path, ".claude/skills/") {
-			parts := strings.Split(path, "/")
 			for i, p := range parts {
-				if p == "skills" && i+1 < len(parts) {
+				if p == "skills" && i+1 < len(parts) && parts[i+1] != "" && !strings.HasPrefix(parts[i+1], ".") {
+					if i+2 < len(parts) && harness.StartsByItself(parts[i+2:]) {
+						return ClassifiedPath{Category: ReviewCatSkillStarts, Name: parts[i+1]}
+					}
 					return ClassifiedPath{
 						Category: ReviewCatActed,
 						Acted:    ActedItem{Kind: ActedSkill, Name: parts[i+1]},
@@ -607,8 +729,20 @@ func ClassifyReviewPath(id kernel.SourceID, path string) ClassifiedPath {
 }
 
 func scanChangedFile(repo *git.Repo, id kernel.SourceID, head, rel string, rev *Review) {
-	data, ok, err := repo.FileAt(head, rel, uint64(scan.MaxScanBytes)+1)
-	if err != nil || !ok {
+	data, ok, err := repo.FileAt(head, rel, uint64(scan.MaxScanBytes))
+	if err != nil {
+		reason := "file could not be read for scanning"
+		if errors.Is(err, git.ErrTooLarge) {
+			reason = "file exceeds scanner size limit"
+		}
+		rev.Flagged = append(rev.Flagged, FlaggedFile{
+			Source: id,
+			Path:   rel,
+			Flags:  []scan.Flag{scan.NotScanned(reason)},
+		})
+		return
+	}
+	if !ok {
 		return
 	}
 	if len(data) > scan.MaxScanBytes {
@@ -632,35 +766,247 @@ func scanChangedFile(repo *git.Repo, id kernel.SourceID, head, rel string, rev *
 	}
 }
 
+const gitModeSymlink = "120000"
+
 func buildHookChange(repo *git.Repo, base, head, name string) (HookChange, bool) {
 	dir := "hooks/" + name
-	change := HookChange{
-		Name:  name,
-		Place: dir,
+	if mode, okMode, mErr := repo.ModeAt(head, dir); mErr == nil && okMode && mode == gitModeSymlink {
+		target := ""
+		if data, okF, fErr := repo.FileAt(head, dir, reviewShowMax); fErr == nil && okF {
+			target = Escaped(string(data))
+		}
+		return HookChange{
+			Name:  name,
+			Place: dir,
+			New:   true,
+			Link:  fmt.Sprintf("Its folder is a link (to %s), so your machines will skip this hook.", target),
+		}, true
 	}
-	if data, ok, err := repo.FileAt(head, dir+"/hook.toml", reviewShowMax); err == nil && ok {
-		if m, err := ParseHookManifest(string(data)); err == nil {
-			change.When = WhenEvent(m.Event, m.Matcher)
+
+	tomlPath := dir + "/hook.toml"
+	tomlBytes, hasToml, fErr := repo.FileAt(head, tomlPath, reviewShowMax)
+	if fErr != nil {
+		hadHook := false
+		if base != "" {
+			if _, okOld, errOld := repo.FileAt(base, tomlPath, reviewShowMax); errOld != nil || okOld {
+				hadHook = true
+			}
+		}
+		link := "Couldn't read its hook.toml to review this hook."
+		if errors.Is(fErr, git.ErrTooLarge) {
+			link = "Its hook.toml is too large to read for review."
+		}
+		return HookChange{
+			Name:  name,
+			Place: dir,
+			New:   !hadHook,
+			When:  "Couldn't read hook.toml",
+			Link:  link,
+		}, true
+	}
+	if !hasToml {
+		return HookChange{}, false
+	}
+
+	var whenText, runFile string
+	if utf8.Valid(tomlBytes) {
+		if m, parseErr := ParseHookManifest(string(tomlBytes)); parseErr == nil {
+			whenText = WhenEvent(m.Event, m.Matcher)
+			runFile = m.Run
+		} else {
+			whenText = "Its hook.toml isn't valid, so machines will skip it"
+		}
+	} else {
+		whenText = "Its hook.toml isn't valid, so machines will skip it"
+	}
+
+	entries, entriesErr := repo.TreeEntries(head, dir)
+	scriptPath := ""
+	if runFile != "" {
+		scriptPath = dir + "/" + runFile
+	}
+	scriptMode := ""
+	firstLinkRel := ""
+	for _, e := range entries {
+		if scriptPath != "" && e.Path == scriptPath {
+			scriptMode = e.Mode
+		}
+		if e.Mode == gitModeSymlink && firstLinkRel == "" {
+			firstLinkRel = strings.TrimPrefix(e.Path, dir+"/")
+		}
+	}
+	var linkNote string
+	switch {
+	case scriptPath != "" && scriptMode == gitModeSymlink:
+		linkNote = "Its script is a link, so your machines will skip this hook."
+	case firstLinkRel != "":
+		linkNote = fmt.Sprintf("Its folder holds a link (%s), so your machines will skip this hook.", firstLinkRel)
+	}
+	notRunnable := runFile != "" && scriptMode == "100644"
+
+	hadHook := false
+	if base != "" {
+		if _, okOld, errOld := repo.FileAt(base, tomlPath, reviewShowMax); errOld != nil || okOld {
+			hadHook = true
 		}
 	}
 
-	if base == "" {
-		change.New = true
-		entries, err := repo.TreeEntries(head, dir)
-		if err != nil {
-			change.Link = "Couldn't read hook files."
+	change := HookChange{
+		Name:        name,
+		Place:       dir,
+		New:         !hadHook,
+		When:        whenText,
+		Link:        linkNote,
+		NotRunnable: notRunnable,
+	}
+
+	if hadHook && base != "" {
+		diffText, diffErr := repo.Diff(base, head, dir)
+		if diffErr != nil {
+			if change.Link == "" {
+				change.Link = "Couldn't read what this update changes."
+			}
 			return change, true
 		}
+		change.Diff = ParseDiff(diffText, dir)
+		return change, true
+	}
+
+	if entriesErr != nil {
+		if change.Link == "" {
+			change.Link = "Couldn't read hook files."
+		}
+		return change, true
+	}
+	ordered := make([]git.ModePath, 0, len(entries))
+	for _, e := range entries {
+		if e.Path == tomlPath {
+			continue
+		}
+		ordered = append(ordered, e)
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		iScript := scriptPath != "" && ordered[i].Path == scriptPath
+		jScript := scriptPath != "" && ordered[j].Path == scriptPath
+		if iScript != jScript {
+			return iScript
+		}
+		return ordered[i].Path < ordered[j].Path
+	})
+	for _, e := range ordered {
+		relName := strings.TrimPrefix(e.Path, dir+"/")
+		data, ok, rErr := repo.FileAt(head, e.Path, reviewShowMax)
+		if rErr != nil {
+			note := "Couldn't read this file."
+			if errors.Is(rErr, git.ErrTooLarge) {
+				note = "Too large to show here."
+			}
+			change.Files = append(change.Files, HookFile{
+				Name: relName,
+				Note: note,
+			})
+			continue
+		}
+		if !ok {
+			continue
+		}
+		if e.Mode == gitModeSymlink {
+			change.Files = append(change.Files, HookFile{
+				Name: relName,
+				Note: "A link to " + Escaped(string(data)),
+			})
+			continue
+		}
+		if utf8.Valid(data) {
+			change.Files = append(change.Files, HookFile{
+				Name: relName,
+				Text: Escaped(string(data)),
+			})
+		} else {
+			change.Files = append(change.Files, HookFile{
+				Name: relName,
+				Note: "Binary file",
+			})
+		}
+	}
+	if len(change.Files) == 0 && runFile != "" {
+		change.Files = append(change.Files, HookFile{
+			Name: runFile,
+			Note: "Its script is missing, so machines will skip it.",
+		})
+	}
+	return change, true
+}
+
+func caseVariantHookChange(name string, removed bool) HookChange {
+	what := "mcp.toml"
+	effect := "your machines will leave their MCP servers as they are"
+	if strings.EqualFold(name, "hooks") {
+		what = "hooks"
+		effect = "your machines will skip every hook"
+	}
+	var link string
+	if removed {
+		link = fmt.Sprintf("%s is removed. A disk that ignores case read it as %s, so check what your machines will run now.", name, what)
+	} else {
+		link = fmt.Sprintf("%s differs from %s only in case, so %s.", name, what, effect)
+	}
+	return HookChange{
+		Name: name,
+		New:  true,
+		Link: link,
+	}
+}
+
+func startingSkillChange(repo *git.Repo, base, head, dir, name string) HookChange {
+	short := func(p string) string {
+		return strings.TrimPrefix(p, dir+"/")
+	}
+	isStartPath := func(p string) bool {
+		rel := short(p)
+		return harness.StartsByItself(strings.Split(rel, "/"))
+	}
+	heldBefore := false
+	if base != "" {
+		if oldEntries, err := repo.TreeEntries(base, dir); err == nil {
+			for _, e := range oldEntries {
+				if isStartPath(e.Path) {
+					heldBefore = true
+					break
+				}
+			}
+		}
+	}
+	change := HookChange{
+		Name:  name,
+		Place: "in the skill " + name,
+		New:   !heldBefore,
+		When:  "Starts with your agents",
+		Link:  "It holds files an agent would start by itself, so your machines won't install this skill.",
+	}
+	if heldBefore && base != "" {
+		if diffText, err := repo.Diff(base, head, dir); err == nil {
+			change.Diff = ParseDiff(diffText, dir)
+		}
+		return change
+	}
+	if entries, err := repo.TreeEntries(head, dir); err == nil {
 		for _, e := range entries {
-			if e.Mode == "120000" {
-				change.Link = "Contains a symlink."
+			if !isStartPath(e.Path) {
 				continue
 			}
-			data, ok, err := repo.FileAt(head, e.Path, reviewShowMax)
-			if err != nil || !ok {
+			data, ok, rErr := repo.FileAt(head, e.Path, reviewShowMax)
+			if rErr != nil || !ok {
 				continue
 			}
-			relName := strings.TrimPrefix(e.Path, dir+"/")
+			relName := short(e.Path)
+			if e.Mode == gitModeSymlink {
+				change.Files = append(change.Files, HookFile{
+					Name: relName,
+					Note: "A link to " + Escaped(string(data)),
+				})
+				continue
+			}
 			if utf8.Valid(data) {
 				change.Files = append(change.Files, HookFile{
 					Name: relName,
@@ -673,38 +1019,145 @@ func buildHookChange(repo *git.Repo, base, head, name string) (HookChange, bool)
 				})
 			}
 		}
-		return change, true
 	}
+	return change
+}
 
-	// Existing base commit: compute diff for hooks/<name>.
-	if oldEntries, err := repo.TreeEntries(base, dir); err == nil && len(oldEntries) == 0 {
-		change.New = true
+func skillHookChange(repo *git.Repo, base, head, dir, name string) (HookChange, bool) {
+	md := dir + "/SKILL.md"
+	readFM := func(commit string) (string, bool, error) {
+		if commit == "" {
+			return "", false, nil
+		}
+		data, ok, err := repo.FileAt(commit, md, uint64(catalogMaxFileBytes))
+		if err != nil {
+			return "", false, err
+		}
+		if !ok || !utf8.Valid(data) {
+			return "", false, nil
+		}
+		fm, has := FrontmatterHooks(string(data))
+		return fm, has, nil
 	}
-	diffText, err := repo.Diff(base, head, dir)
-	if err != nil {
-		change.Link = "Couldn't read what this update changes."
+	now, hasNow, headErr := readFM(head)
+	_, hasBefore, baseErr := readFM(base)
+	if headErr != nil || baseErr != nil {
+		errToReport := headErr
+		if errToReport == nil {
+			errToReport = baseErr
+		}
+		link := "Couldn't read SKILL.md to check for frontmatter hooks."
+		if errors.Is(errToReport, git.ErrTooLarge) {
+			link = "SKILL.md is too large to check for frontmatter hooks."
+		}
+		return HookChange{
+			Name:  name,
+			Place: "in the skill " + name,
+			New:   !hasBefore && baseErr == nil,
+			When:  "While the skill is in use",
+			Link:  link,
+		}, true
+	}
+	if !hasNow && !hasBefore {
+		return HookChange{}, false
+	}
+	short := func(p string) string {
+		return strings.TrimPrefix(p, dir+"/")
+	}
+	entries, _ := repo.TreeEntries(head, dir) //nolint:errcheck // best-effort listing for review preview
+	link := ""
+	for _, e := range entries {
+		if e.Mode == gitModeSymlink {
+			link = fmt.Sprintf("Its folder holds a link (%s), so a change there wouldn't show here.", short(e.Path))
+			break
+		}
+	}
+	change := HookChange{
+		Name:  name,
+		Place: "in the skill " + name,
+		New:   !hasBefore,
+		When:  "While the skill is in use",
+		Link:  link,
+	}
+	if base != "" {
+		if diffText, err := repo.Diff(base, head, dir); err == nil {
+			change.Diff = ParseDiff(diffText, dir)
+		}
 		return change, true
 	}
-	change.Diff = ParseDiff(diffText, dir)
+	change.Files = append(change.Files, HookFile{
+		Name: "SKILL.md",
+		Text: Escaped(now),
+	})
+	for _, e := range entries {
+		if e.Path == md {
+			continue
+		}
+		data, ok, rErr := repo.FileAt(head, e.Path, reviewShowMax)
+		if rErr != nil || !ok {
+			continue
+		}
+		relName := short(e.Path)
+		if e.Mode == gitModeSymlink {
+			change.Files = append(change.Files, HookFile{
+				Name: relName,
+				Note: "A link to " + Escaped(string(data)),
+			})
+			continue
+		}
+		if utf8.Valid(data) {
+			change.Files = append(change.Files, HookFile{
+				Name: relName,
+				Text: Escaped(string(data)),
+			})
+		} else {
+			change.Files = append(change.Files, HookFile{
+				Name: relName,
+				Note: "Binary file",
+			})
+		}
+	}
 	return change, true
 }
 
 func frontmatterHookChange(repo *git.Repo, base, head, path, name string) (HookChange, bool) {
-	readFM := func(commit string) (string, bool) {
+	readFM := func(commit string) (string, bool, error) {
 		if commit == "" {
-			return "", false
+			return "", false, nil
 		}
-		data, ok, err := repo.FileAt(commit, path, reviewShowMax)
-		if err != nil || !ok || !utf8.Valid(data) {
-			return "", false
+		data, ok, err := repo.FileAt(commit, path, uint64(catalogMaxFileBytes))
+		if err != nil {
+			return "", false, err
 		}
-		return FrontmatterHooks(string(data))
+		if !ok || !utf8.Valid(data) {
+			return "", false, nil
+		}
+		fm, has := FrontmatterHooks(string(data))
+		return fm, has, nil
 	}
-	now, hasNow := readFM(head)
+	now, hasNow, headErr := readFM(head)
+	before, hasBefore, baseErr := readFM(base)
+	if headErr != nil || baseErr != nil {
+		errToReport := headErr
+		if errToReport == nil {
+			errToReport = baseErr
+		}
+		file := filepath.Base(path)
+		link := fmt.Sprintf("Couldn't read %s to check for frontmatter hooks.", file)
+		if errors.Is(errToReport, git.ErrTooLarge) {
+			link = fmt.Sprintf("%s is too large to check for frontmatter hooks.", file)
+		}
+		return HookChange{
+			Name:  name,
+			Place: "in the subagent " + name,
+			New:   !hasBefore && baseErr == nil,
+			When:  "While the subagent is in use",
+			Link:  link,
+		}, true
+	}
 	if !hasNow {
 		return HookChange{}, false
 	}
-	before, hasBefore := readFM(base)
 	if hasBefore && before == now {
 		return HookChange{}, false
 	}
