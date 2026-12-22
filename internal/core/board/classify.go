@@ -320,8 +320,8 @@ func ClassifyAssistantTurn(text string) (*AssistantQuestion, bool) {
 		parts[i] = p.text
 	}
 	combinedRaw := strings.Join(parts, "\n\n")
-	cleanedCombined, explicitChoices := extractInlineChoices(combinedRaw)
-	cleanedPrompt, _ := extractInlineChoices(trailing[0].text)
+	cleanedCombined, explicitChoices := ExtractInlineChoices(combinedRaw)
+	cleanedPrompt, _ := ExtractInlineChoices(trailing[0].text)
 
 	hasExplicitChoices := len(explicitChoices) > 0
 	qSent, hasQ := findDirectQuestionSentence(cleanedCombined)

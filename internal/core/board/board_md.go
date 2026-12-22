@@ -102,6 +102,27 @@ func ParseMarkdown(markdown string) ParsedMarkdown {
 		}
 		switch section {
 		case secWaitingOnYou:
+			if i+1 < len(lines) && isTableHeader(lines[i], lines[i+1]) {
+				rawHeaders := splitTableRow(lines[i])
+				headers := make([]string, len(rawHeaders))
+				for idx, h := range rawHeaders {
+					headers[idx] = normalizeHeader(h)
+				}
+				i += 2
+				for i < len(lines) {
+					rowLine := lines[i]
+					trimmed := strings.TrimSpace(rowLine)
+					_, isH2 := parseH2Heading(rowLine)
+					_, isFence := fenceMarker(rowLine)
+					if trimmed == "" || isH2 || isFence || !strings.Contains(trimmed, "|") {
+						break
+					}
+					cells := splitTableRow(rowLine)
+					pushWaitingTableRow(headers, cells, &out)
+					i++
+				}
+				continue
+			}
 			if bullet, nextI, ok := consumeBullet(lines, i); ok {
 				if item, okItem := parseWaitingBullet(bullet); okItem && len(out.WaitingOnYou) < MaxNeeds {
 					out.WaitingOnYou = append(out.WaitingOnYou, item)
@@ -150,7 +171,9 @@ func splitLines(s string) []string {
 	return lines
 }
 
-func extractInlineChoices(text string) (string, []string) {
+// ExtractInlineChoices strips `[choices: A | B | C]` tags from text and returns
+// the cleaned text plus up to MaxChoices deduplicated choice labels.
+func ExtractInlineChoices(text string) (string, []string) {
 	var cleaned strings.Builder
 	var choices []string
 	pos := 0
@@ -268,7 +291,8 @@ func classifySection(heading string) mdSection {
 		return secReadyForReview
 	case strings.HasPrefix(norm, "merged"):
 		return secMergedAwaitingDeploy
-	case strings.HasPrefix(norm, "blocked"):
+	case strings.HasPrefix(norm, "blocked"),
+		strings.HasPrefix(norm, "queued"):
 		return secBlocked
 	case strings.HasPrefix(norm, "done"):
 		return secDone
@@ -317,7 +341,8 @@ func consumeBullet(lines []string, start int) (string, int, bool) {
 func isPlaceholder(s string) bool {
 	norm := strings.ToLower(strings.TrimSpace(strings.Trim(strings.TrimSpace(s), "*_`().")))
 	switch norm {
-	case "", "-", "—", "–", "none", "none currently", "nothing waiting", "n/a", "tbd":
+	case "", "-", "—", "–", "none", "none currently", "nothing waiting",
+		"nothing currently blocked on user input", "n/a", "tbd":
 		return true
 	default:
 		return false
@@ -325,7 +350,7 @@ func isPlaceholder(s string) bool {
 }
 
 func parseWaitingBullet(raw string) (WaitingOnYouItem, bool) {
-	cleaned, choices := extractInlineChoices(raw)
+	cleaned, choices := ExtractInlineChoices(raw)
 	if isPlaceholder(cleaned) {
 		return WaitingOnYouItem{}, false
 	}
@@ -446,9 +471,9 @@ func stripOuterEmphasis(s string) string {
 }
 
 func cellByHeader(headers, cells []string, names []string, fallbackIdx int) (string, bool) {
-	for pos, h := range headers {
-		for _, n := range names {
-			if h == n || strings.Contains(h, n) {
+	for _, n := range names {
+		for pos, h := range headers {
+			if h == n {
 				if pos < len(cells) {
 					return cells[pos], true
 				}
@@ -456,10 +481,99 @@ func cellByHeader(headers, cells []string, names []string, fallbackIdx int) (str
 			}
 		}
 	}
-	if fallbackIdx < len(cells) {
+	for _, n := range names {
+		for pos, h := range headers {
+			if strings.Contains(h, n) {
+				if pos < len(cells) {
+					return cells[pos], true
+				}
+				return "", false
+			}
+		}
+	}
+	if fallbackIdx >= 0 && fallbackIdx < len(cells) {
 		return cells[fallbackIdx], true
 	}
 	return "", false
+}
+
+func hasNamedHeaders(headers []string, names ...string) bool {
+	for _, h := range headers {
+		for _, n := range names {
+			if h == n || strings.Contains(h, n) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func tableFallbackFunc(headers []string) func(int) int {
+	// coord.py tables insert a Workstream column (and section-specific columns such as
+	// Stage, Pool / Kind, Target Paths, Blocked By, Next Gate), shifting column indices
+	// relative to legacy tables. Disable positional fallbacks for those tables so a
+	// missing optional column never reads an unrelated shifted column.
+	if hasNamedHeaders(headers, "workstream", "pool", "blocked by", "stage", "target paths", "next gate", "real-target proof") {
+		return func(int) int { return -1 }
+	}
+	return func(idx int) int { return idx }
+}
+
+func combineWaitingDetail(stage, notes *string) *string {
+	switch {
+	case stage == nil && notes == nil:
+		return nil
+	case notes == nil:
+		s := TruncateUTF8(*stage, MaxSnippetBytes)
+		return &s
+	case stage == nil:
+		return notes
+	case strings.EqualFold(*stage, "waiting") || strings.EqualFold(*stage, *notes):
+		return notes
+	default:
+		combined := TruncateUTF8(*stage+" — "+*notes, MaxSnippetBytes)
+		return &combined
+	}
+}
+
+func pushWaitingTableRow(headers, cells []string, out *ParsedMarkdown) {
+	if len(out.WaitingOnYou) >= MaxNeeds {
+		return
+	}
+	fb := tableFallbackFunc(headers)
+	taskRaw, taskOK := cellByHeader(headers, cells, []string{"task", "title", "item", "question", "decision", "workstream"}, fb(1))
+	if !taskOK {
+		return
+	}
+	taskCleaned, choices := ExtractInlineChoices(taskRaw)
+	taskCleaned = strings.TrimSpace(stripOuterEmphasis(taskCleaned))
+	if isPlaceholder(taskCleaned) {
+		return
+	}
+	notesRaw, notesOK := cellByHeader(headers, cells, []string{"notes", "details", "detail"}, -1)
+	stageRaw, stageOK := cellByHeader(headers, cells, []string{"stage", "status"}, -1)
+
+	var notesCleaned string
+	if notesOK {
+		var noteChoices []string
+		notesCleaned, noteChoices = ExtractInlineChoices(notesRaw)
+		for _, c := range noteChoices {
+			if len(choices) >= MaxChoices {
+				break
+			}
+			if !slices.Contains(choices, c) {
+				choices = append(choices, c)
+			}
+		}
+	}
+
+	notesOpt := cleanOptCell(notesCleaned, notesOK, MaxSnippetBytes, false)
+	stageOpt := cleanOptCell(stageRaw, stageOK, MaxHeadlineBytes, false)
+	out.WaitingOnYou = append(out.WaitingOnYou, WaitingOnYouItem{
+		Headline: TruncateUTF8(collapseSpaces(taskCleaned), MaxHeadlineBytes),
+		Detail:   combineWaitingDetail(stageOpt, notesOpt),
+		Choices:  choices,
+	})
 }
 
 func cleanOptCell(raw string, ok bool, maxBytes int, stripCode bool) *string {
@@ -515,15 +629,45 @@ func pushWorkingRow(phase WorkstreamPhase, id, title string, headers, cells []st
 	if len(out.Workstreams) >= MaxWorkstreams {
 		return
 	}
-	ownedRaw, ownedOK := cellByHeader(headers, cells, []string{"owned paths", "paths", "files"}, 2)
-	branchRaw, branchOK := cellByHeader(headers, cells, []string{"branch"}, 3)
-	threadRaw, threadOK := cellByHeader(headers, cells, []string{"delegate", "thread"}, 4)
-	notesRaw, notesOK := cellByHeader(headers, cells, []string{"notes", "status"}, 5)
+	fb := tableFallbackFunc(headers)
+	ownedRaw, ownedOK := cellByHeader(headers, cells, []string{"owned paths", "target paths", "paths", "files"}, fb(2))
+	branchRaw, branchOK := cellByHeader(headers, cells, []string{"branch / pr", "branch"}, fb(3))
+	threadRaw, threadOK := cellByHeader(headers, cells, []string{"delegate / owner", "delegate", "owner", "thread"}, fb(4))
+	notesRaw, notesOK := cellByHeader(headers, cells, []string{"notes", "details", "status"}, fb(5))
+	stageRaw, stageOK := cellByHeader(headers, cells, []string{"stage"}, -1)
+	blockedRaw, blockedOK := cellByHeader(headers, cells, []string{"blocked by", "blocked_by", "blocker"}, -1)
+	poolRaw, poolOK := cellByHeader(headers, cells, []string{"pool / kind", "pool"}, -1)
+
 	notes := cleanOptCell(notesRaw, notesOK, MaxSnippetBytes, false)
+	if notes == nil {
+		var parts []string
+		if stage := cleanOptCell(stageRaw, stageOK, MaxHeadlineBytes, false); stage != nil {
+			parts = append(parts, *stage)
+		}
+		if blocked := cleanOptCell(blockedRaw, blockedOK, MaxHeadlineBytes, false); blocked != nil {
+			parts = append(parts, "Blocked by: "+*blocked)
+		}
+		if pool := cleanOptCell(poolRaw, poolOK, MaxHeadlineBytes, false); pool != nil {
+			parts = append(parts, *pool)
+		}
+		if len(parts) > 0 {
+			joined := TruncateUTF8(strings.Join(parts, " · "), MaxSnippetBytes)
+			notes = &joined
+		}
+	}
+
 	var prNum *uint64
 	var prURL *string
-	if notes != nil {
-		prNum, prURL = ExtractPRRef(*notes)
+	if branchOK {
+		prNum, prURL = ExtractPRRef(branchRaw)
+	}
+	if notes != nil && (prNum == nil || prURL == nil) {
+		nNum, nURL := ExtractPRRef(*notes)
+		if prNum == nil && prURL == nil {
+			prNum, prURL = nNum, nURL
+		} else if prURL == nil && nURL != nil && prNum != nil && nNum != nil && *nNum == *prNum {
+			prURL = nURL
+		}
 	}
 	out.Workstreams = append(out.Workstreams, Workstream{
 		ID:         id,
@@ -542,14 +686,15 @@ func pushReviewRow(id, title string, headers, cells []string, out *ParsedMarkdow
 	if len(out.Workstreams) >= MaxWorkstreams {
 		return
 	}
-	prRaw, prOK := cellByHeader(headers, cells, []string{"pr", "pull request"}, 2)
+	fb := tableFallbackFunc(headers)
+	prRaw, prOK := cellByHeader(headers, cells, []string{"pr / branch", "pr / commit", "pull request", "pr"}, fb(2))
 	var prNum *uint64
 	var prURL *string
 	if prOK {
 		prNum, prURL = ExtractPRRef(prRaw)
 	}
-	verRaw, verOK := cellByHeader(headers, cells, []string{"verification", "verify"}, 3)
-	revRaw, revOK := cellByHeader(headers, cells, []string{"review status", "review", "status"}, 4)
+	verRaw, verOK := cellByHeader(headers, cells, []string{"tests & real-target proof", "verification", "verify", "proof"}, fb(3))
+	revRaw, revOK := cellByHeader(headers, cells, []string{"review status", "review", "stage", "status"}, fb(4))
 	out.Workstreams = append(out.Workstreams, Workstream{
 		ID:           id,
 		Title:        title,
@@ -565,20 +710,23 @@ func pushMergedRow(id, title string, headers, cells []string, out *ParsedMarkdow
 	if len(out.Workstreams) >= MaxWorkstreams {
 		return
 	}
-	prRaw, prOK := cellByHeader(headers, cells, []string{"pr / commit", "pr", "commit"}, 2)
+	fb := tableFallbackFunc(headers)
+	prRaw, prOK := cellByHeader(headers, cells, []string{"pr / branch", "pr / commit", "pr", "commit", "branch"}, fb(2))
 	var prNum *uint64
 	var prURL *string
 	if prOK {
 		prNum, prURL = ExtractPRRef(prRaw)
 	}
-	notesRaw, notesOK := cellByHeader(headers, cells, []string{"notes", "deploy", "status"}, 3)
+	verRaw, verOK := cellByHeader(headers, cells, []string{"verification proof", "verification", "verify", "proof"}, -1)
+	notesRaw, notesOK := cellByHeader(headers, cells, []string{"next gate", "waiting on", "notes", "deploy", "status"}, fb(3))
 	out.Workstreams = append(out.Workstreams, Workstream{
-		ID:       id,
-		Title:    title,
-		Phase:    WorkstreamMergedAwaitingDeploy,
-		PRNumber: prNum,
-		PRURL:    prURL,
-		Notes:    cleanOptCell(notesRaw, notesOK, MaxSnippetBytes, false),
+		ID:           id,
+		Title:        title,
+		Phase:        WorkstreamMergedAwaitingDeploy,
+		PRNumber:     prNum,
+		PRURL:        prURL,
+		Verification: cleanOptCell(verRaw, verOK, MaxHeadlineBytes, false),
+		Notes:        cleanOptCell(notesRaw, notesOK, MaxSnippetBytes, false),
 	})
 }
 
@@ -586,14 +734,15 @@ func pushDoneRow(id, title string, headers, cells []string, out *ParsedMarkdown)
 	if len(out.RecentDone) >= MaxRecentDone {
 		return
 	}
-	prRaw, prOK := cellByHeader(headers, cells, []string{"pr / commit", "pr", "commit"}, 2)
+	fb := tableFallbackFunc(headers)
+	prRaw, prOK := cellByHeader(headers, cells, []string{"pr / branch", "pr / commit", "pr", "commit"}, fb(2))
 	var prNum *uint64
 	var prURL *string
 	if prOK {
 		prNum, prURL = ExtractPRRef(prRaw)
 	}
-	notesRaw, notesOK := cellByHeader(headers, cells, []string{"notes", "summary", "verification"}, 3)
-	compRaw, compOK := cellByHeader(headers, cells, []string{"completed", "date", "when"}, 4)
+	notesRaw, notesOK := cellByHeader(headers, cells, []string{"verification & deploy status", "notes", "summary", "verification"}, fb(3))
+	compRaw, compOK := cellByHeader(headers, cells, []string{"completed", "date", "when"}, fb(4))
 	out.RecentDone = append(out.RecentDone, DoneItem{
 		ID:          id,
 		Title:       title,

@@ -98,7 +98,7 @@ Built:
 | `internal/web` | Hub HTML web UI routes and handlers (`server.go`, `home_handlers.go`, `skills_handlers.go`, `skill_updates_handlers.go`, `instructions_memory_handlers.go`, `hooks_subagents_handlers.go`, `mcp_handlers.go`, `artifacts_handlers.go`, `auth_handlers.go`, `board_cookies_machines_settings.go`). |
 | `internal/hub` | Hub composition root (`server.go`), `hub.toml` loader (`config.go`), `mxtp hub init` (`init.go`), and `mxtp hub keystore` (`keystore_cmd.go`). |
 | `internal/cookies` | Client-side pure-Go cookie sync engine: zero-CGO read-only SQLite + WAL parser (`sqlite.go`), Chromium/Firefox decryption, OS keyring adapters, dedicated sink launcher, and UID-checked loopback DevTools injection (`cdp.go`, `ws.go`). |
-| `internal/board` | Client-side Live Work Board collector (`t3_sqlite.go`, `collector.go`), allowlisted `t3` CLI action runner (`actions.go`), WAL-debounced sync (`sync.go`), and `mxtp board` CLI (`cli.go`). |
+| `internal/board` | Client-side Live Work Board collector (`t3_sqlite.go`, `coord_sqlite.go`, `collector.go`), allowlisted `t3` CLI action runner (`actions.go`), WAL-debounced sync (`sync.go`), and `mxtp board` CLI (`cli.go`). |
 | `internal/overlay` | T3 Code & Herdr Desktop overlays and app theme installer (`proxy.go`, `api.go`, `herdr.go`, `themes.go`, `onboarding.go`, `session.go`, `crypto.go`, and embedded JS/CSS/theme assets in `assets/`). |
 | `internal/client` | `mxtp` client composition root (`entry.go`), sync pass (`pass.go`, `plan.go`, `apply.go`, `desired.go`, `sources.go`, `keep.go`, `warm.go`), `daemon.go`, `wake.go`, `self_update.go`, `mcp_proxy.go`, `dream.go`, `ssh.go`, `admin.go`, built-in skills (`builtins.go`), and Local Mixtape (`ui/`). |
 

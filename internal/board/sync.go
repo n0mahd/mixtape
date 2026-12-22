@@ -4,8 +4,11 @@ package board
 
 import (
 	"context"
+	"crypto/sha256"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -84,15 +87,51 @@ func ReadWalStamp(t3UserdataDir string) WalStamp {
 	}
 }
 
+// ReadProjectBoardsStamp computes a cheap non-following metadata fingerprint over
+// tracked project `.t3-project/{coord.db,coord.db-wal,board.md}` files using os.Lstat.
+// Never opens files, runs SQLite, or follows symlinks.
+func ReadProjectBoardsStamp(roots []string) [32]byte {
+	buf := make([]byte, 0, len(roots)*128)
+	for _, root := range roots {
+		norm, ok := normalizeDirPath(root)
+		if !ok {
+			continue
+		}
+		buf = append(buf, norm...)
+		buf = append(buf, 0)
+		t3Dir := filepath.Join(norm, ".t3-project")
+		dirInfo, err := os.Lstat(t3Dir)
+		if err != nil || dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir() {
+			buf = append(buf, '!', 0)
+			continue
+		}
+		for _, name := range [...]string{"coord.db", "coord.db-wal", "board.md"} {
+			buf = append(buf, name...)
+			buf = append(buf, 0)
+			info, statErr := os.Lstat(filepath.Join(t3Dir, name))
+			if statErr != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				buf = append(buf, '-', 0)
+				continue
+			}
+			buf = strconv.AppendInt(buf, info.Size(), 10)
+			buf = append(buf, ':')
+			buf = strconv.AppendInt(buf, info.ModTime().UnixNano(), 10)
+			buf = append(buf, 0)
+		}
+	}
+	return sha256.Sum256(buf)
+}
+
 // SyncState holds in-memory deduplication, debounce, and error-backoff state for mxtp daemon.
 type SyncState struct {
-	LastReport        *coreboard.MachineReport
-	LastUploadedAt    time.Time
-	HasLastUploaded   bool
-	LastWalStamp      *WalStamp
-	LastAttemptAt     time.Time
-	HasLastAttempt    bool
-	ConsecutiveErrors uint32
+	LastReport          *coreboard.MachineReport
+	LastUploadedAt      time.Time
+	HasLastUploaded     bool
+	LastWalStamp        *WalStamp
+	TrackedProjectRoots []string
+	LastAttemptAt       time.Time
+	HasLastAttempt      bool
+	ConsecutiveErrors   uint32
 }
 
 // BackoffDuration returns the backoff wait for the current ConsecutiveErrors count
@@ -195,6 +234,7 @@ func SyncOnce(
 	if err != nil {
 		return SyncOutcome{}, err
 	}
+	state.TrackedProjectRoots = slices.Clone(collected.ProjectRoots)
 	report := collected.Report
 	report.RemoteActionsEnabled = cfg.RemoteActionsEnabled
 
@@ -314,6 +354,8 @@ func Serve(
 	var pendingSince time.Time
 	hasPending := false
 	var lastSeenStamp WalStamp
+	var lastProjStamp [32]byte
+	hasLastProjStamp := false
 
 	ticker := time.NewTicker(WALCheckInterval)
 	defer ticker.Stop()
@@ -324,12 +366,24 @@ func Serve(
 			if cfg, transport, collectorCfg, runnerCfg, ok := loadState(); ok && transport != nil {
 				now := time.Now()
 				firstRun := !state.HasLastUploaded
+				changed := false
 				if !stamp.Equal(lastSeenStamp) {
 					lastSeenStamp = stamp
-					if !firstRun {
-						pendingSince = now
-						hasPending = true
+					changed = true
+				}
+				if len(state.TrackedProjectRoots) > 0 {
+					projStamp := ReadProjectBoardsStamp(state.TrackedProjectRoots)
+					if !hasLastProjStamp {
+						lastProjStamp = projStamp
+						hasLastProjStamp = true
+					} else if projStamp != lastProjStamp {
+						lastProjStamp = projStamp
+						changed = true
 					}
+				}
+				if changed && !firstRun {
+					pendingSince = now
+					hasPending = true
 				}
 				debounceReady := hasPending && now.Sub(pendingSince) >= WALDebounce
 				interval := HeartbeatInterval
@@ -344,11 +398,17 @@ func Serve(
 					force := firstRun || debounceReady || retryDue
 					_, err := SyncOnce(ctx, cfg, transport, &state, collectorCfg, runnerCfg, force)
 					state.RecordAttempt(time.Now(), err == nil)
+					if err == nil && len(state.TrackedProjectRoots) > 0 {
+						lastProjStamp = ReadProjectBoardsStamp(state.TrackedProjectRoots)
+						hasLastProjStamp = true
+					}
 				}
 			}
 		} else {
 			hasPending = false
 			lastSeenStamp = WalStamp{}
+			lastProjStamp = [32]byte{}
+			hasLastProjStamp = false
 		}
 
 		select {

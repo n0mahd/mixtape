@@ -50,10 +50,12 @@ func DefaultCollectorConfig(home, machineName string) CollectorConfig {
 }
 
 // CollectedBoard bundles a validated MachineReport with its content-addressed
-// multi-turn ThreadContext JSON blobs keyed by lowercase SHA-256 hex digest.
+// multi-turn ThreadContext JSON blobs keyed by lowercase SHA-256 hex digest
+// and the local project workspace roots observed during collection (in-memory only).
 type CollectedBoard struct {
-	Report   coreboard.MachineReport
-	Contexts map[string][]byte
+	Report       coreboard.MachineReport
+	Contexts     map[string][]byte
+	ProjectRoots []string
 }
 
 // CollectMachineBoard collects, secret-redacts, and validates this machine's Live Work Board snapshot.
@@ -115,7 +117,7 @@ func CollectMachineBoardWithContexts(ctx context.Context, cfg CollectorConfig) (
 	}
 
 	nowISO := coreboard.UnixSecsToISO8601(collectedAt)
-	bundle := collectProjects(snap.Projects)
+	bundle := collectProjects(ctx, snap.Projects, cfg.SQLite3Bin, cfg.SQLiteTimeout)
 	threads, contexts := collectThreads(&snap, attDir, bundle.projectHasBoard, nowISO)
 	coords := assignCoordinators(threads, bundle.projectHasBoard, nowISO)
 	waiting := collectWaitingOnYou(threads, snap.WorkflowWaits, &bundle, coords, contexts, machineID, machineName, envID, nowISO)
@@ -139,7 +141,7 @@ func CollectMachineBoardWithContexts(ctx context.Context, cfg CollectorConfig) (
 		return CollectedBoard{}, fmt.Errorf("assembled board report failed validation: %w", valErr)
 	}
 	pruneUnreferencedContexts(&report, contexts)
-	return CollectedBoard{Report: report, Contexts: contexts}, nil
+	return CollectedBoard{Report: report, Contexts: contexts, ProjectRoots: bundle.projectRoots}, nil
 }
 
 type parsedProjectBoard struct {
@@ -150,6 +152,7 @@ type parsedProjectBoard struct {
 
 type projectBundle struct {
 	projects        []coreboard.Project
+	projectRoots    []string
 	projectTitles   map[string]string
 	projectHasBoard map[string]bool
 	parsedBoards    []parsedProjectBoard
@@ -157,7 +160,7 @@ type projectBundle struct {
 	recentDone      []coreboard.DoneItem
 }
 
-func collectProjects(rawProjects []RawProject) projectBundle {
+func collectProjects(ctx context.Context, rawProjects []RawProject, sqlite3Bin string, timeout time.Duration) projectBundle {
 	b := projectBundle{
 		projects:        []coreboard.Project{},
 		projectTitles:   make(map[string]string),
@@ -166,12 +169,17 @@ func collectProjects(rawProjects []RawProject) projectBundle {
 		recentDone:      []coreboard.DoneItem{},
 	}
 	seen := make(map[string]bool)
+	seenRoots := make(map[string]bool)
 
 	for _, raw := range rawProjects {
 		if len(b.projects) >= coreboard.MaxProjects || seen[raw.ProjectID] {
 			continue
 		}
 		seen[raw.ProjectID] = true
+		if normRoot, ok := normalizeDirPath(raw.WorkspaceRoot); ok && !seenRoots[normRoot] {
+			seenRoots[normRoot] = true
+			b.projectRoots = append(b.projectRoots, normRoot)
+		}
 
 		repoName := filepath.Base(raw.WorkspaceRoot)
 		if repoName == "" || repoName == "." || repoName == "/" {
@@ -182,7 +190,10 @@ func collectProjects(rawProjects []RawProject) projectBundle {
 			title = repoName
 		}
 
-		parsed, hasBoard := ReadProjectBoard(raw.WorkspaceRoot)
+		parsed, hasBoard := ReadProjectCoordDB(ctx, raw.WorkspaceRoot, sqlite3Bin, timeout)
+		if !hasBoard {
+			parsed, hasBoard = ReadProjectBoard(raw.WorkspaceRoot)
+		}
 		if hasBoard {
 			b.projectHasBoard[raw.ProjectID] = true
 			for _, ws := range parsed.Workstreams {
@@ -214,6 +225,7 @@ func collectProjects(rawProjects []RawProject) projectBundle {
 			HasBoardMd: hasBoard,
 		})
 	}
+	slices.Sort(b.projectRoots)
 	return b
 }
 
