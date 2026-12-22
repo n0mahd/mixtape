@@ -88,7 +88,7 @@ func ReadWalStamp(t3UserdataDir string) WalStamp {
 }
 
 // ReadProjectBoardsStamp computes a cheap non-following metadata fingerprint over
-// tracked project `.t3-project/{coord.db,coord.db-wal,board.md}` files using os.Lstat.
+// tracked project `.t3-project/{coord.db,coord.db-wal,coord.db-journal,board.md}` files using os.Lstat.
 // Never opens files, runs SQLite, or follows symlinks.
 func ReadProjectBoardsStamp(roots []string) [32]byte {
 	buf := make([]byte, 0, len(roots)*128)
@@ -110,7 +110,7 @@ func ReadProjectBoardsStamp(roots []string) [32]byte {
 			buf = append(buf, '!', 0)
 			continue
 		}
-		for _, name := range [...]string{"coord.db", "coord.db-wal", "board.md"} {
+		for _, name := range [...]string{"coord.db", "coord.db-wal", "coord.db-journal", "board.md"} {
 			buf = append(buf, name...)
 			buf = append(buf, 0)
 			info, statErr := os.Lstat(filepath.Join(t3Dir, name))

@@ -563,12 +563,14 @@ func sanitizeNeed(n *NeedItem, reportMachineID string) {
 	}
 	n.Previews = sanitizePreviews(n.Previews)
 	sanitizeContextRef(n.ContextRef)
+	n.WorkstreamName = redactOptAndCap(n.WorkstreamName, MaxHeadlineBytes)
 	n.UpdatedAt = redactAndCap(n.UpdatedAt, MaxHeadlineBytes)
 }
 
 func sanitizeWorkstream(ws *Workstream) {
 	ws.ID = redactAndCap(ws.ID, MaxHeadlineBytes)
 	ws.ProjectID = redactAndCap(ws.ProjectID, MaxHeadlineBytes)
+	ws.WorkstreamName = redactOptAndCap(ws.WorkstreamName, MaxHeadlineBytes)
 	ws.Title = redactAndCap(ws.Title, MaxHeadlineBytes)
 	ws.OwnedPaths = redactOptAndCap(ws.OwnedPaths, MaxHeadlineBytes)
 	ws.Branch = redactOptAndCap(ws.Branch, MaxHeadlineBytes)
@@ -582,6 +584,7 @@ func sanitizeWorkstream(ws *Workstream) {
 func sanitizeDoneItem(d *DoneItem) {
 	d.ID = redactAndCap(d.ID, MaxHeadlineBytes)
 	d.ProjectID = redactAndCap(d.ProjectID, MaxHeadlineBytes)
+	d.WorkstreamName = redactOptAndCap(d.WorkstreamName, MaxHeadlineBytes)
 	d.Title = redactAndCap(d.Title, MaxHeadlineBytes)
 	d.PROrCommit = redactOptAndCap(d.PROrCommit, MaxHeadlineBytes)
 	d.PRURL = sanitizeOptURL(d.PRURL)
@@ -623,6 +626,7 @@ func (r *MachineReport) Sanitize() {
 	for i := range r.RecentDone {
 		sanitizeDoneItem(&r.RecentDone[i])
 	}
+	sanitizeCoordExtras(&r.WorkstreamSummaries, &r.ActiveLocks, &r.AgentNotes)
 }
 
 // Sanitize redacts secrets from Message and caps it at MaxActionMessageBytes.

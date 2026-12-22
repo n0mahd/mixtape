@@ -6,8 +6,11 @@
   if (!root) return;
 
   var activeTab = root.getAttribute("data-active-tab") || "needs";
+  var activeFeature = root.getAttribute("data-active-feature") || "";
   var activeCardId = null;
   var openReaderKey = null;
+  var openDoneReaderKey = null;
+  var activityOpen = false;
   var answeredIds = {};
   var sessionReplies = [];
   var toastTimer = 0;
@@ -69,7 +72,7 @@
     var head = document.createElement("div");
     head.className = "board-queue-pop-head";
     var hLeft = document.createElement("span");
-    hLeft.textContent = "Waiting threads";
+    hLeft.textContent = "Needs your answer";
     var hRight = document.createElement("span");
     hRight.textContent = cards.length + " open";
     head.appendChild(hLeft);
@@ -197,6 +200,8 @@
       var u = new URL(window.location.href);
       if (activeTab === "needs") u.searchParams.delete("tab");
       else u.searchParams.set("tab", activeTab);
+      if (activeFeature) u.searchParams.set("feature", activeFeature);
+      else u.searchParams.delete("feature");
       var projSel = root.querySelector('select[data-board-filter="project"]');
       if (projSel) {
         if (projSel.value) u.searchParams.set("project", projSel.value);
@@ -213,38 +218,217 @@
     } catch (_) {}
   }
 
+  function findFeatureCard(slug) {
+    if (!slug) return null;
+    var cards = root.querySelectorAll("[data-feature-card]");
+    for (var i = 0; i < cards.length; i++) {
+      if (cards[i].getAttribute("data-feature-card") === slug) return cards[i];
+    }
+    return null;
+  }
+
+  function syncFeatureFilterState() {
+    var featCard = findFeatureCard(activeFeature);
+    if (activeFeature && !featCard) {
+      activeFeature = "";
+    }
+    root.setAttribute("data-active-feature", activeFeature);
+
+    var featTitle = featCard ? (featCard.getAttribute("data-feature-title") || activeFeature) : "";
+    var featTotal = featCard ? (featCard.getAttribute("data-feature-total") || "") : "";
+    var featTone = featCard ? (featCard.getAttribute("data-feature-tone") || "") : "";
+
+    root.querySelectorAll("[data-feature-card]").forEach(function (card) {
+      var isSel = activeFeature !== "" && card.getAttribute("data-feature-card") === activeFeature;
+      card.setAttribute("aria-pressed", isSel ? "true" : "false");
+    });
+
+    root.querySelectorAll("[data-feature-filter-row]").forEach(function (row) {
+      row.hidden = activeFeature === "";
+      var lbl = row.querySelector("[data-feature-filter-label]");
+      if (lbl) lbl.textContent = featTitle;
+      var clearBtn = row.querySelector("[data-clear-feature]");
+      if (clearBtn) {
+        clearBtn.setAttribute("aria-label", featTitle ? ("Clear " + featTitle + " filter") : "Clear feature filter");
+      }
+    });
+
+    // Filter Running tab groups & rows
+    var runningVisibleCount = 0;
+    var anyRunningGroupVisible = false;
+    ["ready-to-deploy", "working-now", "up-next"].forEach(function (groupKey) {
+      var groupEl = root.querySelector('[data-ws-group="' + groupKey + '"]');
+      if (!groupEl) return;
+      var rows = Array.prototype.slice.call(groupEl.querySelectorAll("[data-running-row]"));
+      var visible = 0;
+      rows.forEach(function (row) {
+        var rowFeat = row.getAttribute("data-feature") || "";
+        var show = activeFeature === "" || rowFeat === activeFeature;
+        row.hidden = !show;
+        var chip = row.querySelector("[data-row-feature-chip]");
+        if (chip) chip.hidden = activeFeature !== "";
+        if (show) visible++;
+      });
+      groupEl.hidden = visible === 0;
+      var countEl = groupEl.querySelector("[data-group-count]");
+      if (countEl) countEl.textContent = String(visible);
+      if (visible > 0) {
+        anyRunningGroupVisible = true;
+        if (groupKey !== "up-next") runningVisibleCount += visible;
+      }
+    });
+
+    var countRunning = root.querySelector("[data-count-running]");
+    if (countRunning) countRunning.textContent = String(runningVisibleCount);
+
+    var filteredEmpty = root.querySelector("[data-running-filtered-empty]");
+    if (filteredEmpty) {
+      var showFilteredEmpty = activeFeature !== "" && !anyRunningGroupVisible;
+      filteredEmpty.hidden = !showFilteredEmpty;
+      if (showFilteredEmpty) {
+        var tEl = filteredEmpty.querySelector("[data-filtered-empty-title]");
+        var sEl = filteredEmpty.querySelector("[data-filtered-empty-sub]");
+        if (tEl) {
+          tEl.textContent = featTone === "live"
+            ? (featTitle + " is all done and live.")
+            : ("Nothing running in " + featTitle + " right now.");
+        }
+        if (sEl) {
+          sEl.textContent = featTone === "live" && featTotal
+            ? ("All " + featTotal + " items have shipped.")
+            : "Active work appears here automatically.";
+        }
+      }
+    }
+
+    // Filter Done tab rows
+    var doneSection = root.querySelector("[data-ws-done]");
+    if (doneSection) {
+      var doneRows = Array.prototype.slice.call(doneSection.querySelectorAll("[data-done-row]"));
+      var doneVisible = 0;
+      doneRows.forEach(function (row) {
+        var rowFeat = row.getAttribute("data-feature") || "";
+        var show = activeFeature === "" || rowFeat === activeFeature;
+        row.hidden = !show;
+        var chip = row.querySelector("[data-row-feature-chip]");
+        if (chip) chip.hidden = activeFeature !== "";
+        if (show) doneVisible++;
+      });
+      var doneCountEl = doneSection.querySelector("[data-done-group-count]");
+      if (doneCountEl) doneCountEl.textContent = String(doneVisible);
+      var tabDoneCount = root.querySelector("[data-count-done]");
+      if (tabDoneCount) tabDoneCount.textContent = String(doneVisible);
+      var doneEmpty = doneSection.querySelector("[data-done-filtered-empty]");
+      if (doneEmpty) {
+        doneEmpty.hidden = !(doneRows.length > 0 && doneVisible === 0);
+      }
+    }
+  }
+
   function syncReaderState() {
     var listEl = root.querySelector("[data-running-list]");
     var readersHost = root.querySelector("[data-running-readers]");
-    if (!listEl || !readersHost) return;
-
-    var sheets = Array.prototype.slice.call(readersHost.querySelectorAll("[data-reader-sheet]"));
-    var matched = null;
-    if (openReaderKey) {
-      for (var i = 0; i < sheets.length; i++) {
-        if (sheets[i].getAttribute("data-reader-sheet") === openReaderKey) {
-          matched = sheets[i];
-          break;
+    if (listEl && readersHost) {
+      var sheets = Array.prototype.slice.call(readersHost.querySelectorAll("[data-reader-sheet]"));
+      var matched = null;
+      if (openReaderKey) {
+        for (var i = 0; i < sheets.length; i++) {
+          if (sheets[i].getAttribute("data-reader-sheet") === openReaderKey) {
+            matched = sheets[i];
+            break;
+          }
         }
+        if (!matched) openReaderKey = null;
       }
-      if (!matched) openReaderKey = null;
+      if (matched) {
+        listEl.hidden = true;
+        readersHost.hidden = false;
+        sheets.forEach(function (sheet) { sheet.hidden = sheet !== matched; });
+        var ta = matched.querySelector("textarea.board-reply-input");
+        if (ta) autoGrowTextarea(ta);
+      } else {
+        listEl.hidden = false;
+        readersHost.hidden = true;
+        sheets.forEach(function (sheet) { sheet.hidden = true; });
+      }
     }
 
-    if (matched) {
-      listEl.hidden = true;
-      readersHost.hidden = false;
-      sheets.forEach(function (sheet) {
-        sheet.hidden = sheet !== matched;
-      });
-      var ta = matched.querySelector("textarea.board-reply-input");
-      if (ta) autoGrowTextarea(ta);
-    } else {
-      listEl.hidden = false;
-      readersHost.hidden = true;
-      sheets.forEach(function (sheet) {
-        sheet.hidden = true;
-      });
+    var doneListEl = root.querySelector("[data-done-list]");
+    var doneReadersHost = root.querySelector("[data-done-readers]");
+    if (doneListEl && doneReadersHost) {
+      var doneSheets = Array.prototype.slice.call(doneReadersHost.querySelectorAll("[data-done-reader-sheet]"));
+      var matchedDone = null;
+      if (openDoneReaderKey) {
+        for (var j = 0; j < doneSheets.length; j++) {
+          if (doneSheets[j].getAttribute("data-done-reader-sheet") === openDoneReaderKey) {
+            matchedDone = doneSheets[j];
+            break;
+          }
+        }
+        if (!matchedDone) openDoneReaderKey = null;
+      }
+      if (matchedDone) {
+        doneListEl.hidden = true;
+        doneReadersHost.hidden = false;
+        doneSheets.forEach(function (sheet) { sheet.hidden = sheet !== matchedDone; });
+      } else {
+        doneListEl.hidden = false;
+        doneReadersHost.hidden = true;
+        doneSheets.forEach(function (sheet) { sheet.hidden = true; });
+      }
     }
+  }
+
+  function syncActivityDrawer() {
+    var trigger = root.querySelector("[data-activity-trigger]");
+    var drawer = root.querySelector("[data-activity-drawer]");
+    var backdrop = root.querySelector("[data-drawer-backdrop]");
+    if (!trigger || !drawer || !backdrop) {
+      activityOpen = false;
+      return;
+    }
+    trigger.setAttribute("aria-expanded", activityOpen ? "true" : "false");
+    drawer.classList.toggle("open", activityOpen);
+    drawer.setAttribute("aria-hidden", activityOpen ? "false" : "true");
+    backdrop.classList.toggle("open", activityOpen);
+  }
+
+  function setActivityOpen(open) {
+    var trigger = root.querySelector("[data-activity-trigger]");
+    var drawer = root.querySelector("[data-activity-drawer]");
+    if (!trigger || !drawer) {
+      activityOpen = false;
+      return;
+    }
+    activityOpen = open;
+    syncActivityDrawer();
+    if (open) {
+      var closeBtn = drawer.querySelector("[data-activity-close]");
+      if (closeBtn) closeBtn.focus();
+    } else {
+      trigger.focus();
+    }
+  }
+
+  function refreshLockCountdowns() {
+    var nowSec = Math.floor(Date.now() / 1000);
+    root.querySelectorAll("[data-lock-expires-unix]").forEach(function (el) {
+      var exp = parseInt(el.getAttribute("data-lock-expires-unix") || "0", 10);
+      if (!exp) return;
+      var rem = exp - nowSec;
+      if (rem <= 0) {
+        el.textContent = "ending soon";
+        return;
+      }
+      var mins = Math.round(rem / 60);
+      if (mins < 1) el.textContent = "<1m left";
+      else if (mins < 60) el.textContent = mins + "m left";
+      else {
+        var h = Math.floor(mins / 60);
+        var m = mins % 60;
+        el.textContent = m === 0 ? (h + "h left") : (h + "h " + m + "m left");
+      }
+    });
   }
 
   function syncUI() {
@@ -326,7 +510,9 @@
       closeQueuePopover();
     }
 
+    syncFeatureFilterState();
     syncReaderState();
+    syncActivityDrawer();
   }
 
   function stepDeck(delta, wrap) {
@@ -437,10 +623,41 @@
       if (nextTab === "needs" || nextTab === "running" || nextTab === "done") {
         activeTab = nextTab;
         openReaderKey = null;
+        openDoneReaderKey = null;
         closeQueuePopover();
         syncURLState();
         syncUI();
       }
+      return;
+    }
+
+    var featBtn = target.closest("[data-feature-card]");
+    if (featBtn) {
+      event.preventDefault();
+      var slug = featBtn.getAttribute("data-feature-card") || "";
+      activeFeature = (activeFeature === slug) ? "" : slug;
+      syncURLState();
+      syncUI();
+      return;
+    }
+
+    if (target.closest("[data-clear-feature]")) {
+      event.preventDefault();
+      activeFeature = "";
+      syncURLState();
+      syncUI();
+      return;
+    }
+
+    if (target.closest("[data-activity-trigger]")) {
+      event.preventDefault();
+      setActivityOpen(!activityOpen);
+      return;
+    }
+
+    if (target.closest("[data-activity-close]") || target.closest("[data-drawer-backdrop]")) {
+      event.preventDefault();
+      setActivityOpen(false);
       return;
     }
 
@@ -477,7 +694,7 @@
     if (target.closest("[data-deck-skip]")) {
       event.preventDefault();
       stepDeck(1, true);
-      showToast("Skipped for now \u2014 moved to next thread");
+      showToast("Skipped for now \u2014 moved to next item");
       return;
     }
 
@@ -529,14 +746,32 @@
       syncReaderState();
       return;
     }
+
+    var openDoneBtn = target.closest("[data-open-done-reader]");
+    if (openDoneBtn) {
+      event.preventDefault();
+      openDoneReaderKey = openDoneBtn.getAttribute("data-open-done-reader") || null;
+      syncReaderState();
+      return;
+    }
+
+    if (target.closest("[data-close-done-reader]")) {
+      event.preventDefault();
+      openDoneReaderKey = null;
+      syncReaderState();
+      return;
+    }
   });
 
-  // Filter select change: update URL and fetch filtered board in place
+  // Filter select change: reset feature filter & drawer, update URL, fetch filtered board in place
   root.addEventListener("change", function (event) {
     var sel = event.target;
     if (!sel || !sel.matches || !sel.matches("select[data-board-filter]")) return;
     openReaderKey = null;
+    openDoneReaderKey = null;
     activeCardId = null;
+    activeFeature = "";
+    activityOpen = false;
     syncURLState();
     refreshBoardInPlace(true);
   });
@@ -560,6 +795,10 @@
         closeLightbox();
         return;
       }
+      if (activityOpen) {
+        setActivityOpen(false);
+        return;
+      }
       var pop = root.querySelector("[data-queue-popover]");
       if (pop && !pop.hidden) {
         closeQueuePopover();
@@ -567,6 +806,11 @@
       }
       if (activeTab === "running" && openReaderKey) {
         openReaderKey = null;
+        syncReaderState();
+        return;
+      }
+      if (activeTab === "done" && openDoneReaderKey) {
+        openDoneReaderKey = null;
         syncReaderState();
         return;
       }
@@ -589,7 +833,7 @@
     if (target && (target.tagName === "TEXTAREA" || target.tagName === "INPUT" || target.tagName === "SELECT" || target.isContentEditable)) {
       return;
     }
-    if (activeTab !== "needs" || lightboxOpen) return;
+    if (activeTab !== "needs" || lightboxOpen || activityOpen) return;
 
     var cards = visibleNeedCards();
     if (cards.length === 0) return;
@@ -736,11 +980,19 @@
   function collectComparableAttrs(el) {
     var map = {};
     var isDetails = el.tagName === "DETAILS";
-    var isCard = el.hasAttribute("data-need-card") || el.hasAttribute("data-reader-sheet");
+    var isDynamicHidden = el.hasAttribute("data-need-card") ||
+      el.hasAttribute("data-reader-sheet") ||
+      el.hasAttribute("data-done-reader-sheet") ||
+      el.hasAttribute("data-running-row") ||
+      el.hasAttribute("data-done-row") ||
+      el.hasAttribute("data-ws-group") ||
+      el.hasAttribute("data-feature-filter-row") ||
+      el.hasAttribute("data-row-feature-chip");
     for (var i = 0; i < el.attributes.length; i++) {
       var attr = el.attributes[i];
       if (isDetails && attr.name === "open") continue;
-      if (isCard && attr.name === "hidden") continue;
+      if (isDynamicHidden && attr.name === "hidden") continue;
+      if (el.hasAttribute("data-feature-card") && attr.name === "aria-pressed") continue;
       if (el.tagName === "TEXTAREA" && attr.name === "style") continue;
       map[attr.name] = attr.value;
     }
@@ -913,6 +1165,7 @@
   function saveDraftsAndFolds() {
     var drafts = {};
     var openFolds = {};
+    var upNextOpen = false;
     root.querySelectorAll("[data-need-card]").forEach(function (card) {
       var id = card.getAttribute("data-need-id");
       if (!id) return;
@@ -928,7 +1181,9 @@
     root.querySelectorAll("details[data-earlier-fold][open]").forEach(function (d) {
       openFolds[d.getAttribute("data-earlier-fold")] = true;
     });
-    return { drafts: drafts, openFolds: openFolds };
+    var upFold = root.querySelector("details[data-up-next-fold]");
+    if (upFold && upFold.open) upNextOpen = true;
+    return { drafts: drafts, openFolds: openFolds, upNextOpen: upNextOpen };
   }
 
   function restoreDraftsAndFolds(saved) {
@@ -955,9 +1210,11 @@
     root.querySelectorAll("details[data-earlier-fold]").forEach(function (d) {
       if (saved.openFolds[d.getAttribute("data-earlier-fold")]) d.open = true;
     });
+    var upFold = root.querySelector("details[data-up-next-fold]");
+    if (upFold && saved.upNextOpen) upFold.open = true;
   }
 
-  function patchFilters(doc) {
+  function patchFiltersAndActivity(doc) {
     var curStrip = root.querySelector(".board-top-strip");
     var curForm = curStrip && curStrip.querySelector("[data-board-filters]");
     var nextForm = doc.querySelector("[data-board-filters]");
@@ -966,10 +1223,46 @@
         curForm.replaceWith(document.importNode(nextForm, true));
       }
     } else if (!curForm && nextForm && curStrip) {
-      var navWrap = curStrip.querySelector("[data-queue-nav-wrap]");
-      curStrip.insertBefore(document.importNode(nextForm, true), navWrap || null);
+      var topRight = curStrip.querySelector(".board-top-right");
+      curStrip.insertBefore(document.importNode(nextForm, true), topRight || null);
     } else if (curForm && !nextForm) {
       curForm.remove();
+    }
+
+    var curTopRight = curStrip && curStrip.querySelector(".board-top-right");
+    var curTrigger = root.querySelector("[data-activity-trigger]");
+    var nextTrigger = doc.querySelector("[data-activity-trigger]");
+    if (curTrigger && nextTrigger) {
+      var importedTrig = document.importNode(nextTrigger, true);
+      importedTrig.setAttribute("aria-expanded", activityOpen ? "true" : "false");
+      if (!nodesEqualIgnoringDynamic(curTrigger, importedTrig)) {
+        curTrigger.replaceWith(importedTrig);
+      }
+    } else if (!curTrigger && nextTrigger && curTopRight) {
+      curTopRight.appendChild(document.importNode(nextTrigger, true));
+    } else if (curTrigger && !nextTrigger) {
+      curTrigger.remove();
+      activityOpen = false;
+    }
+
+    var curBackdrop = root.querySelector("[data-drawer-backdrop]");
+    var curDrawer = root.querySelector("[data-activity-drawer]");
+    var nextBackdrop = doc.querySelector("[data-drawer-backdrop]");
+    var nextDrawer = doc.querySelector("[data-activity-drawer]");
+    if (curDrawer && nextDrawer) {
+      var curBody = curDrawer.querySelector("[data-activity-drawer-body]");
+      var nextBody = nextDrawer.querySelector("[data-activity-drawer-body]");
+      if (curBody && nextBody && !nodesEqualIgnoringDynamic(curBody, nextBody)) {
+        curBody.replaceWith(document.importNode(nextBody, true));
+      }
+    } else if (!curDrawer && nextDrawer) {
+      var toast = root.querySelector("[data-board-toast]");
+      if (nextBackdrop) root.insertBefore(document.importNode(nextBackdrop, true), toast || null);
+      root.insertBefore(document.importNode(nextDrawer, true), toast || null);
+    } else if (curDrawer && !nextDrawer) {
+      if (curBackdrop) curBackdrop.remove();
+      curDrawer.remove();
+      activityOpen = false;
     }
   }
 
@@ -991,7 +1284,6 @@
       if (id) incomingIds[id] = true;
     });
 
-    // Prune answeredIds once the server report itself removes those cards.
     Object.keys(answeredIds).forEach(function (id) {
       if (!incomingIds[id]) delete answeredIds[id];
     });
@@ -1019,7 +1311,6 @@
       }
     }
 
-    // Update calm card text (e.g., filtered vs true All Clear) when needed.
     var curCalm = root.querySelector("[data-board-calm]");
     var nextCalm = doc.querySelector("[data-board-calm]");
     if (curCalm && nextCalm && sessionReplies.length === 0 && !nodesEqualIgnoringDynamic(curCalm, nextCalm)) {
@@ -1100,7 +1391,6 @@
       curTotals.textContent = nextTotals.textContent;
     }
 
-    // Update rail badge unless optimistic local answers are ahead of server.
     if (Object.keys(answeredIds).length === 0) {
       var curNav = document.querySelector('#nav-rail a[href="/board"]');
       var nextNav = doc.querySelector('#nav-rail a[href="/board"]');
@@ -1180,7 +1470,7 @@
       doc.querySelectorAll("script").forEach(function (s) { s.remove(); });
       var saved = saveDraftsAndFolds();
 
-      patchFilters(doc);
+      patchFiltersAndActivity(doc);
       patchNeedsPanel(doc);
       patchRunningPanel(doc);
       patchDonePanel(doc);
@@ -1212,6 +1502,14 @@
     if (!root.isConnected) { pendingRefresh = false; return; }
     refreshBoardInPlace(false);
   });
+
+  var ttlInterval = window.setInterval(function () {
+    if (!root.isConnected) {
+      window.clearInterval(ttlInterval);
+      return;
+    }
+    refreshLockCountdowns();
+  }, 30000);
 
   syncUI();
 })();
