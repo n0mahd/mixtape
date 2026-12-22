@@ -957,6 +957,9 @@ func ApplyConflictResolution(state SyncState, relPath string, choice ConflictCho
 	}
 
 	conflict := next.Conflicts[idx]
+	if choice == ConflictKeepLocal && conflict.LocalSHA256 == "" {
+		return SyncState{}, fmt.Errorf("cannot resolve %q with keep-local after local deletion: remote deletion is not supported; choose keep-remote or restore the local file", relPath)
+	}
 	next.Conflicts = append(next.Conflicts[:idx], next.Conflicts[idx+1:]...)
 	if len(next.Conflicts) == 0 {
 		next.Conflicts = nil

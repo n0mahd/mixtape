@@ -468,5 +468,6 @@ func snapshotReport(paths Paths, cfg Config, state State, now uint64) catalog.Re
 		T3OverlayEnabled:        IsT3OverlayEnabledReport(paths),
 		MemoryOutside:           BuildOutsideMemorySummaries(paths, cfg, state),
 		CookieDomainsDiscovered: BuildDiscoveredCookieDomains(paths.Home, cfg),
+		AgentsDiscovered:        BuildDiscoveredAgents(paths.Home, cfg),
 	}
 }

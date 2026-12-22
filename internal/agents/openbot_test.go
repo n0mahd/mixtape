@@ -1134,3 +1134,24 @@ INSERT INTO projection_routine_webhooks VALUES ('wh1', '`+webhookSentinel+`');
 		t.Fatal("DiscoverOpenBotAgents succeeded with symlinked -wal sidecar, want error")
 	}
 }
+
+func TestParseOpenBotAgentJSONAllowlistMixedTypes(t *testing.T) {
+	fakeSecret := "ghp_" + "0123456789abcdefghij" + "1234567890"
+	raw := `{
+		"id": "ag-mixed",
+		"display_name": "Mixed Bot",
+		"role": "Ops triage",
+		"model": {"name": "claude-sonnet", "temp": 0.2},
+		"provider": ["anthropic"],
+		"status": 1,
+		"description": "` + fakeSecret + `",
+		"api_key": "` + fakeSecret + `"
+	}`
+	got := parseOpenBotAgentJSONAllowlist(raw)
+	if got.ID != "ag-mixed" || got.DisplayName != "Mixed Bot" || got.Role != "Ops triage" {
+		t.Fatalf("non-string allowlisted values dropped valid string fallback fields: %+v", got)
+	}
+	if got.Model != "" || got.Provider != "" || got.Status != "" || got.Description != "" {
+		t.Fatalf("expected non-string and secret-shaped fields to be cleared, got: %+v", got)
+	}
+}

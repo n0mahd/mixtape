@@ -145,7 +145,7 @@ func (p *GrokBotLocalProvider) Push(ctx context.Context, _ coreagents.WorkspaceC
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := pushManagedMarkdownFile(root, cleanDataDir, p.BackupDir, "grokbot", nowUnix, w.targetRel, w.content); err != nil {
+		if err := pushManagedMarkdownFile(root, p.BackupDir, "grokbot", nowUnix, w.targetRel, w.content); err != nil {
 			return err
 		}
 	}
@@ -187,8 +187,16 @@ func DiscoverGrokBotAgents(ctx context.Context, opts GrokBotCollectOptions) ([]c
 	}
 
 	notesCount := 0
-	for _, sub := range [...]string{"rules", "memory", "memory-v2", "agents"} {
-		c, present := countMarkdownFilesInSubdir(root, sub, coreagents.MaxWorkspaceWalkDepth)
+	for _, spec := range [...]struct {
+		sub      string
+		maxDepth int
+	}{
+		{sub: "rules", maxDepth: 0},
+		{sub: "memory", maxDepth: coreagents.MaxWorkspaceWalkDepth},
+		{sub: "memory-v2", maxDepth: coreagents.MaxWorkspaceWalkDepth - 1},
+		{sub: "agents", maxDepth: 0},
+	} {
+		c, present := countMarkdownFilesInSubdir(root, spec.sub, spec.maxDepth)
 		if present {
 			hasMarker = true
 		}
@@ -251,14 +259,17 @@ func CollectGrokBotSnapshot(ctx context.Context, opts GrokBotCollectOptions) (co
 
 	complete := true
 	var files []coreagents.RemoteFile
-	seenLower := make(map[string]struct{})
+	paths := newSnapshotPathTracker()
 	addFile := func(relPath string, kind coreagents.WorkspaceFileKind, content string) {
 		if len(files) >= coreagents.MaxFilesPerWorkspace {
 			complete = false
 			return
 		}
-		lower := strings.ToLower(relPath)
-		if _, dup := seenLower[lower]; dup {
+		if coreagents.ValidateRemoteRelPath(relPath) != nil {
+			complete = false
+			return
+		}
+		if !paths.canAdd(relPath) {
 			complete = false
 			return
 		}
@@ -269,7 +280,7 @@ func CollectGrokBotSnapshot(ctx context.Context, opts GrokBotCollectOptions) (co
 		if !ok {
 			return
 		}
-		seenLower[lower] = struct{}{}
+		paths.add(relPath)
 		files = append(files, coreagents.RemoteFile{
 			RelPath: relPath,
 			Kind:    kind,
@@ -730,32 +741,141 @@ func cleanLocalAgentDir(label, rawDir string) (string, error) {
 	return cleaned, nil
 }
 
+type snapshotPathTracker struct {
+	folded map[string]string
+	dirs   map[string]string
+}
+
+func newSnapshotPathTracker() *snapshotPathTracker {
+	return &snapshotPathTracker{
+		folded: make(map[string]string),
+		dirs:   make(map[string]string),
+	}
+}
+
+func (t *snapshotPathTracker) canAdd(relPath string) bool {
+	lower := strings.ToLower(relPath)
+	if _, dup := t.folded[lower]; dup {
+		return false
+	}
+	if _, col := t.dirs[lower]; col {
+		return false
+	}
+	for i := range len(relPath) {
+		if relPath[i] != '/' {
+			continue
+		}
+		dir := relPath[:i]
+		key := strings.ToLower(dir)
+		if _, col := t.folded[key]; col {
+			return false
+		}
+		if existing, col := t.dirs[key]; col && existing != dir {
+			return false
+		}
+	}
+	return true
+}
+
+func (t *snapshotPathTracker) add(relPath string) {
+	lower := strings.ToLower(relPath)
+	for i := range len(relPath) {
+		if relPath[i] != '/' {
+			continue
+		}
+		dir := relPath[:i]
+		key := strings.ToLower(dir)
+		if _, exists := t.dirs[key]; !exists {
+			t.dirs[key] = dir
+		}
+	}
+	t.folded[lower] = relPath
+}
+
+func ensureSubdirInRoot(root *safefs.Root, relDir string, perm fs.FileMode) error {
+	if relDir == "" || relDir == "." {
+		return nil
+	}
+	parts := strings.Split(relDir, "/")
+	for i := range parts {
+		prefix := strings.Join(parts[:i+1], "/")
+		info, err := root.Lstat(prefix)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				if mkErr := root.MkdirAll(relDir, perm); mkErr != nil {
+					return fmt.Errorf("create %s directory: %w", relDir, mkErr)
+				}
+				return nil
+			}
+			return fmt.Errorf("inspect %s directory: %w", prefix, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: refusing symlinked directory %s", safefs.ErrSymlink, prefix)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%w: %s is not a directory", safefs.ErrNotDir, prefix)
+		}
+	}
+	return nil
+}
+
+func ensureDirRootNoSymlinks(dir string, perm fs.FileMode) (*safefs.Root, error) {
+	rawDir := strings.TrimSpace(dir)
+	if rawDir == "" || strings.ContainsRune(rawDir, 0) {
+		return nil, fmt.Errorf("%w: invalid backup directory", safefs.ErrInvalidPath)
+	}
+	if err := safefs.CheckNoSymlinksAlong(rawDir); err != nil {
+		return nil, fmt.Errorf("refusing symlinked backup directory: %w", err)
+	}
+	cleanDir := filepath.Clean(rawDir)
+
+	cur := cleanDir
+	var missing []string
+	for {
+		ancRoot, err := safefs.OpenRootNoSymlinkAncestors(cur)
+		if err == nil {
+			if len(missing) == 0 {
+				return ancRoot, nil
+			}
+			slices.Reverse(missing)
+			rel := strings.Join(missing, "/")
+			mkErr := ancRoot.MkdirAll(rel, perm)
+			closeQuiet(ancRoot)
+			if mkErr != nil {
+				return nil, fmt.Errorf("create backup directory: %w", mkErr)
+			}
+			bRoot, openErr := safefs.OpenRootNoSymlinkAncestors(cleanDir)
+			if openErr != nil {
+				return nil, fmt.Errorf("open backup directory: %w", openErr)
+			}
+			return bRoot, nil
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("open backup directory: %w", err)
+		}
+		parent := filepath.Dir(cur)
+		base := filepath.Base(cur)
+		if parent == cur || base == "" || base == "." || base == "/" {
+			return nil, fmt.Errorf("cannot locate existing ancestor for backup directory %s: %w", cleanDir, err)
+		}
+		missing = append(missing, base)
+		cur = parent
+	}
+}
+
 func pushManagedMarkdownFile(
 	root *safefs.Root,
-	cleanDataDir string,
 	backupDir string,
 	provider string,
 	nowUnix int64,
 	targetRel string,
 	content string,
 ) error {
-	// Ensure parent subdirectory (when present) exists as a real non-symlink directory.
-	if dir, _, hasSlash := strings.Cut(targetRel, "/"); hasSlash {
-		dinfo, dErr := root.Lstat(dir)
-		switch {
-		case dErr == nil:
-			if dinfo.Mode()&os.ModeSymlink != 0 {
-				return fmt.Errorf("%w: refusing symlinked directory %s", safefs.ErrSymlink, dir)
-			}
-			if !dinfo.IsDir() {
-				return fmt.Errorf("%w: %s is not a directory", safefs.ErrNotDir, dir)
-			}
-		case errors.Is(dErr, os.ErrNotExist):
-			if mkErr := root.Mkdir(dir, 0o750); mkErr != nil {
-				return fmt.Errorf("create %s directory: %w", dir, mkErr)
-			}
-		default:
-			return fmt.Errorf("inspect %s directory: %w", dir, dErr)
+	// Ensure parent subdirectories (when present) exist as real non-symlink directories
+	// directly inside the already-pinned root.
+	if slash := strings.LastIndexByte(targetRel, '/'); slash >= 0 {
+		if err := ensureSubdirInRoot(root, targetRel[:slash], 0o750); err != nil {
+			return err
 		}
 	}
 
@@ -782,39 +902,51 @@ func pushManagedMarkdownFile(
 		return fmt.Errorf("inspect target %s: %w", targetRel, lErr)
 	}
 
-	targetAbs := filepath.Join(cleanDataDir, filepath.FromSlash(targetRel))
-	if err := safefs.WriteAtomicUnder(cleanDataDir, targetAbs, []byte(content), 0o644); err != nil {
+	if err := root.WriteAtomic(targetRel, []byte(content), 0o644); err != nil {
 		return fmt.Errorf("write %s: %w", targetRel, err)
 	}
 	return nil
 }
 
 func writeReplacedBackup(backupDir, provider string, nowUnix int64, targetRel string, existing []byte) error {
-	cleanBackup := filepath.Clean(strings.TrimSpace(backupDir))
-	if cleanBackup == "" || strings.ContainsRune(cleanBackup, 0) {
-		return errors.New("invalid backup directory")
-	}
-	if err := safefs.CheckNoSymlinksAlong(cleanBackup); err != nil {
-		return fmt.Errorf("refusing symlinked backup directory: %w", err)
-	}
-	if err := os.MkdirAll(cleanBackup, 0o700); err != nil { //nolint:gosec // private backup dir
-		return fmt.Errorf("create backup directory: %w", err)
-	}
-	bRoot, err := safefs.OpenRootNoSymlinkAncestors(cleanBackup)
+	bRoot, err := ensureDirRootNoSymlinks(backupDir, 0o700)
 	if err != nil {
-		return fmt.Errorf("open backup directory: %w", err)
+		return err
 	}
 	defer closeQuiet(bRoot)
 
-	subRel := filepath.ToSlash(filepath.Join(provider, strconv.FormatInt(nowUnix, 10), targetRel))
-	parentRel := filepath.ToSlash(filepath.Dir(filepath.FromSlash(subRel)))
-	if parentRel != "" && parentRel != "." {
-		if mkErr := bRoot.MkdirAll(parentRel, 0o700); mkErr != nil {
-			return fmt.Errorf("create backup subdir %s: %w", parentRel, mkErr)
+	baseSubRel := filepath.ToSlash(filepath.Join(provider, strconv.FormatInt(nowUnix, 10), targetRel))
+	if slash := strings.LastIndexByte(baseSubRel, '/'); slash >= 0 {
+		if mkErr := ensureSubdirInRoot(bRoot, baseSubRel[:slash], 0o700); mkErr != nil {
+			return fmt.Errorf("create backup subdir %s: %w", baseSubRel[:slash], mkErr)
 		}
 	}
-	backupTarget := filepath.Join(cleanBackup, filepath.FromSlash(subRel))
-	if wErr := safefs.WriteAtomicUnder(cleanBackup, backupTarget, existing, 0o600); wErr != nil {
+
+	const maxBackupCollisions = 1000
+	subRel := baseSubRel
+	for attempt := 0; ; attempt++ {
+		if attempt > 0 {
+			subRel = baseSubRel + "." + strconv.Itoa(attempt)
+		}
+		info, lErr := bRoot.Lstat(subRel)
+		if errors.Is(lErr, os.ErrNotExist) {
+			break
+		}
+		if lErr != nil {
+			return fmt.Errorf("inspect backup target %s: %w", subRel, lErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: refusing symlinked backup target %s", safefs.ErrSymlink, subRel)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: refusing non-regular backup target %s", safefs.ErrNotRegular, subRel)
+		}
+		if attempt >= maxBackupCollisions {
+			return fmt.Errorf("too many backup collisions for %s", baseSubRel)
+		}
+	}
+
+	if wErr := bRoot.WriteAtomic(subRel, existing, 0o600); wErr != nil {
 		return fmt.Errorf("write backup for %s: %w", targetRel, wErr)
 	}
 	return nil

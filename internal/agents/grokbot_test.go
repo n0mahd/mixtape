@@ -4,6 +4,7 @@ package agents
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/secret"
+	"github.com/n0mahd/mixtape/internal/safefs"
 )
 
 func TestGrokBotDiscoverCollectAndExclusions(t *testing.T) {
@@ -236,5 +238,176 @@ func TestGrokBotLocalProviderPushGuardsAndBackup(t *testing.T) {
 	}
 	if string(stillOutside) != "untouched" {
 		t.Fatalf("symlink target was modified: %q", string(stillOutside))
+	}
+}
+
+func TestGrokBotPushDotDirSymlinkBackupAndSameSecondCollision(t *testing.T) {
+	dir := t.TempDir()
+	backupRoot := filepath.Join(t.TempDir(), "nested", "replaced")
+	if err := os.WriteFile(filepath.Join(dir, "AGENTS.md"), []byte("v1 instructions\n"), 0o600); err != nil {
+		t.Fatalf("seed AGENTS.md: %v", err)
+	}
+
+	// 1. DataDir == "." works cleanly through the already-pinned safefs.Root handle,
+	//    and two same-second pushes create distinct backup files (.1 suffix).
+	t.Chdir(dir)
+	fixedNow := func() time.Time { return time.Unix(1700009999, 0) }
+	prov := &GrokBotLocalProvider{
+		DataDir:   ".",
+		BackupDir: backupRoot,
+		Now:       fixedNow,
+	}
+	cfg := coreagents.WorkspaceConfig{Slug: "grok-dot", Provider: coreagents.ProviderGrokBot, Mode: coreagents.SyncModeTwoWay}
+
+	if err := prov.Push(context.Background(), cfg, nil, []coreagents.RemoteFile{
+		{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "v2 instructions\n"},
+		{RelPath: "memory/dot.md", Kind: coreagents.FileKindMemory, Content: "# Dot Note\n"},
+		{RelPath: "rules/dot.md", Kind: coreagents.FileKindMemory, Content: "# Dot Rule\n"},
+	}); err != nil {
+		t.Fatalf("first Push with DataDir='.': %v", err)
+	}
+	if err := prov.Push(context.Background(), cfg, nil, []coreagents.RemoteFile{
+		{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "v3 instructions\n"},
+	}); err != nil {
+		t.Fatalf("second same-second Push with DataDir='.': %v", err)
+	}
+
+	// Verify final written target and both distinct backups within the same Unix second.
+	//nolint:gosec // test reads temp file
+	finalMD, err := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
+	if err != nil || string(finalMD) != "v3 instructions\n" {
+		t.Fatalf("final AGENTS.md = (%q, %v), want v3 instructions", string(finalMD), err)
+	}
+	bk1 := filepath.Join(backupRoot, "grokbot", "1700009999", "AGENTS.md")
+	bk2 := filepath.Join(backupRoot, "grokbot", "1700009999", "AGENTS.md.1")
+	//nolint:gosec // test reads temp backup file
+	rawBk1, err1 := os.ReadFile(bk1)
+	//nolint:gosec // test reads temp backup file
+	rawBk2, err2 := os.ReadFile(bk2)
+	if err1 != nil || string(rawBk1) != "v1 instructions\n" {
+		t.Fatalf("first backup = (%q, %v), want v1 instructions", string(rawBk1), err1)
+	}
+	if err2 != nil || string(rawBk2) != "v2 instructions\n" {
+		t.Fatalf("second same-second backup = (%q, %v), want v2 instructions", string(rawBk2), err2)
+	}
+	if info, statErr := os.Lstat(bk2); statErr != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("backup mode = (%v, %v), want 0600", info, statErr)
+	}
+
+	// 2. Symlinked backup leaf directory is refused without writing to outside target.
+	outsideBackup := t.TempDir()
+	symBackupLeaf := filepath.Join(t.TempDir(), "sym-backup-leaf")
+	if symErr := os.Symlink(outsideBackup, symBackupLeaf); symErr != nil {
+		t.Fatalf("symlink backup leaf: %v", symErr)
+	}
+	provSymLeaf := &GrokBotLocalProvider{
+		DataDir:   ".",
+		BackupDir: symBackupLeaf,
+		Now:       fixedNow,
+	}
+	pushErr := provSymLeaf.Push(context.Background(), cfg, nil, []coreagents.RemoteFile{
+		{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "v4 instructions\n"},
+	})
+	if pushErr == nil || !errors.Is(pushErr, safefs.ErrSymlink) {
+		t.Fatalf("expected ErrSymlink for symlinked backup leaf, got: %v", pushErr)
+	}
+	entries, readDirErr := os.ReadDir(outsideBackup)
+	if readDirErr != nil || len(entries) != 0 {
+		t.Fatalf("outside symlinked backup dir was modified: entries=%v err=%v", entries, readDirErr)
+	}
+
+	// 3. Symlinked backup target file inside a real backup dir is refused.
+	outsideFile := filepath.Join(t.TempDir(), "outside-target.md")
+	if wErr := os.WriteFile(outsideFile, []byte("untouched"), 0o600); wErr != nil {
+		t.Fatalf("write outsideFile: %v", wErr)
+	}
+	realBackupDir := t.TempDir()
+	bkSubDir := filepath.Join(realBackupDir, "grokbot", "1700009999")
+	if mkErr := os.MkdirAll(bkSubDir, 0o700); mkErr != nil {
+		t.Fatalf("mkdir bkSubDir: %v", mkErr)
+	}
+	if linkErr := os.Symlink(outsideFile, filepath.Join(bkSubDir, "AGENTS.md")); linkErr != nil {
+		t.Fatalf("symlink backup file: %v", linkErr)
+	}
+	provSymFile := &GrokBotLocalProvider{
+		DataDir:   ".",
+		BackupDir: realBackupDir,
+		Now:       fixedNow,
+	}
+	pushErr = provSymFile.Push(context.Background(), cfg, nil, []coreagents.RemoteFile{
+		{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "v4 instructions\n"},
+	})
+	if pushErr == nil || !errors.Is(pushErr, safefs.ErrSymlink) {
+		t.Fatalf("expected ErrSymlink for symlinked backup file, got: %v", pushErr)
+	}
+	//nolint:gosec // test reads temp file
+	stillOutside, readOutErr := os.ReadFile(outsideFile)
+	if readOutErr != nil || string(stillOutside) != "untouched" {
+		t.Fatalf("symlinked backup target was modified: (%q, %v)", string(stillOutside), readOutErr)
+	}
+}
+
+func TestGrokBotDiscoveryDepthParityAndSnapshotCollisions(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite := func(rel, body string) {
+		t.Helper()
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	// Valid depth-0 rules/agents and depth-(MaxWorkspaceWalkDepth-1) memory-v2 files.
+	mustWrite("AGENTS.md", "# Grok\n")
+	mustWrite("rules/top.md", "# Top rule\n")
+	mustWrite("rules/nested/ignored.md", "# Too deep rule\n")
+	mustWrite("agents/top.md", "# Top agent\n")
+	mustWrite("agents/nested/ignored.md", "# Too deep agent\n")
+	mustWrite("memory-v2/a/b/c/ok.md", "# Depth 3 ok\n")
+	mustWrite("memory-v2/a/b/c/d/too-deep.md", "# Depth 4 too deep for memory-v2\n")
+
+	discovered, err := DiscoverGrokBotAgents(context.Background(), GrokBotCollectOptions{
+		DataDir: dir,
+		Now:     func() time.Time { return time.Unix(1700000000, 0) },
+	})
+	if err != nil {
+		t.Fatalf("DiscoverGrokBotAgents: %v", err)
+	}
+	if len(discovered) != 1 || discovered[0].NotesCount != 3 {
+		t.Fatalf("expected NotesCount == 3 matching CollectGrokBotSnapshot depth caps, got %+v", discovered)
+	}
+
+	// Overlong path (>256 bytes) must be skipped with CompleteInventory=false rather than aborting snapshot.
+	longSeg := strings.Repeat("a", 120)
+	mustWrite("memory/"+longSeg+"/"+longSeg+"/overlong.md", "# Too long relpath\n")
+
+	// Also test directory case-folding collision on case-sensitive filesystems (Linux).
+	mustWrite("memory/Sub/a.md", "# Upper\n")
+	mustWrite("memory/sub/b.md", "# Lower\n")
+
+	snap, err := CollectGrokBotSnapshot(context.Background(), GrokBotCollectOptions{
+		DataDir: dir,
+		Now:     func() time.Time { return time.Unix(1700000000, 0) },
+	})
+	if err != nil {
+		t.Fatalf("CollectGrokBotSnapshot aborted instead of skipping offending files: %v", err)
+	}
+	if snap.CompleteInventory {
+		t.Fatal("expected CompleteInventory=false when offending paths were skipped")
+	}
+	foundTop := false
+	for _, f := range snap.Files {
+		if f.RelPath == "memory/rules/top.md" {
+			foundTop = true
+		}
+		if strings.Contains(f.RelPath, "overlong.md") {
+			t.Fatalf("overlong path leaked into snapshot: %s", f.RelPath)
+		}
+	}
+	if !foundTop {
+		t.Fatalf("expected valid files to survive alongside skipped paths: %+v", snap.Files)
 	}
 }

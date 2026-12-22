@@ -201,3 +201,47 @@ func TestMuseLocalProviderPushGuardsAndBackup(t *testing.T) {
 		}
 	}
 }
+
+func TestMuseSnapshotCollisionAndOverlongPathSkipsGracefully(t *testing.T) {
+	dir := t.TempDir()
+	mustWrite := func(rel, body string) {
+		t.Helper()
+		full := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	mustWrite("AGENTS.md", "# Muse\n")
+	mustWrite("memory/clean.md", "# Clean\n")
+	longSeg := strings.Repeat("m", 120)
+	mustWrite("memory/"+longSeg+"/"+longSeg+"/overlong.md", "# Too long\n")
+	mustWrite("memory/Topic/a.md", "# Upper\n")
+	mustWrite("memory/topic/b.md", "# Lower\n")
+
+	snap, err := CollectMuseSnapshot(context.Background(), MuseCollectOptions{
+		DataDir: dir,
+		Now:     func() time.Time { return time.Unix(1700000000, 0) },
+	})
+	if err != nil {
+		t.Fatalf("CollectMuseSnapshot aborted instead of skipping offending files: %v", err)
+	}
+	if snap.CompleteInventory {
+		t.Fatal("expected CompleteInventory=false when offending paths were skipped")
+	}
+	foundClean := false
+	for _, f := range snap.Files {
+		if f.RelPath == "memory/clean.md" {
+			foundClean = true
+		}
+		if strings.Contains(f.RelPath, "overlong.md") {
+			t.Fatalf("overlong path leaked into muse snapshot: %s", f.RelPath)
+		}
+	}
+	if !foundClean {
+		t.Fatalf("expected valid memory/clean.md to survive: %+v", snap.Files)
+	}
+}

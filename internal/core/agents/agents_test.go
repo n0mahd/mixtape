@@ -1532,3 +1532,233 @@ func TestApplyConflictResolutionAndBuildPushConfirmation(t *testing.T) {
 		t.Fatalf("PushConfirmation PlanHash not deterministic: %q vs %q", confA.PlanHash, confB.PlanHash)
 	}
 }
+
+func TestPlanMigrationSelfClobberCollisionsGlobalChannelsAndBundleCaps(t *testing.T) {
+	baseCfg := agents.WorkspaceConfig{
+		Slug:        mustSlug(t, "ops-openbot"),
+		Provider:    agents.ProviderOpenBot,
+		DisplayName: "Ops OpenBot",
+		Mode:        agents.SyncModeBackup,
+		Machine:     "workstation",
+	}
+
+	// 1. Reject target.Slug == source.Slug for all agent workspace targets to prevent self-clobber.
+	wsSimple := agents.WorkspaceView{
+		Config: baseCfg,
+		Instructions: &agents.WorkspaceFile{
+			RelPath: "INSTRUCTIONS.md",
+			Kind:    agents.FileKindInstruction,
+			Body:    kernel.NewUntrusted(kernel.Markdown("# Rules\n")),
+		},
+	}
+	for _, kind := range []agents.MigrationTargetKind{
+		agents.TargetOpenBot,
+		agents.TargetGrokBot,
+		agents.TargetMuse,
+	} {
+		if _, err := agents.PlanMigration(wsSimple, agents.MigrationTarget{
+			Kind: kind,
+			Slug: baseCfg.Slug,
+		}, agents.MigrationCopy, agents.AllMigrationCategories()); err == nil {
+			t.Fatalf("PlanMigration(%s) accepted target.Slug == source.Slug", kind)
+		}
+	}
+
+	// 2. planMixtapeGlobalMigration disambiguates memory/channels/ops.md + channels/ops.md with zero duplicate targets.
+	wsBothChannels := agents.WorkspaceView{
+		Config: baseCfg,
+		Memory: []agents.WorkspaceFile{
+			{
+				RelPath: "memory/channels/ops.md",
+				Kind:    agents.FileKindMemory,
+				Body:    kernel.NewUntrusted(kernel.Markdown("# Memory Channels Ops\n")),
+			},
+		},
+		Channels: []agents.WorkspaceFile{
+			{
+				RelPath: "channels/ops.md",
+				Kind:    agents.FileKindChannel,
+				Body:    kernel.NewUntrusted(kernel.Markdown("# Channel Ops\n")),
+			},
+		},
+	}
+	globalPlan, err := agents.PlanMigration(wsBothChannels, agents.MigrationTarget{
+		Kind: agents.TargetMixtapeGlobal,
+	}, agents.MigrationCopy, agents.AllMigrationCategories())
+	if err != nil {
+		t.Fatalf("PlanMigration(TargetMixtapeGlobal with both memory/channels/ops.md and channels/ops.md): %v", err)
+	}
+	if len(globalPlan.Files) != 2 {
+		t.Fatalf("expected 2 unique target files, got %d: %+v", len(globalPlan.Files), globalPlan.Files)
+	}
+	if strings.EqualFold(globalPlan.Files[0].RelPath, globalPlan.Files[1].RelPath) {
+		t.Fatalf("duplicate target paths emitted: %+v", globalPlan.Files)
+	}
+
+	// 3. PlanMigration rejects case-folding and file-vs-directory collisions.
+	for _, tc := range []struct {
+		name  string
+		paths []string
+	}{
+		{"case collision", []string{"memory/Note.md", "memory/note.md"}},
+		{"dir case collision", []string{"memory/Sub/a.md", "memory/sub/b.md"}},
+		{"file vs dir collision", []string{"memory/foo", "memory/foo/bar.md"}},
+	} {
+		t.Run("migration_"+tc.name, func(t *testing.T) {
+			var mem []agents.WorkspaceFile
+			for _, p := range tc.paths {
+				mem = append(mem, agents.WorkspaceFile{
+					RelPath: p,
+					Kind:    agents.FileKindMemory,
+					Body:    kernel.NewUntrusted(kernel.Markdown("# Body\n")),
+				})
+			}
+			wsCol := agents.WorkspaceView{Config: baseCfg, Memory: mem}
+			if _, err := agents.PlanMigration(wsCol, agents.MigrationTarget{
+				Kind: agents.TargetGrokBot,
+				Slug: mustSlug(t, "dest-grok"),
+			}, agents.MigrationCopy, agents.AllMigrationCategories()); err == nil {
+				t.Fatalf("PlanMigration accepted %s", tc.name)
+			}
+		})
+	}
+
+	// 4. PlanPortableBundle enforces MANIFEST.JSON reservation, case-folding/file-vs-dir collisions, NUL bytes, and caps.
+	for _, tc := range []struct {
+		name string
+		mem  []agents.WorkspaceFile
+	}{
+		{
+			name: "MANIFEST.JSON reserved",
+			mem: []agents.WorkspaceFile{{
+				RelPath: "MANIFEST.JSON",
+				Kind:    agents.FileKindMemory,
+				Body:    kernel.NewUntrusted(kernel.Markdown("{}\n")),
+			}},
+		},
+		{
+			name: "NUL byte",
+			mem: []agents.WorkspaceFile{{
+				RelPath: "memory/nul.md",
+				Kind:    agents.FileKindMemory,
+				Body:    kernel.NewUntrusted(kernel.Markdown("bad\x00content")),
+			}},
+		},
+		{
+			name: "oversized single file",
+			mem: []agents.WorkspaceFile{{
+				RelPath: "memory/huge.md",
+				Kind:    agents.FileKindMemory,
+				Body:    kernel.NewUntrusted(kernel.Markdown(strings.Repeat("a", agents.MaxFileBytes+1))),
+			}},
+		},
+		{
+			name: "case collision",
+			mem: []agents.WorkspaceFile{
+				{RelPath: "memory/A.md", Kind: agents.FileKindMemory, Body: kernel.NewUntrusted(kernel.Markdown("# A\n"))},
+				{RelPath: "memory/a.md", Kind: agents.FileKindMemory, Body: kernel.NewUntrusted(kernel.Markdown("# a\n"))},
+			},
+		},
+		{
+			name: "file vs dir collision",
+			mem: []agents.WorkspaceFile{
+				{RelPath: "memory/x", Kind: agents.FileKindMemory, Body: kernel.NewUntrusted(kernel.Markdown("# X\n"))},
+				{RelPath: "memory/x/y.md", Kind: agents.FileKindMemory, Body: kernel.NewUntrusted(kernel.Markdown("# Y\n"))},
+			},
+		},
+	} {
+		t.Run("bundle_"+tc.name, func(t *testing.T) {
+			wsBad := agents.WorkspaceView{Config: baseCfg, Memory: tc.mem}
+			if _, err := agents.PlanPortableBundle(wsBad, agents.AllMigrationCategories()); err == nil {
+				t.Fatalf("PlanPortableBundle accepted %s", tc.name)
+			}
+		})
+	}
+
+	// Exceeding MaxFilesPerWorkspace and MaxBundleBytes.
+	tooMany := make([]agents.WorkspaceFile, 0, agents.MaxFilesPerWorkspace+1)
+	for i := range agents.MaxFilesPerWorkspace + 1 {
+		tooMany = append(tooMany, agents.WorkspaceFile{
+			RelPath: "memory/n-" + strconv.Itoa(i) + ".md",
+			Kind:    agents.FileKindMemory,
+			Body:    kernel.NewUntrusted(kernel.Markdown("ok\n")),
+		})
+	}
+	if _, err := agents.PlanPortableBundle(agents.WorkspaceView{Config: baseCfg, Memory: tooMany}, agents.AllMigrationCategories()); err == nil {
+		t.Fatal("PlanPortableBundle accepted > MaxFilesPerWorkspace files")
+	}
+
+	chunk := strings.Repeat("b", agents.MaxFileBytes)
+	overCount := (agents.MaxBundleBytes / agents.MaxFileBytes) + 1
+	tooBig := make([]agents.WorkspaceFile, 0, overCount)
+	for i := range overCount {
+		tooBig = append(tooBig, agents.WorkspaceFile{
+			RelPath: "memory/b-" + strconv.Itoa(i) + ".md",
+			Kind:    agents.FileKindMemory,
+			Body:    kernel.NewUntrusted(kernel.Markdown(chunk)),
+		})
+	}
+	if _, err := agents.PlanPortableBundle(agents.WorkspaceView{Config: baseCfg, Memory: tooBig}, agents.AllMigrationCategories()); err == nil {
+		t.Fatal("PlanPortableBundle accepted bundle exceeding MaxBundleBytes")
+	}
+}
+
+func TestApplyConflictResolutionLocalDeleteRejectsKeepLocal(t *testing.T) {
+	slug := mustSlug(t, "local-del-bot")
+	baseBody := "base instructions\n"
+	remoteBody := "remote instructions\n"
+
+	baseState := agents.SyncState{
+		Slug:     slug,
+		Provider: agents.ProviderGrokBot,
+		Files: map[string]agents.FileSyncEntry{
+			"INSTRUCTIONS.md": {
+				RelPath:    "INSTRUCTIONS.md",
+				Kind:       agents.FileKindInstruction,
+				BaseSHA256: agents.ContentSHA256(baseBody),
+			},
+		},
+	}
+	// File deleted locally while remote still holds it.
+	localFiles := map[string]agents.LocalFileState{}
+	remoteSnap := agents.RemoteSnapshot{
+		Provider:          agents.ProviderGrokBot,
+		FetchedAt:         2000,
+		CompleteInventory: true,
+		Files: []agents.RemoteFile{
+			{RelPath: "INSTRUCTIONS.md", Kind: agents.FileKindInstruction, Content: remoteBody, RemoteRev: "rev-3"},
+		},
+	}
+
+	plan := agents.Reconcile(baseState, localFiles, remoteSnap, agents.SyncModeTwoWay)
+	if !plan.HasConflicts() || len(plan.Actions) != 1 || plan.Actions[0].Conflict == nil {
+		t.Fatalf("expected local-delete conflict, got %+v", plan)
+	}
+	conf := *plan.Actions[0].Conflict
+	if conf.LocalSHA256 != "" || conf.RemoteSHA256 == "" {
+		t.Fatalf("unexpected local-delete conflict digests: %+v", conf)
+	}
+
+	confState := baseState
+	confState.Conflicts = []agents.Conflict{conf}
+
+	// KeepLocal must be rejected because remote deletion is not supported (prevents infinite conflict loop).
+	if _, err := agents.ApplyConflictResolution(confState, "INSTRUCTIONS.md", agents.ConflictKeepLocal); err == nil {
+		t.Fatal("ApplyConflictResolution(ConflictKeepLocal) unexpectedly succeeded on local-delete conflict")
+	} else if !strings.Contains(strings.ToLower(err.Error()), "remote deletion") {
+		t.Fatalf("expected error explaining remote deletion is not supported, got: %v", err)
+	}
+
+	// KeepRemote must still resolve cleanly and restore the remote file on the next reconcile.
+	resolved, err := agents.ApplyConflictResolution(confState, "INSTRUCTIONS.md", agents.ConflictKeepRemote)
+	if err != nil {
+		t.Fatalf("ApplyConflictResolution(ConflictKeepRemote): %v", err)
+	}
+	if len(resolved.Conflicts) != 0 {
+		t.Fatalf("expected conflict cleared, got %+v", resolved.Conflicts)
+	}
+	nextPlan := agents.Reconcile(resolved, localFiles, remoteSnap, agents.SyncModeTwoWay)
+	if len(nextPlan.Actions) != 1 || nextPlan.Actions[0].Kind != agents.ActionWriteLocal {
+		t.Fatalf("expected ActionWriteLocal after KeepRemote on local-delete conflict, got %+v", nextPlan.Actions)
+	}
+}

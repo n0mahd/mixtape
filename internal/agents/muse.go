@@ -145,7 +145,7 @@ func (p *MuseLocalProvider) Push(ctx context.Context, _ coreagents.WorkspaceConf
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := pushManagedMarkdownFile(root, cleanDataDir, p.BackupDir, "muse", nowUnix, w.targetRel, w.content); err != nil {
+		if err := pushManagedMarkdownFile(root, p.BackupDir, "muse", nowUnix, w.targetRel, w.content); err != nil {
 			return err
 		}
 	}
@@ -244,14 +244,17 @@ func CollectMuseSnapshot(ctx context.Context, opts MuseCollectOptions) (coreagen
 
 	complete := true
 	var files []coreagents.RemoteFile
-	seenLower := make(map[string]struct{})
+	paths := newSnapshotPathTracker()
 	addFile := func(relPath string, kind coreagents.WorkspaceFileKind, content string) {
 		if len(files) >= coreagents.MaxFilesPerWorkspace {
 			complete = false
 			return
 		}
-		lower := strings.ToLower(relPath)
-		if _, dup := seenLower[lower]; dup {
+		if coreagents.ValidateRemoteRelPath(relPath) != nil {
+			complete = false
+			return
+		}
+		if !paths.canAdd(relPath) {
 			complete = false
 			return
 		}
@@ -262,7 +265,7 @@ func CollectMuseSnapshot(ctx context.Context, opts MuseCollectOptions) (coreagen
 		if !ok {
 			return
 		}
-		seenLower[lower] = struct{}{}
+		paths.add(relPath)
 		files = append(files, coreagents.RemoteFile{
 			RelPath: relPath,
 			Kind:    kind,

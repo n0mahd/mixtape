@@ -273,6 +273,10 @@ func BuildDiscoveredAgents(home string, cfg Config) []coreagents.DiscoveredAgent
 			if item.Machine == "" && cfg.Machine != "" {
 				item.Machine = cfg.Machine
 			}
+			// Clear per-pass detection timestamp on heartbeat reports (matching
+			// CookieDomainsDiscovered; Report.At carries the heartbeat timestamp)
+			// so Hub sameClientReport dedup and the 60s disk-write throttle hold.
+			item.DetectedAt = 0
 			discovered = append(discovered, item)
 		}
 	}

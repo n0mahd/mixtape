@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -134,5 +135,136 @@ func TestWritePortableBundleZipDeterministicNonExecAndSecretFree(t *testing.T) {
 	// Nil writer is rejected.
 	if _, err := WritePortableBundleZip(nil, ws, coreagents.AllMigrationCategories()); err == nil {
 		t.Fatal("WritePortableBundleZip accepted nil writer")
+	}
+}
+
+func TestWritePortableBundleZipCapsCollisionsAndNULRefusals(t *testing.T) {
+	baseCfg := coreagents.WorkspaceConfig{
+		Slug:        kernel.Slug("ops-agent"),
+		Provider:    coreagents.ProviderOpenBot,
+		DisplayName: "Ops Agent",
+		Mode:        coreagents.SyncModeBackup,
+	}
+
+	makeWS := func(mem ...coreagents.WorkspaceFile) coreagents.WorkspaceView {
+		return coreagents.WorkspaceView{
+			Config: baseCfg,
+			Memory: mem,
+		}
+	}
+	makePlan := func(files ...coreagents.PlannedFile) coreagents.PortableBundlePlan {
+		return coreagents.PortableBundlePlan{
+			Manifest: coreagents.PortableBundleManifest{
+				Schema:      coreagents.PortableBundleSchemaVersion,
+				SourceSlug:  baseCfg.Slug,
+				Provider:    baseCfg.Provider,
+				DisplayName: baseCfg.DisplayName,
+			},
+			Files: files,
+		}
+	}
+
+	// 1. NUL byte in file content is refused in both PlanPortableBundle and WritePortableBundleZip.
+	wsNUL := makeWS(coreagents.WorkspaceFile{
+		RelPath: "memory/nul.md",
+		Kind:    coreagents.FileKindMemory,
+		Body:    kernel.NewUntrusted(kernel.Markdown("hello\x00world")),
+	})
+	var buf bytes.Buffer
+	if _, err := WritePortableBundleZip(&buf, wsNUL, coreagents.AllMigrationCategories()); err == nil {
+		t.Fatal("WritePortableBundleZip accepted NUL byte")
+	}
+	if _, err := writePortableBundlePlanZip(&buf, makePlan(coreagents.PlannedFile{
+		RelPath: "memory/nul.md", Content: "hello\x00world",
+	})); err == nil {
+		t.Fatal("writePortableBundlePlanZip accepted NUL byte")
+	}
+
+	// 2. Single file > MaxFileBytes is refused.
+	bigSingle := strings.Repeat("a", coreagents.MaxFileBytes+1)
+	wsBigFile := makeWS(coreagents.WorkspaceFile{
+		RelPath: "memory/big.md",
+		Kind:    coreagents.FileKindMemory,
+		Body:    kernel.NewUntrusted(kernel.Markdown(bigSingle)),
+	})
+	if _, err := WritePortableBundleZip(&buf, wsBigFile, coreagents.AllMigrationCategories()); err == nil {
+		t.Fatal("WritePortableBundleZip accepted file > MaxFileBytes")
+	}
+	if _, err := writePortableBundlePlanZip(&buf, makePlan(coreagents.PlannedFile{
+		RelPath: "memory/big.md", Content: bigSingle,
+	})); err == nil {
+		t.Fatal("writePortableBundlePlanZip accepted file > MaxFileBytes")
+	}
+
+	// 3. > MaxFilesPerWorkspace files is refused.
+	manyMem := make([]coreagents.WorkspaceFile, 0, coreagents.MaxFilesPerWorkspace+1)
+	manyPlanned := make([]coreagents.PlannedFile, 0, coreagents.MaxFilesPerWorkspace+1)
+	for i := range coreagents.MaxFilesPerWorkspace + 1 {
+		rel := "memory/f-" + strconv.Itoa(i) + ".md"
+		manyMem = append(manyMem, coreagents.WorkspaceFile{
+			RelPath: rel,
+			Kind:    coreagents.FileKindMemory,
+			Body:    kernel.NewUntrusted(kernel.Markdown("ok\n")),
+		})
+		manyPlanned = append(manyPlanned, coreagents.PlannedFile{RelPath: rel, Content: "ok\n"})
+	}
+	if _, err := WritePortableBundleZip(&buf, makeWS(manyMem...), coreagents.AllMigrationCategories()); err == nil {
+		t.Fatal("WritePortableBundleZip accepted > MaxFilesPerWorkspace files")
+	}
+	if _, err := writePortableBundlePlanZip(&buf, makePlan(manyPlanned...)); err == nil {
+		t.Fatal("writePortableBundlePlanZip accepted > MaxFilesPerWorkspace files")
+	}
+
+	// 4. Total uncompressed size > MaxBundleBytes is refused.
+	chunk := strings.Repeat("x", coreagents.MaxFileBytes)
+	countOver := (coreagents.MaxBundleBytes / coreagents.MaxFileBytes) + 1
+	overMem := make([]coreagents.WorkspaceFile, 0, countOver)
+	overPlanned := make([]coreagents.PlannedFile, 0, countOver)
+	for i := range countOver {
+		rel := "memory/chunk-" + strconv.Itoa(i) + ".md"
+		overMem = append(overMem, coreagents.WorkspaceFile{
+			RelPath: rel,
+			Kind:    coreagents.FileKindMemory,
+			Body:    kernel.NewUntrusted(kernel.Markdown(chunk)),
+		})
+		overPlanned = append(overPlanned, coreagents.PlannedFile{RelPath: rel, Content: chunk})
+	}
+	if _, err := WritePortableBundleZip(&buf, makeWS(overMem...), coreagents.AllMigrationCategories()); err == nil {
+		t.Fatal("WritePortableBundleZip accepted bundle exceeding MaxBundleBytes")
+	}
+	if _, err := writePortableBundlePlanZip(&buf, makePlan(overPlanned...)); err == nil {
+		t.Fatal("writePortableBundlePlanZip accepted bundle exceeding MaxBundleBytes")
+	}
+
+	// 5. Reserved MANIFEST.JSON, case-folding collisions, directory case collisions, and file-vs-dir collisions.
+	collisionCases := []struct {
+		name  string
+		paths []string
+	}{
+		{"reserved manifest.json uppercase", []string{"MANIFEST.JSON"}},
+		{"file case collision", []string{"memory/Note.md", "memory/note.md"}},
+		{"dir case collision", []string{"memory/Sub/a.md", "memory/sub/b.md"}},
+		{"file vs dir collision", []string{"memory/foo", "memory/foo/bar.md"}},
+	}
+	for _, tc := range collisionCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var mem []coreagents.WorkspaceFile
+			var pf []coreagents.PlannedFile
+			for _, p := range tc.paths {
+				mem = append(mem, coreagents.WorkspaceFile{
+					RelPath: p,
+					Kind:    coreagents.FileKindMemory,
+					Body:    kernel.NewUntrusted(kernel.Markdown("# note\n")),
+				})
+				pf = append(pf, coreagents.PlannedFile{RelPath: p, Content: "# note\n"})
+			}
+			var out bytes.Buffer
+			if _, err := WritePortableBundleZip(&out, makeWS(mem...), coreagents.AllMigrationCategories()); err == nil {
+				t.Fatalf("%s: WritePortableBundleZip unexpectedly succeeded", tc.name)
+			}
+			if _, err := writePortableBundlePlanZip(&out, makePlan(pf...)); err == nil {
+				t.Fatalf("%s: writePortableBundlePlanZip unexpectedly succeeded", tc.name)
+			}
+		})
 	}
 }

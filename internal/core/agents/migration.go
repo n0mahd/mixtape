@@ -22,6 +22,10 @@ import (
 // inside a portable agent workspace export archive.
 const PortableBundleSchemaVersion = 1
 
+// MaxBundleBytes caps the total uncompressed byte size of a portable agent
+// workspace bundle export (32 MiB).
+const MaxBundleBytes = 32 * 1024 * 1024
+
 // MigrationTargetKind identifies the destination platform for an agent workspace migration.
 type MigrationTargetKind string
 
@@ -382,6 +386,9 @@ func PlanMigration(
 			existing := map[kernel.Slug]struct{}{validSourceSlug: {}}
 			resolvedTarget.Slug = DeriveWorkspaceSlug(baseName, resolvedTarget.ExternalID, existing)
 		}
+		if resolvedTarget.Slug == validSourceSlug {
+			return MigrationPlan{}, fmt.Errorf("target workspace slug %q cannot match source workspace slug", resolvedTarget.Slug)
+		}
 		if resolvedTarget.DisplayName == "" {
 			resolvedTarget.DisplayName = source.Config.EffectiveDisplayName()
 		}
@@ -405,13 +412,15 @@ func PlanMigration(
 			fmt.Sprintf("Move mode keeps %s intact until the migrated files are reviewed and committed.", validSourceSlug))
 	}
 
+	tracker := newRelPathCollisionTracker()
+
 	switch resolvedTarget.Kind {
 	case TargetOpenBot, TargetGrokBot, TargetMuse:
-		if err := planAgentWorkspaceMigration(&plan, source, resolvedTarget, cats); err != nil {
+		if err := planAgentWorkspaceMigration(&plan, tracker, source, resolvedTarget, cats); err != nil {
 			return MigrationPlan{}, err
 		}
 	case TargetMixtapeGlobal:
-		if err := planMixtapeGlobalMigration(&plan, source, cats); err != nil {
+		if err := planMixtapeGlobalMigration(&plan, tracker, source, cats); err != nil {
 			return MigrationPlan{}, err
 		}
 	}
@@ -422,6 +431,7 @@ func PlanMigration(
 
 func planAgentWorkspaceMigration(
 	plan *MigrationPlan,
+	tracker *relPathCollisionTracker,
 	source WorkspaceView,
 	target MigrationTarget,
 	cats MigrationCategories,
@@ -447,14 +457,20 @@ func planAgentWorkspaceMigration(
 	if err != nil {
 		return fmt.Errorf("build target workspace.toml: %w", err)
 	}
-	addPlannedFile(plan, wsPrefix+WorkspaceConfigFile, WorkspaceConfigFile, "config", cfgText)
+	if err := addPlannedFile(plan, tracker, wsPrefix+WorkspaceConfigFile, WorkspaceConfigFile, "config", cfgText); err != nil {
+		return err
+	}
 
 	sameProvider := source.Config.Provider == targetProv
 
 	if cats.Instructions && source.Instructions != nil {
 		body := string(source.Instructions.Body.Raw())
 		relPath := wsPrefix + InstructionsFile
-		if tryAddPlannedFile(plan, relPath, source.Instructions.RelPath, "instructions", body) {
+		added, addErr := tryAddPlannedFile(plan, tracker, relPath, source.Instructions.RelPath, "instructions", body)
+		if addErr != nil {
+			return addErr
+		}
+		if added {
 			bucket := CompatAdapted
 			summary := fmt.Sprintf("Adapted agent instructions from %s into %s workspace instructions.",
 				source.Config.Provider.DisplayName(), targetProv.DisplayName())
@@ -481,7 +497,11 @@ func planAgentWorkspaceMigration(
 				continue
 			}
 			targetPath := wsPrefix + rel
-			if tryAddPlannedFile(plan, targetPath, mf.RelPath, "memory", string(mf.Body.Raw())) {
+			added, addErr := tryAddPlannedFile(plan, tracker, targetPath, mf.RelPath, "memory", string(mf.Body.Raw()))
+			if addErr != nil {
+				return addErr
+			}
+			if added {
 				plan.Compatibility = append(plan.Compatibility, CompatibilityItem{
 					Bucket:     CompatExact,
 					Category:   "memory",
@@ -499,7 +519,11 @@ func planAgentWorkspaceMigration(
 				continue
 			}
 			targetPath := wsPrefix + rel
-			if tryAddPlannedFile(plan, targetPath, cf.RelPath, "memory", string(cf.Body.Raw())) {
+			added, addErr := tryAddPlannedFile(plan, tracker, targetPath, cf.RelPath, "memory", string(cf.Body.Raw()))
+			if addErr != nil {
+				return addErr
+			}
+			if added {
 				bucket := CompatExact
 				summary := "Channel memory note copied without changes."
 				if targetProv != ProviderOpenBot {
@@ -526,7 +550,11 @@ func planAgentWorkspaceMigration(
 				continue
 			}
 			targetPath := wsPrefix + rel
-			if tryAddPlannedFile(plan, targetPath, rf.RelPath, "routines", string(rf.Body.Raw())) {
+			added, addErr := tryAddPlannedFile(plan, tracker, targetPath, rf.RelPath, "routines", string(rf.Body.Raw()))
+			if addErr != nil {
+				return addErr
+			}
+			if added {
 				bucket := CompatAdapted
 				summary := fmt.Sprintf("Saved routine as reference Markdown because %s does not run scheduled routines natively.", targetProv.DisplayName())
 				if targetProv == ProviderOpenBot {
@@ -551,7 +579,11 @@ func planAgentWorkspaceMigration(
 	if cats.Skills {
 		if source.SkillsDoc != nil {
 			targetPath := wsPrefix + SkillsDocFile
-			if tryAddPlannedFile(plan, targetPath, source.SkillsDoc.RelPath, "skills", string(source.SkillsDoc.Body.Raw())) {
+			added, addErr := tryAddPlannedFile(plan, tracker, targetPath, source.SkillsDoc.RelPath, "skills", string(source.SkillsDoc.Body.Raw()))
+			if addErr != nil {
+				return addErr
+			}
+			if added {
 				plan.Compatibility = append(plan.Compatibility, CompatibilityItem{
 					Bucket:     CompatRelink,
 					Category:   "skills",
@@ -576,7 +608,11 @@ func planAgentWorkspaceMigration(
 
 	if cats.MCP && source.MCPServers != nil {
 		targetPath := wsPrefix + MCPServersFile
-		if tryAddPlannedFile(plan, targetPath, source.MCPServers.RelPath, "mcp", string(source.MCPServers.Body.Raw())) {
+		added, addErr := tryAddPlannedFile(plan, tracker, targetPath, source.MCPServers.RelPath, "mcp", string(source.MCPServers.Body.Raw()))
+		if addErr != nil {
+			return addErr
+		}
+		if added {
 			notice := fmt.Sprintf("MCP server metadata was copied to %s, but credentials never migrate; re-link keys in Mixtape's keystore or %s.",
 				targetPath, targetProv.DisplayName())
 			plan.RelinkNotices = append(plan.RelinkNotices, notice)
@@ -595,6 +631,7 @@ func planAgentWorkspaceMigration(
 
 func planMixtapeGlobalMigration(
 	plan *MigrationPlan,
+	tracker *relPathCollisionTracker,
 	source WorkspaceView,
 	cats MigrationCategories,
 ) error {
@@ -602,7 +639,11 @@ func planMixtapeGlobalMigration(
 
 	if cats.Instructions && source.Instructions != nil {
 		targetPath := "AGENTS.md"
-		if tryAddPlannedFile(plan, targetPath, source.Instructions.RelPath, "instructions", string(source.Instructions.Body.Raw())) {
+		added, addErr := tryAddPlannedFile(plan, tracker, targetPath, source.Instructions.RelPath, "instructions", string(source.Instructions.Body.Raw()))
+		if addErr != nil {
+			return addErr
+		}
+		if added {
 			plan.Compatibility = append(plan.Compatibility, CompatibilityItem{
 				Bucket:     CompatAdapted,
 				Category:   "instructions",
@@ -623,7 +664,11 @@ func planMixtapeGlobalMigration(
 			}
 			inner := strings.TrimPrefix(rel, MemoryDir+"/")
 			targetPath := MemoryDir + "/" + sourceSlug + "/" + inner
-			if tryAddPlannedFile(plan, targetPath, mf.RelPath, "memory", string(mf.Body.Raw())) {
+			added, addErr := tryAddPlannedFile(plan, tracker, targetPath, mf.RelPath, "memory", string(mf.Body.Raw()))
+			if addErr != nil {
+				return addErr
+			}
+			if added {
 				plan.Compatibility = append(plan.Compatibility, CompatibilityItem{
 					Bucket:     CompatExact,
 					Category:   "memory",
@@ -641,8 +686,12 @@ func planMixtapeGlobalMigration(
 				continue
 			}
 			inner := strings.TrimPrefix(rel, ChannelsDir+"/")
-			targetPath := MemoryDir + "/" + sourceSlug + "/channels/" + inner
-			if tryAddPlannedFile(plan, targetPath, cf.RelPath, "memory", string(cf.Body.Raw())) {
+			targetPath := resolveGlobalChannelTargetPath(tracker, sourceSlug, inner)
+			added, addErr := tryAddPlannedFile(plan, tracker, targetPath, cf.RelPath, "memory", string(cf.Body.Raw()))
+			if addErr != nil {
+				return addErr
+			}
+			if added {
 				plan.Compatibility = append(plan.Compatibility, CompatibilityItem{
 					Bucket:     CompatAdapted,
 					Category:   "memory",
@@ -665,15 +714,21 @@ func planMixtapeGlobalMigration(
 			rCfg, promptBody := buildGlobalRoutineFromWorkspaceFile(source.Config, rf, body, usedSlugs)
 			tomlText, err := coreroutines.FormatRoutineConfig(rCfg)
 			if err != nil {
-				// Fail closed on any config secret or validation refusal.
-				plan.SecretBlocks = append(plan.SecretBlocks, rf.RelPath)
+				isSecretErr := isRoutineConfigSecretErr(err)
+				if isSecretErr {
+					plan.SecretBlocks = append(plan.SecretBlocks, rf.RelPath)
+				}
 				msg := fmt.Sprintf("%s: refused routine migration (%v)", rf.RelPath, err)
 				plan.Warnings = append(plan.Warnings, msg)
+				summary := "Skipped routine because its metadata failed validation."
+				if isSecretErr {
+					summary = "Skipped routine because its metadata could not be migrated cleanly without secrets."
+				}
 				plan.Compatibility = append(plan.Compatibility, CompatibilityItem{
 					Bucket:     CompatRelink,
 					Category:   "routines",
 					SourcePath: rf.RelPath,
-					Summary:    "Skipped routine because its metadata could not be migrated cleanly without secrets.",
+					Summary:    summary,
 				})
 				continue
 			}
@@ -687,8 +742,12 @@ func planMixtapeGlobalMigration(
 			tomlPath := routineDir + coreroutines.ConfigFile
 			promptPath := routineDir + coreroutines.PromptFile
 
-			addPlannedFile(plan, tomlPath, rf.RelPath, "routines", tomlText)
-			addPlannedFile(plan, promptPath, rf.RelPath, "routines", promptBody)
+			if err := addPlannedFile(plan, tracker, tomlPath, rf.RelPath, "routines", tomlText); err != nil {
+				return err
+			}
+			if err := addPlannedFile(plan, tracker, promptPath, rf.RelPath, "routines", promptBody); err != nil {
+				return err
+			}
 			plan.Compatibility = append(plan.Compatibility, CompatibilityItem{
 				Bucket:     CompatAdapted,
 				Category:   "routines",
@@ -872,19 +931,126 @@ func validateMigratableContent(plan *MigrationPlan, sourcePath, category, conten
 	return true
 }
 
-func tryAddPlannedFile(plan *MigrationPlan, targetPath, sourcePath, category, content string) bool {
-	if !validateMigratableContent(plan, sourcePath, category, content) {
+func isRoutineConfigSecretErr(err error) bool {
+	if err == nil {
 		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "secret-shaped value") || strings.Contains(lower, "looks like a secret")
+}
+
+type relPathCollisionTracker struct {
+	folded map[string]string
+	dirs   map[string]string
+}
+
+func newRelPathCollisionTracker() *relPathCollisionTracker {
+	return &relPathCollisionTracker{
+		folded: make(map[string]string),
+		dirs:   make(map[string]string),
+	}
+}
+
+func (t *relPathCollisionTracker) check(relPath string) error {
+	lower := strings.ToLower(relPath)
+	if other, ok := t.folded[lower]; ok {
+		if other == relPath {
+			return fmt.Errorf("duplicate path %q", relPath)
+		}
+		return fmt.Errorf("paths %q and %q differ only in case", relPath, other)
+	}
+	if dir, ok := t.dirs[lower]; ok {
+		return fmt.Errorf("path %q is a file while %q is a directory", relPath, dir)
+	}
+	for i := range len(relPath) {
+		if relPath[i] != '/' {
+			continue
+		}
+		dir := relPath[:i]
+		key := strings.ToLower(dir)
+		if file, ok := t.folded[key]; ok {
+			return fmt.Errorf("path %q is a file while %q is a directory", file, dir)
+		}
+		if existing, ok := t.dirs[key]; ok && existing != dir {
+			return fmt.Errorf("directories %q and %q differ only in case", dir, existing)
+		}
+	}
+	return nil
+}
+
+func (t *relPathCollisionTracker) add(relPath string) error {
+	if err := t.check(relPath); err != nil {
+		return err
+	}
+	lower := strings.ToLower(relPath)
+	for i := range len(relPath) {
+		if relPath[i] != '/' {
+			continue
+		}
+		dir := relPath[:i]
+		key := strings.ToLower(dir)
+		if _, ok := t.dirs[key]; !ok {
+			t.dirs[key] = dir
+		}
+	}
+	t.folded[lower] = relPath
+	return nil
+}
+
+func resolveGlobalChannelTargetPath(tracker *relPathCollisionTracker, sourceSlug, inner string) string {
+	base := MemoryDir + "/" + sourceSlug + "/channels/" + inner
+	if ValidateRelPath(base) == nil && tracker.check(base) == nil {
+		return base
+	}
+	dir := ""
+	file := inner
+	if slash := strings.LastIndexByte(inner, '/'); slash >= 0 {
+		dir = inner[:slash+1]
+		file = inner[slash+1:]
+	}
+	stem := file
+	ext := ""
+	if dot := strings.LastIndexByte(file, '.'); dot > 0 {
+		stem = file[:dot]
+		ext = file[dot:]
+	}
+	for n := 2; n <= 1000; n++ {
+		cand := MemoryDir + "/" + sourceSlug + "/channels/" + dir + stem + "-" + strconv.Itoa(n) + ext
+		if ValidateRelPath(cand) == nil && tracker.check(cand) == nil {
+			return cand
+		}
+	}
+	alt := MemoryDir + "/" + sourceSlug + "/channel-notes/" + inner
+	if ValidateRelPath(alt) == nil && tracker.check(alt) == nil {
+		return alt
+	}
+	for n := 2; n <= 1000; n++ {
+		cand := MemoryDir + "/" + sourceSlug + "/channel-notes-" + strconv.Itoa(n) + "/" + inner
+		if ValidateRelPath(cand) == nil && tracker.check(cand) == nil {
+			return cand
+		}
+	}
+	return base
+}
+
+func tryAddPlannedFile(plan *MigrationPlan, tracker *relPathCollisionTracker, targetPath, sourcePath, category, content string) (bool, error) {
+	if !validateMigratableContent(plan, sourcePath, category, content) {
+		return false, nil
 	}
 	if err := ValidateRelPath(targetPath); err != nil {
 		plan.Warnings = append(plan.Warnings, fmt.Sprintf("%s: skipped invalid target path %q (%v)", sourcePath, targetPath, err))
-		return false
+		return false, nil
 	}
-	addPlannedFile(plan, targetPath, sourcePath, category, content)
-	return true
+	if err := addPlannedFile(plan, tracker, targetPath, sourcePath, category, content); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
-func addPlannedFile(plan *MigrationPlan, targetPath, sourcePath, category, content string) {
+func addPlannedFile(plan *MigrationPlan, tracker *relPathCollisionTracker, targetPath, sourcePath, category, content string) error {
+	if err := tracker.add(targetPath); err != nil {
+		return fmt.Errorf("migration target path collision for %q: %w", targetPath, err)
+	}
 	plan.Files = append(plan.Files, PlannedFile{
 		RelPath:       targetPath,
 		SourcePath:    sourcePath,
@@ -894,6 +1060,7 @@ func addPlannedFile(plan *MigrationPlan, targetPath, sourcePath, category, conte
 		NonExecutable: true,
 		Flags:         scanTagged(targetPath, content),
 	})
+	return nil
 }
 
 func finalizeMigrationPlan(plan *MigrationPlan) {
@@ -1009,22 +1176,44 @@ func PlanPortableBundle(ws WorkspaceView, cats MigrationCategories) (PortableBun
 		displayName = string(validSlug)
 	}
 
+	tracker := newRelPathCollisionTracker()
+	if err := tracker.add("manifest.json"); err != nil {
+		return PortableBundlePlan{}, err
+	}
+
 	var (
 		files         []PlannedFile
+		totalBytes    int64
 		secretBlocks  []string
 		relinkNotices []string
 	)
-	addBundleFile := func(relPath, category, content string) {
+	addBundleFile := func(relPath, category, content string) error {
 		if err := ValidateRemoteRelPath(relPath); err != nil {
-			return
+			return fmt.Errorf("invalid bundle file path %q: %w", relPath, err)
 		}
-		if len(content) > MaxFileBytes || !utf8.ValidString(content) || strings.ContainsRune(content, 0) {
-			return
+		if len(content) > MaxFileBytes {
+			return fmt.Errorf("bundle file %q exceeds maximum size of %d bytes", relPath, MaxFileBytes)
+		}
+		if !utf8.ValidString(content) {
+			return fmt.Errorf("bundle file %q is not valid UTF-8", relPath)
+		}
+		if strings.ContainsRune(content, 0) {
+			return fmt.Errorf("bundle file %q contains a NUL byte", relPath)
 		}
 		if _, hasSecret := secret.FirstLine(content); hasSecret {
 			secretBlocks = append(secretBlocks, relPath)
-			return
+			return nil
 		}
+		if err := tracker.add(relPath); err != nil {
+			return fmt.Errorf("portable bundle path collision for %q: %w", relPath, err)
+		}
+		if len(files) >= MaxFilesPerWorkspace {
+			return fmt.Errorf("portable bundle exceeds maximum of %d files", MaxFilesPerWorkspace)
+		}
+		if totalBytes+int64(len(content)) > MaxBundleBytes {
+			return fmt.Errorf("portable bundle exceeds maximum uncompressed size of %d bytes", MaxBundleBytes)
+		}
+		totalBytes += int64(len(content))
 		files = append(files, PlannedFile{
 			RelPath:       relPath,
 			SourcePath:    relPath,
@@ -1034,36 +1223,43 @@ func PlanPortableBundle(ws WorkspaceView, cats MigrationCategories) (PortableBun
 			NonExecutable: true,
 			Flags:         scanTagged(relPath, content),
 		})
+		return nil
 	}
 
 	if cats.Instructions && ws.Instructions != nil {
-		addBundleFile(InstructionsFile, "instructions", string(ws.Instructions.Body.Raw()))
+		if err := addBundleFile(InstructionsFile, "instructions", string(ws.Instructions.Body.Raw())); err != nil {
+			return PortableBundlePlan{}, err
+		}
 	}
 	if cats.Memory {
 		for _, mf := range sortedWorkspaceFiles(ws.Memory) {
-			if rel, ok := cleanMigrationSubpath(mf.RelPath); ok {
-				addBundleFile(rel, "memory", string(mf.Body.Raw()))
+			if err := addBundleFile(mf.RelPath, "memory", string(mf.Body.Raw())); err != nil {
+				return PortableBundlePlan{}, err
 			}
 		}
 		for _, cf := range sortedWorkspaceFiles(ws.Channels) {
-			if rel, ok := cleanMigrationSubpath(cf.RelPath); ok {
-				addBundleFile(rel, "memory", string(cf.Body.Raw()))
+			if err := addBundleFile(cf.RelPath, "memory", string(cf.Body.Raw())); err != nil {
+				return PortableBundlePlan{}, err
 			}
 		}
 	}
 	if cats.Routines {
 		for _, rf := range sortedWorkspaceFiles(ws.Routines) {
-			if rel, ok := cleanMigrationSubpath(rf.RelPath); ok {
-				addBundleFile(rel, "routines", string(rf.Body.Raw()))
+			if err := addBundleFile(rf.RelPath, "routines", string(rf.Body.Raw())); err != nil {
+				return PortableBundlePlan{}, err
 			}
 		}
 	}
 	if cats.Skills && ws.SkillsDoc != nil {
-		addBundleFile(SkillsDocFile, "skills", string(ws.SkillsDoc.Body.Raw()))
+		if err := addBundleFile(SkillsDocFile, "skills", string(ws.SkillsDoc.Body.Raw())); err != nil {
+			return PortableBundlePlan{}, err
+		}
 		relinkNotices = append(relinkNotices, "Skill directories are not bundled; re-install or place skills from Mixtape after import.")
 	}
 	if cats.MCP && ws.MCPServers != nil {
-		addBundleFile(MCPServersFile, "mcp", string(ws.MCPServers.Body.Raw()))
+		if err := addBundleFile(MCPServersFile, "mcp", string(ws.MCPServers.Body.Raw())); err != nil {
+			return PortableBundlePlan{}, err
+		}
 		relinkNotices = append(relinkNotices, "MCP credentials are never exported in portable bundles; re-link API keys after import.")
 	}
 

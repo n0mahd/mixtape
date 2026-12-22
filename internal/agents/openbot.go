@@ -295,11 +295,19 @@ func parseOpenBotAgentJSONAllowlist(raw string) openbotAgentJSONAllowlist {
 	if trimmed == "" || len(trimmed) > openbotMaxAgentJSONChars || !strings.HasPrefix(trimmed, "{") {
 		return openbotAgentJSONAllowlist{}
 	}
-	var parsed openbotAgentJSONAllowlist
-	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &fields); err != nil {
 		return openbotAgentJSONAllowlist{}
 	}
-	scrub := func(s string) string {
+	readStr := func(key string) string {
+		rawVal, ok := fields[key]
+		if !ok || len(rawVal) == 0 {
+			return ""
+		}
+		var s string
+		if err := json.Unmarshal(rawVal, &s); err != nil {
+			return ""
+		}
 		s = strings.TrimSpace(s)
 		if s == "" {
 			return ""
@@ -310,15 +318,15 @@ func parseOpenBotAgentJSONAllowlist(raw string) openbotAgentJSONAllowlist {
 		return s
 	}
 	return openbotAgentJSONAllowlist{
-		ID:          scrub(parsed.ID),
-		Slug:        scrub(parsed.Slug),
-		Name:        scrub(parsed.Name),
-		DisplayName: scrub(parsed.DisplayName),
-		Role:        scrub(parsed.Role),
-		Description: scrub(parsed.Description),
-		Model:       scrub(parsed.Model),
-		Provider:    scrub(parsed.Provider),
-		Status:      scrub(parsed.Status),
+		ID:          readStr("id"),
+		Slug:        readStr("slug"),
+		Name:        readStr("name"),
+		DisplayName: readStr("display_name"),
+		Role:        readStr("role"),
+		Description: readStr("description"),
+		Model:       readStr("model"),
+		Provider:    readStr("provider"),
+		Status:      readStr("status"),
 	}
 }
 

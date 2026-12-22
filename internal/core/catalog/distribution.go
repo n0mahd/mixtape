@@ -1398,14 +1398,16 @@ type Report struct {
 }
 
 // UnmarshalJSON decodes Report while gracefully dropping legacy entries for
-// retired harnesses (such as "gemini" / "gemini-cli"), while still rejecting
-// truly unknown harness IDs.
+// retired harnesses (such as "gemini" / "gemini-cli") and unknown future agent
+// discovery providers, sanitizing and bounding agents_discovered, while still
+// rejecting truly unknown harness IDs.
 func (r *Report) UnmarshalJSON(data []byte) error {
 	type reportAlias Report
 	var raw struct {
 		*reportAlias
-		Harnesses []json.RawMessage `json:"harnesses"`
-		Outside   []json.RawMessage `json:"outside,omitempty"`
+		Harnesses        []json.RawMessage `json:"harnesses"`
+		Outside          []json.RawMessage `json:"outside,omitempty"`
+		AgentsDiscovered []json.RawMessage `json:"agents_discovered,omitempty"`
 	}
 	var out Report
 	raw.reportAlias = (*reportAlias)(&out)
@@ -1454,6 +1456,57 @@ func (r *Report) UnmarshalJSON(data []byte) error {
 			outside = append(outside, sk)
 		}
 		out.Outside = outside
+	}
+	if raw.AgentsDiscovered != nil {
+		discovered := make([]agents.DiscoveredAgent, 0, min(len(raw.AgentsDiscovered), agents.MaxDiscoveredAgentsPerMachine))
+		for _, item := range raw.AgentsDiscovered {
+			var probe struct {
+				Provider string `json:"provider"`
+			}
+			if err := json.Unmarshal(item, &probe); err == nil {
+				if _, pErr := agents.ParseProviderKind(probe.Provider); pErr != nil {
+					continue
+				}
+			}
+			var wire struct {
+				Provider      string `json:"provider"`
+				ExternalID    string `json:"external_id,omitempty"`
+				DisplayName   string `json:"display_name"`
+				SuggestedSlug string `json:"suggested_slug"`
+				Role          string `json:"role,omitempty"`
+				Machine       string `json:"machine,omitempty"`
+				Endpoint      string `json:"endpoint,omitempty"`
+				NotesCount    int    `json:"notes_count,omitempty"`
+				SkillsCount   int    `json:"skills_count,omitempty"`
+				RoutinesCount int    `json:"routines_count,omitempty"`
+				MCPCount      int    `json:"mcp_count,omitempty"`
+				CanPush       bool   `json:"can_push,omitempty"`
+				DetectedAt    int64  `json:"detected_at,omitempty"`
+			}
+			if err := json.Unmarshal(item, &wire); err != nil {
+				return err
+			}
+			prov, pErr := agents.ParseProviderKind(wire.Provider)
+			if pErr != nil {
+				continue
+			}
+			discovered = append(discovered, agents.DiscoveredAgent{
+				Provider:      prov,
+				ExternalID:    wire.ExternalID,
+				DisplayName:   wire.DisplayName,
+				SuggestedSlug: kernel.Slug(wire.SuggestedSlug),
+				Role:          wire.Role,
+				Machine:       wire.Machine,
+				Endpoint:      wire.Endpoint,
+				NotesCount:    wire.NotesCount,
+				SkillsCount:   wire.SkillsCount,
+				RoutinesCount: wire.RoutinesCount,
+				MCPCount:      wire.MCPCount,
+				CanPush:       wire.CanPush,
+				DetectedAt:    wire.DetectedAt,
+			})
+		}
+		out.AgentsDiscovered = agents.SanitizeDiscoveredAgents(discovered)
 	}
 	*r = out
 	return nil

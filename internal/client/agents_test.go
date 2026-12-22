@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -794,5 +795,55 @@ machine = "multi-box"
 	}
 	if syncedProviders["grok-backup"] != "grokbot" || syncedProviders["muse-backup"] != "muse" {
 		t.Fatalf("unexpected synced providers: %+v", syncedProviders)
+	}
+}
+
+func TestBuildDiscoveredAgentsHeartbeatDedupAndSnapshotReport(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_DATA_HOME", "")
+
+	home := t.TempDir()
+	paths := NewPaths(home)
+
+	grokDir := filepath.Join(home, ".grok")
+	if err := os.MkdirAll(grokDir, 0o750); err != nil {
+		t.Fatalf("mkdir grok: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(grokDir, "AGENTS.md"), []byte("# Grok\n"), 0o600); err != nil {
+		t.Fatalf("write grok AGENTS.md: %v", err)
+	}
+
+	museDir := filepath.Join(home, ".config", "muse")
+	if err := os.MkdirAll(museDir, 0o750); err != nil {
+		t.Fatalf("mkdir muse: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(museDir, "AGENTS.md"), []byte("# Muse\n"), 0o600); err != nil {
+		t.Fatalf("write muse AGENTS.md: %v", err)
+	}
+
+	cfg := Config{
+		Hub:      "https://hub.example.test",
+		ClientID: "cid-dedup",
+		Token:    NewSecretString("tok-dedup"),
+		Machine:  "dedup-box",
+	}
+
+	first := BuildDiscoveredAgents(home, cfg)
+	second := BuildDiscoveredAgents(home, cfg)
+	if len(first) < 2 {
+		t.Fatalf("expected at least 2 discovered agents, got %+v", first)
+	}
+	for _, item := range first {
+		if item.DetectedAt != 0 {
+			t.Fatalf("expected DetectedAt == 0 on heartbeat item for idle dedup, got %+v", item)
+		}
+	}
+	if !reflect.DeepEqual(first, second) {
+		t.Fatalf("consecutive BuildDiscoveredAgents calls differed:\nfirst=%+v\nsecond=%+v", first, second)
+	}
+
+	snapRep := snapshotReport(paths, cfg, State{}, 1700000123)
+	if !reflect.DeepEqual(snapRep.AgentsDiscovered, first) {
+		t.Fatalf("snapshotReport.AgentsDiscovered mismatch:\ngot=%+v\nwant=%+v", snapRep.AgentsDiscovered, first)
 	}
 }
