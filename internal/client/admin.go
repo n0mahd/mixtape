@@ -221,6 +221,9 @@ func (r *adminRunner) readTextSource(src string) (string, error) {
 
 // RunAdminNoun executes one of the Hub admin CLI nouns via /api/admin/*.
 func RunAdminNoun(ctx context.Context, httpClient *HubHTTPClient, hub string, token SecretString, noun string, raw []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	if isHelpRequest(raw) && printNounHelp(stdout, noun, raw) {
+		return nil
+	}
 	if httpClient == nil {
 		httpClient = defaultHubHTTP
 	}

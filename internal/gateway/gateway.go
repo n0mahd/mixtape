@@ -435,7 +435,7 @@ func (g *Gateway) HandleServer(w http.ResponseWriter, r *http.Request, serverNam
 	}
 	who, authed := g.Tokens.Authenticate(token)
 	if !authed {
-		g.noteFull(callRef, "unknown", serverName, "", VerdictDenied, "unknown or revoked token", nil, uint16Ptr(http.StatusUnauthorized))
+		g.noteFull(callRef, "unknown", serverName, "", VerdictDenied, "unknown or revoked token", durationMsPtr(time.Since(started)), uint16Ptr(http.StatusUnauthorized))
 		writePlain(w, http.StatusUnauthorized, "That gateway token is unknown or was revoked.\n")
 		return
 	}
@@ -443,12 +443,12 @@ func (g *Gateway) HandleServer(w http.ResponseWriter, r *http.Request, serverNam
 	servers := g.Servers()
 	s, exists := servers[serverName]
 	if !exists || s == nil {
-		g.noteFull(callRef, who.Machine, serverName, "", VerdictDenied, "no such server", nil, uint16Ptr(http.StatusNotFound))
+		g.noteFull(callRef, who.Machine, serverName, "", VerdictDenied, "no such server", durationMsPtr(time.Since(started)), uint16Ptr(http.StatusNotFound))
 		writePlain(w, http.StatusNotFound, "No server by that name in the latest signed update.\n")
 		return
 	}
 	if !s.AllowsMachine(who.Machine) {
-		g.noteFull(callRef, who.Machine, serverName, "", VerdictDenied, "machine not allowed", nil, uint16Ptr(http.StatusForbidden))
+		g.noteFull(callRef, who.Machine, serverName, "", VerdictDenied, "machine not allowed", durationMsPtr(time.Since(started)), uint16Ptr(http.StatusForbidden))
 		writePlain(w, http.StatusForbidden, "This machine may not use that server.\n")
 		return
 	}
@@ -462,7 +462,7 @@ func (g *Gateway) HandleServer(w http.ResponseWriter, r *http.Request, serverNam
 	canonicalMethod := r.Method == http.MethodPost ||
 		((r.Method == http.MethodGet || r.Method == http.MethodDelete) && len(body) == 0)
 	if !canonicalMethod {
-		g.noteFull(callRef, who.Machine, serverName, "", VerdictDenied, "method not allowed", nil, uint16Ptr(http.StatusMethodNotAllowed))
+		g.noteFull(callRef, who.Machine, serverName, "", VerdictDenied, "method not allowed", durationMsPtr(time.Since(started)), uint16Ptr(http.StatusMethodNotAllowed))
 		writePlain(w, http.StatusMethodNotAllowed, "The gateway takes POST, and GET or DELETE without a body.\n")
 		return
 	}
@@ -478,18 +478,18 @@ func (g *Gateway) HandleServer(w http.ResponseWriter, r *http.Request, serverNam
 		}
 		body = msg.Canonical
 		if !HeadersAgree(r.Header, msg) {
-			g.noteFull(callRef, who.Machine, serverName, msg.Tool, VerdictDenied, "headers disagree with the body", nil, uint16Ptr(http.StatusBadRequest))
+			g.noteFull(callRef, who.Machine, serverName, msg.Tool, VerdictDenied, "headers disagree with the body", durationMsPtr(time.Since(started)), uint16Ptr(http.StatusBadRequest))
 			writePlain(w, http.StatusBadRequest, "Mcp-Method or Mcp-Name doesn't match the message.\n")
 			return
 		}
 		if s.Tools != nil && !ScopedMethodAllowed(msg.Method, msg.HasMethod) {
-			g.noteFull(NewCallRef(), who.Machine, serverName, msg.Method, VerdictDenied, "method not allowed", nil, nil)
+			g.noteFull(callRef, who.Machine, serverName, msg.Method, VerdictDenied, "method not allowed", durationMsPtr(time.Since(started)), uint16Ptr(http.StatusOK))
 			writeJSON(w, http.StatusOK, RPCError(msg.ID, ErrCodeMethodNotFound, "The Mixtape gateway offers only this server's allowed tools."))
 			return
 		}
 		if msg.HasTool {
 			if !s.AllowsTool(msg.Tool) {
-				g.noteFull(callRef, who.Machine, serverName, msg.Tool, VerdictDenied, "tool not allowed", nil, uint16Ptr(http.StatusOK))
+				g.noteFull(callRef, who.Machine, serverName, msg.Tool, VerdictDenied, "tool not allowed", durationMsPtr(time.Since(started)), uint16Ptr(http.StatusOK))
 				writeJSON(w, http.StatusOK, RPCError(
 					msg.ID,
 					ErrCodeInvalidParams,
@@ -506,7 +506,7 @@ func (g *Gateway) HandleServer(w http.ResponseWriter, r *http.Request, serverNam
 					}
 				}
 				req := g.Approvals.Create(callRef, who.Machine, serverName, msg.Tool, args)
-				g.noteFull(callRef, who.Machine, serverName, msg.Tool, VerdictApprovalPending, "waiting for owner approval", nil, uint16Ptr(http.StatusOK))
+				g.noteFull(callRef, who.Machine, serverName, msg.Tool, VerdictApprovalPending, "waiting for owner approval", durationMsPtr(time.Since(started)), uint16Ptr(http.StatusOK))
 				origin := g.HubOrigin()
 				approvalURL := fmt.Sprintf("%s/mcp/approve/%s", origin, req.ID)
 				payload := map[string]any{
@@ -1023,21 +1023,21 @@ func (g *Gateway) invokeTool(
 	servers := g.Servers()
 	s, exists := servers[serverName]
 	if !exists || s == nil {
-		g.noteFull(callRef, machine, serverName, tool, VerdictDenied, "no such server", nil, uint16Ptr(http.StatusNotFound))
+		g.noteFull(callRef, machine, serverName, tool, VerdictDenied, "no such server", durationMsPtr(time.Since(started)), uint16Ptr(http.StatusNotFound))
 		return nil, fmt.Errorf("no server named %q in the latest signed update (ref: %s)", serverName, callRef)
 	}
 	if !isOwner && !s.AllowsMachine(machine) {
-		g.noteFull(callRef, machine, serverName, tool, VerdictDenied, "machine not allowed", nil, uint16Ptr(http.StatusForbidden))
+		g.noteFull(callRef, machine, serverName, tool, VerdictDenied, "machine not allowed", durationMsPtr(time.Since(started)), uint16Ptr(http.StatusForbidden))
 		return nil, fmt.Errorf("this machine may not use %s (ref: %s)", serverName, callRef)
 	}
 	if !s.AllowsTool(tool) {
-		g.noteFull(callRef, machine, serverName, tool, VerdictDenied, "tool not allowed", nil, uint16Ptr(http.StatusOK))
+		g.noteFull(callRef, machine, serverName, tool, VerdictDenied, "tool not allowed", durationMsPtr(time.Since(started)), uint16Ptr(http.StatusOK))
 		return nil, fmt.Errorf("tool %q isn't allowed on %s (ref: %s)", tool, serverName, callRef)
 	}
 	isDestructive := g.Catalog.ToolEffect(serverName, tool).IsDestructive()
 	if !bypassApproval && s.RequiresApproval(tool, isDestructive) {
 		req := g.Approvals.Create(callRef, machine, serverName, tool, arguments)
-		g.noteFull(callRef, machine, serverName, tool, VerdictApprovalPending, "waiting for owner approval", nil, uint16Ptr(http.StatusOK))
+		g.noteFull(callRef, machine, serverName, tool, VerdictApprovalPending, "waiting for owner approval", durationMsPtr(time.Since(started)), uint16Ptr(http.StatusOK))
 		origin := strings.TrimRight(hubOrigin, "/")
 		if origin == "" {
 			origin = g.HubOrigin()

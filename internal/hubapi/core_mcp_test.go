@@ -15,6 +15,7 @@ import (
 
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/dream"
+	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/store"
 )
 
@@ -1099,5 +1100,83 @@ func TestCoreMCPListReviewItemsMarksSecretOutsideNoteOwnerOnly(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("expected leaky.md to appear in list_review_items, got %+v", listed)
+	}
+}
+
+func TestCoreMCPServerDiscoverDoesNotSpamDeniedAndLogsDurationMs(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+	paired, err := th.state.Writer.Clients.Pair("laptop", "dev", "")
+	if err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+	gwTok, err := th.state.Gateway.Tokens.Issue(paired.ID, paired.Machine, "dev")
+	if err != nil {
+		t.Fatalf("issue gw token: %v", err)
+	}
+
+	// 1. MCP 2026-07-28 `server/discover` must return JSON-RPC -32601 without creating any activity log row.
+	before := len(th.state.Gateway.Log.Recent(100))
+	rec, resp := th.mcpCall("/gateway/mixtape", gwTok, "server/discover", map[string]any{})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("server/discover HTTP status = %d, want 200", rec.Code)
+	}
+	errObj := mustMap(t, resp["error"], "error")
+	if code, ok := errObj["code"].(float64); !ok || int64(code) != gateway.ErrCodeMethodNotFound {
+		t.Fatalf("server/discover error code = %v, want %d", errObj["code"], gateway.ErrCodeMethodNotFound)
+	}
+	if after := len(th.state.Gateway.Log.Recent(100)); after != before {
+		t.Fatalf("server/discover must not log Denied rows in gateway activity log: before=%d after=%d entries=%+v", before, after, th.state.Gateway.Log.Recent(10))
+	}
+
+	// 2. Genuine unknown method MUST still return -32601 AND log Denied with non-nil DurationMs.
+	_, unkResp := th.mcpCall("/gateway/mixtape", gwTok, "nonexistent/method", map[string]any{})
+	unkErr := mustMap(t, unkResp["error"], "error")
+	if code, ok := unkErr["code"].(float64); !ok || int64(code) != gateway.ErrCodeMethodNotFound {
+		t.Fatalf("unknown method error code = %v, want %d", unkErr["code"], gateway.ErrCodeMethodNotFound)
+	}
+	recent := th.state.Gateway.Log.Recent(10)
+	if len(recent) == 0 {
+		t.Fatalf("expected activity log entry for unknown method")
+	}
+	last := recent[0]
+	if last.Tool != "nonexistent/method" || last.EffectiveVerdict() != gateway.VerdictDenied || last.Reason != "method not found" {
+		t.Fatalf("unexpected unknown-method log entry: %+v", last)
+	}
+	if last.DurationMs == nil {
+		t.Fatalf("expected non-nil DurationMs on unknown-method audit entry: %+v", last)
+	}
+
+	// 3. Real tool call and prompts/list MUST record non-nil DurationMs and HTTPStatus=200.
+	_, listResp := th.mcpCall("/gateway/mixtape", gwTok, "tools/call", map[string]any{
+		"name":      "list_skills",
+		"arguments": map[string]any{},
+	})
+	_ = extractToolJSON(t, listResp)
+	_, promptsResp := th.mcpCall("/gateway/mixtape", gwTok, "prompts/list", map[string]any{})
+	if promptsResp["error"] != nil {
+		t.Fatalf("prompts/list returned error: %+v", promptsResp)
+	}
+
+	recent = th.state.Gateway.Log.Recent(10)
+	var sawTool, sawPrompts bool
+	for _, e := range recent {
+		if e.Server == gateway.BuiltinServer && e.Tool == "list_skills" {
+			sawTool = true
+			if e.EffectiveVerdict() != gateway.VerdictAllowed || e.DurationMs == nil || e.HTTPStatus == nil || *e.HTTPStatus != http.StatusOK {
+				t.Fatalf("list_skills entry missing allowed/duration/status: %+v", e)
+			}
+		}
+		if e.Server == gateway.BuiltinServer && e.Tool == "prompts/list" {
+			sawPrompts = true
+			if e.EffectiveVerdict() != gateway.VerdictAllowed || e.DurationMs == nil {
+				t.Fatalf("prompts/list entry missing allowed/duration: %+v", e)
+			}
+		}
+		if e.Tool == "server/discover" {
+			t.Fatalf("found unexpected server/discover entry in activity log: %+v", e)
+		}
+	}
+	if !sawTool || !sawPrompts {
+		t.Fatalf("expected both list_skills (%v) and prompts/list (%v) entries in %+v", sawTool, sawPrompts, recent)
 	}
 }

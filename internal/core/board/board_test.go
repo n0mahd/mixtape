@@ -849,3 +849,154 @@ func TestCoordExtrasValidationRedactionAndCompat(t *testing.T) {
 		t.Fatalf("expected W-2 ThreadRef=t3:thr-wait-2, got %v", parsedWait.WaitingOnYou[1].ThreadRef)
 	}
 }
+
+func TestBoardRedactionPreservesBenignIdentifiersAndCatchesAllSecrets(t *testing.T) {
+	t.Parallel()
+
+	// 1. Benign T3 project IDs, git SHAs, worktree IDs, branch slugs, and prose must NEVER be redacted.
+	benignTexts := []string{
+		"e86c0d0b-9e66-4a5e-b747-3d2ea03fee71",
+		"mcp:e86c0d0b-9e66-4a5e-b747-3d2ea03fee71",
+		"project-e86c0d0b-9e66-4a5e-b747-3d2ea03fee71",
+		"78c8600131033e08efbd51e95aea9eed3c770025 Committed 3 fixes",
+		"t3-cd488261-93b130f81a0faf6c Committed 3 fixes",
+		"T-146b-cli-help-board-redaction Committed 3 fixes",
+		"PR-245-Fix-Board-Redaction merged on fix/t146b-cli-help-board-redaction-and-mcp-discover",
+		"Built mixtape-v0.12.3-darwin-arm64.tar.gz (sha256: " + strings.Repeat("a1b2c3d4", 8) + ")",
+		"Commit https://github.com/n0mahd/mixtape/commit/78c8600131033e08efbd51e95aea9eed3c770025",
+		"Branch https://github.com/n0mahd/mixtape/tree/fix/t146b-cli-help-board-redaction-and-mcp-discover",
+		"Bearer token refresh fixed and Basic auth login verified",
+		"OAuth2ProviderClientManager key-rotation-checklist pass:3 key:board token:refresh",
+	}
+	for _, sample := range benignTexts {
+		out, did := RedactSecrets(sample)
+		if did || out != sample {
+			t.Errorf("benign board text falsely redacted:\n  in:  %q\n  out: %q (did=%v)", sample, out, did)
+		}
+		if _, found := secret.FirstLine(out); found {
+			t.Errorf("secret.FirstLine unexpectedly flagged benign sample %q", out)
+		}
+	}
+
+	// 2. MachineReport.Sanitize preserves structured UUID/prefixed project IDs and keeps clean notes Redacted=false.
+	rep := MachineReport{
+		SchemaVersion: SchemaVersion,
+		MachineID:     "devbox",
+		MachineName:   "Devbox",
+		CollectedAt:   200,
+		Projects: []Project{
+			{ProjectID: "a1b2c3d4-9e66-4a5e-b747-3d2ea03fee71", Title: "alpha-growth", RepoName: "alpha-growth"},
+			{ProjectID: "mcp:e86c0d0b-9e66-4a5e-b747-3d2ea03fee71", Title: "mixtape", RepoName: "mixtape"},
+			{ProjectID: "01JFK8A9B2C3D4E5F6G7H8J9K0", Title: "No project", RepoName: "No project"},
+			{ProjectID: "proj_78c8600131033e08efbd51e95aea9eed", Title: "beta-os", RepoName: "beta-os"},
+		},
+		Threads: []Thread{
+			{
+				ThreadID:  "a6544253-af22-4cb2-b941-2f73ce8aceeb",
+				ProjectID: "a1b2c3d4-9e66-4a5e-b747-3d2ea03fee71",
+				Title:     "T-146b-cli-help-board-redaction Committed 3 fixes",
+				Branch:    strPtr("fix/t146b-cli-help-board-redaction-and-mcp-discover"),
+				Status:    ThreadActive,
+			},
+		},
+		Workstreams: []Workstream{
+			{
+				ID:        "T-146b-cli-board",
+				ProjectID: "a1b2c3d4-9e66-4a5e-b747-3d2ea03fee71",
+				Title:     "Offline CLI help & board redaction",
+				Branch:    strPtr("fix/t146b-cli-help-board-redaction-and-mcp-discover"),
+				PRURL:     strPtr("https://github.com/n0mahd/mixtape/commit/78c8600131033e08efbd51e95aea9eed3c770025"),
+				Phase:     WorkstreamWorking,
+			},
+		},
+		RecentDone: []DoneItem{
+			{
+				ID:         "T-146b-cli-board-done-1",
+				ProjectID:  "a1b2c3d4-9e66-4a5e-b747-3d2ea03fee71",
+				Title:      "78c8600131033e08efbd51e95aea9eed3c770025 Committed 3 fixes",
+				PROrCommit: strPtr("78c8600131033e08efbd51e95aea9eed3c770025"),
+				Notes:      strPtr("t3-cd488261-93b130f81a0faf6c verified cleanly"),
+			},
+		},
+		AgentNotes: []AgentNote{
+			{
+				ProjectID: "a1b2c3d4-9e66-4a5e-b747-3d2ea03fee71",
+				Kind:      AgentNoteEntry,
+				Author:    "worker-1",
+				Topic:     "T-146b-cli-help-board-redaction",
+				TaskID:    "T-146b-cli-board-fix",
+				Message:   "78c8600131033e08efbd51e95aea9eed3c770025 Committed 3 fixes on fix/t146b-cli-help-board-redaction-and-mcp-discover",
+				CreatedAt: "2026-12-22T12:00:00Z",
+			},
+		},
+	}
+	rep.Sanitize()
+	if err := rep.Validate(); err != nil {
+		t.Fatalf("sanitized benign report failed Validate: %v", err)
+	}
+	wantProjectIDs := []string{
+		"a1b2c3d4-9e66-4a5e-b747-3d2ea03fee71",
+		"mcp:e86c0d0b-9e66-4a5e-b747-3d2ea03fee71",
+		"01JFK8A9B2C3D4E5F6G7H8J9K0",
+		"proj_78c8600131033e08efbd51e95aea9eed",
+	}
+	for i, want := range wantProjectIDs {
+		if rep.Projects[i].ProjectID != want {
+			t.Errorf("Projects[%d].ProjectID = %q, want %q", i, rep.Projects[i].ProjectID, want)
+		}
+	}
+	if rep.Threads[0].ProjectID != wantProjectIDs[0] || rep.Threads[0].Title != "T-146b-cli-help-board-redaction Committed 3 fixes" {
+		t.Errorf("Thread falsely redacted: %+v", rep.Threads[0])
+	}
+	if rep.Workstreams[0].PRURL == nil || *rep.Workstreams[0].PRURL != "https://github.com/n0mahd/mixtape/commit/78c8600131033e08efbd51e95aea9eed3c770025" {
+		t.Errorf("Workstream commit PRURL falsely dropped: %+v", rep.Workstreams[0])
+	}
+	if rep.RecentDone[0].Title != "78c8600131033e08efbd51e95aea9eed3c770025 Committed 3 fixes" ||
+		rep.RecentDone[0].PROrCommit == nil || *rep.RecentDone[0].PROrCommit != "78c8600131033e08efbd51e95aea9eed3c770025" {
+		t.Errorf("RecentDone falsely redacted: %+v", rep.RecentDone[0])
+	}
+	if rep.AgentNotes[0].Redacted || strings.Contains(rep.AgentNotes[0].Message, secret.Hidden) {
+		t.Errorf("benign AgentNote falsely flagged Redacted: %+v", rep.AgentNotes[0])
+	}
+
+	// 3. Every real secret pattern MUST still redact fail-closed and satisfy secret.FirstLine(out) == (_, false).
+	realSecrets := []struct {
+		name      string
+		input     string
+		forbidden string
+	}{
+		{"ghp", "Leaked " + "ghp_" + "1234567890abcdef1234567890abcdef", "ghp_"},
+		{"github_pat", "Token " + "github_pat_" + "11ABCDEFG0123456789_abcdefghijklmnop", "github_pat_"},
+		{"sk_openai", "Key " + "sk-" + "proj1234567890abcdef1234567890abcdef", "sk-proj"},
+		{"sk_ant", "Key " + "sk-ant-" + "api03-1234567890abcdef1234567890abcdef", "sk-ant-"},
+		{"akia", "AWS " + "AKIA" + "IOSFODNN7EXAMPLE", "AKIAIOSFODNN7"},
+		{"pem", "-----BEGIN PRIVATE KEY-----\nMIIEvgIBADANBgkqhkiG9w0BAQEFAASCBK\n-----END PRIVATE KEY-----", "MIIEvgIBADAN"}, // pre-commit:allow-secret
+		{"bearer", "Authorization: Bearer " + "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIn0.sig123456", "eyJhbGci"},
+		{"basic", "Authorization: Basic " + "dXNlcjpwYXNz", "dXNlcjpwYXNz"},
+		{"token_eq", "token=supersecret998877", "supersecret998877"},
+		{"password_eq", "password=hunter2secret", "hunter2secret"},
+		{"secret_eq", "secret=mytopsecret42", "mytopsecret42"},
+		{"api_key_eq", "api_key=val99887766", "val99887766"},
+		{"webhook_slack", "Post to https://hooks.slack.com/services/T00000000/B00000000/XXXXXXXXXXXXXXXXXXXX", "hooks.slack.com"},
+		{"webhook_discord", "Post to https://discord.com/api/webhooks/1234567890/AbCdEfGhIjKlMnOpQrSt", "api/webhooks"},
+		{"high_entropy_mixed", "Raw key a1B2c3D4e5F6g7H8i9J0k1L2m3N4 in output", "a1B2c3D4e5F6"},
+		{"high_entropy_b64", "Cred dG9rZW4tc2VjcmV0LXZhbHVlLTEyMzQ1Njc4OTA= exposed", "dG9rZW4tc2VjcmV0"},
+		{"high_entropy_urlsafe", "Cred a1B2c3D4e5F6-g7H8i9J0k1L2_m3N4 exposed", "a1B2c3D4e5F6"},
+	}
+	for _, tc := range realSecrets {
+		out, did := RedactSecrets(tc.input)
+		if !did || strings.Contains(out, tc.forbidden) {
+			t.Errorf("secret %s leaked: did=%v out=%q", tc.name, did, out)
+		}
+		if ln, found := secret.FirstLine(out); found {
+			t.Errorf("secret.FirstLine(%s redacted=%q) still matched line %d", tc.name, out, ln)
+		}
+	}
+
+	// 4. Even inside structured ProjectID, an actual secret token must still redact.
+	leakyProj := Project{ProjectID: "ghp_" + "1234567890abcdef1234567890abcdef", Title: "oops", RepoName: "oops"}
+	sanitizeProject(&leakyProj)
+	if strings.Contains(leakyProj.ProjectID, "ghp_") || leakyProj.ProjectID != secret.Hidden {
+		t.Errorf("secret inside ProjectID was not redacted: %q", leakyProj.ProjectID)
+	}
+}

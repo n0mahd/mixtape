@@ -315,9 +315,346 @@ func redactFlagToken(tok, trimmed string, nextRaw string, hasNext, lineFlagged b
 	return 0
 }
 
+var knownSecretPrefixes = [...]string{
+	"sk-",
+	"sk_live_",
+	"sk_test_",
+	"rk_live_",
+	"pk_live_",
+	"ghp_",
+	"gho_",
+	"ghu_",
+	"ghs_",
+	"ghr_",
+	"github_pat_",
+	"glpat-",
+	"xoxb-",
+	"xoxp-",
+	"xoxa-",
+	"xoxr-",
+	"xoxs-",
+	"AKIA",
+	"ASIA",
+	"AIza",
+	"ya29.",
+	"npm_",
+	"hf_",
+	"tskey-",
+	"AGE-SECRET-KEY-1",
+	"AGE-SECRET-KEY-PQ-1",
+	"whsec_",
+	"SG.",
+	"gsk_",
+	"xai-",
+	"r8_",
+	"pypi-AgE",
+	"dop_v1_",
+	"lin_api_",
+	"ntn_",
+	"sbp_",
+	"shpat_",
+}
+
+func tokenHasKnownPrefix(tok string) bool {
+	t := strings.Trim(tok, "\"'`()[]{}<>,;")
+	if t == "" {
+		return false
+	}
+	if strings.Contains(t, "{secret:") {
+		return true
+	}
+	for _, p := range knownSecretPrefixes {
+		if strings.HasPrefix(t, p) && len(t) > len(p)+6 {
+			return true
+		}
+	}
+	if rest, ok := strings.CutPrefix(t, "key-"); ok && len(rest) > 6 {
+		for i := range len(rest) {
+			if rest[i] >= '0' && rest[i] <= '9' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasKnownSecretPrefix(s string) bool {
+	if tokenHasKnownPrefix(s) {
+		return true
+	}
+	start := 0
+	for i := range len(s) {
+		switch s[i] {
+		case '/', '?', '&', '=', ':', ',', ';', ' ', '#':
+			if i > start && tokenHasKnownPrefix(s[start:i]) {
+				return true
+			}
+			start = i + 1
+		}
+	}
+	return start < len(s) && tokenHasKnownPrefix(s[start:])
+}
+
+func isASCIIHexByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isUUIDToken(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := range len(s) {
+		switch i {
+		case 8, 13, 18, 23:
+			if s[i] != '-' {
+				return false
+			}
+		default:
+			if !isASCIIHexByte(s[i]) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isBoardUUID(s string) bool {
+	if isUUIDToken(s) {
+		return true
+	}
+	if idx := strings.IndexByte(s, ':'); idx > 0 && idx < len(s)-1 {
+		if isUUIDToken(s[idx+1:]) {
+			return true
+		}
+	}
+	if len(s) > 37 && (s[len(s)-37] == '-' || s[len(s)-37] == '_') && isUUIDToken(s[len(s)-36:]) {
+		return true
+	}
+	return false
+}
+
+// isGitOrContentHex reports whether s is a standard 40-char SHA-1 git commit hash
+// or 64-char SHA-256 content digest in uniform hex case (all lowercase or all uppercase).
+func isGitOrContentHex(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	hasLower := false
+	hasUpper := false
+	for i := range len(s) {
+		b := s[i]
+		switch {
+		case b >= '0' && b <= '9':
+		case b >= 'a' && b <= 'f':
+			hasLower = true
+		case b >= 'A' && b <= 'F':
+			hasUpper = true
+		default:
+			return false
+		}
+	}
+	return !hasLower || !hasUpper
+}
+
+func isHighEntropyOpaqueSegment(seg string) bool {
+	if seg == "" || isBoardUUID(seg) || isGitOrContentHex(seg) {
+		return false
+	}
+	if len(seg) < 20 {
+		return false
+	}
+	var digits, lower, upper, hexChars, digitRuns int
+	prevDigit := false
+	for i := range len(seg) {
+		b := seg[i]
+		switch {
+		case b >= '0' && b <= '9':
+			digits++
+			hexChars++
+			if !prevDigit {
+				digitRuns++
+			}
+			prevDigit = true
+		case b >= 'a' && b <= 'z':
+			lower++
+			if b <= 'f' {
+				hexChars++
+			}
+			prevDigit = false
+		case b >= 'A' && b <= 'Z':
+			upper++
+			if b <= 'F' {
+				hexChars++
+			}
+			prevDigit = false
+		case b == '+' || b == '=':
+			prevDigit = false
+		default:
+			return false
+		}
+	}
+	if len(seg) >= 24 && strings.HasSuffix(seg, "=") && digits > 0 && lower > 0 && upper > 0 {
+		return true
+	}
+	if digits >= 3 && lower >= 2 && upper >= 2 && digitRuns >= 2 {
+		return true
+	}
+	if len(seg) >= 32 && digits >= 4 && (lower+upper) >= 4 {
+		return true
+	}
+	if hexChars == len(seg) && digits >= 4 && (lower+upper) >= 4 {
+		return true
+	}
+	return false
+}
+
+func isHighEntropyBoardToken(tok string) bool {
+	t := strings.Trim(tok, "\"'`()[]{}<>,;")
+	if t == "" || isBoardUUID(t) || isGitOrContentHex(t) {
+		return false
+	}
+	if strings.HasPrefix(t, "/") || strings.HasPrefix(t, "~/") || strings.HasPrefix(t, "$HOME/") ||
+		strings.HasPrefix(t, "./") || strings.HasPrefix(t, "../") {
+		return false
+	}
+	// Check URL-safe base64 / compound tokens with at most 2 '-'/'_' separators.
+	if len(t) >= 24 {
+		var digits, lower, upper, seps, digitRuns int
+		prevDigit := false
+		allTokenChars := true
+		for i := range len(t) {
+			b := t[i]
+			switch {
+			case b >= '0' && b <= '9':
+				digits++
+				if !prevDigit {
+					digitRuns++
+				}
+				prevDigit = true
+			case b >= 'a' && b <= 'z':
+				lower++
+				prevDigit = false
+			case b >= 'A' && b <= 'Z':
+				upper++
+				prevDigit = false
+			case b == '-' || b == '_':
+				seps++
+				prevDigit = false
+			case b == '+' || b == '=':
+				prevDigit = false
+			default:
+				allTokenChars = false
+			}
+		}
+		if allTokenChars {
+			if strings.HasSuffix(t, "=") && digits > 0 && lower > 0 && upper > 0 {
+				return true
+			}
+			if seps <= 2 && digits >= 3 && lower >= 3 && upper >= 3 && digitRuns >= 3 {
+				return true
+			}
+		}
+	}
+	// Otherwise inspect separator-delimited segments so hyphenated slugs, branch names,
+	// worktree IDs, and release filenames stay intact unless a segment itself is an
+	// opaque random credential.
+	start := 0
+	for i := range len(t) {
+		switch t[i] {
+		case '/', ':', ',', '-', '_', '.':
+			if i > start && isHighEntropyOpaqueSegment(t[start:i]) {
+				return true
+			}
+			start = i + 1
+		}
+	}
+	return start < len(t) && isHighEntropyOpaqueSegment(t[start:])
+}
+
+func isBareTokenSecret(trimmed string) bool {
+	if trimmed == "" || isBoardUUID(trimmed) || isGitOrContentHex(trimmed) {
+		return false
+	}
+	if hasKnownSecretPrefix(trimmed) {
+		return true
+	}
+	return isHighEntropyBoardToken(trimmed)
+}
+
+func hasURLUserinfo(rawURL string) bool {
+	_, rest, ok := strings.Cut(rawURL, "://")
+	if !ok {
+		return false
+	}
+	authority := rest
+	if idx := strings.IndexAny(rest, "/?#"); idx >= 0 {
+		authority = rest[:idx]
+	}
+	user, _, hasAt := strings.Cut(authority, "@")
+	return hasAt && user != ""
+}
+
+func isSecretURLToken(trimmed, lower string, trimmedSecretLine bool) bool {
+	if !strings.Contains(trimmed, "://") {
+		return false
+	}
+	if trimmedSecretLine ||
+		strings.Contains(lower, "webhook") ||
+		strings.Contains(lower, "://hooks.") ||
+		hasURLUserinfo(trimmed) ||
+		hasKnownSecretPrefix(trimmed) {
+		return true
+	}
+	_, rest, _ := strings.Cut(trimmed, "://")
+	if _, query, hasQuery := strings.Cut(rest, "?"); hasQuery {
+		q, _, _ := strings.Cut(query, "#")
+		if q != "" && secret.LooksLikeSecret(q) {
+			return true
+		}
+	}
+	pathAndFrag, _, _ := strings.Cut(rest, "?")
+	if slash := strings.IndexByte(pathAndFrag, '/'); slash >= 0 {
+		for seg := range strings.SplitSeq(pathAndFrag[slash+1:], "/") {
+			if seg != "" && isHighEntropyBoardToken(seg) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func looksLikeSchemeCredential(scheme, nextRaw string) bool {
+	if scheme != "bearer" && scheme != "basic" {
+		return false
+	}
+	t := strings.Trim(nextRaw, "\"'`()[]{}<>,;")
+	if len(t) < 8 || strings.HasPrefix(t, "$") || strings.HasPrefix(t, "{") || strings.HasPrefix(t, "<") {
+		return false
+	}
+	hasDigit := false
+	hasLower := false
+	hasUpperAfterFirst := false
+	hasSym := false
+	for i := range len(t) {
+		b := t[i]
+		switch {
+		case b >= '0' && b <= '9':
+			hasDigit = true
+		case b >= 'a' && b <= 'z':
+			hasLower = true
+		case b >= 'A' && b <= 'Z':
+			if i > 0 {
+				hasUpperAfterFirst = true
+			}
+		case b == '.' || b == '_' || b == '=' || b == '+' || b == '/':
+			hasSym = true
+		}
+	}
+	return hasDigit || (hasLower && hasUpperAfterFirst) || hasSym || len(t) >= 20
+}
+
 func redactLine(rawLine string) string {
-	normalized := strings.ReplaceAll(rawLine, "\t", " ")
-	line := secret.MaskSecrets(normalized)
+	line := strings.ReplaceAll(rawLine, "\t", " ")
 	lineFlagged := lineHasSecret(line)
 
 	rawTokens := strings.Split(line, " ")
@@ -346,24 +683,24 @@ func redactLine(rawLine string) string {
 			continue
 		}
 
-		isSecretURL := strings.Contains(trimmed, "://") &&
-			(strings.Contains(lower, "webhook") || strings.Contains(lower, "://hooks.") || secret.LooksLikeSecret(trimmed))
 		_, trimmedSecretLine := secret.FirstLine(trimmed)
+		isSecretURL := isSecretURLToken(trimmed, lower, trimmedSecretLine)
 
 		var replaced string
 		if isSecretURL {
 			replaced = secret.Hidden
 		} else if name, val, hasEq := strings.Cut(trimmed, "="); hasEq && name != "" && val != "" &&
-			(secret.LooksLikeSecret(trimmed) || trimmedSecretLine) {
+			(trimmedSecretLine || (secret.IsName(name) && secret.LooksLikeSecret(trimmed)) || isBareTokenSecret(val)) {
 			replaced = name + "=" + secret.Hidden
-		} else if trimmed != "" && (trimmedSecretLine || (!strings.Contains(lower, "webhook") && secret.LooksLikeSecret(trimmed))) {
+		} else if trimmed != "" && (trimmedSecretLine || isBareTokenSecret(trimmed)) {
 			replaced = secret.Hidden
 		} else {
 			replaced = tok
 		}
 
 		schemeWord := strings.ToLower(strings.TrimRight(trimmed, ":"))
-		afterScheme = lineFlagged && (schemeWord == "bearer" || schemeWord == "basic" || schemeWord == "token")
+		afterScheme = (schemeWord == "bearer" || schemeWord == "basic" || schemeWord == "token") &&
+			(lineFlagged || (hasNext && looksLikeSchemeCredential(schemeWord, nextRaw)))
 		tokens = append(tokens, replaced)
 		i++
 	}
@@ -470,8 +807,28 @@ func sanitizePreviews(previews []PreviewRef) []PreviewRef {
 	return kept
 }
 
+func sanitizeIdentifier(id string, maxBytes int) string {
+	if id == "" {
+		return ""
+	}
+	if IsValidT3ID(id) && !lineHasSecret(id) && !hasKnownSecretPrefix(id) {
+		return TruncateUTF8(id, maxBytes)
+	}
+	return redactAndCap(id, maxBytes)
+}
+
+func sanitizeIdentifierFlag(id string, maxBytes int) (string, bool) {
+	if id == "" {
+		return "", false
+	}
+	if IsValidT3ID(id) && !lineHasSecret(id) && !hasKnownSecretPrefix(id) {
+		return TruncateUTF8(id, maxBytes), false
+	}
+	return redactAndCapFlag(id, maxBytes)
+}
+
 func sanitizeProject(p *Project) {
-	p.ProjectID = redactAndCap(p.ProjectID, MaxHeadlineBytes)
+	p.ProjectID = sanitizeIdentifier(p.ProjectID, MaxHeadlineBytes)
 	p.Title = redactAndCap(p.Title, MaxHeadlineBytes)
 	p.RepoName = redactAndCap(p.RepoName, MaxHeadlineBytes)
 }
@@ -500,7 +857,7 @@ func sanitizeBlocker(b *Blocker) {
 }
 
 func sanitizeThread(t *Thread) {
-	t.ProjectID = redactAndCap(t.ProjectID, MaxHeadlineBytes)
+	t.ProjectID = sanitizeIdentifier(t.ProjectID, MaxHeadlineBytes)
 	t.Title = redactAndCap(t.Title, MaxHeadlineBytes)
 	if t.ParentThreadID != nil && !IsValidT3ID(*t.ParentThreadID) {
 		t.ParentThreadID = nil
@@ -542,7 +899,7 @@ func sanitizeContextRef(ref *ThreadContextRef) {
 }
 
 func sanitizeNeed(n *NeedItem, reportMachineID string) {
-	n.ID = redactAndCap(n.ID, MaxHeadlineBytes)
+	n.ID = sanitizeIdentifier(n.ID, MaxHeadlineBytes)
 	n.MachineID = reportMachineID
 	n.MachineName = redactAndCap(n.MachineName, MaxHeadlineBytes)
 	n.ProjectTitle = redactAndCap(n.ProjectTitle, MaxHeadlineBytes)
@@ -568,8 +925,8 @@ func sanitizeNeed(n *NeedItem, reportMachineID string) {
 }
 
 func sanitizeWorkstream(ws *Workstream) {
-	ws.ID = redactAndCap(ws.ID, MaxHeadlineBytes)
-	ws.ProjectID = redactAndCap(ws.ProjectID, MaxHeadlineBytes)
+	ws.ID = sanitizeIdentifier(ws.ID, MaxHeadlineBytes)
+	ws.ProjectID = sanitizeIdentifier(ws.ProjectID, MaxHeadlineBytes)
 	ws.WorkstreamName = redactOptAndCap(ws.WorkstreamName, MaxHeadlineBytes)
 	ws.Title = redactAndCap(ws.Title, MaxHeadlineBytes)
 	ws.OwnedPaths = redactOptAndCap(ws.OwnedPaths, MaxHeadlineBytes)
@@ -582,8 +939,8 @@ func sanitizeWorkstream(ws *Workstream) {
 }
 
 func sanitizeDoneItem(d *DoneItem) {
-	d.ID = redactAndCap(d.ID, MaxHeadlineBytes)
-	d.ProjectID = redactAndCap(d.ProjectID, MaxHeadlineBytes)
+	d.ID = sanitizeIdentifier(d.ID, MaxHeadlineBytes)
+	d.ProjectID = sanitizeIdentifier(d.ProjectID, MaxHeadlineBytes)
 	d.WorkstreamName = redactOptAndCap(d.WorkstreamName, MaxHeadlineBytes)
 	d.Title = redactAndCap(d.Title, MaxHeadlineBytes)
 	d.PROrCommit = redactOptAndCap(d.PROrCommit, MaxHeadlineBytes)

@@ -96,6 +96,18 @@ func RunCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 		writeLine(stderr, ClientUsage)
 		return 1
 	}
+	if args[0] == "help" && len(args) >= 2 {
+		if printNounHelp(stdout, args[1], args[2:]) {
+			return 0
+		}
+		writeFmt(stderr, "mxtp: unknown command %q\n%s\n", args[1], ClientUsage)
+		return 1
+	}
+	if len(args) >= 2 && isHelpRequest(args[1:]) {
+		if printNounHelp(stdout, args[0], args[1:]) {
+			return 0
+		}
+	}
 
 	home, err := resolveHome()
 	if err != nil {
@@ -135,6 +147,10 @@ func defaultMachineName() string {
 func dispatchClient(ctx context.Context, paths Paths, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	cmd := args[0]
 	rest := args[1:]
+
+	if isHelpRequest(rest) && printNounHelp(stdout, cmd, rest) {
+		return 0, nil
+	}
 
 	switch cmd {
 	case "pair":
@@ -294,10 +310,6 @@ func dispatchClient(ctx context.Context, paths Paths, args []string, stdin io.Re
 	case "artifacts":
 		return 0, runArtifactsCmd(ctx, paths, rest, stdin, stdout, stderr)
 	case "agents":
-		if isAgentsHelpRequest(rest) {
-			printAgentsHelp(stdout, rest)
-			return 0, nil
-		}
 		if len(rest) > 0 && rest[0] == "sync" {
 			return 0, RunLocalAgentsSync(ctx, paths, defaultHubHTTP, rest[1:], stdout, stderr)
 		}

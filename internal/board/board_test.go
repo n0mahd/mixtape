@@ -3172,3 +3172,183 @@ INSERT INTO orchestration_v2_projection_threads VALUES ('thr-archived-scale', 'p
 		})
 	}
 }
+
+func TestCollectMachineBoardPreservesUUIDProjectIDsAndBenignTitles(t *testing.T) {
+	sqlite3Bin := FindSQLite3Binary()
+	if sqlite3Bin == "" {
+		t.Skip("sqlite3 binary not available")
+	}
+	ctx := context.Background()
+	tmp := t.TempDir()
+	userdata := filepath.Join(tmp, "userdata")
+	if err := os.MkdirAll(userdata, 0o750); err != nil {
+		t.Fatalf("mkdir userdata: %v", err)
+	}
+	projAlphaDir := filepath.Join(tmp, "alpha-growth")
+	if err := os.MkdirAll(filepath.Join(projAlphaDir, ".t3-project"), 0o750); err != nil {
+		t.Fatalf("mkdir .t3-project: %v", err)
+	}
+	projMixtapeDir := filepath.Join(tmp, "mixtape")
+	if err := os.MkdirAll(projMixtapeDir, 0o750); err != nil {
+		t.Fatalf("mkdir mixtape: %v", err)
+	}
+
+	const (
+		uuidAlpha  = "a1b2c3d4-9e66-4a5e-b747-3d2ea03fee71"
+		uuidMCP    = "mcp:e86c0d0b-9e66-4a5e-b747-3d2ea03fee71"
+		uuidNoProj = "f0e1d2c3-1111-4222-8333-444455556666"
+		gitSHA     = "78c8600131033e08efbd51e95aea9eed3c770025"
+	)
+
+	// Seed coord.db with benign Done title + benign note + secret-bearing note.
+	coordSQL := fmt.Sprintf(`
+CREATE TABLE tasks (
+  id TEXT PRIMARY KEY,
+  workstream TEXT,
+  title TEXT,
+  details TEXT,
+  status TEXT,
+  branch TEXT,
+  pr_url TEXT,
+  verification TEXT,
+  completed_at TEXT,
+  updated_at TEXT
+);
+CREATE TABLE notes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  author TEXT,
+  task_id TEXT,
+  topic TEXT,
+  message TEXT,
+  created_at TEXT
+);
+INSERT INTO tasks VALUES (
+  'T-146b-cli-board',
+  'Board',
+  '%s Committed 3 fixes',
+  'Verified t3-cd488261-93b130f81a0faf6c cleanly',
+  'done',
+  'fix/t146b-cli-help-board-redaction-and-mcp-discover',
+  'https://github.com/n0mahd/mixtape/pull/245',
+  'go test green',
+  '2026-12-22T12:00:00Z',
+  '2026-12-22T12:00:00Z'
+);
+INSERT INTO notes (author, task_id, topic, message, created_at) VALUES (
+  'worker-1',
+  'T-146b-cli-board',
+  'T-146b-cli-help-board-redaction',
+  '%s Committed 3 fixes on fix/t146b-cli-help-board-redaction-and-mcp-discover',
+  '2026-12-22T12:01:00Z'
+);
+INSERT INTO notes (author, task_id, topic, message, created_at) VALUES (
+  'worker-2',
+  'T-146b-cli-board',
+  'Secret leak check',
+  'Captured token ghp_1234567890abcdef1234567890abcdef in trace',
+  '2026-12-22T12:02:00Z'
+);
+`, gitSHA, gitSHA)
+	//nolint:gosec // G204: test seeds a temporary sqlite3 database inside t.TempDir().
+	coordCmd := exec.CommandContext(ctx, sqlite3Bin, filepath.Join(projAlphaDir, ".t3-project", "coord.db"))
+	coordCmd.Stdin = strings.NewReader(coordSQL)
+	if out, err := coordCmd.CombinedOutput(); err != nil {
+		t.Fatalf("seed coord.db failed: %v: %s", err, string(out))
+	}
+
+	// Seed T3 statev2.sqlite with bare UUID and mcp:<uuid> project IDs.
+	t3SQL := fmt.Sprintf(`
+CREATE TABLE projection_projects (
+  project_id TEXT PRIMARY KEY,
+  title TEXT,
+  workspace_root TEXT,
+  updated_at TEXT,
+  deleted_at TEXT,
+  archived_at TEXT
+);
+CREATE TABLE orchestration_v2_projection_threads (
+  thread_id TEXT PRIMARY KEY,
+  project_id TEXT,
+  title TEXT,
+  updated_at TEXT,
+  deleted_at TEXT,
+  archived_at TEXT,
+  payload_json TEXT
+);
+INSERT INTO projection_projects VALUES ('%s', 'alpha-growth', '%s', '2026-12-22T12:00:00Z', NULL, NULL);
+INSERT INTO projection_projects VALUES ('%s', 'mixtape', '%s', '2026-12-22T11:59:00Z', NULL, NULL);
+INSERT INTO projection_projects VALUES ('%s', 'No project', '%s', '2026-12-22T11:58:00Z', NULL, NULL);
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'a6544253-af22-4cb2-b941-2f73ce8aceeb',
+  '%s',
+  'T-146b-cli-help-board-redaction',
+  '2026-12-22T12:05:00Z',
+  NULL,
+  NULL,
+  '{"branch":"fix/t146b-cli-help-board-redaction-and-mcp-discover"}'
+);
+`, uuidAlpha, projAlphaDir, uuidMCP, projMixtapeDir, uuidNoProj, tmp, uuidAlpha)
+	//nolint:gosec // G204: test seeds a temporary sqlite3 database inside t.TempDir().
+	t3Cmd := exec.CommandContext(ctx, sqlite3Bin, filepath.Join(userdata, "statev2.sqlite"))
+	t3Cmd.Stdin = strings.NewReader(t3SQL)
+	if out, err := t3Cmd.CombinedOutput(); err != nil {
+		t.Fatalf("seed statev2.sqlite failed: %v: %s", err, string(out))
+	}
+
+	report, err := CollectMachineBoard(ctx, CollectorConfig{
+		T3UserdataDir: userdata,
+		MachineID:     "devbox",
+		MachineName:   "Devbox",
+		SQLite3Bin:    sqlite3Bin,
+		Now:           func() time.Time { return time.Date(2026, 12, 22, 12, 10, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("CollectMachineBoard: %v", err)
+	}
+
+	projByTitle := make(map[string]coreboard.Project, len(report.Projects))
+	for _, p := range report.Projects {
+		projByTitle[p.Title] = p
+	}
+	if got := projByTitle["alpha-growth"].ProjectID; got != uuidAlpha {
+		t.Errorf("alpha-growth ProjectID = %q, want %q", got, uuidAlpha)
+	}
+	if got := projByTitle["mixtape"].ProjectID; got != uuidMCP {
+		t.Errorf("mixtape ProjectID = %q, want %q", got, uuidMCP)
+	}
+	if got := projByTitle["No project"].ProjectID; got != uuidNoProj {
+		t.Errorf("No project ProjectID = %q, want %q", got, uuidNoProj)
+	}
+
+	if len(report.RecentDone) != 1 {
+		t.Fatalf("expected 1 RecentDone item, got %+v", report.RecentDone)
+	}
+	done := report.RecentDone[0]
+	wantDoneTitle := gitSHA + " Committed 3 fixes"
+	if done.ProjectID != uuidAlpha || done.Title != wantDoneTitle {
+		t.Errorf("RecentDone falsely redacted: ProjectID=%q Title=%q (want %q / %q)", done.ProjectID, done.Title, uuidAlpha, wantDoneTitle)
+	}
+	if done.PRURL == nil || *done.PRURL != "https://github.com/n0mahd/mixtape/pull/245" {
+		t.Errorf("RecentDone PRURL dropped/redacted: %+v", done.PRURL)
+	}
+
+	if len(report.AgentNotes) != 2 {
+		t.Fatalf("expected 2 AgentNotes, got %+v", report.AgentNotes)
+	}
+	var benignNote, secretNote *coreboard.AgentNote
+	for i := range report.AgentNotes {
+		n := &report.AgentNotes[i]
+		switch n.Author {
+		case "worker-1":
+			benignNote = n
+		case "worker-2":
+			secretNote = n
+		}
+	}
+	if benignNote == nil || benignNote.Redacted || benignNote.ProjectID != uuidAlpha || !strings.Contains(benignNote.Message, gitSHA) {
+		t.Errorf("benign AgentNote falsely redacted: %+v", benignNote)
+	}
+	if secretNote == nil || !secretNote.Redacted || strings.Contains(secretNote.Message, "ghp_") || !strings.Contains(secretNote.Message, "••••") {
+		t.Errorf("secret-bearing AgentNote not properly redacted: %+v", secretNote)
+	}
+}

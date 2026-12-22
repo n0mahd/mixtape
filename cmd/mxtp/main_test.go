@@ -92,3 +92,66 @@ func TestVersionAndHubCommands(t *testing.T) {
 		t.Fatalf("expected Antigravity non-HTML silent `{}`, got code=%d out=%q", code, out.String())
 	}
 }
+
+func TestOfflineHelpAllTopLevelNouns(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+
+	nouns := []string{
+		"agents",
+		"artifacts",
+		"auth",
+		"board",
+		"cookies",
+		"daemon",
+		"dream",
+		"gateway",
+		"herdr-overlay",
+		"hooks",
+		"hub",
+		"instructions",
+		"login",
+		"machines",
+		"mcp",
+		"mcp-proxy",
+		"mcp-stdio",
+		"memory",
+		"pair",
+		"pair-code",
+		"preview",
+		"projects",
+		"proposals",
+		"relay",
+		"review",
+		"routines",
+		"run",
+		"sandbox-paths",
+		"settings",
+		"skills",
+		"status",
+		"subagents",
+		"sync",
+		"t3-overlay",
+		"themes",
+		"ui",
+		"wake",
+	}
+
+	for _, noun := range nouns {
+		for _, flag := range []string{"--help", "-h"} {
+			t.Run(noun+"/"+flag, func(t *testing.T) {
+				var out, errOut bytes.Buffer
+				code := run(context.Background(), []string{noun, flag}, strings.NewReader(""), &out, &errOut)
+				if code != 0 {
+					t.Fatalf("mxtp %s %s exited %d; out=%q err=%q", noun, flag, code, out.String(), errOut.String())
+				}
+				if strings.TrimSpace(out.String()) == "" {
+					t.Fatalf("mxtp %s %s produced empty output", noun, flag)
+				}
+				if errOut.Len() != 0 {
+					t.Fatalf("mxtp %s %s wrote unexpected stderr: %q", noun, flag, errOut.String())
+				}
+			})
+		}
+	}
+}

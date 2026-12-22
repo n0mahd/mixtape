@@ -261,12 +261,12 @@ func sanitizeCoordExtras(summaries *[]WorkstreamSummary, locks *[]ActiveLock, no
 	}
 	keptSummaries := (*summaries)[:0]
 	for _, s := range *summaries {
-		s.ProjectID = redactAndCap(s.ProjectID, MaxHeadlineBytes)
+		s.ProjectID = sanitizeIdentifier(s.ProjectID, MaxHeadlineBytes)
 		s.Title = strings.TrimSpace(redactAndCap(s.Title, MaxHeadlineBytes))
 		if s.Title == "" {
 			continue
 		}
-		s.Slug = strings.TrimSpace(redactAndCap(s.Slug, MaxHeadlineBytes))
+		s.Slug = strings.TrimSpace(sanitizeIdentifier(s.Slug, MaxHeadlineBytes))
 		if s.Slug == "" {
 			s.Slug = SlugifyWorkstream(s.Title)
 		}
@@ -294,10 +294,10 @@ func sanitizeCoordExtras(summaries *[]WorkstreamSummary, locks *[]ActiveLock, no
 	}
 	keptLocks := (*locks)[:0]
 	for _, l := range *locks {
-		l.ProjectID = redactAndCap(l.ProjectID, MaxHeadlineBytes)
+		l.ProjectID = sanitizeIdentifier(l.ProjectID, MaxHeadlineBytes)
 		l.Resource = strings.TrimSpace(redactAndCap(l.Resource, MaxHeadlineBytes))
 		l.Owner = strings.TrimSpace(redactAndCap(l.Owner, MaxHeadlineBytes))
-		l.TaskID = strings.TrimSpace(redactAndCap(l.TaskID, MaxHeadlineBytes))
+		l.TaskID = strings.TrimSpace(sanitizeIdentifier(l.TaskID, MaxHeadlineBytes))
 		l.TaskTitle = strings.TrimSpace(redactAndCap(l.TaskTitle, MaxHeadlineBytes))
 		l.AcquiredAt = strings.TrimSpace(redactAndCap(l.AcquiredAt, MaxHeadlineBytes))
 		l.ExpiresAt = strings.TrimSpace(redactAndCap(l.ExpiresAt, MaxHeadlineBytes))
@@ -314,13 +314,13 @@ func sanitizeCoordExtras(summaries *[]WorkstreamSummary, locks *[]ActiveLock, no
 	keptNotes := (*notes)[:0]
 	for _, n := range *notes {
 		var r1, r2, r3, r4, r5 bool
-		n.ProjectID = redactAndCap(n.ProjectID, MaxHeadlineBytes)
+		n.ProjectID = sanitizeIdentifier(n.ProjectID, MaxHeadlineBytes)
 		if n.Kind != AgentNoteAnnounce && n.Kind != AgentNoteEntry {
 			n.Kind = AgentNoteEntry
 		}
 		n.Author, r1 = redactAndCapFlag(strings.TrimSpace(n.Author), MaxHeadlineBytes)
 		n.Topic, r2 = redactAndCapFlag(strings.TrimSpace(n.Topic), MaxHeadlineBytes)
-		n.TaskID, r3 = redactAndCapFlag(strings.TrimSpace(n.TaskID), MaxHeadlineBytes)
+		n.TaskID, r3 = sanitizeIdentifierFlag(strings.TrimSpace(n.TaskID), MaxHeadlineBytes)
 		n.Message, r4 = redactAndCapFlag(strings.TrimSpace(n.Message), MaxAgentNoteBodyBytes)
 		n.CreatedAt, r5 = redactAndCapFlag(strings.TrimSpace(n.CreatedAt), MaxHeadlineBytes)
 		if r1 || r2 || r3 || r4 || r5 {

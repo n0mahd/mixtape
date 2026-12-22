@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
@@ -51,7 +52,28 @@ func toolUnknown() ToolOutcome {
 	return ToolOutcome{Unknown: true}
 }
 
+func durationMsPtr(d time.Duration) *uint64 {
+	ms := d.Milliseconds()
+	if ms < 0 {
+		ms = 0
+	}
+	v := uint64(ms)
+	return &v
+}
+
+func httpStatusPtr(code int) *uint16 {
+	if code < 0 || code > 65535 {
+		return nil
+	}
+	v := uint16(code)
+	return &v
+}
+
 func noteMCPAudit(gw *gateway.Gateway, machine, tool, refused string) {
+	noteMCPAuditTimed(gw, machine, tool, refused, 0, 0)
+}
+
+func noteMCPAuditTimed(gw *gateway.Gateway, machine, tool, refused string, elapsed time.Duration, httpStatus int) {
 	if gw == nil || gw.Log == nil {
 		return
 	}
@@ -59,22 +81,29 @@ func noteMCPAudit(gw *gateway.Gateway, machine, tool, refused string) {
 	if refused != "" {
 		verdict = gateway.VerdictDenied
 	}
+	var statusPtr *uint16
+	if httpStatus > 0 {
+		statusPtr = httpStatusPtr(httpStatus)
+	}
 	gw.Log.Record(gateway.LogEntry{
-		At:      nowUnix(),
-		Machine: gateway.CleanText(machine, 64),
-		Server:  gateway.BuiltinServer,
-		Tool:    gateway.CleanText(tool, 128),
-		Allowed: refused == "",
-		Reason:  refused,
-		Times:   1,
-		CallRef: gateway.NewCallRef(),
-		Verdict: &verdict,
+		At:         nowUnix(),
+		Machine:    gateway.CleanText(machine, 64),
+		Server:     gateway.BuiltinServer,
+		Tool:       gateway.CleanText(tool, 128),
+		Allowed:    refused == "",
+		Reason:     refused,
+		Times:      1,
+		CallRef:    gateway.NewCallRef(),
+		Verdict:    &verdict,
+		DurationMs: durationMsPtr(elapsed),
+		HTTPStatus: statusPtr,
 	})
 }
 
 // HandleCoreMCP handles `/gateway/mixtape` authenticated with a paired machine's
 // gateway token (`Authorization: Bearer atg_...`).
 func (s *State) HandleCoreMCP(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	if s.Gateway == nil {
 		writePlain(w, http.StatusNotFound, "Not in the mixtape.\n")
 		return
@@ -87,7 +116,7 @@ func (s *State) HandleCoreMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	rec, authed := s.Gateway.Tokens.Authenticate(tok)
 	if !authed {
-		noteMCPAudit(s.Gateway, "unknown", "", "unknown or revoked token")
+		noteMCPAuditTimed(s.Gateway, "unknown", "", "unknown or revoked token", time.Since(started), http.StatusUnauthorized)
 		writePlain(w, http.StatusUnauthorized, "That gateway token is unknown or was revoked.\n")
 		return
 	}
@@ -107,6 +136,7 @@ func (s *State) HandleCoreMCP(w http.ResponseWriter, r *http.Request) {
 // MCP JSON-RPC 2.0 request for either `/gateway/mixtape` (`canWrite = true`) or
 // `/mcp` (OAuth 2.1 bearer token, `canWrite` governed by granted scope).
 func (s *State) HandleCoreMCPAuthenticated(w http.ResponseWriter, r *http.Request, machine string, canWrite bool, body []byte) {
+	started := time.Now()
 	webauth.MarkNoCompress(w)
 	switch r.Method {
 	case http.MethodGet:
@@ -122,7 +152,7 @@ func (s *State) HandleCoreMCPAuthenticated(w http.ResponseWriter, r *http.Reques
 		}
 	}
 	if r.Method != http.MethodPost {
-		noteMCPAudit(s.Gateway, machine, "", "method not allowed")
+		noteMCPAuditTimed(s.Gateway, machine, "", "method not allowed", time.Since(started), http.StatusMethodNotAllowed)
 		w.Header().Set("Allow", "POST, DELETE")
 		writePlain(w, http.StatusMethodNotAllowed, "Send POST with a JSON-RPC message, or DELETE without a body.\n")
 		return
@@ -134,7 +164,7 @@ func (s *State) HandleCoreMCPAuthenticated(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if !gateway.HeadersAgree(r.Header, msg) {
-		noteMCPAudit(s.Gateway, machine, msg.Tool, "headers disagree with the body")
+		noteMCPAuditTimed(s.Gateway, machine, msg.Tool, "headers disagree with the body", time.Since(started), http.StatusBadRequest)
 		writePlain(w, http.StatusBadRequest, "Mcp-Method or Mcp-Name doesn't match the message.\n")
 		return
 	}
@@ -143,11 +173,11 @@ func (s *State) HandleCoreMCPAuthenticated(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	answer := s.handleMCPRequest(r.Context(), machine, canWrite, msg)
+	answer := s.handleMCPRequest(r.Context(), machine, canWrite, msg, started)
 	writeJSONNoCompress(w, http.StatusOK, answer)
 }
 
-func (s *State) handleMCPRequest(ctx context.Context, machine string, canWrite bool, msg *gateway.RPCMessage) map[string]any {
+func (s *State) handleMCPRequest(ctx context.Context, machine string, canWrite bool, msg *gateway.RPCMessage, started time.Time) map[string]any {
 	params, ok := msg.Parsed["params"].(map[string]any)
 	if !ok {
 		params = nil
@@ -178,6 +208,10 @@ func (s *State) handleMCPRequest(ctx context.Context, machine string, canWrite b
 				"instructions": s.buildMCPInstructions(canWrite),
 			},
 		}
+	case "server/discover":
+		// MCP 2026-07-28 capability negotiation probe: return -32601 so clients fall
+		// back to `initialize` without spamming /mcp/activity with Denied entries.
+		return gateway.RPCError(msg.ID, gateway.ErrCodeMethodNotFound, "Use initialize.")
 	case "ping":
 		return map[string]any{
 			"jsonrpc": "2.0",
@@ -193,17 +227,17 @@ func (s *State) handleMCPRequest(ctx context.Context, machine string, canWrite b
 			},
 		}
 	case "tools/call":
-		return s.handleMCPToolCall(ctx, machine, canWrite, msg, params)
+		return s.handleMCPToolCall(ctx, machine, canWrite, msg, params, started)
 	case "prompts/list":
-		return s.handleMCPPromptsList(machine, msg.ID)
+		return s.handleMCPPromptsList(machine, msg.ID, started)
 	case "prompts/get":
-		return s.handleMCPPromptsGet(machine, msg.ID, params)
+		return s.handleMCPPromptsGet(machine, msg.ID, params, started)
 	case "resources/list":
-		return s.handleMCPResourcesList(machine, msg.ID)
+		return s.handleMCPResourcesList(machine, msg.ID, started)
 	case "resources/read":
-		return s.handleMCPResourcesRead(machine, msg.ID, params)
+		return s.handleMCPResourcesRead(machine, msg.ID, params, started)
 	default:
-		noteMCPAudit(s.Gateway, machine, msg.Method, "method not found")
+		noteMCPAuditTimed(s.Gateway, machine, msg.Method, "method not found", time.Since(started), http.StatusOK)
 		return gateway.RPCError(msg.ID, gateway.ErrCodeMethodNotFound, fmt.Sprintf("Method %q is not supported.", gateway.CleanText(msg.Method, 128)))
 	}
 }
@@ -217,7 +251,7 @@ func isASCIIPrint(s string) bool {
 	return true
 }
 
-func (s *State) handleMCPToolCall(ctx context.Context, machine string, canWrite bool, msg *gateway.RPCMessage, params map[string]any) map[string]any {
+func (s *State) handleMCPToolCall(ctx context.Context, machine string, canWrite bool, msg *gateway.RPCMessage, params map[string]any, started time.Time) map[string]any {
 	toolName := msg.Tool
 	rawArgs := params["arguments"]
 	var args map[string]any
@@ -227,13 +261,13 @@ func (s *State) handleMCPToolCall(ctx context.Context, machine string, canWrite 
 		var ok bool
 		args, ok = rawArgs.(map[string]any)
 		if !ok {
-			noteMCPAudit(s.Gateway, machine, toolName, "invalid arguments")
+			noteMCPAuditTimed(s.Gateway, machine, toolName, "invalid arguments", time.Since(started), http.StatusOK)
 			return gateway.RPCError(msg.ID, gateway.ErrCodeInvalidParams, "`params.arguments` must be a JSON object.")
 		}
 	}
 	if !canWrite && !IsReadOnlyTool(toolName) {
 		if IsWriteTool(toolName) {
-			noteMCPAudit(s.Gateway, machine, toolName, "read-only scope")
+			noteMCPAuditTimed(s.Gateway, machine, toolName, "read-only scope", time.Since(started), http.StatusOK)
 			return map[string]any{
 				"jsonrpc": "2.0",
 				"id":      msg.ID,
@@ -246,17 +280,17 @@ func (s *State) handleMCPToolCall(ctx context.Context, machine string, canWrite 
 				},
 			}
 		}
-		noteMCPAudit(s.Gateway, machine, toolName, "unknown tool")
+		noteMCPAuditTimed(s.Gateway, machine, toolName, "unknown tool", time.Since(started), http.StatusOK)
 		return gateway.RPCError(msg.ID, gateway.ErrCodeInvalidParams, fmt.Sprintf("Unknown tool %q.", gateway.CleanText(toolName, 128)))
 	}
 
 	outcome := s.DispatchCoreMCPTool(ctx, machine, toolName, args)
 	if outcome.Unknown {
-		noteMCPAudit(s.Gateway, machine, toolName, "unknown tool")
+		noteMCPAuditTimed(s.Gateway, machine, toolName, "unknown tool", time.Since(started), http.StatusOK)
 		return gateway.RPCError(msg.ID, gateway.ErrCodeInvalidParams, fmt.Sprintf("Unknown tool %q.", gateway.CleanText(toolName, 128)))
 	}
 	if !outcome.OK {
-		noteMCPAudit(s.Gateway, machine, toolName, outcome.AuditReason)
+		noteMCPAuditTimed(s.Gateway, machine, toolName, outcome.AuditReason, time.Since(started), http.StatusOK)
 		return map[string]any{
 			"jsonrpc": "2.0",
 			"id":      msg.ID,
@@ -269,7 +303,7 @@ func (s *State) handleMCPToolCall(ctx context.Context, machine string, canWrite 
 			},
 		}
 	}
-	noteMCPAudit(s.Gateway, machine, toolName, "")
+	noteMCPAuditTimed(s.Gateway, machine, toolName, "", time.Since(started), http.StatusOK)
 	pretty, mErr := json.MarshalIndent(outcome.Value, "", "  ")
 	if mErr != nil {
 		pretty = []byte("{}")
@@ -422,10 +456,10 @@ func (s *State) buildMCPInstructions(canWrite bool) string {
 	return truncateUTF8Bytes(b.String(), maxMCPInstructionsBytes, "\n… (truncated; use `list_skills` / `list_memory` for full index)")
 }
 
-func (s *State) handleMCPPromptsList(machine string, id any) map[string]any {
+func (s *State) handleMCPPromptsList(machine string, id any, started time.Time) map[string]any {
 	cat, err := s.Catalog()
 	if err != nil {
-		noteMCPAudit(s.Gateway, machine, "prompts/list", "snapshot failed")
+		noteMCPAuditTimed(s.Gateway, machine, "prompts/list", "snapshot failed", time.Since(started), http.StatusOK)
 		return gateway.RPCError(id, gateway.ErrCodeInternal, "Couldn't read the Mixtape store.")
 	}
 	skills := enabledGlobalSkills(cat)
@@ -436,7 +470,7 @@ func (s *State) handleMCPPromptsList(machine string, id any) map[string]any {
 			"description": sk.Description,
 		})
 	}
-	noteMCPAudit(s.Gateway, machine, "prompts/list", "")
+	noteMCPAuditTimed(s.Gateway, machine, "prompts/list", "", time.Since(started), http.StatusOK)
 	return map[string]any{
 		"jsonrpc": "2.0",
 		"id":      id,
@@ -444,20 +478,20 @@ func (s *State) handleMCPPromptsList(machine string, id any) map[string]any {
 	}
 }
 
-func (s *State) handleMCPPromptsGet(machine string, id any, params map[string]any) map[string]any {
+func (s *State) handleMCPPromptsGet(machine string, id any, params map[string]any, started time.Time) map[string]any {
 	rawName, ok := params["name"].(string)
 	if !ok {
-		noteMCPAudit(s.Gateway, machine, "prompts/get", "invalid input")
+		noteMCPAuditTimed(s.Gateway, machine, "prompts/get", "invalid input", time.Since(started), http.StatusOK)
 		return gateway.RPCError(id, gateway.ErrCodeInvalidParams, "`params.name` must be a string.")
 	}
 	slug, err := kernel.NewSlug(strings.TrimSpace(rawName))
 	if err != nil {
-		noteMCPAudit(s.Gateway, machine, "prompts/get", "invalid input")
+		noteMCPAuditTimed(s.Gateway, machine, "prompts/get", "invalid input", time.Since(started), http.StatusOK)
 		return gateway.RPCError(id, gateway.ErrCodeInvalidParams, "Prompt name must be a valid skill slug.")
 	}
 	cat, err := s.Catalog()
 	if err != nil {
-		noteMCPAudit(s.Gateway, machine, "prompts/get", "snapshot failed")
+		noteMCPAuditTimed(s.Gateway, machine, "prompts/get", "snapshot failed", time.Since(started), http.StatusOK)
 		return gateway.RPCError(id, gateway.ErrCodeInternal, "Couldn't read the Mixtape store.")
 	}
 	var found *catalog.Skill
@@ -469,20 +503,20 @@ func (s *State) handleMCPPromptsGet(machine string, id any, params map[string]an
 		}
 	}
 	if found == nil {
-		noteMCPAudit(s.Gateway, machine, "prompts/get", "not found")
+		noteMCPAuditTimed(s.Gateway, machine, "prompts/get", "not found", time.Since(started), http.StatusOK)
 		return gateway.RPCError(id, gateway.ErrCodeInvalidParams, fmt.Sprintf("Unknown prompt %q.", string(slug)))
 	}
 	root, folder, lok := store.LocateSkillFolder(s.Sources, found.Home, string(slug))
 	if !lok {
-		noteMCPAudit(s.Gateway, machine, "prompts/get", "not found")
+		noteMCPAuditTimed(s.Gateway, machine, "prompts/get", "not found", time.Since(started), http.StatusOK)
 		return gateway.RPCError(id, gateway.ErrCodeInvalidParams, "Skill folder is missing.")
 	}
 	opened, rerr := store.ReadSkillFileText(root, folder, "SKILL.md")
 	if rerr != nil {
-		noteMCPAudit(s.Gateway, machine, "prompts/get", "read error")
+		noteMCPAuditTimed(s.Gateway, machine, "prompts/get", "read error", time.Since(started), http.StatusOK)
 		return gateway.RPCError(id, gateway.ErrCodeInternal, "Couldn't read the skill prompt.")
 	}
-	noteMCPAudit(s.Gateway, machine, "prompts/get", "")
+	noteMCPAuditTimed(s.Gateway, machine, "prompts/get", "", time.Since(started), http.StatusOK)
 	return map[string]any{
 		"jsonrpc": "2.0",
 		"id":      id,
@@ -499,10 +533,10 @@ func (s *State) handleMCPPromptsGet(machine string, id any, params map[string]an
 	}
 }
 
-func (s *State) handleMCPResourcesList(machine string, id any) map[string]any {
+func (s *State) handleMCPResourcesList(machine string, id any, started time.Time) map[string]any {
 	cat, err := s.Catalog()
 	if err != nil {
-		noteMCPAudit(s.Gateway, machine, "resources/list", "snapshot failed")
+		noteMCPAuditTimed(s.Gateway, machine, "resources/list", "snapshot failed", time.Since(started), http.StatusOK)
 		return gateway.RPCError(id, gateway.ErrCodeInternal, "Couldn't read the Mixtape store.")
 	}
 	resources := make([]map[string]any, 0)
@@ -540,7 +574,7 @@ func (s *State) handleMCPResourcesList(machine string, id any) map[string]any {
 			"mimeType":    "text/markdown",
 		})
 	}
-	noteMCPAudit(s.Gateway, machine, "resources/list", "")
+	noteMCPAuditTimed(s.Gateway, machine, "resources/list", "", time.Since(started), http.StatusOK)
 	return map[string]any{
 		"jsonrpc": "2.0",
 		"id":      id,
@@ -548,20 +582,20 @@ func (s *State) handleMCPResourcesList(machine string, id any) map[string]any {
 	}
 }
 
-func (s *State) handleMCPResourcesRead(machine string, id any, params map[string]any) map[string]any {
+func (s *State) handleMCPResourcesRead(machine string, id any, params map[string]any, started time.Time) map[string]any {
 	uri, ok := params["uri"].(string)
 	if !ok {
-		noteMCPAudit(s.Gateway, machine, "resources/read", "invalid input")
+		noteMCPAuditTimed(s.Gateway, machine, "resources/read", "invalid input", time.Since(started), http.StatusOK)
 		return gateway.RPCError(id, gateway.ErrCodeInvalidParams, "`params.uri` must be a string.")
 	}
 	rest, hasPrefix := strings.CutPrefix(uri, "mixtape://")
 	if !hasPrefix || rest == "" || strings.HasSuffix(rest, "/") || strings.Count(rest, "/") != 1 || strings.Contains(rest, "..") || strings.ContainsAny(rest, `\?#%`) {
-		noteMCPAudit(s.Gateway, machine, "resources/read", "invalid input")
+		noteMCPAuditTimed(s.Gateway, machine, "resources/read", "invalid input", time.Since(started), http.StatusOK)
 		return gateway.RPCError(id, gateway.ErrCodeInvalidParams, "Invalid mixtape:// resource URI.")
 	}
 	cat, err := s.Catalog()
 	if err != nil {
-		noteMCPAudit(s.Gateway, machine, "resources/read", "snapshot failed")
+		noteMCPAuditTimed(s.Gateway, machine, "resources/read", "snapshot failed", time.Since(started), http.StatusOK)
 		return gateway.RPCError(id, gateway.ErrCodeInternal, "Couldn't read the Mixtape store.")
 	}
 	var text string
@@ -576,14 +610,14 @@ func (s *State) handleMCPResourcesRead(machine string, id any, params map[string
 			}
 		}
 		if !found {
-			noteMCPAudit(s.Gateway, machine, "resources/read", "not found")
+			noteMCPAuditTimed(s.Gateway, machine, "resources/read", "not found", time.Since(started), http.StatusOK)
 			return gateway.RPCError(id, mcpResourceNotFoundCode, "Global instructions not found.")
 		}
 	case strings.HasPrefix(rest, "skills/"):
 		slugStr := strings.TrimPrefix(rest, "skills/")
 		slug, serr := kernel.NewSlug(slugStr)
 		if serr != nil {
-			noteMCPAudit(s.Gateway, machine, "resources/read", "invalid input")
+			noteMCPAuditTimed(s.Gateway, machine, "resources/read", "invalid input", time.Since(started), http.StatusOK)
 			return gateway.RPCError(id, gateway.ErrCodeInvalidParams, "Invalid skill slug in resource URI.")
 		}
 		var found *catalog.Skill
@@ -595,24 +629,24 @@ func (s *State) handleMCPResourcesRead(machine string, id any, params map[string
 			}
 		}
 		if found == nil {
-			noteMCPAudit(s.Gateway, machine, "resources/read", "not found")
+			noteMCPAuditTimed(s.Gateway, machine, "resources/read", "not found", time.Since(started), http.StatusOK)
 			return gateway.RPCError(id, mcpResourceNotFoundCode, "Skill resource not found.")
 		}
 		root, folder, lok := store.LocateSkillFolder(s.Sources, found.Home, string(slug))
 		if !lok {
-			noteMCPAudit(s.Gateway, machine, "resources/read", "not found")
+			noteMCPAuditTimed(s.Gateway, machine, "resources/read", "not found", time.Since(started), http.StatusOK)
 			return gateway.RPCError(id, mcpResourceNotFoundCode, "Skill folder is missing.")
 		}
 		opened, rerr := store.ReadSkillFileText(root, folder, "SKILL.md")
 		if rerr != nil {
-			noteMCPAudit(s.Gateway, machine, "resources/read", "read error")
+			noteMCPAuditTimed(s.Gateway, machine, "resources/read", "read error", time.Since(started), http.StatusOK)
 			return gateway.RPCError(id, gateway.ErrCodeInternal, "Couldn't read the skill resource.")
 		}
 		text = opened.Text
 	case strings.HasPrefix(rest, "memory/"):
 		name := strings.TrimPrefix(rest, "memory/")
 		if !validMemoryResourceName(name) {
-			noteMCPAudit(s.Gateway, machine, "resources/read", "invalid input")
+			noteMCPAuditTimed(s.Gateway, machine, "resources/read", "invalid input", time.Since(started), http.StatusOK)
 			return gateway.RPCError(id, gateway.ErrCodeInvalidParams, "Invalid memory name in resource URI.")
 		}
 		var page *catalog.MemoryPage
@@ -624,21 +658,21 @@ func (s *State) handleMCPResourcesRead(machine string, id any, params map[string
 			}
 		}
 		if page == nil {
-			noteMCPAudit(s.Gateway, machine, "resources/read", "not found")
+			noteMCPAuditTimed(s.Gateway, machine, "resources/read", "not found", time.Since(started), http.StatusOK)
 			return gateway.RPCError(id, mcpResourceNotFoundCode, "Memory resource not found.")
 		}
 		raw, rerr := store.ReadSkillViewFile(s.Sources.Knowledge, ".", page.File, 1<<20)
 		if rerr != nil {
-			noteMCPAudit(s.Gateway, machine, "resources/read", "read error")
+			noteMCPAuditTimed(s.Gateway, machine, "resources/read", "read error", time.Since(started), http.StatusOK)
 			return gateway.RPCError(id, gateway.ErrCodeInternal, "Couldn't read the memory resource.")
 		}
 		text = string(raw)
 	default:
-		noteMCPAudit(s.Gateway, machine, "resources/read", "not found")
+		noteMCPAuditTimed(s.Gateway, machine, "resources/read", "not found", time.Since(started), http.StatusOK)
 		return gateway.RPCError(id, mcpResourceNotFoundCode, "Unknown Mixtape resource URI.")
 	}
 
-	noteMCPAudit(s.Gateway, machine, "resources/read", "")
+	noteMCPAuditTimed(s.Gateway, machine, "resources/read", "", time.Since(started), http.StatusOK)
 	return map[string]any{
 		"jsonrpc": "2.0",
 		"id":      id,
