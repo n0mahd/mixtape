@@ -17,7 +17,6 @@ import (
 	"slices"
 	"strings"
 	"time"
-	"unicode"
 	"unicode/utf8"
 
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
@@ -34,16 +33,18 @@ const (
 	MaxSQLiteStdoutBytes = 8 * 1024 * 1024
 	maxSQLiteStderrBytes = 16 * 1024
 
-	openbotDBFilename        = "openbot.db"
-	openbotAgentsLimit       = 100
-	openbotMemoriesLimit     = 200
-	openbotChannelsLimit     = 200
-	openbotMCPServersLimit   = 200
-	openbotMaxBodyColChars   = 131072
-	openbotMaxMetaColChars   = 512
-	openbotMaxPromptColChars = 131072
-	openbotMaxSkillsPerDir   = 500
-	redactedLineMarker       = "[REDACTED: secret-shaped line omitted by Mixtape]"
+	openbotDBFilename           = "openbot.db"
+	openbotAgentsLimit          = 100
+	openbotMemoriesLimit        = 200
+	openbotChannelsLimit        = 200
+	openbotMCPServersLimit      = 200
+	openbotRoutinesLimit        = 200
+	openbotRoutineTriggersLimit = 500
+	openbotMaxBodyColChars      = 131072
+	openbotMaxMetaColChars      = 512
+	openbotMaxPromptColChars    = 131072
+	openbotMaxSkillsPerDir      = 500
+	redactedLineMarker          = secret.DefaultRedactedLineMarker
 )
 
 var openbotDBSidecars = [...]string{
@@ -133,8 +134,10 @@ func FindSQLite3Binary() string {
 // secret-redacted Markdown files.
 //
 // CRITICAL SECURITY INVARIANT: `headers_json` and `env_json` on
-// `projection_mcp_servers` are never queried or selected, and every generated
-// file passes through `secret.FirstLine` redaction before returning.
+// `projection_mcp_servers`, webhook tables (`projection_routine_webhooks`,
+// `projection_channel_routine_webhooks`, `projection_webhook_*`), and any
+// secret/token/auth columns are never discovered, queried, or selected, and
+// every generated file passes through `secret.RedactFailClosed` before returning.
 func CollectOpenBotSnapshot(ctx context.Context, opts OpenBotCollectOptions) (coreagents.RemoteSnapshot, error) {
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -168,6 +171,7 @@ func CollectOpenBotSnapshot(ctx context.Context, opts OpenBotCollectOptions) (co
 		memoryRows   []openbotMemoryRow
 		channelRows  []openbotChannelRow
 		mcpRows      []openbotMCPRow
+		routineRows  []openbotRoutineRow
 		dbTruncated  bool
 		dbPresent    bool
 		detectedExt  string
@@ -212,7 +216,7 @@ func CollectOpenBotSnapshot(ctx context.Context, opts OpenBotCollectOptions) (co
 				if qErr != nil {
 					return coreagents.RemoteSnapshot{}, qErr
 				}
-				agentsRows, memoryRows, channelRows, mcpRows, dbTruncated = parseOpenBotRows(rows, strings.TrimSpace(opts.ExternalID))
+				agentsRows, memoryRows, channelRows, mcpRows, routineRows, dbTruncated = parseOpenBotRows(rows, strings.TrimSpace(opts.ExternalID))
 				if dbTruncated {
 					complete = false
 				}
@@ -238,7 +242,7 @@ func CollectOpenBotSnapshot(ctx context.Context, opts OpenBotCollectOptions) (co
 		}
 	}
 
-	files, fileTruncated := buildOpenBotMarkdownFiles(agentsRows, memoryRows, channelRows, mcpRows, workspaceMD, skills)
+	files, fileTruncated := buildOpenBotMarkdownFiles(agentsRows, memoryRows, channelRows, mcpRows, routineRows, workspaceMD, skills)
 	if fileTruncated {
 		complete = false
 	}
@@ -333,11 +337,19 @@ type openbotSchema struct {
 	cols   map[string]map[string]bool
 }
 
+// openbotDiscoverySQL discovers ONLY explicitly allowlisted projection tables.
+// SECURITY INVARIANT: NEVER discover or query webhook tables
+// (`projection_routine_webhooks`, `projection_channel_routine_webhooks`,
+// or any `projection_webhook_*` table).
 const openbotDiscoverySQL = `SELECT 'table' AS _k, name FROM sqlite_master WHERE type = 'table' AND name IN (
   'projection_agents',
   'projection_agent_memories',
   'projection_channel_memories',
-  'projection_mcp_servers'
+  'projection_mcp_servers',
+  'projection_agent_routines',
+  'projection_channel_routines',
+  'projection_routine_triggers',
+  'projection_channel_routine_triggers'
 );
 `
 
@@ -368,6 +380,10 @@ func discoverOpenBotSchema(ctx context.Context, sqlite3Bin string, dataRoot *saf
 		"projection_agent_memories",
 		"projection_channel_memories",
 		"projection_mcp_servers",
+		"projection_agent_routines",
+		"projection_channel_routines",
+		"projection_routine_triggers",
+		"projection_channel_routine_triggers",
 	} {
 		if !schema.tables[tbl] {
 			continue
@@ -419,6 +435,8 @@ func buildBoundedSelect(tag, table string, tableCols map[string]bool, allow []co
 	switch {
 	case tableCols["id"]:
 		orderCols = append(orderCols, "id ASC")
+	case tableCols["routine_id"]:
+		orderCols = append(orderCols, "routine_id ASC")
 	case tableCols["agent_id"]:
 		orderCols = append(orderCols, "agent_id ASC")
 	case tableCols["server_id"]:
@@ -520,6 +538,64 @@ func buildOpenBotSnapshotSQL(schema openbotSchema) string {
 		}, openbotMCPServersLimit))
 	}
 
+	// SECURITY INVARIANT: strict non-secret column allowlists for the 4 routine/trigger tables.
+	// NEVER select headers_json, env_json, secret*, token*, auth*, webhook_token, webhook_secret,
+	// or any webhook table (projection_routine_webhooks, projection_channel_routine_webhooks, projection_webhook_*).
+	routineAllowCols := []colCap{
+		{name: "id", maxChars: openbotMaxMetaColChars},
+		{name: "routine_id", maxChars: openbotMaxMetaColChars},
+		{name: "agent_id", maxChars: openbotMaxMetaColChars},
+		{name: "channel_id", maxChars: openbotMaxMetaColChars},
+		{name: "channel_name", maxChars: openbotMaxMetaColChars},
+		{name: "slug", maxChars: openbotMaxMetaColChars},
+		{name: "name", maxChars: openbotMaxMetaColChars},
+		{name: "title", maxChars: openbotMaxMetaColChars},
+		{name: "description", maxChars: 4096},
+		{name: "prompt", maxChars: openbotMaxPromptColChars},
+		{name: "instructions", maxChars: openbotMaxPromptColChars},
+		{name: "schedule", maxChars: openbotMaxMetaColChars},
+		{name: "cron", maxChars: openbotMaxMetaColChars},
+		{name: "timezone", maxChars: openbotMaxMetaColChars},
+		{name: "interval_ms", maxChars: 64},
+		{name: "trigger_type", maxChars: openbotMaxMetaColChars},
+		{name: "kind", maxChars: openbotMaxMetaColChars},
+		{name: "event", maxChars: openbotMaxMetaColChars},
+		{name: "enabled", maxChars: 32},
+		{name: "status", maxChars: openbotMaxMetaColChars},
+		{name: "model", maxChars: openbotMaxMetaColChars},
+		{name: "updated_at", maxChars: openbotMaxMetaColChars},
+	}
+
+	triggerAllowCols := []colCap{
+		{name: "id", maxChars: openbotMaxMetaColChars},
+		{name: "routine_id", maxChars: openbotMaxMetaColChars},
+		{name: "agent_id", maxChars: openbotMaxMetaColChars},
+		{name: "channel_id", maxChars: openbotMaxMetaColChars},
+		{name: "trigger_type", maxChars: openbotMaxMetaColChars},
+		{name: "kind", maxChars: openbotMaxMetaColChars},
+		{name: "schedule", maxChars: openbotMaxMetaColChars},
+		{name: "cron", maxChars: openbotMaxMetaColChars},
+		{name: "timezone", maxChars: openbotMaxMetaColChars},
+		{name: "interval_ms", maxChars: 64},
+		{name: "event", maxChars: openbotMaxMetaColChars},
+		{name: "enabled", maxChars: 32},
+		{name: "status", maxChars: openbotMaxMetaColChars},
+		{name: "updated_at", maxChars: openbotMaxMetaColChars},
+	}
+
+	if schema.tables["projection_agent_routines"] {
+		sql.WriteString(buildBoundedSelect("agent_routine", "projection_agent_routines", schema.cols["projection_agent_routines"], routineAllowCols, openbotRoutinesLimit))
+	}
+	if schema.tables["projection_channel_routines"] {
+		sql.WriteString(buildBoundedSelect("channel_routine", "projection_channel_routines", schema.cols["projection_channel_routines"], routineAllowCols, openbotRoutinesLimit))
+	}
+	if schema.tables["projection_routine_triggers"] {
+		sql.WriteString(buildBoundedSelect("routine_trigger", "projection_routine_triggers", schema.cols["projection_routine_triggers"], triggerAllowCols, openbotRoutineTriggersLimit))
+	}
+	if schema.tables["projection_channel_routine_triggers"] {
+		sql.WriteString(buildBoundedSelect("channel_routine_trigger", "projection_channel_routine_triggers", schema.cols["projection_channel_routine_triggers"], triggerAllowCols, openbotRoutineTriggersLimit))
+	}
+
 	return sql.String()
 }
 
@@ -571,6 +647,50 @@ type openbotMCPRow struct {
 	updatedAt   string
 }
 
+type openbotRoutineTriggerRow struct {
+	scope       string // "agent" or "channel"
+	id          string
+	routineID   string
+	agentID     string
+	channelID   string
+	triggerType string
+	kind        string
+	schedule    string
+	cron        string
+	timezone    string
+	intervalMS  string
+	event       string
+	enabled     string
+	status      string
+	updatedAt   string
+}
+
+type openbotRoutineRow struct {
+	scope        string // "agent" or "channel"
+	id           string
+	agentID      string
+	channelID    string
+	channelName  string
+	slug         string
+	name         string
+	title        string
+	description  string
+	prompt       string
+	instructions string
+	schedule     string
+	cron         string
+	timezone     string
+	intervalMS   string
+	triggerType  string
+	kind         string
+	event        string
+	enabled      string
+	status       string
+	model        string
+	updatedAt    string
+	triggers     []openbotRoutineTriggerRow
+}
+
 func firstNonEmpty(vals ...string) string {
 	for _, v := range vals {
 		if trimmed := strings.TrimSpace(v); trimmed != "" {
@@ -585,9 +705,60 @@ func parseOpenBotRows(rows []map[string]any, filterExtID string) (
 	memories []openbotMemoryRow,
 	channels []openbotChannelRow,
 	mcps []openbotMCPRow,
+	routines []openbotRoutineRow,
 	truncated bool,
 ) {
-	var rawAgents, rawMems, rawChans, rawMCPs int
+	var (
+		rawAgents, rawMems, rawChans, rawMCPs int
+		rawAgentRoutines, rawChannelRoutines  int
+		rawRoutineTrigs, rawChannelTrigs      int
+		triggers                              []openbotRoutineTriggerRow
+	)
+	parseRoutine := func(row map[string]any, scope string) openbotRoutineRow {
+		return openbotRoutineRow{
+			scope:        scope,
+			id:           firstNonEmpty(mapStr(row, "routine_id"), mapStr(row, "id")),
+			agentID:      strings.TrimSpace(mapStr(row, "agent_id")),
+			channelID:    strings.TrimSpace(mapStr(row, "channel_id")),
+			channelName:  strings.TrimSpace(mapStr(row, "channel_name")),
+			slug:         strings.TrimSpace(mapStr(row, "slug")),
+			name:         strings.TrimSpace(mapStr(row, "name")),
+			title:        firstNonEmpty(mapStr(row, "title"), mapStr(row, "name"), mapStr(row, "slug"), mapStr(row, "id")),
+			description:  strings.TrimSpace(mapStr(row, "description")),
+			prompt:       strings.TrimSpace(mapStr(row, "prompt")),
+			instructions: strings.TrimSpace(mapStr(row, "instructions")),
+			schedule:     strings.TrimSpace(mapStr(row, "schedule")),
+			cron:         strings.TrimSpace(mapStr(row, "cron")),
+			timezone:     strings.TrimSpace(mapStr(row, "timezone")),
+			intervalMS:   strings.TrimSpace(mapStr(row, "interval_ms")),
+			triggerType:  strings.TrimSpace(mapStr(row, "trigger_type")),
+			kind:         strings.TrimSpace(mapStr(row, "kind")),
+			event:        strings.TrimSpace(mapStr(row, "event")),
+			enabled:      normalizeBoolText(mapStr(row, "enabled")),
+			status:       strings.TrimSpace(mapStr(row, "status")),
+			model:        strings.TrimSpace(mapStr(row, "model")),
+			updatedAt:    strings.TrimSpace(mapStr(row, "updated_at")),
+		}
+	}
+	parseTrigger := func(row map[string]any, scope string) openbotRoutineTriggerRow {
+		return openbotRoutineTriggerRow{
+			scope:       scope,
+			id:          strings.TrimSpace(mapStr(row, "id")),
+			routineID:   strings.TrimSpace(mapStr(row, "routine_id")),
+			agentID:     strings.TrimSpace(mapStr(row, "agent_id")),
+			channelID:   strings.TrimSpace(mapStr(row, "channel_id")),
+			triggerType: strings.TrimSpace(mapStr(row, "trigger_type")),
+			kind:        strings.TrimSpace(mapStr(row, "kind")),
+			schedule:    strings.TrimSpace(mapStr(row, "schedule")),
+			cron:        strings.TrimSpace(mapStr(row, "cron")),
+			timezone:    strings.TrimSpace(mapStr(row, "timezone")),
+			intervalMS:  strings.TrimSpace(mapStr(row, "interval_ms")),
+			event:       strings.TrimSpace(mapStr(row, "event")),
+			enabled:     normalizeBoolText(mapStr(row, "enabled")),
+			status:      strings.TrimSpace(mapStr(row, "status")),
+			updatedAt:   strings.TrimSpace(mapStr(row, "updated_at")),
+		}
+	}
 	for _, row := range rows {
 		switch mapStr(row, "_k") {
 		case "agent":
@@ -677,6 +848,97 @@ func parseOpenBotRows(rows []map[string]any, filterExtID string) (
 				continue
 			}
 			mcps = append(mcps, item)
+
+		case "agent_routine":
+			rawAgentRoutines++
+			if rawAgentRoutines > openbotRoutinesLimit {
+				truncated = true
+				continue
+			}
+			item := parseRoutine(row, "agent")
+			if filterExtID != "" && item.agentID != "" && item.agentID != filterExtID {
+				continue
+			}
+			routines = append(routines, item)
+
+		case "channel_routine":
+			rawChannelRoutines++
+			if rawChannelRoutines > openbotRoutinesLimit {
+				truncated = true
+				continue
+			}
+			item := parseRoutine(row, "channel")
+			if filterExtID != "" && item.agentID != "" && item.agentID != filterExtID {
+				continue
+			}
+			routines = append(routines, item)
+
+		case "routine_trigger":
+			rawRoutineTrigs++
+			if rawRoutineTrigs > openbotRoutineTriggersLimit {
+				truncated = true
+				continue
+			}
+			triggers = append(triggers, parseTrigger(row, "agent"))
+
+		case "channel_routine_trigger":
+			rawChannelTrigs++
+			if rawChannelTrigs > openbotRoutineTriggersLimit {
+				truncated = true
+				continue
+			}
+			triggers = append(triggers, parseTrigger(row, "channel"))
+		}
+	}
+
+	// Join trigger rows to routines in memory and sort deterministically.
+	if len(routines) > 0 && len(triggers) > 0 {
+		type routineKey struct {
+			scope string
+			id    string
+		}
+		idxByKey := make(map[routineKey]int, len(routines))
+		for i := range routines {
+			if routines[i].id != "" {
+				idxByKey[routineKey{scope: routines[i].scope, id: routines[i].id}] = i
+			}
+		}
+		for _, trig := range triggers {
+			if trig.routineID == "" {
+				continue
+			}
+			idx, ok := idxByKey[routineKey{scope: trig.scope, id: trig.routineID}]
+			if !ok && trig.scope == "agent" && trig.channelID != "" {
+				if chIdx, chOK := idxByKey[routineKey{scope: "channel", id: trig.routineID}]; chOK {
+					if routines[chIdx].channelID == "" || routines[chIdx].channelID == trig.channelID {
+						idx = chIdx
+						ok = true
+					}
+				}
+			}
+			if ok {
+				routines[idx].triggers = append(routines[idx].triggers, trig)
+			}
+		}
+		for i := range routines {
+			slices.SortFunc(routines[i].triggers, func(a, b openbotRoutineTriggerRow) int {
+				if c := cmp.Compare(firstNonEmpty(a.triggerType, a.kind), firstNonEmpty(b.triggerType, b.kind)); c != 0 {
+					return c
+				}
+				if c := cmp.Compare(firstNonEmpty(a.cron, a.schedule), firstNonEmpty(b.cron, b.schedule)); c != 0 {
+					return c
+				}
+				if c := cmp.Compare(a.event, b.event); c != 0 {
+					return c
+				}
+				if c := cmp.Compare(a.intervalMS, b.intervalMS); c != 0 {
+					return c
+				}
+				if c := cmp.Compare(a.timezone, b.timezone); c != 0 {
+					return c
+				}
+				return cmp.Compare(a.id, b.id)
+			})
 		}
 	}
 
@@ -710,7 +972,19 @@ func parseOpenBotRows(rows []map[string]any, filterExtID string) (
 		}
 		return cmp.Compare(a.id, b.id)
 	})
-	return agents, memories, channels, mcps, truncated
+	slices.SortFunc(routines, func(a, b openbotRoutineRow) int {
+		if c := cmp.Compare(a.scope, b.scope); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.slug, b.slug); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.title, b.title); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.id, b.id)
+	})
+	return agents, memories, channels, mcps, routines, truncated
 }
 
 func resolveOpenBotWorkspaceDir(cleanDataDir, explicitWorkspace string) (string, bool) {
@@ -867,6 +1141,7 @@ func buildOpenBotMarkdownFiles(
 	memoryRows []openbotMemoryRow,
 	channelRows []openbotChannelRow,
 	mcpRows []openbotMCPRow,
+	routineRows []openbotRoutineRow,
 	workspaceMD string,
 	skills []openbotSkillEntry,
 ) ([]coreagents.RemoteFile, bool) {
@@ -916,6 +1191,14 @@ func buildOpenBotMarkdownFiles(
 		addFile(relPath, coreagents.FileKindChannel, renderChannelMD(row), row.updatedAt)
 	}
 
+	usedRoutineSlugs := make(map[string]int, len(routineRows))
+	for i, row := range routineRows {
+		base := sanitizeDocSlug(firstNonEmpty(row.slug, row.name, row.title, row.id), fmt.Sprintf("routine-%d", i+1))
+		slug := uniqueDocSlug(base, usedRoutineSlugs)
+		relPath := coreagents.RoutinesDir + "/" + slug + ".md"
+		addFile(relPath, coreagents.FileKindRoutine, renderRoutineMD(row), latestRoutineRev(row))
+	}
+
 	if len(mcpRows) > 0 {
 		addFile(coreagents.MCPServersFile, coreagents.FileKindMCP, renderMCPServersMD(mcpRows), "")
 	}
@@ -928,6 +1211,125 @@ func buildOpenBotMarkdownFiles(
 		return cmp.Compare(a.RelPath, b.RelPath)
 	})
 	return files, truncated
+}
+
+func latestRoutineRev(row openbotRoutineRow) string {
+	best := row.updatedAt
+	for _, trig := range row.triggers {
+		if trig.updatedAt > best {
+			best = trig.updatedAt
+		}
+	}
+	return best
+}
+
+func formatRoutineScheduleParts(triggerType, kind, cronExpr, schedule, intervalMS, timezone, event string) string {
+	var parts []string
+	if typ := firstNonEmpty(triggerType, kind); typ != "" {
+		parts = append(parts, cleanInline(typ))
+	}
+	if expr := firstNonEmpty(cronExpr, schedule); expr != "" {
+		parts = append(parts, "`"+cleanInline(expr)+"`")
+	}
+	if intervalMS != "" {
+		parts = append(parts, fmt.Sprintf("every `%s` ms", cleanInline(intervalMS)))
+	}
+	if event != "" {
+		parts = append(parts, "event `"+cleanInline(event)+"`")
+	}
+	if timezone != "" {
+		parts = append(parts, "("+cleanInline(timezone)+")")
+	}
+	return strings.Join(parts, " ")
+}
+
+func formatRoutineTrigger(t openbotRoutineTriggerRow) string {
+	summary := formatRoutineScheduleParts(t.triggerType, t.kind, t.cron, t.schedule, t.intervalMS, t.timezone, t.event)
+	if summary == "" {
+		summary = firstNonEmpty(t.id, "trigger")
+	}
+	var extras []string
+	if t.enabled != "" {
+		extras = append(extras, "enabled="+cleanInline(t.enabled))
+	}
+	if t.status != "" {
+		extras = append(extras, "status="+cleanInline(t.status))
+	}
+	if len(extras) > 0 {
+		return summary + " [" + strings.Join(extras, ", ") + "]"
+	}
+	return summary
+}
+
+func renderRoutineMD(row openbotRoutineRow) string {
+	var b strings.Builder
+	title := firstNonEmpty(row.title, row.name, row.slug, row.id, "Routine")
+	fmt.Fprintf(&b, "# %s\n\n", cleanHeading(title))
+
+	scopeLabel := "Agent"
+	if row.scope == "channel" {
+		scopeLabel = "Channel"
+	}
+
+	if row.id != "" {
+		fmt.Fprintf(&b, "- **Routine ID:** `%s`\n", cleanInline(row.id))
+	}
+	fmt.Fprintf(&b, "- **Scope:** %s\n", scopeLabel)
+	if row.agentID != "" {
+		fmt.Fprintf(&b, "- **Agent ID:** `%s`\n", cleanInline(row.agentID))
+	}
+	if row.channelID != "" {
+		fmt.Fprintf(&b, "- **Channel ID:** `%s`\n", cleanInline(row.channelID))
+	}
+	if row.channelName != "" {
+		fmt.Fprintf(&b, "- **Channel:** %s\n", cleanInline(row.channelName))
+	}
+	if row.enabled != "" {
+		fmt.Fprintf(&b, "- **Enabled:** %s\n", cleanInline(row.enabled))
+	}
+	if row.status != "" {
+		fmt.Fprintf(&b, "- **Status:** %s\n", cleanInline(row.status))
+	}
+	if row.model != "" {
+		fmt.Fprintf(&b, "- **Model:** %s\n", cleanInline(row.model))
+	}
+	if sched := formatRoutineScheduleParts(row.triggerType, row.kind, row.cron, row.schedule, row.intervalMS, row.timezone, row.event); sched != "" {
+		fmt.Fprintf(&b, "- **Schedule:** %s\n", sched)
+	}
+	if len(row.triggers) > 0 {
+		b.WriteString("- **Triggers:**\n")
+		for _, trig := range row.triggers {
+			fmt.Fprintf(&b, "  - %s\n", formatRoutineTrigger(trig))
+		}
+	}
+	if updated := latestRoutineRev(row); updated != "" {
+		fmt.Fprintf(&b, "- **Updated:** %s\n", cleanInline(updated))
+	}
+	b.WriteByte('\n')
+
+	if desc := strings.TrimSpace(row.description); desc != "" {
+		b.WriteString(desc)
+		b.WriteString("\n\n")
+	}
+
+	prompt := strings.TrimSpace(row.prompt)
+	instructions := strings.TrimSpace(row.instructions)
+	switch {
+	case prompt != "" && instructions != "" && prompt != instructions:
+		b.WriteString("## Prompt\n\n")
+		b.WriteString(prompt)
+		b.WriteString("\n\n## Instructions\n\n")
+		b.WriteString(instructions)
+		b.WriteByte('\n')
+	case prompt != "":
+		b.WriteString(prompt)
+		b.WriteByte('\n')
+	case instructions != "":
+		b.WriteString(instructions)
+		b.WriteByte('\n')
+	}
+
+	return strings.TrimRight(b.String(), "\n") + "\n"
 }
 
 func latestAgentRev(rows []openbotAgentRow) string {
@@ -1082,7 +1484,7 @@ func finalizeMarkdownContent(raw string) (string, bool, bool) {
 	if !utf8.ValidString(cleaned) {
 		cleaned = strings.ToValidUTF8(cleaned, "")
 	}
-	cleaned, ok := redactSecretLines(cleaned)
+	cleaned, ok := secret.RedactFailClosed(cleaned, redactedLineMarker)
 	if !ok {
 		return "", true, false
 	}
@@ -1090,514 +1492,12 @@ func finalizeMarkdownContent(raw string) (string, bool, bool) {
 	if len(cleaned) > coreagents.MaxFileBytes {
 		cleaned = truncateUTF8Bytes(cleaned, coreagents.MaxFileBytes)
 		truncated = true
-		cleaned, ok = redactSecretLines(cleaned)
+		cleaned, ok = secret.RedactFailClosed(cleaned, redactedLineMarker)
 		if !ok {
 			return "", true, false
 		}
 	}
 	return cleaned, truncated, true
-}
-
-// redactSecretLines scrubs multiline PEM private keys, multiline logical/backslash/
-// quoted/heredoc continuations, and any line flagged by secret.FirstLine / secret.Lines
-// so returned RemoteFiles never leak secret bodies. Returns (cleaned, true) only when
-// all bounds are unambiguous and secret.FirstLine no longer triggers; otherwise returns
-// ("", false) so callers fail closed by omitting the file.
-func redactSecretLines(text string) (string, bool) {
-	cur := text
-	ambiguous := false
-
-	for range 4 {
-		parts := strings.Split(cur, "\n")
-		hitSet := make(map[int]struct{})
-		markSpan := func(startLine, endLine int) {
-			if startLine < 1 {
-				startLine = 1
-			}
-			if endLine > len(parts) {
-				endLine = len(parts)
-			}
-			for ln := startLine; ln <= endLine; ln++ {
-				hitSet[ln] = struct{}{}
-			}
-		}
-
-		// 1. Multiline PEM private key blocks (terminated or unterminated).
-		for i := 0; i < len(parts); i++ {
-			if !isPEMPrivateKeyBeginLine(parts[i]) {
-				continue
-			}
-			markSpan(i+1, i+1)
-			if isPEMPrivateKeyEndLine(parts[i]) {
-				continue
-			}
-			endIdx := findPEMEndLine(parts, i+1)
-			if endIdx >= 0 {
-				markSpan(i+1, endIdx+1)
-				i = endIdx
-				continue
-			}
-			// Unterminated PEM: redact all consecutive PEM headers, base64 body lines,
-			// and any blank lines bridging headers into base64 body.
-			j := i + 1
-			for j < len(parts) {
-				if isPEMHeaderLine(parts[j]) || isPEMBase64Line(parts[j]) {
-					markSpan(j+1, j+1)
-					j++
-					continue
-				}
-				if strings.TrimSpace(stripPEMPrefix(parts[j])) == "" {
-					k := j + 1
-					for k < len(parts) && strings.TrimSpace(stripPEMPrefix(parts[k])) == "" {
-						k++
-					}
-					if k < len(parts) && (isPEMHeaderLine(parts[k]) || isPEMBase64Line(parts[k])) {
-						markSpan(j+1, k)
-						j = k
-						continue
-					}
-				}
-				break
-			}
-			i = j - 1
-		}
-
-		// 2. secret.Lines + secret.FirstLine with logical-line continuation spans
-		//    (matching forEachLogicalLine in internal/core/secret/secret.go).
-		logicalSpans := computeLogicalLineSpans(parts)
-		rawHits := secret.Lines(cur)
-		if ln, hit := secret.FirstLine(cur); hit {
-			rawHits = append(rawHits, ln)
-		}
-		for _, ln := range rawHits {
-			if ln < 1 || ln > len(parts) {
-				continue
-			}
-			markSpan(ln, ln)
-			if span, ok := logicalSpans[ln]; ok {
-				markSpan(span[0], span[1])
-			}
-			if delim, ok := findHeredocDelimiter(parts[ln-1]); ok {
-				if endIdx := findHeredocEnd(parts, ln, delim); endIdx >= 0 {
-					markSpan(ln, endIdx+1)
-				} else {
-					ambiguous = true
-				}
-			}
-			if quote, ok := findUnclosedTripleQuote(parts[ln-1]); ok {
-				if endIdx := findClosingTripleQuote(parts, ln, quote); endIdx >= 0 {
-					markSpan(ln, endIdx+1)
-				} else {
-					ambiguous = true
-				}
-			}
-			if hasUnclosedAssignedDoubleQuote(parts[ln-1]) {
-				if endIdx := findClosingDoubleQuoteLine(parts, ln); endIdx >= 0 {
-					markSpan(ln, endIdx+1)
-				} else {
-					ambiguous = true
-				}
-			}
-		}
-
-		// 2b. Secret-named heredocs & multiline triple-quoted assignments (e.g.
-		//     `SECRET_KEY=$(cat <<EOF ... EOF` or `API_KEY = """..."""`) where
-		//     secret.Lines skips `$(...)` or multi-line quote bodies.
-		for i := 0; i < len(parts); i++ {
-			if !lineAssignsSecretName(parts[i]) {
-				continue
-			}
-			if delim, ok := findHeredocDelimiter(parts[i]); ok {
-				if endIdx := findHeredocEnd(parts, i+1, delim); endIdx >= 0 {
-					markSpan(i+1, endIdx+1)
-					i = endIdx
-				} else {
-					ambiguous = true
-				}
-				continue
-			}
-			if quote, ok := findUnclosedTripleQuote(parts[i]); ok {
-				if endIdx := findClosingTripleQuote(parts, i+1, quote); endIdx >= 0 {
-					markSpan(i+1, endIdx+1)
-					i = endIdx
-				} else {
-					ambiguous = true
-				}
-			}
-		}
-
-		// 3. Backslash-continued logical lines checked via secret.Lines so split
-		//    secrets across `\` continuations are caught and their entire span redacted.
-		bsLines, bsSpans := backslashContinuationSpans(parts)
-		if len(bsLines) != len(parts) {
-			bsText := strings.Join(bsLines, "\n")
-			for _, ln := range secret.Lines(bsText) {
-				if ln >= 1 && ln <= len(bsSpans) {
-					markSpan(bsSpans[ln-1][0], bsSpans[ln-1][1])
-				}
-			}
-		}
-
-		// 4. Extend any marked line that ends with a backslash continuation through
-		//    the end of its continuation chain.
-		if len(hitSet) > 0 {
-			bsByLine := make(map[int][2]int, len(parts))
-			for _, sp := range bsSpans {
-				if sp[1] > sp[0] {
-					for ln := sp[0]; ln <= sp[1]; ln++ {
-						bsByLine[ln] = sp
-					}
-				}
-			}
-			initialHits := make([]int, 0, len(hitSet))
-			for ln := range hitSet {
-				initialHits = append(initialHits, ln)
-			}
-			for _, ln := range initialHits {
-				if sp, ok := bsByLine[ln]; ok {
-					markSpan(sp[0], sp[1])
-				}
-			}
-		}
-
-		if len(hitSet) == 0 {
-			break
-		}
-
-		changed := false
-		for ln := range hitSet {
-			if ln >= 1 && ln <= len(parts) && parts[ln-1] != redactedLineMarker {
-				parts[ln-1] = redactedLineMarker
-				changed = true
-			}
-		}
-		cur = strings.Join(parts, "\n")
-		if !changed {
-			break
-		}
-	}
-
-	if ambiguous {
-		return "", false
-	}
-	if _, stillHit := secret.FirstLine(cur); stillHit || len(secret.Lines(cur)) > 0 {
-		return "", false
-	}
-	for _, p := range strings.Split(cur, "\n") {
-		if isPEMPrivateKeyBeginLine(p) {
-			return "", false
-		}
-	}
-	return cur, true
-}
-
-func isPEMPrivateKeyBeginLine(line string) bool {
-	upper := strings.ToUpper(line)
-	return strings.Contains(upper, "-----BEGIN") && strings.Contains(upper, "PRIVATE KEY")
-}
-
-func isPEMPrivateKeyEndLine(line string) bool {
-	upper := strings.ToUpper(line)
-	return strings.Contains(upper, "-----END") && strings.Contains(upper, "PRIVATE KEY")
-}
-
-func findPEMEndLine(parts []string, startIdx int) int {
-	limit := min(len(parts), startIdx+500)
-	for j := startIdx; j < limit; j++ {
-		if isPEMPrivateKeyEndLine(parts[j]) {
-			return j
-		}
-		if isPEMPrivateKeyBeginLine(parts[j]) {
-			return -1
-		}
-	}
-	return -1
-}
-
-func stripPEMPrefix(line string) string {
-	s := strings.TrimRight(line, "\r")
-	for {
-		trimmed := strings.TrimLeft(s, " \t")
-		if after, ok := strings.CutPrefix(trimmed, ">"); ok {
-			s = after
-			continue
-		}
-		return trimmed
-	}
-}
-
-func isPEMHeaderLine(line string) bool {
-	s := strings.TrimSpace(stripPEMPrefix(line))
-	colon := strings.IndexByte(s, ':')
-	if colon <= 0 {
-		return false
-	}
-	key := s[:colon]
-	for i := range len(key) {
-		b := key[i]
-		ok := (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
-		if !ok {
-			return false
-		}
-	}
-	switch strings.ToLower(key) {
-	case "proc-type", "dek-info", "version", "comment", "hash", "charset", "messageid", "cipher", "kdf":
-		return true
-	default:
-		return false
-	}
-}
-
-func isPEMBase64Line(line string) bool {
-	s := strings.TrimSpace(stripPEMPrefix(line))
-	s = strings.TrimRight(s, ",;\\+")
-	s = strings.TrimSpace(s)
-	s = strings.Trim(s, "\"'`")
-	if len(s) < 2 {
-		return false
-	}
-	var hasUpper, hasLower, hasDigit, hasSym bool
-	for i := range len(s) {
-		b := s[i]
-		switch {
-		case b >= 'A' && b <= 'Z':
-			hasUpper = true
-		case b >= 'a' && b <= 'z':
-			hasLower = true
-		case b >= '0' && b <= '9':
-			hasDigit = true
-		case b == '+' || b == '/' || b == '=' || b == '-' || b == '_':
-			hasSym = true
-		default:
-			return false
-		}
-	}
-	if strings.HasSuffix(s, "=") || strings.HasPrefix(s, "=") {
-		return true
-	}
-	if len(s) >= 16 {
-		return true
-	}
-	classes := 0
-	if hasUpper {
-		classes++
-	}
-	if hasLower {
-		classes++
-	}
-	if hasDigit {
-		classes++
-	}
-	if hasSym {
-		classes++
-	}
-	return len(s) >= 4 && classes >= 2
-}
-
-// computeLogicalLineSpans mirrors forEachLogicalLine in internal/core/secret/secret.go,
-// returning 1-based [start, end] physical line spans for multi-line logical continuations.
-func computeLogicalLineSpans(parts []string) map[int][2]int {
-	spans := make(map[int][2]int)
-	hasCurrent := false
-	currentStart := 0
-	currentEnd := 0
-	hasOpenParen := false
-	hasCloseParen := false
-	open := false
-	lastNonSpace := byte(0)
-
-	for i, raw := range parts {
-		line := strings.TrimRight(raw, "\r")
-		t := strings.TrimLeftFunc(line, unicode.IsSpace)
-		continues := open && len(t) > 0 && (t[0] == '"' || t[0] == '\'')
-		if continues && hasCurrent {
-			currentEnd = i + 1
-			trimmed := strings.TrimRightFunc(t, unicode.IsSpace)
-			if len(trimmed) > 0 {
-				lastNonSpace = trimmed[len(trimmed)-1]
-			}
-			if strings.IndexByte(t, ')') >= 0 {
-				hasCloseParen = true
-			}
-			open = (lastNonSpace == '"' || lastNonSpace == '\'') && hasOpenParen && !hasCloseParen
-		} else {
-			if hasCurrent && currentEnd > currentStart {
-				spans[currentStart] = [2]int{currentStart, currentEnd}
-			}
-			hasCurrent = true
-			currentStart = i + 1
-			currentEnd = i + 1
-			trimmed := strings.TrimRightFunc(line, unicode.IsSpace)
-			if len(trimmed) > 0 {
-				lastNonSpace = trimmed[len(trimmed)-1]
-			} else {
-				lastNonSpace = 0
-			}
-			hasOpenParen = strings.IndexByte(line, '(') >= 0
-			hasCloseParen = strings.IndexByte(line, ')') >= 0
-			open = (lastNonSpace == '"' || lastNonSpace == '\'') && hasOpenParen && !hasCloseParen
-		}
-	}
-	if hasCurrent && currentEnd > currentStart {
-		spans[currentStart] = [2]int{currentStart, currentEnd}
-	}
-	return spans
-}
-
-func backslashContinuationSpans(parts []string) ([]string, [][2]int) {
-	joined := make([]string, 0, len(parts))
-	spans := make([][2]int, 0, len(parts))
-	i := 0
-	for i < len(parts) {
-		start := i + 1
-		var b strings.Builder
-		for {
-			raw := strings.TrimRight(parts[i], "\r")
-			if strings.HasSuffix(raw, "\\") && !strings.HasSuffix(raw, "\\\\") && i+1 < len(parts) {
-				b.WriteString(raw[:len(raw)-1])
-				i++
-				continue
-			}
-			b.WriteString(raw)
-			break
-		}
-		end := i + 1
-		joined = append(joined, b.String())
-		spans = append(spans, [2]int{start, end})
-		i++
-	}
-	return joined, spans
-}
-
-type heredocDelim struct {
-	tag       string
-	stripTabs bool
-}
-
-func findHeredocDelimiter(line string) (heredocDelim, bool) {
-	idx := strings.Index(line, "<<")
-	if idx < 0 {
-		return heredocDelim{}, false
-	}
-	rest := line[idx+2:]
-	if strings.HasPrefix(rest, "<") {
-		// Bash here-string `<<<`, not a multiline heredoc.
-		return heredocDelim{}, false
-	}
-	stripTabs := false
-	if after, ok := strings.CutPrefix(rest, "-"); ok {
-		stripTabs = true
-		rest = after
-	}
-	rest = strings.TrimLeft(rest, " \t")
-	if rest == "" {
-		return heredocDelim{}, false
-	}
-	var quote byte
-	if rest[0] == '\'' || rest[0] == '"' {
-		quote = rest[0]
-		rest = rest[1:]
-	}
-	end := 0
-	for end < len(rest) {
-		c := rest[end]
-		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' {
-			end++
-			continue
-		}
-		break
-	}
-	if end == 0 {
-		return heredocDelim{}, false
-	}
-	tag := rest[:end]
-	if quote != 0 && (end >= len(rest) || rest[end] != quote) {
-		return heredocDelim{}, false
-	}
-	return heredocDelim{tag: tag, stripTabs: stripTabs}, true
-}
-
-func findHeredocEnd(parts []string, startIdx int, delim heredocDelim) int {
-	for j := startIdx; j < len(parts); j++ {
-		cand := strings.TrimRight(parts[j], "\r")
-		if delim.stripTabs {
-			cand = strings.TrimLeft(cand, "\t")
-		}
-		if cand == delim.tag {
-			return j
-		}
-	}
-	return -1
-}
-
-func findUnclosedTripleQuote(line string) (string, bool) {
-	for _, q := range [...]string{`"""`, `'''`} {
-		if strings.Count(line, q)%2 == 1 {
-			return q, true
-		}
-	}
-	return "", false
-}
-
-func findClosingTripleQuote(parts []string, startIdx int, quote string) int {
-	for j := startIdx; j < len(parts); j++ {
-		if strings.Count(parts[j], quote)%2 == 1 {
-			return j
-		}
-	}
-	return -1
-}
-
-func countUnescapedDoubleQuotes(s string) int {
-	count := 0
-	escaped := false
-	for i := range len(s) {
-		if escaped {
-			escaped = false
-			continue
-		}
-		if s[i] == '\\' {
-			escaped = true
-			continue
-		}
-		if s[i] == '"' {
-			count++
-		}
-	}
-	return count
-}
-
-func hasUnclosedAssignedDoubleQuote(line string) bool {
-	if strings.Contains(line, `"""`) {
-		return false
-	}
-	sep := strings.IndexAny(line, "=:")
-	if sep < 0 {
-		return false
-	}
-	return countUnescapedDoubleQuotes(line[sep+1:])%2 == 1
-}
-
-func findClosingDoubleQuoteLine(parts []string, startIdx int) int {
-	for j := startIdx; j < len(parts); j++ {
-		if countUnescapedDoubleQuotes(parts[j])%2 == 1 {
-			return j
-		}
-	}
-	return -1
-}
-
-func lineAssignsSecretName(line string) bool {
-	sep := strings.IndexAny(line, "=:")
-	if sep <= 0 {
-		return false
-	}
-	lhs := strings.TrimSpace(line[:sep])
-	if fields := strings.Fields(lhs); len(fields) > 0 {
-		lhs = fields[len(fields)-1]
-	}
-	lhs = strings.Trim(lhs, "\"'`")
-	return lhs != "" && secret.IsName(lhs)
 }
 
 func truncateUTF8Bytes(s string, maxBytes int) string {

@@ -234,7 +234,7 @@ covers real macOS APFS checks.
 | Hooks | `<knowledge>/hooks/<name>/` and `<repo>/.agents/hooks/<name>/` |
 | Slash commands | `<knowledge>/commands/<name>.md` (`internal/harness/HARNESSES.md`) |
 | Subagents | `<knowledge>/agents/<name>.md` |
-| Agent workspaces | `<knowledge>/workspaces/<slug>/` (`workspace.toml`, `INSTRUCTIONS.md`, `memory/*.md`, `channels/*.md`, `mcp-servers.md`, `skills.md`) |
+| Agent workspaces | `<knowledge>/workspaces/<slug>/` (`workspace.toml`, `INSTRUCTIONS.md`, `memory/*.md`, `channels/*.md`, `routines/*.md`, `mcp-servers.md`, `skills.md`) |
 | MCP servers | `<knowledge>/mcp.toml` |
 | MCP keys & Cookie vault | `<state>/keystore/` and `<state>/cookies/` on the hub, never in git |
 | Artifacts | `<state>/artifacts/` on the hub (switch in `<knowledge>/mixtape/artifacts.toml`); mirror in `~/.local/share/mixtape/artifacts/` |

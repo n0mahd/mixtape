@@ -419,6 +419,9 @@ func workspaceViewToLocalMap(v *coreagents.WorkspaceView) map[string]coreagents.
 	for i := range v.Channels {
 		add(&v.Channels[i])
 	}
+	for i := range v.Routines {
+		add(&v.Routines[i])
+	}
 	for i := range v.ExtraFiles {
 		add(&v.ExtraFiles[i])
 	}
@@ -438,6 +441,7 @@ func workspaceViewAllFiles(v *coreagents.WorkspaceView) []coreagents.WorkspaceFi
 	}
 	files = append(files, v.Memory...)
 	files = append(files, v.Channels...)
+	files = append(files, v.Routines...)
 	files = append(files, v.ExtraFiles...)
 	slices.SortFunc(files, func(a, b coreagents.WorkspaceFile) int {
 		return cmp.Compare(a.RelPath, b.RelPath)

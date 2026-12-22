@@ -1778,7 +1778,7 @@ See the [CLI reference](/cli/#live-work-board-mxtp-board) for all flags and JSON
 
 Source: https://docs.mxtp.dev/agent-workspaces/
 
-**Agent Workspaces** (`/agents`) connects persistent external agents — such as **OpenBot** (with **GrokBot** and **Muse** workspaces supported in the same pluggable model) — to your Mixtape Hub so their instructions, identity documents, memory notes, channels, skills, and sanitized MCP inventories are backed up to git and browsable alongside the rest of your setup.
+**Agent Workspaces** (`/agents`) connects persistent external agents — such as **OpenBot** (with **GrokBot** and **Muse** workspaces supported in the same pluggable model) — to your Mixtape Hub so their instructions, identity documents, memory notes, channels, routines, skills, and sanitized MCP inventories are backed up to git and browsable alongside the rest of your setup.
 
 In **Phase 1 (Read-Only Backup & Visibility)**, external agents stay the source of truth for their own runtime state while Mixtape maintains clean, versioned, secret-free backups in `<knowledge>/workspaces/<slug>/`.
 
@@ -1817,12 +1817,13 @@ Depending on the provider and what the external agent maintains on disk or in it
 
 - **Instructions & identity:** `INSTRUCTIONS.md`, `SOUL.md`, `IDENTITY.md`, `USER.md`, `AGENTS.md`, `TOOLS.md`
 - **Memory & channels:** `MEMORY.md`, `memory/*.md`, `channels/*.md`
+- **Routines:** `routines/*.md` (`workspaces/<slug>/routines/*.md`) — agent and channel routines with their schedules, triggers, status, and sanitized prompts/instructions
 - **Skills & MCP inventory:** `skills.md` / `skills/*.md` and a sanitized `mcp-servers.md` (or `mcp.md`) rendering `Name`, `Transport`, sanitized `Endpoint / Command` (with userinfo/query/fragment stripped and zero credentials), `Enabled`, and `Status`
 
 **What is NEVER synced or committed:**
 
-- **Secrets, tokens, and private keys:** Every backed-up file is scanned before commit and secret-shaped lines or PEM private keys are redacted fail-closed (or refused if a raw secret is supplied in config).
-- **MCP credentials and runtime environments:** The read-only OpenBot collector queries a strict allowlist of metadata columns and **never** selects `headers_json`, `env_json`, `args_json`, `headers`, `env`, `token`, `secret`, or `credentials`.
+- **Secrets, tokens, and private keys:** Every backed-up file is scanned before commit and secret-shaped lines, multiline continuations/heredocs/quotes, and PEM private keys are redacted fail-closed (omitting the file if redaction is ambiguous, or refusing raw secrets supplied in config).
+- **MCP credentials, webhook tables, and runtime environments:** The read-only OpenBot collector queries a strict allowlist of non-secret metadata columns and **never** discovers or queries webhook tables (`projection_routine_webhooks`, `projection_channel_routine_webhooks`, or any `projection_webhook_*` table) or selects `headers_json`, `env_json`, `args_json`, `headers`, `env`, `token`, `secret`, `webhook_token`, `webhook_secret`, `auth*`, or `credentials`.
 - **Database sidecars and symlinks:** Local SQLite collection opens `openbot.db` strictly read-only, refuses symlinks on the database or its `-wal`/`-shm`/`-journal` sidecars, and enforces bounded row, column, and file size caps.
 
 > [!NOTE]
@@ -2936,7 +2937,7 @@ Mixtape scans skills, instructions, memory, hooks, and incoming proposals for pr
 
 - **Keystore-only credentials:** `workspace.toml` stores only an optional keystore key name (`secret_key`), never raw tokens or URL passwords. Validation errors on `/agents` never echo secret-shaped input back in HTML, and rendered sync errors are scrubbed of secrets, URL userinfo, and local paths.
 - **SSRF & cleartext endpoint guard:** Public cleartext `http://`, link-local, and cloud metadata endpoints are rejected; `allow_tailnet = true` permits cleartext `http://` strictly for Tailscale IP literals (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`), while hostnames (including `*.ts.net`) always require `https://`.
-- **Read-only collection & fail-closed redaction:** Local OpenBot collection opens `openbot.db` strictly read-only, refuses symlinks on the database and its `-wal`/`-shm`/`-journal` sidecars, queries a closed allowlist of MCP metadata columns (never `headers_json`, `env_json`, or `args_json`), and redacts secret-shaped lines and PEM private keys fail-closed before commit.
+- **Read-only collection & fail-closed redaction:** Local OpenBot collection opens `openbot.db` strictly read-only, refuses symlinks on the database and its `-wal`/`-shm`/`-journal` sidecars, backs up routine definitions into `workspaces/<slug>/routines/*.md` using strict non-secret column allowlists, explicitly excludes all OpenBot webhook tables (`projection_routine_webhooks`, `projection_channel_routine_webhooks`, `projection_webhook_*`) and webhook/MCP credential columns (`webhook_token`, `webhook_secret`, `headers_json`, `env_json`, `args_json`), and redacts secret-shaped lines, multiline continuations/heredocs/quotes, and PEM private keys fail-closed via `secret.RedactFailClosed` before commit.
 
 ## Release provenance
 

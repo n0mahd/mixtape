@@ -37,6 +37,7 @@ type AgentRow struct {
 	FileCount    int
 	MemoryCount  int
 	ChannelCount int
+	RoutineCount int
 	FlagCount    int
 	ErrorText    string
 	Href         string
@@ -142,6 +143,7 @@ type AgentDetailView struct {
 	FileCount        int
 	MemoryCount      int
 	ChannelCount     int
+	RoutineCount     int
 	FlagCount        int
 	CLISyncSnippet   string
 	RemoveAction     string
@@ -423,7 +425,7 @@ func looksLikeFilesystemPath(tok string) bool {
 // WorkspaceAllFiles returns every indexed Markdown file in ws in deterministic
 // priority order: INSTRUCTIONS.md, well-known identity/top-level docs
 // (SOUL.md, IDENTITY.md, USER.md, AGENTS.md, TOOLS.md, MEMORY.md, mcp*.md, skills.md),
-// then memory/*, channels/*, and any other extra files.
+// then memory/*, channels/*, routines/*, and any other extra files.
 func WorkspaceAllFiles(ws *coreagents.WorkspaceView) []coreagents.WorkspaceFile {
 	if ws == nil {
 		return nil
@@ -441,6 +443,7 @@ func WorkspaceAllFiles(ws *coreagents.WorkspaceView) []coreagents.WorkspaceFile 
 	}
 	files = append(files, ws.Memory...)
 	files = append(files, ws.Channels...)
+	files = append(files, ws.Routines...)
 
 	slices.SortFunc(files, func(a, b coreagents.WorkspaceFile) int {
 		pa, pb := workspaceFileOrder(a), workspaceFileOrder(b)
@@ -480,6 +483,8 @@ func workspaceFileOrder(f coreagents.WorkspaceFile) int {
 		return 25
 	case coreagents.FileKindChannel:
 		return 30
+	case coreagents.FileKindRoutine:
+		return 35
 	case coreagents.FileKindSkills:
 		return 40
 	case coreagents.FileKindMCP:
@@ -514,7 +519,7 @@ func IsAgentInstructionFile(f coreagents.WorkspaceFile) bool {
 	if f.Kind == coreagents.FileKindInstruction {
 		return true
 	}
-	if f.Kind == coreagents.FileKindMemory || f.Kind == coreagents.FileKindChannel || f.Kind == coreagents.FileKindMCP || f.Kind == coreagents.FileKindSkills {
+	if f.Kind == coreagents.FileKindMemory || f.Kind == coreagents.FileKindChannel || f.Kind == coreagents.FileKindRoutine || f.Kind == coreagents.FileKindMCP || f.Kind == coreagents.FileKindSkills {
 		return false
 	}
 	switch strings.ToUpper(f.RelPath) {
@@ -573,6 +578,8 @@ func AgentFileKindLabel(f coreagents.WorkspaceFile) string {
 		return "Memory"
 	case coreagents.FileKindChannel:
 		return "Channel"
+	case coreagents.FileKindRoutine:
+		return "Routine"
 	case coreagents.FileKindMCP:
 		return "MCP"
 	case coreagents.FileKindSkills:

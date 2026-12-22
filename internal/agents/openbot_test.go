@@ -5,6 +5,7 @@ package agents
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -222,6 +223,12 @@ func TestCollectOpenBotSnapshotFullAndSecretRedaction(t *testing.T) {
 
 	if _, hasChan := byPath["channels/ops-alerts.md"]; !hasChan {
 		t.Fatalf("missing channels/ops-alerts.md")
+	}
+	// When the 4 routine/trigger tables are absent, 0 routines are emitted cleanly with CompleteInventory=true.
+	for _, f := range snap.Files {
+		if f.Kind == coreagents.FileKindRoutine || strings.HasPrefix(f.RelPath, coreagents.RoutinesDir+"/") {
+			t.Fatalf("expected 0 routine files when routine tables are absent, got %+v", f)
+		}
 	}
 
 	mcpDoc, ok := byPath[coreagents.MCPServersFile]
@@ -596,5 +603,407 @@ exit 1
 	rows, qErr := queryOpenBotSQLite(context.Background(), fakeBin, root, dbImm, "SELECT 1;", DefaultSQLiteTimeout)
 	if qErr != nil || len(rows) != 1 || mapStr(rows[0], "ok") != "immutable" {
 		t.Fatalf("expected immutable=1 fallback after journal removal, got rows=%v err=%v", rows, qErr)
+	}
+}
+
+func TestCollectOpenBotRoutinesTriggersWebhookExclusionAndRedaction(t *testing.T) {
+	sqlite3Bin := requireSQLite3(t)
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, openbotDBFilename)
+
+	fakeRoutineTok := "sk-proj-" + "routineleak1234567890abcdef"
+	sentinelCols := []string{
+		"SENTINEL_HEADERS_JSON_NEVER_LEAK",
+		"SENTINEL_ENV_JSON_NEVER_LEAK",
+		"SENTINEL_SECRET_COL_NEVER_LEAK",
+		"SENTINEL_TOKEN_COL_NEVER_LEAK",
+		"SENTINEL_AUTH_COL_NEVER_LEAK",
+		"SENTINEL_WEBHOOK_TOKEN_NEVER_LEAK",
+		"SENTINEL_WEBHOOK_SECRET_NEVER_LEAK",
+		"SENTINEL_ROUTINE_WEBHOOK_TABLE_NEVER_LEAK",
+		"SENTINEL_CHANNEL_WEBHOOK_TABLE_NEVER_LEAK",
+		"SENTINEL_GENERIC_WEBHOOK_TABLE_NEVER_LEAK",
+	}
+
+	seedSQL := `
+CREATE TABLE projection_agents (
+  id TEXT PRIMARY KEY,
+  slug TEXT,
+  name TEXT,
+  system_prompt TEXT,
+  updated_at TEXT
+);
+CREATE TABLE projection_agent_routines (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT,
+  slug TEXT,
+  name TEXT,
+  title TEXT,
+  description TEXT,
+  prompt TEXT,
+  instructions TEXT,
+  schedule TEXT,
+  cron TEXT,
+  timezone TEXT,
+  enabled INTEGER,
+  status TEXT,
+  model TEXT,
+  updated_at TEXT,
+  deleted_at TEXT,
+  headers_json TEXT,
+  env_json TEXT,
+  secret_value TEXT,
+  token_value TEXT,
+  auth_header TEXT,
+  webhook_token TEXT,
+  webhook_secret TEXT
+);
+CREATE TABLE projection_channel_routines (
+  id TEXT PRIMARY KEY,
+  agent_id TEXT,
+  channel_id TEXT,
+  channel_name TEXT,
+  slug TEXT,
+  name TEXT,
+  title TEXT,
+  description TEXT,
+  prompt TEXT,
+  enabled INTEGER,
+  status TEXT,
+  updated_at TEXT,
+  deleted_at TEXT,
+  webhook_token TEXT,
+  webhook_secret TEXT
+);
+CREATE TABLE projection_routine_triggers (
+  id TEXT PRIMARY KEY,
+  routine_id TEXT,
+  trigger_type TEXT,
+  cron TEXT,
+  timezone TEXT,
+  interval_ms INTEGER,
+  event TEXT,
+  enabled INTEGER,
+  status TEXT,
+  updated_at TEXT,
+  deleted_at TEXT,
+  prompt TEXT,
+  instructions TEXT,
+  description TEXT,
+  model TEXT,
+  secret_key TEXT,
+  auth_token TEXT
+);
+CREATE TABLE projection_channel_routine_triggers (
+  id TEXT PRIMARY KEY,
+  routine_id TEXT,
+  channel_id TEXT,
+  kind TEXT,
+  schedule TEXT,
+  timezone TEXT,
+  enabled INTEGER,
+  updated_at TEXT,
+  deleted_at TEXT,
+  prompt TEXT,
+  instructions TEXT,
+  description TEXT,
+  model TEXT,
+  webhook_secret TEXT
+);
+CREATE TABLE projection_routine_webhooks (
+  id TEXT PRIMARY KEY,
+  routine_id TEXT,
+  url TEXT,
+  webhook_token TEXT,
+  webhook_secret TEXT
+);
+CREATE TABLE projection_channel_routine_webhooks (
+  id TEXT PRIMARY KEY,
+  routine_id TEXT,
+  url TEXT,
+  webhook_token TEXT,
+  webhook_secret TEXT
+);
+CREATE TABLE projection_webhook_endpoints (
+  id TEXT PRIMARY KEY,
+  url TEXT,
+  secret TEXT
+);
+
+INSERT INTO projection_agents VALUES ('ob-1', 'ops-bot', 'Ops Bot', 'Stay reliable.', '2026-12-20T09:00:00Z');
+
+INSERT INTO projection_agent_routines VALUES (
+  'rt-agent-1', 'ob-1', 'daily-brief', 'daily-brief', 'Daily Ops Brief',
+  'Summarizes overnight alerts.',
+  'Review overnight incidents.' || char(10) || 'OPENAI_API_KEY=` + fakeRoutineTok + `' || char(10) || 'Post concise summary.',
+  'Always cite incident IDs.',
+  '', '0 9 * * 1-5', 'America/New_York', 1, 'active', 'claude-sonnet-4-6',
+  '2026-12-20T10:00:00Z', NULL,
+  'SENTINEL_HEADERS_JSON_NEVER_LEAK',
+  'SENTINEL_ENV_JSON_NEVER_LEAK',
+  'SENTINEL_SECRET_COL_NEVER_LEAK',
+  'SENTINEL_TOKEN_COL_NEVER_LEAK',
+  'SENTINEL_AUTH_COL_NEVER_LEAK',
+  'SENTINEL_WEBHOOK_TOKEN_NEVER_LEAK',
+  'SENTINEL_WEBHOOK_SECRET_NEVER_LEAK'
+);
+INSERT INTO projection_agent_routines VALUES (
+  'rt-agent-deleted', 'ob-1', 'deleted-routine', 'deleted-routine', 'Deleted Routine',
+  'Should never appear.', 'Deleted body.', '', '', '', '', 0, 'deleted', '',
+  '2026-12-10T10:00:00Z', '2026-12-11T10:00:00Z',
+  '', '', '', '', '', '', ''
+);
+
+-- Deliberate slug collision with agent routine ('daily-brief') to verify collision-safe slugging.
+INSERT INTO projection_channel_routines VALUES (
+  'rt-chan-1', 'ob-1', 'C999', 'ops-war-room', 'daily-brief', 'daily-brief', 'War Room Digest',
+  'Posts channel status.', 'Collect unresolved Sev-1 items.', 1, 'active',
+  '2026-12-20T12:00:00Z', NULL,
+  'SENTINEL_WEBHOOK_TOKEN_NEVER_LEAK',
+  'SENTINEL_WEBHOOK_SECRET_NEVER_LEAK'
+);
+
+INSERT INTO projection_routine_triggers VALUES (
+  'trig-2', 'rt-agent-1', 'interval', '', 'UTC', 3600000, '', 1, 'active',
+  '2026-12-20T10:15:00Z', NULL, 'unused-prompt', 'unused-instructions', 'unused-description', 'unused-model',
+  'SENTINEL_SECRET_COL_NEVER_LEAK', 'SENTINEL_TOKEN_COL_NEVER_LEAK'
+);
+INSERT INTO projection_routine_triggers VALUES (
+  'trig-1', 'rt-agent-1', 'cron', '0 9 * * 1-5', 'America/New_York', NULL, '', 1, 'active',
+  '2026-12-20T10:10:00Z', NULL, 'unused-prompt', 'unused-instructions', 'unused-description', 'unused-model',
+  'SENTINEL_SECRET_COL_NEVER_LEAK', 'SENTINEL_TOKEN_COL_NEVER_LEAK'
+);
+INSERT INTO projection_channel_routine_triggers VALUES (
+  'ctrig-1', 'rt-chan-1', 'C999', 'cron', '0 17 * * 5', 'America/New_York', 1,
+  '2026-12-20T12:05:00Z', NULL, 'unused-prompt', 'unused-instructions', 'unused-description', 'unused-model',
+  'SENTINEL_WEBHOOK_SECRET_NEVER_LEAK'
+);
+
+INSERT INTO projection_routine_webhooks VALUES ('wh-1', 'rt-agent-1', 'https://hooks.example.test/1', 'SENTINEL_ROUTINE_WEBHOOK_TABLE_NEVER_LEAK', 'SENTINEL_WEBHOOK_SECRET_NEVER_LEAK');
+INSERT INTO projection_channel_routine_webhooks VALUES ('cwh-1', 'rt-chan-1', 'https://hooks.example.test/2', 'SENTINEL_CHANNEL_WEBHOOK_TABLE_NEVER_LEAK', 'SENTINEL_WEBHOOK_SECRET_NEVER_LEAK');
+INSERT INTO projection_webhook_endpoints VALUES ('gwh-1', 'https://hooks.example.test/3', 'SENTINEL_GENERIC_WEBHOOK_TABLE_NEVER_LEAK');
+`
+	execSQLiteSeed(t, sqlite3Bin, dbPath, seedSQL)
+
+	// Verify schema discovery & generated SQL never touch webhook tables or secret columns.
+	dataRoot, err := safefs.OpenRootNoSymlinkAncestors(dataDir)
+	if err != nil {
+		t.Fatalf("open root: %v", err)
+	}
+	defer closeQuiet(dataRoot)
+
+	schema, err := discoverOpenBotSchema(context.Background(), sqlite3Bin, dataRoot, dbPath, DefaultSQLiteTimeout)
+	if err != nil {
+		t.Fatalf("discoverOpenBotSchema: %v", err)
+	}
+	for _, forbiddenTable := range []string{
+		"projection_routine_webhooks",
+		"projection_channel_routine_webhooks",
+		"projection_webhook_endpoints",
+	} {
+		if schema.tables[forbiddenTable] {
+			t.Fatalf("schema discovery must never include webhook table %q", forbiddenTable)
+		}
+	}
+	sqlScript := buildOpenBotSnapshotSQL(schema)
+	for _, forbiddenSQL := range []string{
+		"projection_routine_webhooks",
+		"projection_channel_routine_webhooks",
+		"projection_webhook",
+		"headers_json",
+		"env_json",
+		"secret_value",
+		"token_value",
+		"auth_header",
+		"webhook_token",
+		"webhook_secret",
+		"secret_key",
+		"auth_token",
+	} {
+		if strings.Contains(sqlScript, forbiddenSQL) {
+			t.Fatalf("generated SQL must never reference %q:\n%s", forbiddenSQL, sqlScript)
+		}
+	}
+	for stmt := range strings.SplitSeq(sqlScript, "\n") {
+		if !strings.Contains(stmt, "FROM projection_routine_triggers") && !strings.Contains(stmt, "FROM projection_channel_routine_triggers") {
+			continue
+		}
+		for _, unusedCol := range []string{"AS prompt", "AS instructions", "AS description", "AS model"} {
+			if strings.Contains(stmt, unusedCol) {
+				t.Fatalf("trigger SELECT must not select unused column %q:\n%s", unusedCol, stmt)
+			}
+		}
+	}
+
+	snap, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir:    dataDir,
+		SQLite3Bin: sqlite3Bin,
+	})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot: %v", err)
+	}
+	if !snap.CompleteInventory {
+		t.Fatalf("expected CompleteInventory=true for clean routine collection")
+	}
+
+	byPath := make(map[string]coreagents.RemoteFile, len(snap.Files))
+	for _, f := range snap.Files {
+		byPath[f.RelPath] = f
+		if line, hit := secret.FirstLine(f.Content); hit {
+			t.Fatalf("file %s still contains secret at line %d:\n%s", f.RelPath, line, f.Content)
+		}
+		if strings.Contains(f.Content, fakeRoutineTok) {
+			t.Fatalf("file %s leaked routine secret token:\n%s", f.RelPath, f.Content)
+		}
+		for _, sentinel := range sentinelCols {
+			if strings.Contains(f.Content, sentinel) {
+				t.Fatalf("file %s leaked excluded sentinel %q:\n%s", f.RelPath, sentinel, f.Content)
+			}
+		}
+		if strings.Contains(f.Content, "Deleted Routine") {
+			t.Fatalf("soft-deleted routine leaked into %s", f.RelPath)
+		}
+	}
+
+	agentRoutine, ok := byPath["routines/daily-brief.md"]
+	if !ok {
+		t.Fatalf("missing routines/daily-brief.md in snapshot: %+v", snap.Files)
+	}
+	if agentRoutine.Kind != coreagents.FileKindRoutine {
+		t.Fatalf("agent routine kind = %q, want %q", agentRoutine.Kind, coreagents.FileKindRoutine)
+	}
+	for _, want := range []string{
+		"# Daily Ops Brief",
+		"- **Routine ID:** `rt-agent-1`",
+		"- **Scope:** Agent",
+		"- **Agent ID:** `ob-1`",
+		"- **Enabled:** true",
+		"- **Schedule:** `0 9 * * 1-5` (America/New_York)",
+		"- **Triggers:**",
+		"cron `0 9 * * 1-5` (America/New_York)",
+		"interval every `3600000` ms (UTC)",
+		"- **Updated:** 2026-12-20T10:15:00Z",
+		"Review overnight incidents.",
+		redactedLineMarker,
+		"Post concise summary.",
+		"Always cite incident IDs.",
+	} {
+		if !strings.Contains(agentRoutine.Content, want) {
+			t.Fatalf("routines/daily-brief.md missing %q:\n%s", want, agentRoutine.Content)
+		}
+	}
+	// Deterministic trigger sort: cron appears before interval.
+	if strings.Index(agentRoutine.Content, "cron `0 9 * * 1-5`") > strings.Index(agentRoutine.Content, "interval every `3600000` ms") {
+		t.Fatalf("routine triggers not sorted deterministically:\n%s", agentRoutine.Content)
+	}
+
+	chanRoutine, ok := byPath["routines/daily-brief-2.md"]
+	if !ok {
+		t.Fatalf("missing collision-safe routines/daily-brief-2.md in snapshot: %+v", snap.Files)
+	}
+	if chanRoutine.Kind != coreagents.FileKindRoutine {
+		t.Fatalf("channel routine kind = %q, want %q", chanRoutine.Kind, coreagents.FileKindRoutine)
+	}
+	for _, want := range []string{
+		"# War Room Digest",
+		"- **Routine ID:** `rt-chan-1`",
+		"- **Scope:** Channel",
+		"- **Channel ID:** `C999`",
+		"- **Channel:** ops-war-room",
+		"- **Enabled:** true",
+		"cron `0 17 * * 5` (America/New_York)",
+		"Collect unresolved Sev-1 items.",
+	} {
+		if !strings.Contains(chanRoutine.Content, want) {
+			t.Fatalf("routines/daily-brief-2.md missing %q:\n%s", want, chanRoutine.Content)
+		}
+	}
+
+	// Deterministic re-run produces identical output.
+	snap2, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir:    dataDir,
+		SQLite3Bin: sqlite3Bin,
+	})
+	if err != nil {
+		t.Fatalf("second CollectOpenBotSnapshot: %v", err)
+	}
+	if len(snap2.Files) != len(snap.Files) {
+		t.Fatalf("non-deterministic file count: %d vs %d", len(snap2.Files), len(snap.Files))
+	}
+	for i := range snap.Files {
+		if snap.Files[i].RelPath != snap2.Files[i].RelPath || snap.Files[i].SHA256 != snap2.Files[i].SHA256 {
+			t.Fatalf("non-deterministic file %d: %+v vs %+v", i, snap.Files[i], snap2.Files[i])
+		}
+	}
+}
+
+func TestCollectOpenBotRoutineFailClosedAndRowCapTruncation(t *testing.T) {
+	sqlite3Bin := requireSQLite3(t)
+
+	// 1. Ambiguous unterminated multiline secret inside routine prompt omits file and sets CompleteInventory=false.
+	dirFail := t.TempDir()
+	execSQLiteSeed(t, sqlite3Bin, filepath.Join(dirFail, openbotDBFilename), `
+CREATE TABLE projection_agent_routines (
+  id TEXT PRIMARY KEY,
+  slug TEXT,
+  title TEXT,
+  prompt TEXT,
+  enabled INTEGER,
+  updated_at TEXT
+);
+INSERT INTO projection_agent_routines VALUES (
+  'rt-bad', 'bad-routine', 'Bad Routine',
+  'SECRET_KEY="sk-proj-1234567890abcdef' || char(10) || 'unterminated_routine_secret_line',
+  1, '2026-12-20T10:00:00Z'
+);
+INSERT INTO projection_agent_routines VALUES (
+  'rt-good', 'good-routine', 'Good Routine',
+  'Check service health.', 1, '2026-12-20T10:00:00Z'
+);
+`)
+	snapFail, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir:    dirFail,
+		SQLite3Bin: sqlite3Bin,
+	})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot fail-closed routine: %v", err)
+	}
+	if snapFail.CompleteInventory {
+		t.Fatal("expected CompleteInventory=false when ambiguous secret routine is omitted")
+	}
+	foundGood := false
+	for _, f := range snapFail.Files {
+		if f.RelPath == "routines/bad-routine.md" || strings.Contains(f.Content, "unterminated_routine_secret_line") {
+			t.Fatalf("ambiguous secret routine should have been omitted: %+v", f)
+		}
+		if f.RelPath == "routines/good-routine.md" {
+			foundGood = true
+		}
+	}
+	if !foundGood {
+		t.Fatalf("expected clean routines/good-routine.md to survive alongside omitted bad routine")
+	}
+
+	// 2. Exceeding openbotRoutinesLimit (LIMIT N+1) truncates and clears CompleteInventory=false.
+	dirCap := t.TempDir()
+	var seedCap strings.Builder
+	seedCap.WriteString("CREATE TABLE projection_agent_routines (id TEXT PRIMARY KEY, slug TEXT, title TEXT, prompt TEXT, updated_at TEXT);\n")
+	for i := range openbotRoutinesLimit + 5 {
+		fmt.Fprintf(&seedCap, "INSERT INTO projection_agent_routines VALUES ('rt-%03d', 'r-%03d', 'Routine %03d', 'Run check %03d.', '2026-12-20T10:00:00Z');\n", i, i, i, i)
+	}
+	execSQLiteSeed(t, sqlite3Bin, filepath.Join(dirCap, openbotDBFilename), seedCap.String())
+
+	snapCap, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir:    dirCap,
+		SQLite3Bin: sqlite3Bin,
+	})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot row cap: %v", err)
+	}
+	if snapCap.CompleteInventory {
+		t.Fatal("expected CompleteInventory=false when routine table exceeds row cap")
+	}
+	if len(snapCap.Files) != openbotRoutinesLimit {
+		t.Fatalf("expected %d capped routine files, got %d", openbotRoutinesLimit, len(snapCap.Files))
 	}
 }

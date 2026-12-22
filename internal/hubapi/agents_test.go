@@ -462,13 +462,17 @@ func TestAPIAgentsSyncRejectsDisallowedLayoutPaths(t *testing.T) {
 		"other/foo.md",
 		"Memory/foo.md",
 		"Channels/foo.md",
+		"Routines/foo.md",
 		".hidden.md",
 		"memory/.hidden.md",
 		"memory/.dir/note.md",
 		"memory/.md",
 		"memory/notes.txt",
+		"routines/.hidden.md",
+		"routines/.md",
 		"memory/d1/d2/d3/d4/d5/too-deep.md",
 		"channels/d1/d2/d3/d4/d5/too-deep.md",
+		"routines/d1/d2/d3/d4/d5/too-deep.md",
 		"workspace.toml",
 	}
 	wsTomlPath := filepath.Join(th.knowledge, "workspaces", "layout-bot", coreagents.WorkspaceConfigFile)
@@ -519,6 +523,7 @@ func TestAPIAgentsSyncRejectsDisallowedLayoutPaths(t *testing.T) {
 				{RelPath: "NOTES.MD", Kind: coreagents.FileKindMeta, Content: "# extra\n"},
 				{RelPath: "memory/d1/d2/d3/d4/ok.MD", Kind: coreagents.FileKindMemory, Content: "# mem\n"},
 				{RelPath: "channels/d1/d2/d3/d4/ok.md", Kind: coreagents.FileKindChannel, Content: "# chan\n"},
+				{RelPath: "routines/d1/d2/d3/d4/ok.md", Kind: coreagents.FileKindRoutine, Content: "# routine\n"},
 			},
 		},
 	}
@@ -642,5 +647,122 @@ func TestAPIAgentsSyncGenericStateErrors(t *testing.T) {
 	body := rec.Body.String()
 	if strings.Contains(body, th.state.AgentStates.Dir()) || strings.Contains(body, "err-bot.json") {
 		t.Fatalf("error response leaked internal path/filename: %s", body)
+	}
+}
+
+func TestAPIAgentsRoutinesSyncMCPReadAndSecretRefusal(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+
+	paired, err := th.state.Writer.Clients.Pair("routine-host", "ops", "")
+	if err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+	createReq := newReq(http.MethodPost, "/api/admin/agents", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"slug":     "openbot-routines",
+		"provider": "openbot",
+	})))
+	createReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	if rec := th.do(createReq); rec.Code != http.StatusOK {
+		t.Fatalf("create workspace: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Sync one clean routine + one secret-bearing routine: Hub refuses the secret routine before committing.
+	syncPayload := AgentSyncRequest{
+		Slug: "openbot-routines",
+		Snapshot: coreagents.RemoteSnapshot{
+			Provider:          coreagents.ProviderOpenBot,
+			ExternalID:        "ob-rt-1",
+			FetchedAt:         1700000500,
+			CompleteInventory: true,
+			Files: []coreagents.RemoteFile{
+				{
+					RelPath: "routines/daily-brief.md",
+					Kind:    coreagents.FileKindRoutine,
+					Content: "# Daily Brief\n\n- **Scope:** Agent\n\nSummarize overnight status.\n",
+				},
+				{
+					RelPath: "routines/secret-routine.md",
+					Kind:    coreagents.FileKindRoutine,
+					Content: "# Secret Routine\n\nOPENAI_API_KEY=" + "sk-proj-" + "hubrefuse1234567890abcdef\n",
+				},
+			},
+		},
+	}
+	syncReq := newReq(http.MethodPost, "/api/agents/sync", bytes.NewReader(mustMarshalJSON(t, syncPayload)))
+	syncReq.Header.Set("Authorization", "Bearer "+paired.Token)
+	syncRec := th.do(syncReq)
+	if syncRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/agents/sync routines: %d %s", syncRec.Code, syncRec.Body.String())
+	}
+	var syncResp AgentSyncResponse
+	if uErr := json.Unmarshal(syncRec.Body.Bytes(), &syncResp); uErr != nil {
+		t.Fatalf("unmarshal sync resp: %v", uErr)
+	}
+	if !syncResp.OK || !syncResp.Committed || syncResp.Written != 1 || syncResp.SecretBlocked != 1 {
+		t.Fatalf("unexpected routine sync response: %+v", syncResp)
+	}
+	if _, statErr := os.Stat(filepath.Join(th.knowledge, "workspaces", "openbot-routines", "routines", "secret-routine.md")); !os.IsNotExist(statErr) {
+		t.Fatalf("secret-bearing routine file must never be written to git")
+	}
+
+	// Re-sync identical routine: workspaceViewToLocalMap must include v.Routines so it reconciles as unchanged noop.
+	resyncPayload := AgentSyncRequest{
+		Slug: "openbot-routines",
+		Snapshot: coreagents.RemoteSnapshot{
+			Provider:          coreagents.ProviderOpenBot,
+			ExternalID:        "ob-rt-1",
+			FetchedAt:         1700000600,
+			CompleteInventory: true,
+			Files: []coreagents.RemoteFile{
+				{
+					RelPath: "routines/daily-brief.md",
+					Kind:    coreagents.FileKindRoutine,
+					Content: "# Daily Brief\n\n- **Scope:** Agent\n\nSummarize overnight status.\n",
+				},
+			},
+		},
+	}
+	resyncReq := newReq(http.MethodPost, "/api/agents/sync", bytes.NewReader(mustMarshalJSON(t, resyncPayload)))
+	resyncReq.Header.Set("Authorization", "Bearer "+paired.Token)
+	resyncRec := th.do(resyncReq)
+	if resyncRec.Code != http.StatusOK {
+		t.Fatalf("second routine sync: %d %s", resyncRec.Code, resyncRec.Body.String())
+	}
+	var resyncResp AgentSyncResponse
+	if uErr := json.Unmarshal(resyncRec.Body.Bytes(), &resyncResp); uErr != nil {
+		t.Fatalf("unmarshal resync resp: %v", uErr)
+	}
+	if resyncResp.Committed || resyncResp.Written != 0 || resyncResp.Skipped != 1 {
+		t.Fatalf("expected noop on identical routine re-sync, got %+v", resyncResp)
+	}
+
+	// list_agent_workspaces counts routines/daily-brief.md in file_count.
+	listOut := th.state.toolListAgentWorkspaces(map[string]any{})
+	if !listOut.OK {
+		t.Fatalf("toolListAgentWorkspaces error: %+v", listOut)
+	}
+	listData := mustMap(t, listOut.Value, "listData")
+	workspaces, okWS := listData["workspaces"].([]map[string]any)
+	if !okWS || len(workspaces) != 1 {
+		t.Fatalf("expected 1 workspace, got %#v", listData["workspaces"])
+	}
+	if workspaces[0]["file_count"] != 1 {
+		t.Fatalf("expected file_count=1 including routine file, got %v", workspaces[0]["file_count"])
+	}
+
+	// read_agent_workspace lists and returns routines/daily-brief.md with kind="routine".
+	readOut := th.state.toolReadAgentWorkspace(map[string]any{
+		"slug": "openbot-routines",
+		"file": "routines/daily-brief.md",
+	})
+	if !readOut.OK {
+		t.Fatalf("toolReadAgentWorkspace error: %+v", readOut)
+	}
+	readData := mustMap(t, readOut.Value, "readData")
+	if readData["file"] != "routines/daily-brief.md" || readData["kind"] != string(coreagents.FileKindRoutine) {
+		t.Fatalf("unexpected read_agent_workspace file/kind: %+v", readData)
+	}
+	if content := mustString(t, readData["content"], "content"); !strings.Contains(content, "Summarize overnight status.") {
+		t.Fatalf("unexpected routine content: %q", content)
 	}
 }
