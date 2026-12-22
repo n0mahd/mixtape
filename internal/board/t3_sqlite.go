@@ -437,9 +437,8 @@ func appendThreadQueries(sql *strings.Builder, tables map[string]bool) {
 			") "+
 			"SELECT 'inactive_thread' AS _k, t.thread_id, t.project_id, substr(COALESCE(t.title, ''), 1, 256) AS title, "+
 			"CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END AS parent_thread_id, "+
-			"CASE WHEN p.pid IS NOT NULL THEN 1 ELSE 0 END AS has_subagents "+
+			"CASE WHEN t.thread_id IN (SELECT pid FROM parent_ids) THEN 1 ELSE 0 END AS has_subagents "+
 			"FROM orchestration_v2_projection_threads t "+
-			"LEFT JOIN parent_ids p ON p.pid = t.thread_id "+
 			"WHERE t.thread_id IS NOT NULL "+
 			"AND COALESCE((%s), 0) = 0 "+
 			"ORDER BY t.updated_at DESC LIMIT 1024;\n",
