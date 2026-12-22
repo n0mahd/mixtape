@@ -110,7 +110,7 @@ func ReadProjectBoardsStamp(roots []string) [32]byte {
 			buf = append(buf, '!', 0)
 			continue
 		}
-		for _, name := range [...]string{"coord.db", "coord.db-wal", "board.md"} {
+		for _, name := range [...]string{"coord.db", "coord.db-wal", "coord.db-journal", "board.md"} {
 			buf = append(buf, name...)
 			buf = append(buf, 0)
 			info, statErr := os.Lstat(filepath.Join(t3Dir, name))

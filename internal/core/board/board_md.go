@@ -9,16 +9,21 @@ import (
 
 // WaitingOnYouItem is one bullet parsed from `## Waiting on You` in `.t3-project/board.md`.
 type WaitingOnYouItem struct {
-	Headline string   `json:"headline"`
-	Detail   *string  `json:"detail,omitempty"`
-	Choices  []string `json:"choices"`
+	Headline       string   `json:"headline"`
+	Detail         *string  `json:"detail,omitempty"`
+	Choices        []string `json:"choices"`
+	WorkstreamName *string  `json:"workstream_name,omitempty"`
+	ThreadRef      *string  `json:"thread_ref,omitempty"`
 }
 
-// ParsedMarkdown holds structured sections parsed from `.t3-project/board.md`.
+// ParsedMarkdown holds structured sections parsed from `.t3-project/board.md` or `.t3-project/coord.db`.
 type ParsedMarkdown struct {
-	WaitingOnYou []WaitingOnYouItem `json:"waiting_on_you"`
-	Workstreams  []Workstream       `json:"workstreams"`
-	RecentDone   []DoneItem         `json:"recent_done"`
+	WaitingOnYou        []WaitingOnYouItem  `json:"waiting_on_you"`
+	Workstreams         []Workstream        `json:"workstreams"`
+	RecentDone          []DoneItem          `json:"recent_done"`
+	WorkstreamSummaries []WorkstreamSummary `json:"workstream_summaries,omitempty"`
+	ActiveLocks         []ActiveLock        `json:"active_locks,omitempty"`
+	AgentNotes          []AgentNote         `json:"agent_notes,omitempty"`
 }
 
 // Sanitize redacts secrets from all parsed fields and enforces strict bounds.
@@ -30,6 +35,8 @@ func (p *ParsedMarkdown) Sanitize() {
 	for _, item := range p.WaitingOnYou {
 		item.Headline = redactAndCap(item.Headline, MaxHeadlineBytes)
 		item.Detail = redactOptAndCap(item.Detail, MaxSnippetBytes)
+		item.WorkstreamName = redactOptAndCap(item.WorkstreamName, MaxHeadlineBytes)
+		item.ThreadRef = redactOptAndCap(item.ThreadRef, MaxHeadlineBytes)
 		if len(item.Choices) > MaxChoices {
 			item.Choices = item.Choices[:MaxChoices]
 		}
@@ -59,6 +66,7 @@ func (p *ParsedMarkdown) Sanitize() {
 	for i := range p.RecentDone {
 		sanitizeDoneItem(&p.RecentDone[i])
 	}
+	sanitizeCoordExtras(&p.WorkstreamSummaries, &p.ActiveLocks, &p.AgentNotes)
 }
 
 type mdSection uint8
@@ -571,10 +579,16 @@ func pushWaitingTableRow(headers, cells []string, out *ParsedMarkdown) {
 
 	notesOpt := cleanOptCell(notesCleaned, notesOK, MaxSnippetBytes, false)
 	stageOpt := cleanOptCell(stageRaw, stageOK, MaxHeadlineBytes, false)
+	var wsOpt *string
+	if hasNamedHeaders(headers, "workstream") && hasNamedHeaders(headers, "task", "title", "item") {
+		wsRaw, wsOK := cellByHeader(headers, cells, []string{"workstream"}, -1)
+		wsOpt = cleanOptCell(wsRaw, wsOK, MaxHeadlineBytes, false)
+	}
 	out.WaitingOnYou = append(out.WaitingOnYou, WaitingOnYouItem{
-		Headline: TruncateUTF8(collapseSpaces(taskCleaned), MaxHeadlineBytes),
-		Detail:   combineWaitingDetail(stageOpt, notesOpt),
-		Choices:  choices,
+		Headline:       TruncateUTF8(collapseSpaces(taskCleaned), MaxHeadlineBytes),
+		Detail:         combineWaitingDetail(stageOpt, notesOpt),
+		Choices:        choices,
+		WorkstreamName: wsOpt,
 	})
 }
 
@@ -671,16 +685,22 @@ func pushWorkingRow(phase WorkstreamPhase, id, title string, headers, cells []st
 			prURL = nURL
 		}
 	}
+	var wsOpt *string
+	if hasNamedHeaders(headers, "workstream") && hasNamedHeaders(headers, "task", "title", "item") {
+		wsRaw, wsOK := cellByHeader(headers, cells, []string{"workstream"}, -1)
+		wsOpt = cleanOptCell(wsRaw, wsOK, MaxHeadlineBytes, false)
+	}
 	out.Workstreams = append(out.Workstreams, Workstream{
-		ID:         id,
-		Title:      title,
-		Phase:      phase,
-		OwnedPaths: cleanOptCell(ownedRaw, ownedOK, MaxHeadlineBytes, false),
-		Branch:     cleanOptCell(branchRaw, branchOK, MaxHeadlineBytes, true),
-		ThreadRef:  cleanOptCell(threadRaw, threadOK, MaxHeadlineBytes, true),
-		PRNumber:   prNum,
-		PRURL:      prURL,
-		Notes:      notes,
+		ID:             id,
+		WorkstreamName: wsOpt,
+		Title:          title,
+		Phase:          phase,
+		OwnedPaths:     cleanOptCell(ownedRaw, ownedOK, MaxHeadlineBytes, false),
+		Branch:         cleanOptCell(branchRaw, branchOK, MaxHeadlineBytes, true),
+		ThreadRef:      cleanOptCell(threadRaw, threadOK, MaxHeadlineBytes, true),
+		PRNumber:       prNum,
+		PRURL:          prURL,
+		Notes:          notes,
 	})
 }
 
@@ -697,14 +717,20 @@ func pushReviewRow(id, title string, headers, cells []string, out *ParsedMarkdow
 	}
 	verRaw, verOK := cellByHeader(headers, cells, []string{"tests & real-target proof", "verification", "verify", "proof"}, fb(3))
 	revRaw, revOK := cellByHeader(headers, cells, []string{"review status", "review", "stage", "status"}, fb(4))
+	var wsOpt *string
+	if hasNamedHeaders(headers, "workstream") && hasNamedHeaders(headers, "task", "title", "item") {
+		wsRaw, wsOK := cellByHeader(headers, cells, []string{"workstream"}, -1)
+		wsOpt = cleanOptCell(wsRaw, wsOK, MaxHeadlineBytes, false)
+	}
 	out.Workstreams = append(out.Workstreams, Workstream{
-		ID:           id,
-		Title:        title,
-		Phase:        WorkstreamReadyForReview,
-		PRNumber:     prNum,
-		PRURL:        prURL,
-		Verification: cleanOptCell(verRaw, verOK, MaxHeadlineBytes, false),
-		ReviewStatus: cleanOptCell(revRaw, revOK, MaxHeadlineBytes, false),
+		ID:             id,
+		WorkstreamName: wsOpt,
+		Title:          title,
+		Phase:          WorkstreamReadyForReview,
+		PRNumber:       prNum,
+		PRURL:          prURL,
+		Verification:   cleanOptCell(verRaw, verOK, MaxHeadlineBytes, false),
+		ReviewStatus:   cleanOptCell(revRaw, revOK, MaxHeadlineBytes, false),
 	})
 }
 
@@ -721,14 +747,20 @@ func pushMergedRow(id, title string, headers, cells []string, out *ParsedMarkdow
 	}
 	verRaw, verOK := cellByHeader(headers, cells, []string{"verification proof", "verification", "verify", "proof"}, -1)
 	notesRaw, notesOK := cellByHeader(headers, cells, []string{"next gate", "waiting on", "notes", "deploy", "status"}, fb(3))
+	var wsOpt *string
+	if hasNamedHeaders(headers, "workstream") && hasNamedHeaders(headers, "task", "title", "item") {
+		wsRaw, wsOK := cellByHeader(headers, cells, []string{"workstream"}, -1)
+		wsOpt = cleanOptCell(wsRaw, wsOK, MaxHeadlineBytes, false)
+	}
 	out.Workstreams = append(out.Workstreams, Workstream{
-		ID:           id,
-		Title:        title,
-		Phase:        WorkstreamMergedAwaitingDeploy,
-		PRNumber:     prNum,
-		PRURL:        prURL,
-		Verification: cleanOptCell(verRaw, verOK, MaxHeadlineBytes, false),
-		Notes:        cleanOptCell(notesRaw, notesOK, MaxSnippetBytes, false),
+		ID:             id,
+		WorkstreamName: wsOpt,
+		Title:          title,
+		Phase:          WorkstreamMergedAwaitingDeploy,
+		PRNumber:       prNum,
+		PRURL:          prURL,
+		Verification:   cleanOptCell(verRaw, verOK, MaxHeadlineBytes, false),
+		Notes:          cleanOptCell(notesRaw, notesOK, MaxSnippetBytes, false),
 	})
 }
 
@@ -745,14 +777,20 @@ func pushDoneRow(id, title string, headers, cells []string, out *ParsedMarkdown)
 	}
 	notesRaw, notesOK := cellByHeader(headers, cells, []string{"verification & deploy status", "notes", "summary", "verification"}, fb(3))
 	compRaw, compOK := cellByHeader(headers, cells, []string{"completed", "date", "when"}, fb(4))
+	var wsOpt *string
+	if hasNamedHeaders(headers, "workstream") && hasNamedHeaders(headers, "task", "title", "item") {
+		wsRaw, wsOK := cellByHeader(headers, cells, []string{"workstream"}, -1)
+		wsOpt = cleanOptCell(wsRaw, wsOK, MaxHeadlineBytes, false)
+	}
 	out.RecentDone = append(out.RecentDone, DoneItem{
-		ID:          id,
-		Title:       title,
-		PROrCommit:  cleanOptCell(prRaw, prOK, MaxHeadlineBytes, false),
-		PRNumber:    prNum,
-		PRURL:       prURL,
-		Notes:       cleanOptCell(notesRaw, notesOK, MaxSnippetBytes, false),
-		CompletedAt: cleanOptCell(compRaw, compOK, MaxHeadlineBytes, true),
+		ID:             id,
+		WorkstreamName: wsOpt,
+		Title:          title,
+		PROrCommit:     cleanOptCell(prRaw, prOK, MaxHeadlineBytes, false),
+		PRNumber:       prNum,
+		PRURL:          prURL,
+		Notes:          cleanOptCell(notesRaw, notesOK, MaxSnippetBytes, false),
+		CompletedAt:    cleanOptCell(compRaw, compOK, MaxHeadlineBytes, true),
 	})
 }
 

@@ -117,8 +117,11 @@ func CollectMachineBoardWithContexts(ctx context.Context, cfg CollectorConfig) (
 	}
 
 	nowISO := coreboard.UnixSecsToISO8601(collectedAt)
-	bundle := collectProjects(ctx, snap.Projects, cfg.SQLite3Bin, cfg.SQLiteTimeout)
-	threads, contexts := collectThreads(&snap, attDir, bundle.projectHasBoard, nowISO)
+	// Collect active (non-settled, non-archived, non-snoozed) threads FIRST so
+	// project boards are strictly gated on live T3 activity and cross-referenced
+	// against settled/archived/snoozed threads and coordinators.
+	threads, contexts, threadState := collectThreads(&snap, attDir, nowISO)
+	bundle := collectProjects(ctx, snap.Projects, &threadState, cfg.SQLite3Bin, cfg.SQLiteTimeout, nowISO)
 	coords := assignCoordinators(threads, bundle.projectHasBoard, nowISO)
 	waiting := collectWaitingOnYou(threads, snap.WorkflowWaits, &bundle, coords, contexts, machineID, machineName, envID, nowISO)
 
@@ -134,6 +137,9 @@ func CollectMachineBoardWithContexts(ctx context.Context, cfg CollectorConfig) (
 		WaitingOnYou:         waiting,
 		Workstreams:          bundle.workstreams,
 		RecentDone:           bundle.recentDone,
+		WorkstreamSummaries:  bundle.workstreamSummaries,
+		ActiveLocks:          bundle.activeLocks,
+		AgentNotes:           bundle.agentNotes,
 	}
 	report.Sanitize()
 	trimToReportBudget(&report)
@@ -151,16 +157,68 @@ type parsedProjectBoard struct {
 }
 
 type projectBundle struct {
-	projects        []coreboard.Project
-	projectRoots    []string
-	projectTitles   map[string]string
-	projectHasBoard map[string]bool
-	parsedBoards    []parsedProjectBoard
-	workstreams     []coreboard.Workstream
-	recentDone      []coreboard.DoneItem
+	projects            []coreboard.Project
+	projectRoots        []string
+	projectTitles       map[string]string
+	projectHasBoard     map[string]bool
+	parsedBoards        []parsedProjectBoard
+	workstreams         []coreboard.Workstream
+	recentDone          []coreboard.DoneItem
+	workstreamSummaries []coreboard.WorkstreamSummary
+	activeLocks         []coreboard.ActiveLock
+	agentNotes          []coreboard.AgentNote
 }
 
-func collectProjects(ctx context.Context, rawProjects []RawProject, sqlite3Bin string, timeout time.Duration) projectBundle {
+type collectedThreadState struct {
+	activeCountByProject       map[string]int
+	inactiveThreadIDs          map[string]bool
+	activeCoordinatorByProject map[string]bool
+	inactiveCoordByProject     map[string]bool
+}
+
+func isCoordinatorSignal(parentID *string, title string, hasSubagents bool) bool {
+	return parentID == nil && (hasSubagents || strings.Contains(strings.ToLower(title), "coordinator"))
+}
+
+func threadRefMatchesInactive(ref string, inactive map[string]bool) bool {
+	if len(inactive) == 0 {
+		return false
+	}
+	trimmed := strings.TrimSpace(ref)
+	if trimmed == "" {
+		return false
+	}
+	if inactive[trimmed] {
+		return true
+	}
+	for tok := range strings.FieldsFuncSeq(trimmed, func(r rune) bool {
+		return unicode.IsSpace(r) || r == '/' || r == ',' || r == '(' || r == ')' || r == '[' || r == ']' || r == '`' || r == ';'
+	}) {
+		if inactive[tok] {
+			return true
+		}
+	}
+	return false
+}
+
+func projectEligibleForBoard(projectID string, state *collectedThreadState) bool {
+	if state == nil || state.activeCountByProject[projectID] == 0 {
+		return false
+	}
+	if state.inactiveCoordByProject[projectID] && !state.activeCoordinatorByProject[projectID] {
+		return false
+	}
+	return true
+}
+
+func collectProjects(
+	ctx context.Context,
+	rawProjects []RawProject,
+	threadState *collectedThreadState,
+	sqlite3Bin string,
+	timeout time.Duration,
+	nowISO string,
+) projectBundle {
 	b := projectBundle{
 		projects:        []coreboard.Project{},
 		projectTitles:   make(map[string]string),
@@ -190,15 +248,31 @@ func collectProjects(ctx context.Context, rawProjects []RawProject, sqlite3Bin s
 			title = repoName
 		}
 
-		parsed, hasBoard := ReadProjectCoordDB(ctx, raw.WorkspaceRoot, sqlite3Bin, timeout)
-		if !hasBoard {
-			parsed, hasBoard = ReadProjectBoard(raw.WorkspaceRoot)
+		var parsed coreboard.ParsedMarkdown
+		hasBoard := false
+		if projectEligibleForBoard(raw.ProjectID, threadState) {
+			parsed, hasBoard = ReadProjectCoordDBAt(ctx, raw.WorkspaceRoot, sqlite3Bin, timeout, nowISO)
+			if !hasBoard {
+				parsed, hasBoard = ReadProjectBoard(raw.WorkspaceRoot)
+			}
 		}
 		if hasBoard {
 			b.projectHasBoard[raw.ProjectID] = true
+			keptWaiting := make([]coreboard.WaitingOnYouItem, 0, len(parsed.WaitingOnYou))
+			for _, item := range parsed.WaitingOnYou {
+				if item.ThreadRef != nil && threadRefMatchesInactive(*item.ThreadRef, threadState.inactiveThreadIDs) {
+					continue
+				}
+				keptWaiting = append(keptWaiting, item)
+			}
+			parsed.WaitingOnYou = keptWaiting
+
 			for _, ws := range parsed.Workstreams {
 				if len(b.workstreams) >= coreboard.MaxWorkstreams {
 					break
+				}
+				if ws.ThreadRef != nil && threadRefMatchesInactive(*ws.ThreadRef, threadState.inactiveThreadIDs) {
+					continue
 				}
 				ws.ProjectID = raw.ProjectID
 				b.workstreams = append(b.workstreams, ws)
@@ -209,6 +283,27 @@ func collectProjects(ctx context.Context, rawProjects []RawProject, sqlite3Bin s
 				}
 				done.ProjectID = raw.ProjectID
 				b.recentDone = append(b.recentDone, done)
+			}
+			for _, sum := range parsed.WorkstreamSummaries {
+				if len(b.workstreamSummaries) >= coreboard.MaxWorkstreamSummaries {
+					break
+				}
+				sum.ProjectID = raw.ProjectID
+				b.workstreamSummaries = append(b.workstreamSummaries, sum)
+			}
+			for _, lk := range parsed.ActiveLocks {
+				if len(b.activeLocks) >= coreboard.MaxActiveLocks {
+					break
+				}
+				lk.ProjectID = raw.ProjectID
+				b.activeLocks = append(b.activeLocks, lk)
+			}
+			for _, note := range parsed.AgentNotes {
+				if len(b.agentNotes) >= coreboard.MaxAgentNotes {
+					break
+				}
+				note.ProjectID = raw.ProjectID
+				b.agentNotes = append(b.agentNotes, note)
 			}
 			b.parsedBoards = append(b.parsedBoards, parsedProjectBoard{
 				projectID:    raw.ProjectID,
@@ -334,26 +429,57 @@ func indexSnapshot(snap *T3SqliteSnapshot, nowISO string) threadIndexes {
 	return idx
 }
 
-func collectThreads(snap *T3SqliteSnapshot, attDir string, projectHasBoard map[string]bool, nowISO string) ([]coreboard.Thread, map[string][]byte) {
+func collectThreads(snap *T3SqliteSnapshot, attDir, nowISO string) ([]coreboard.Thread, map[string][]byte, collectedThreadState) {
 	idx := indexSnapshot(snap, nowISO)
 	threads := []coreboard.Thread{}
 	contexts := make(map[string][]byte)
 	seen := make(map[string]bool)
+	state := collectedThreadState{
+		activeCountByProject:       make(map[string]int),
+		inactiveThreadIDs:          make(map[string]bool, len(snap.InactiveThreads)),
+		activeCoordinatorByProject: make(map[string]bool),
+		inactiveCoordByProject:     make(map[string]bool),
+	}
+
+	for i := range snap.InactiveThreads {
+		inact := &snap.InactiveThreads[i]
+		if !coreboard.IsValidT3ID(inact.ThreadID) {
+			continue
+		}
+		state.inactiveThreadIDs[inact.ThreadID] = true
+		if isCoordinatorSignal(inact.ParentThreadID, inact.Title, inact.HasSubagents) {
+			state.inactiveCoordByProject[inact.ProjectID] = true
+		}
+	}
 
 	for i := range snap.Threads {
 		raw := &snap.Threads[i]
-		if len(threads) >= coreboard.MaxThreads ||
-			!isEligibleBoardThread(raw, nowISO) ||
-			seen[raw.ThreadID] {
+		if !coreboard.IsValidT3ID(raw.ThreadID) {
+			continue
+		}
+		if !isEligibleBoardThread(raw, nowISO) {
+			state.inactiveThreadIDs[raw.ThreadID] = true
+			counts := idx.subagentCounts[raw.ThreadID]
+			if isCoordinatorSignal(raw.ParentThreadID, raw.Title, counts.Total > 0) {
+				state.inactiveCoordByProject[raw.ProjectID] = true
+			}
+			continue
+		}
+		if len(threads) >= coreboard.MaxThreads || seen[raw.ThreadID] {
 			continue
 		}
 		seen[raw.ThreadID] = true
-		threads = append(threads, buildBoardThread(raw, &idx, attDir, projectHasBoard, nowISO, contexts))
+		th := buildBoardThread(raw, &idx, attDir, nowISO, contexts)
+		threads = append(threads, th)
+		state.activeCountByProject[th.ProjectID]++
+		if isCoordinatorSignal(th.ParentThreadID, th.Title, th.SubagentCounts.Total > 0 || idx.parentsWithActiveChild[th.ThreadID]) {
+			state.activeCoordinatorByProject[th.ProjectID] = true
+		}
 	}
-	return threads, contexts
+	return threads, contexts, state
 }
 
-func buildBoardThread(raw *RawThread, idx *threadIndexes, attDir string, projectHasBoard map[string]bool, nowISO string, contexts map[string][]byte) coreboard.Thread {
+func buildBoardThread(raw *RawThread, idx *threadIndexes, attDir, nowISO string, contexts map[string][]byte) coreboard.Thread {
 	tid := raw.ThreadID
 	var parentID *string
 	if raw.ParentThreadID != nil && coreboard.IsValidT3ID(*raw.ParentThreadID) {
@@ -426,9 +552,7 @@ func buildBoardThread(raw *RawThread, idx *threadIndexes, attDir string, project
 			lastSnippet = &snip
 		}
 	}
-	isCoordinator := parentID == nil &&
-		projectHasBoard[raw.ProjectID] &&
-		(counts.Total > 0 || strings.Contains(strings.ToLower(raw.Title), "coordinator"))
+	isCoordinator := isCoordinatorSignal(parentID, raw.Title, counts.Total > 0 || idx.parentsWithActiveChild[tid])
 
 	return coreboard.Thread{
 		ThreadID:             raw.ThreadID,
@@ -622,7 +746,7 @@ func collectThreadBlockers(turnItems []*RawBlockerTurnItem, runtimeReqs []*RawRu
 func assignCoordinators(threads []coreboard.Thread, projectHasBoard map[string]bool, nowISO string) map[string]string {
 	coords := make(map[string]string)
 	for i := range threads {
-		if coreboard.IsActivelySnoozed(threads[i].SnoozedUntil, nowISO) {
+		if !projectHasBoard[threads[i].ProjectID] || coreboard.IsActivelySnoozed(threads[i].SnoozedUntil, nowISO) {
 			threads[i].IsCoordinator = false
 			continue
 		}
@@ -775,6 +899,7 @@ func collectWaitingOnYou(
 				CanReplyViaCLI: canReply,
 				Previews:       previews,
 				ContextRef:     ctxRef,
+				WorkstreamName: cloneStrPtr(item.WorkstreamName),
 				UpdatedAt:      "",
 				SourcePriority: coreboard.NeedsYouPriority(coreboard.BlockerBoardMdWaiting),
 			})
@@ -1360,6 +1485,12 @@ func findAfterWhitespace(s string) (string, bool) {
 func trimToReportBudget(report *coreboard.MachineReport) {
 	for report.EstimatedBytes() > coreboard.MaxReportBytes {
 		switch {
+		case len(report.AgentNotes) > 0:
+			report.AgentNotes = report.AgentNotes[:len(report.AgentNotes)-1]
+		case len(report.ActiveLocks) > 0:
+			report.ActiveLocks = report.ActiveLocks[:len(report.ActiveLocks)-1]
+		case len(report.WorkstreamSummaries) > 0:
+			report.WorkstreamSummaries = report.WorkstreamSummaries[:len(report.WorkstreamSummaries)-1]
 		case len(report.RecentDone) > 0:
 			report.RecentDone = report.RecentDone[:len(report.RecentDone)-1]
 		case len(report.Workstreams) > 0:

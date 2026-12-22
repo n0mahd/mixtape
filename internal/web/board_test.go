@@ -194,7 +194,7 @@ func TestBoardFullPageReaderAndActions(t *testing.T) {
 		`perf/cache-invalidation`,
 		`PR #412`,
 		`1 running · 2 subagents`,
-		`Merged — awaiting deploy`,
+		`Ready to deploy`,
 		`Running <strong>18 E2E search tests</strong> across desktop &amp; phone.`,
 		`Completed Safari sticky header fix`,
 	} {
@@ -206,6 +206,10 @@ func TestBoardFullPageReaderAndActions(t *testing.T) {
 		"<script>alert('xss')</script>",
 		"evil.example/pixel.png",
 		`src="https://evil.example`,
+		"Merged ≠ Done",
+		"coord.db",
+		"[ANNOUNCE]",
+		"[NOTE]",
 	} {
 		if strings.Contains(body, bad) {
 			t.Errorf("GET /board leaked forbidden content %q", bad)
@@ -354,4 +358,115 @@ func TestBoardWaitingOnSubagentsRendersAsRunning(t *testing.T) {
 	assertRow("thr-idle-subagents", "working", "pulse", "Running")
 	assertRow("thr-human-waiting", "waiting", "warn", "Waiting on you")
 	assertRow("thr-completed-clean", "completed", "live", "Completed")
+}
+
+func TestBoardV2CalmUXCoordinatedVsPlainProject(t *testing.T) {
+	t.Parallel()
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	futureExp := "2099-01-01T00:15:00Z"
+	wsName := "Offline Sync"
+	prNum := uint64(209)
+	rep := board.MachineReport{
+		SchemaVersion:        board.SchemaVersion,
+		MachineID:            "studio-mac",
+		MachineName:          "studio-mac",
+		CollectedAt:          1_800_000_000,
+		RemoteActionsEnabled: true,
+		Projects: []board.Project{
+			{ProjectID: "p-coord", Title: "Pulse Sync", RepoName: "pulse-sync", HasBoardMd: true},
+			{ProjectID: "p-plain", Title: "Notes CLI", RepoName: "notes-cli", HasBoardMd: false},
+		},
+		Threads: []board.Thread{
+			{ThreadID: "thr-plain-1", ProjectID: "p-plain", Title: "Shell autocomplete for nested tags", Status: board.ThreadActive, UpdatedAt: "4m ago"},
+		},
+		Workstreams: []board.Workstream{
+			{ID: "T-141", ProjectID: "p-coord", WorkstreamName: &wsName, Title: "Smarter retry pauses", Phase: board.WorkstreamMergedAwaitingDeploy, Notes: strPtr("deploy & verify live")},
+			{ID: "T-142", ProjectID: "p-coord", WorkstreamName: &wsName, Title: "Packaging Mac app update", Phase: board.WorkstreamWorking},
+			{ID: "T-143", ProjectID: "p-coord", WorkstreamName: &wsName, Title: "Clean up old snapshots", Phase: board.WorkstreamBlocked, Notes: strPtr("Blocked by: T-142 · subtask (wave-4)")},
+		},
+		RecentDone: []board.DoneItem{
+			{ID: "T-140", ProjectID: "p-coord", WorkstreamName: &wsName, Title: "Save edits locally while offline", PRNumber: &prNum, PRURL: strPtr("https://github.com/n0mahd/pulse-sync/pull/209"), Notes: strPtr("All 12 tests passed · Live (2026-12-21T10:00)"), CompletedAt: strPtr("2h ago")},
+		},
+		WorkstreamSummaries: []board.WorkstreamSummary{
+			{ProjectID: "p-coord", Slug: "offline-sync", Title: "Offline Sync", Status: board.SummaryReadyToDeploy, DoneCount: 3, TotalCount: 5, MergedCount: 2},
+			{ProjectID: "p-coord", Slug: "device-pairing", Title: "Device Pairing", Status: board.SummaryLive, DoneCount: 3, TotalCount: 3},
+		},
+		ActiveLocks: []board.ActiveLock{
+			{ProjectID: "p-coord", Resource: "mac-build", Owner: "worker-1", TaskID: "T-142", TaskTitle: "signing the Mac app", ExpiresAt: futureExp},
+		},
+		AgentNotes: []board.AgentNote{
+			{ProjectID: "p-coord", Kind: board.AgentNoteEntry, Author: "worker-1", Topic: "Tests", Message: "Log header scrubbed: ••••", CreatedAt: "5m ago", Redacted: true},
+		},
+	}
+	if _, err := env.state.Board.UpsertReport(rep); err != nil {
+		t.Fatalf("UpsertReport: %v", err)
+	}
+
+	// 1. Coordinated project shows Level 1 feature cards, Ready to deploy, Working now, collapsed Up next, Activity drawer with busy lock + redacted note, and ZERO internal jargon or inline styles.
+	resCoord, bodyCoord := env.do(http.MethodGet, "/board?tab=running&project=Pulse+Sync", nil, map[string]string{"Accept": "text/html"})
+	if resCoord.StatusCode != http.StatusOK {
+		t.Fatalf("GET coordinated board status = %d", resCoord.StatusCode)
+	}
+	for _, want := range []string{
+		`data-feature-grid`,
+		`Offline Sync`,
+		`3 of 5 done`,
+		`Device Pairing`,
+		`3 of 3 done`,
+		`Ready to deploy`,
+		`Working now`,
+		`Up next`,
+		`data-activity-trigger`,
+		`Mac busy`,
+		`Busy right now`,
+		`Mac build machine`,
+		`signing the Mac app`,
+		`Agent notes`,
+		`Hidden token`,
+		`A sensitive token was automatically hidden.`,
+		`Shipped &amp; live`,
+		`Verified before shipping`,
+	} {
+		if !strings.Contains(bodyCoord, want) {
+			t.Errorf("coordinated /board missing %q", want)
+		}
+	}
+	for _, bad := range []string{
+		"coord.db",
+		"T-141",
+		"T-142",
+		"T-143",
+		"wave-4",
+		"Blackboard",
+		"[ANNOUNCE]",
+		"[NOTE]",
+		"Merged ≠ Done",
+		`style="`,
+	} {
+		if strings.Contains(bodyCoord, bad) {
+			t.Errorf("coordinated /board leaked forbidden jargon/inline-style %q", bad)
+		}
+	}
+
+	// 2. Plain non-coordinator project must emit ZERO feature cards, ZERO Activity button/drawer, ZERO Ready to deploy / Up next chrome!
+	resPlain, bodyPlain := env.do(http.MethodGet, "/board?tab=running&project=Notes+CLI", nil, map[string]string{"Accept": "text/html"})
+	if resPlain.StatusCode != http.StatusOK {
+		t.Fatalf("GET plain board status = %d", resPlain.StatusCode)
+	}
+	if !strings.Contains(bodyPlain, "Shell autocomplete for nested tags") {
+		t.Errorf("plain /board missing active thread")
+	}
+	for _, leaked := range []string{
+		`data-feature-grid`,
+		`data-activity-trigger`,
+		`data-activity-drawer`,
+		`data-ws-group="ready-to-deploy"`,
+		`data-ws-group="up-next"`,
+	} {
+		if strings.Contains(bodyPlain, leaked) {
+			t.Errorf("plain non-coordinator /board leaked coordinator chrome %q", leaked)
+		}
+	}
 }

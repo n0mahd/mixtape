@@ -16,6 +16,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/cookies"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
+	"github.com/n0mahd/mixtape/internal/core/secret"
 	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/webauth"
@@ -27,34 +28,235 @@ func boardBlockerKindLabel(kind board.BlockerKind) string {
 	case board.BlockerApprovalRequest:
 		return "Approval"
 	case board.BlockerUserInputRequest:
-		return "Input needed"
+		return "Question"
 	case board.BlockerSecretRequest:
 		return "Secret"
 	case board.BlockerLinkRequest:
 		return "Link needed"
 	case board.BlockerWorkflowWait:
-		return "Workflow wait"
+		return "Decision"
 	case board.BlockerAssistantQuestion:
-		return "Asked"
+		return "Question"
 	case board.BlockerBoardMdWaiting:
-		return "Waiting"
+		return "Decision"
 	default:
-		return string(kind)
+		return "Decision"
 	}
 }
 
 func boardBlockerKindClass(kind board.BlockerKind) string {
 	switch kind {
-	case board.BlockerApprovalRequest, board.BlockerSecretRequest, board.BlockerLinkRequest:
-		return "kind-warn"
-	case board.BlockerWorkflowWait:
-		return "kind-workflow"
-	case board.BlockerBoardMdWaiting:
-		return "kind-arch"
-	case board.BlockerUserInputRequest, board.BlockerAssistantQuestion:
-		return "kind-review"
+	case board.BlockerApprovalRequest, board.BlockerSecretRequest, board.BlockerLinkRequest, board.BlockerWorkflowWait:
+		return "tone-approval"
+	case board.BlockerUserInputRequest, board.BlockerAssistantQuestion, board.BlockerBoardMdWaiting:
+		return "tone-decision"
 	default:
-		return "kind-review"
+		return "tone-decision"
+	}
+}
+
+func humanizeFeatureTitle(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "ws-") || strings.HasPrefix(lower, "ws_") {
+		s = strings.TrimSpace(s[3:])
+	}
+	if s == "" {
+		return ""
+	}
+	if !strings.Contains(s, " ") && (strings.Contains(s, "-") || strings.Contains(s, "_")) {
+		parts := strings.FieldsFunc(s, func(r rune) bool { return r == '-' || r == '_' })
+		for i, p := range parts {
+			if p == "" {
+				continue
+			}
+			r, size := utf8.DecodeRuneInString(p)
+			if i == 0 {
+				parts[i] = string(unicode.ToUpper(r)) + p[size:]
+			} else {
+				parts[i] = strings.ToLower(p)
+			}
+		}
+		return strings.Join(parts, " ")
+	}
+	return s
+}
+
+func humanizeLockResource(raw string) (fullLabel, shortLabel string) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "Shared machine", "Machine"
+	}
+	norm := strings.ToLower(strings.TrimPrefix(strings.TrimPrefix(s, "lock-"), "lock_"))
+	switch norm {
+	case "mac", "mac-build", "mac-builder", "mac-build-machine":
+		return "Mac build machine", "Mac"
+	case "macbook-air", "macbook":
+		return "MacBook Air", "Mac"
+	case "iphone", "iphone-sim", "iphone-simulator", "ios-sim", "ios-simulator":
+		return "iPhone simulator", "iPhone"
+	case "android", "android-emu", "android-emulator":
+		return "Android emulator", "Android"
+	}
+	parts := strings.FieldsFunc(norm, func(r rune) bool { return r == '-' || r == '_' || unicode.IsSpace(r) })
+	if len(parts) == 0 {
+		return "Shared machine", "Machine"
+	}
+	for i, p := range parts {
+		switch p {
+		case "mac":
+			parts[i] = "Mac"
+		case "ios":
+			parts[i] = "iOS"
+		case "iphone":
+			parts[i] = "iPhone"
+		case "android":
+			parts[i] = "Android"
+		default:
+			if i == 0 {
+				r, sz := utf8.DecodeRuneInString(p)
+				parts[i] = string(unicode.ToUpper(r)) + p[sz:]
+			}
+		}
+	}
+	full := strings.Join(parts, " ")
+	return full, parts[0]
+}
+
+func formatLockTTL(expiresAt string, now time.Time) (label string, expUnix int64, ok bool) {
+	s := strings.TrimSpace(expiresAt)
+	if s == "" {
+		return "", 0, false
+	}
+	ts, err := time.Parse(time.RFC3339, s)
+	if err != nil {
+		ts, err = time.Parse(time.RFC3339Nano, s)
+		if err != nil {
+			return "", 0, false
+		}
+	}
+	rem := ts.Sub(now)
+	if rem <= 0 {
+		return "", 0, false
+	}
+	mins := int((rem + 30*time.Second) / time.Minute)
+	if mins < 1 {
+		return "<1m left", ts.Unix(), true
+	}
+	if mins < 60 {
+		return fmt.Sprintf("%dm left", mins), ts.Unix(), true
+	}
+	hours := mins / 60
+	remMins := mins % 60
+	if remMins == 0 {
+		return fmt.Sprintf("%dh left", hours), ts.Unix(), true
+	}
+	return fmt.Sprintf("%dh %dm left", hours, remMins), ts.Unix(), true
+}
+
+func humanizeNoteTopic(kind board.AgentNoteKind, raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.EqualFold(s, "all") || strings.EqualFold(s, "general") {
+		if kind == board.AgentNoteAnnounce {
+			return "Update"
+		}
+		return "Note"
+	}
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "[ANNOUNCE]"), "[NOTE]")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "Note"
+	}
+	s = humanizeFeatureTitle(s)
+	r, sz := utf8.DecodeRuneInString(s)
+	return string(unicode.ToUpper(r)) + s[sz:]
+}
+
+func splitMaskedNoteBody(msg string) []webviews.BoardAgentNoteSegment {
+	if msg == "" {
+		return nil
+	}
+	parts := strings.Split(msg, secret.Hidden)
+	out := make([]webviews.BoardAgentNoteSegment, 0, len(parts)*2-1)
+	for i, part := range parts {
+		if part != "" {
+			out = append(out, webviews.BoardAgentNoteSegment{Text: part})
+		}
+		if i < len(parts)-1 {
+			out = append(out, webviews.BoardAgentNoteSegment{Text: "Hidden token", IsMasked: true})
+		}
+	}
+	return out
+}
+
+func cleanBoardWorkstreamNotes(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	parts := strings.Split(s, " · ")
+	var kept []string
+	for _, p := range parts {
+		t := strings.TrimSpace(p)
+		if t == "" {
+			continue
+		}
+		low := strings.ToLower(t)
+		if strings.HasPrefix(low, "blocked by:") ||
+			strings.HasPrefix(low, "pool:") ||
+			strings.HasPrefix(low, "pool ") ||
+			strings.HasPrefix(low, "subtask") ||
+			low == "assigned" || low == "gap" ||
+			low == "deploy: n/a" ||
+			low == "deploy & verify live" ||
+			strings.Contains(low, "merged ≠ done") ||
+			strings.Contains(low, "merged != done") {
+			continue
+		}
+		kept = append(kept, t)
+	}
+	return strings.Join(kept, " · ")
+}
+
+func parseBoardDoneDetails(notes string) (releaseLabel, verification string) {
+	releaseLabel = "Shipped"
+	s := strings.TrimSpace(notes)
+	if s == "" {
+		return releaseLabel, ""
+	}
+	parts := strings.Split(s, " · ")
+	var verParts []string
+	for _, p := range parts {
+		t := strings.TrimSpace(p)
+		if t == "" {
+			continue
+		}
+		low := strings.ToLower(t)
+		if strings.HasPrefix(low, "live") {
+			releaseLabel = "Live"
+			continue
+		}
+		if low == "deploy: n/a" || low == "verified" {
+			continue
+		}
+		verParts = append(verParts, t)
+	}
+	return releaseLabel, strings.Join(verParts, " · ")
+}
+
+func boardSummaryStatusMeta(status board.WorkstreamSummaryStatus) (label, tone string) {
+	switch status {
+	case board.SummaryLive:
+		return "Live", "live"
+	case board.SummaryReadyToDeploy:
+		return "Ready to deploy", "deploy"
+	case board.SummaryInProgress:
+		return "In progress", "progress"
+	default:
+		return "In progress", "progress"
 	}
 }
 
@@ -289,8 +491,10 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 	if strings.EqualFold(selectedMach, "all") {
 		selectedMach = ""
 	}
+	selectedFeature := board.SlugifyWorkstream(strings.TrimSpace(r.URL.Query().Get("feature")))
 
 	desktopMachineID := s.desktopBoardMachineID(r.Header)
+	now := time.Now().UTC()
 
 	type needSortable struct {
 		priority uint8
@@ -298,21 +502,24 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var (
-		needItems       []needSortable
-		groups          []webviews.BoardWorkstreamGroup
-		runningThreads  []webviews.BoardThreadItem
-		done            []webviews.BoardDoneItem
-		machineRows     []webviews.BoardMachineRow
-		recentResults   []webviews.BoardReplyResult
-		blockedRows     []webviews.BoardWorkstreamRow
-		workingRows     []webviews.BoardWorkstreamRow
-		reviewRows      []webviews.BoardWorkstreamRow
-		mergedRows      []webviews.BoardWorkstreamRow
-		projNames       []string
-		seenProj        = map[string]struct{}{}
-		machOptions     = []webviews.BoardFilterOption{{Value: "", Label: "All machines", Selected: selectedMach == ""}}
-		totalNeedsCount int
-		liveMachines    int
+		needItems        []needSortable
+		featureSummaries []webviews.BoardFeatureSummary
+		seenFeatureSlugs = map[string]struct{}{}
+		featureTitleBySl = map[string]string{}
+		activeLocks      []webviews.BoardActiveLock
+		agentNotes       []webviews.BoardAgentNote
+		readyToDeploy    []webviews.BoardWorkstreamRow
+		workingRows      []webviews.BoardWorkstreamRow
+		upNextRows       []webviews.BoardWorkstreamRow
+		runningThreads   []webviews.BoardThreadItem
+		done             []webviews.BoardDoneItem
+		machineRows      []webviews.BoardMachineRow
+		recentResults    []webviews.BoardReplyResult
+		projNames        []string
+		seenProj         = map[string]struct{}{}
+		machOptions      = []webviews.BoardFilterOption{{Value: "", Label: "All machines", Selected: selectedMach == ""}}
+		totalNeedsCount  int
+		liveMachines     int
 	)
 
 	if s.state.Board != nil {
@@ -364,8 +571,93 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 
 			machOK := boardMatchesMachine(selectedMach, rep.MachineID)
 
+			// Feature roll-up summaries (Level 1 on Running tab — ONLY when coord.db roll-ups exist)
+			for _, sum := range rep.WorkstreamSummaries {
+				pTitle := projTitle[sum.ProjectID]
+				if pTitle == "" {
+					pTitle = sum.ProjectID
+				}
+				if !machOK || !boardMatchesProject(selectedProj, pTitle, sum.ProjectID) {
+					continue
+				}
+				if sum.TotalCount == 0 {
+					continue
+				}
+				title := humanizeFeatureTitle(sum.Title)
+				if title == "" {
+					continue
+				}
+				slug := sum.Slug
+				if slug == "" {
+					slug = board.SlugifyWorkstream(title)
+				}
+				if _, dup := seenFeatureSlugs[slug]; dup {
+					continue
+				}
+				seenFeatureSlugs[slug] = struct{}{}
+				featureTitleBySl[slug] = title
+				stLabel, stTone := boardSummaryStatusMeta(sum.Status)
+				featureSummaries = append(featureSummaries, webviews.BoardFeatureSummary{
+					Slug:        slug,
+					Title:       title,
+					StatusLabel: stLabel,
+					Tone:        stTone,
+					DoneCount:   int(sum.DoneCount),
+					TotalCount:  int(sum.TotalCount),
+					Selected:    selectedFeature != "" && selectedFeature == slug,
+				})
+			}
+
+			// Active unexpired locks (Activity drawer -> Busy right now)
+			for _, lk := range rep.ActiveLocks {
+				pTitle := projTitle[lk.ProjectID]
+				if pTitle == "" {
+					pTitle = lk.ProjectID
+				}
+				if !machOK || !boardMatchesProject(selectedProj, pTitle, lk.ProjectID) {
+					continue
+				}
+				ttlLabel, expUnix, active := formatLockTTL(lk.ExpiresAt, now)
+				if !active {
+					continue
+				}
+				fullRes, shortRes := humanizeLockResource(lk.Resource)
+				taskLbl := strings.TrimSpace(lk.TaskTitle)
+				if taskLbl == "" {
+					taskLbl = "in use"
+				}
+				activeLocks = append(activeLocks, webviews.BoardActiveLock{
+					ResourceLabel: fullRes,
+					ShortLabel:    shortRes,
+					TaskLabel:     taskLbl,
+					TTLLabel:      ttlLabel,
+					ExpiresUnix:   expUnix,
+				})
+			}
+
+			// Secret-redacted Agent notes (Activity drawer -> Agent notes)
+			for _, note := range rep.AgentNotes {
+				pTitle := projTitle[note.ProjectID]
+				if pTitle == "" {
+					pTitle = note.ProjectID
+				}
+				if !machOK || !boardMatchesProject(selectedProj, pTitle, note.ProjectID) {
+					continue
+				}
+				segs := splitMaskedNoteBody(note.Message)
+				if len(segs) == 0 {
+					continue
+				}
+				agentNotes = append(agentNotes, webviews.BoardAgentNote{
+					TopicLabel: humanizeNoteTopic(note.Kind, note.Topic),
+					TimeLabel:  formatBoardTimestamp(note.CreatedAt),
+					Segments:   segs,
+					Redacted:   note.Redacted,
+				})
+			}
+
 			linkedThreads := map[string]struct{}{}
-			for _, ws := range rep.Workstreams {
+			for wsIdx, ws := range rep.Workstreams {
 				pTitle := projTitle[ws.ProjectID]
 				if pTitle == "" {
 					pTitle = ws.ProjectID
@@ -380,17 +672,18 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 				if ws.Branch != nil {
 					branch = *ws.Branch
 				}
-				ownedPaths := ""
-				if ws.OwnedPaths != nil {
-					ownedPaths = *ws.OwnedPaths
-				}
 				verification := ""
 				if ws.Verification != nil {
-					verification = *ws.Verification
+					verification = strings.TrimSpace(*ws.Verification)
 				}
 				notes := ""
 				if ws.Notes != nil {
-					notes = *ws.Notes
+					notes = cleanBoardWorkstreamNotes(*ws.Notes)
+				}
+				var featureSlug, featureTitle string
+				if ws.WorkstreamName != nil && strings.TrimSpace(*ws.WorkstreamName) != "" {
+					featureTitle = humanizeFeatureTitle(*ws.WorkstreamName)
+					featureSlug = board.SlugifyWorkstream(featureTitle)
 				}
 				var prURL string
 				var prNum *int
@@ -436,19 +729,20 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 				}
 
 				row := webviews.BoardWorkstreamRow{
-					ReaderKey:            fmt.Sprintf("ws:%s:%s", rep.MachineID, ws.ID),
+					ReaderKey:            fmt.Sprintf("item:%s:%d", rep.MachineID, wsIdx),
 					ID:                   ws.ID,
 					MachineID:            rep.MachineID,
 					MachineName:          rep.MachineName,
 					ProjectSlug:          pTitle,
 					ProjectTitle:         pTitle,
+					FeatureSlug:          featureSlug,
+					FeatureTitle:         featureTitle,
 					Title:                ws.Title,
 					PhaseClass:           string(ws.Phase),
-					LEDClass:             "live",
-					StatusTone:           "ok",
-					StatusLabel:          string(ws.Phase),
+					LEDClass:             "pulse",
+					StatusTone:           "decision",
+					StatusLabel:          "Working now",
 					Branch:               branch,
-					OwnedPaths:           ownedPaths,
 					Verification:         verification,
 					Notes:                notes,
 					PRURL:                prURL,
@@ -465,32 +759,32 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 					IsThisMachine:        isThisMachine,
 				}
 				switch ws.Phase {
-				case board.WorkstreamBlocked:
-					row.LEDClass = "err"
-					row.StatusTone = "warn"
-					row.StatusLabel = "Blocked"
-					blockedRows = append(blockedRows, row)
-				case board.WorkstreamReadyForReview:
-					row.LEDClass = "warn"
-					row.StatusTone = "warn"
-					row.StatusLabel = "Ready for review"
-					reviewRows = append(reviewRows, row)
 				case board.WorkstreamMergedAwaitingDeploy:
-					row.LEDClass = "merged"
-					row.StatusTone = "merged"
-					row.StatusLabel = "Merged — awaiting deploy"
-					mergedRows = append(mergedRows, row)
+					row.LEDClass = "warn"
+					row.StatusTone = "approval"
+					row.StatusLabel = "Ready to deploy"
+					readyToDeploy = append(readyToDeploy, row)
+				case board.WorkstreamBlocked:
+					row.LEDClass = "idle"
+					row.StatusTone = "quiet"
+					row.StatusLabel = "Up next"
+					upNextRows = append(upNextRows, row)
+				case board.WorkstreamReadyForReview:
+					row.LEDClass = "pulse"
+					row.StatusTone = "decision"
+					row.StatusLabel = "Ready for review"
+					workingRows = append(workingRows, row)
 				case board.WorkstreamDone:
-					// Completed workstreams belong in RecentDone.
+					// Completed workstreams belong in Done -> Shipped & live.
 				case board.WorkstreamWorking:
 					row.LEDClass = "pulse"
-					row.StatusTone = "ok"
-					row.StatusLabel = "Working"
+					row.StatusTone = "decision"
+					row.StatusLabel = "Working now"
 					workingRows = append(workingRows, row)
 				default:
 					row.LEDClass = "pulse"
-					row.StatusTone = "ok"
-					row.StatusLabel = "Working"
+					row.StatusTone = "decision"
+					row.StatusLabel = "Working now"
 					workingRows = append(workingRows, row)
 				}
 			}
@@ -548,7 +842,7 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 
-			for _, d := range rep.RecentDone {
+			for idx, d := range rep.RecentDone {
 				pTitle := projTitle[d.ProjectID]
 				if pTitle == "" {
 					pTitle = d.ProjectID
@@ -558,24 +852,43 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 				}
 				completedAt := ""
 				if d.CompletedAt != nil {
-					completedAt = *d.CompletedAt
+					completedAt = formatBoardTimestamp(*d.CompletedAt)
 				}
 				prOrCommit := ""
 				if d.PROrCommit != nil {
 					prOrCommit = *d.PROrCommit
 				} else if d.PRNumber != nil && *d.PRNumber > 0 {
-					prOrCommit = fmt.Sprintf("#%d", *d.PRNumber)
+					prOrCommit = fmt.Sprintf("PR #%d", *d.PRNumber)
+				}
+				if strings.HasPrefix(prOrCommit, "https://") && d.PRNumber != nil && *d.PRNumber > 0 {
+					prOrCommit = fmt.Sprintf("PR #%d", *d.PRNumber)
 				}
 				prURL := ""
 				if d.PRURL != nil && board.IsSafeHTTPURL(*d.PRURL) {
 					prURL = *d.PRURL
 				}
+				var featureSlug, featureTitle string
+				if d.WorkstreamName != nil && strings.TrimSpace(*d.WorkstreamName) != "" {
+					featureTitle = humanizeFeatureTitle(*d.WorkstreamName)
+					featureSlug = board.SlugifyWorkstream(featureTitle)
+				}
+				rawNotes := ""
+				if d.Notes != nil {
+					rawNotes = *d.Notes
+				}
+				releaseLabel, verification := parseBoardDoneDetails(rawNotes)
+				doneKey := fmt.Sprintf("done:%s:%d", rep.MachineID, idx)
 				done = append(done, webviews.BoardDoneItem{
+					ReaderKey:    doneKey,
 					ProjectSlug:  pTitle,
 					ProjectTitle: pTitle,
+					FeatureSlug:  featureSlug,
+					FeatureTitle: featureTitle,
 					MachineID:    rep.MachineID,
 					MachineName:  rep.MachineName,
 					Title:        d.Title,
+					ReleaseLabel: releaseLabel,
+					Verification: verification,
 					PRURL:        prURL,
 					PROrCommit:   prOrCommit,
 					CompletedAt:  completedAt,
@@ -637,6 +950,11 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 				if item.WorkflowWaitName != nil {
 					wfWait = *item.WorkflowWaitName
 				}
+				var featureSlug, featureTitle string
+				if item.WorkstreamName != nil && strings.TrimSpace(*item.WorkstreamName) != "" {
+					featureTitle = humanizeFeatureTitle(*item.WorkstreamName)
+					featureSlug = board.SlugifyWorkstream(featureTitle)
+				}
 
 				needItems = append(needItems, needSortable{
 					priority: item.SourcePriority,
@@ -644,6 +962,8 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 						ID:                   item.ID,
 						ProjectSlug:          pTitle,
 						ProjectTitle:         pTitle,
+						FeatureSlug:          featureSlug,
+						FeatureTitle:         featureTitle,
 						MachineID:            rep.MachineID,
 						MachineName:          rep.MachineName,
 						KindLabel:            boardBlockerKindLabel(item.Kind),
@@ -678,9 +998,9 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 			msg := strings.TrimSpace(res.Message)
 			if msg == "" {
 				if res.OK {
-					msg = "Reply delivered (" + res.ID + ")"
+					msg = "Reply delivered"
 				} else {
-					msg = "Action failed (" + res.ID + ")"
+					msg = "Could not deliver reply"
 				}
 			}
 			recentResults = append(recentResults, webviews.BoardReplyResult{
@@ -722,38 +1042,14 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	if len(blockedRows) > 0 {
-		groups = append(groups, webviews.BoardWorkstreamGroup{
-			Key:      "blocked",
-			Label:    "Blocked",
-			LEDClass: "err",
-			Rows:     blockedRows,
-		})
+	selectedFeatureTitle := featureTitleBySl[selectedFeature]
+	if selectedFeatureTitle == "" {
+		selectedFeature = ""
 	}
-	if len(workingRows) > 0 {
-		groups = append(groups, webviews.BoardWorkstreamGroup{
-			Key:      "working",
-			Label:    "Working",
-			LEDClass: "pulse",
-			Rows:     workingRows,
-		})
-	}
-	if len(reviewRows) > 0 {
-		groups = append(groups, webviews.BoardWorkstreamGroup{
-			Key:      "review",
-			Label:    "Ready for review",
-			LEDClass: "warn",
-			Rows:     reviewRows,
-		})
-	}
-	if len(mergedRows) > 0 {
-		groups = append(groups, webviews.BoardWorkstreamGroup{
-			Key:      "merged",
-			Label:    "Merged — awaiting deploy",
-			Subtitle: "Merged ≠ Done — awaiting live deploy & verification",
-			LEDClass: "merged",
-			Rows:     mergedRows,
-		})
+
+	activityBusyLabel := ""
+	if len(activeLocks) > 0 {
+		activityBusyLabel = activeLocks[0].ShortLabel + " busy"
 	}
 
 	if len(machineRows) == 0 {
@@ -763,20 +1059,29 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 	}
 	markFramesSelf(w)
 	s.renderPageForRequest(w, r, "board.html", page, webviews.BoardPage{
-		Page:            page,
-		ActiveTab:       activeTab,
-		ProjectOptions:  projOptions,
-		MachineOptions:  machOptions,
-		SelectedProject: selectedProj,
-		SelectedMachine: selectedMach,
-		MultiMachine:    len(machineRows) > 1,
-		TotalNeedsCount: totalNeedsCount,
-		Needs:           needs,
-		Groups:          groups,
-		RunningThreads:  runningThreads,
-		Done:            done,
-		Machines:        machineRows,
-		RecentResults:   recentResults,
+		Page:                 page,
+		ActiveTab:            activeTab,
+		ProjectOptions:       projOptions,
+		MachineOptions:       machOptions,
+		SelectedProject:      selectedProj,
+		SelectedMachine:      selectedMach,
+		SelectedFeature:      selectedFeature,
+		SelectedFeatureTitle: selectedFeatureTitle,
+		MultiMachine:         len(machineRows) > 1,
+		MultiProject:         len(projNames) > 1 && selectedProj == "",
+		TotalNeedsCount:      totalNeedsCount,
+		FeatureSummaries:     featureSummaries,
+		ActiveLocks:          activeLocks,
+		AgentNotes:           agentNotes,
+		ActivityBusyLabel:    activityBusyLabel,
+		Needs:                needs,
+		ReadyToDeploy:        readyToDeploy,
+		WorkingRows:          workingRows,
+		RunningThreads:       runningThreads,
+		UpNext:               upNextRows,
+		Done:                 done,
+		Machines:             machineRows,
+		RecentResults:        recentResults,
 	})
 }
 

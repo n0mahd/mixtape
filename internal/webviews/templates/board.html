@@ -2,7 +2,7 @@
 {{end}}
 {{define "masthead"}}<span id="page-totals" class="sr">{{.Page.Totals}}</span>{{end}}
 {{define "content"}}
-<div id="board-root" class="board-root" data-board-live data-active-tab="{{.ActiveTab}}">
+<div id="board-root" class="board-root" data-board-live data-active-tab="{{.ActiveTab}}" data-active-feature="{{.SelectedFeature}}">
 
   <header class="board-top-strip" aria-label="Work Board controls">
     <div class="board-seg-well" role="tablist" aria-label="Work queue views">
@@ -43,14 +43,22 @@
     </form>
     {{end}}
 
-    <div class="board-top-right" data-queue-nav-wrap{{if or (ne .ActiveTab "needs") (eq .NeedsCount 0)}} hidden{{end}}>
-      <div class="board-queue-nav">
+    <div class="board-top-right">
+      <div class="board-queue-nav" data-queue-nav-wrap{{if or (ne .ActiveTab "needs") (eq .NeedsCount 0)}} hidden{{end}}>
         <button type="button" class="board-tactile-btn icon-only" data-deck-prev aria-label="Previous thread" title="Previous (←)">‹</button>
         <button type="button" class="board-tactile-btn board-queue-pos-btn" data-queue-toggle aria-expanded="false" aria-haspopup="menu">{{if gt .NeedsCount 0}}1 of {{.NeedsCount}}{{else}}0 of 0{{end}}</button>
         <button type="button" class="board-tactile-btn icon-only" data-deck-next aria-label="Next thread" title="Next (→)">›</button>
         <button type="button" class="board-tactile-btn quiet board-skip-btn" data-deck-skip>Skip →</button>
         <div class="board-queue-popover" data-queue-popover role="menu" aria-label="Jump to waiting thread" hidden></div>
       </div>
+
+      {{if .ShowActivity}}
+      <button type="button" class="board-activity-btn" id="activity-trigger" data-activity-trigger aria-expanded="false" aria-controls="activity-drawer">
+        {{if .HasBusyLocks}}<span class="board-activity-busy-dot" aria-hidden="true"></span>{{end}}
+        <span>Activity</span>
+        {{if .HasBusyLocks}}<span class="board-activity-busy-sep" aria-hidden="true">·</span><span class="board-activity-busy-text">{{.ActivityBusyLabel}}</span>{{end}}
+      </button>
+      {{end}}
     </div>
   </header>
 
@@ -61,17 +69,18 @@
   {{end}}
 
   <div class="board-stage">
-    {{/* ================================================================ NEEDS YOU TAB */}}
+    {{/* ================================================================ TAB 1: NEEDS YOU (UNCLUTTERED) */}}
     <section id="board-needs-section" class="board-tab-panel board-needs-panel" data-tab-panel="needs" aria-label="Needs you"{{if ne .ActiveTab "needs"}} hidden{{end}}>
       <div class="board-card-wrap" data-deck-wrap{{if not .Needs}} hidden{{end}}>
         <div class="board-needs-stack" data-needs-stack>
           {{range $idx, $item := .Needs}}
-          <article class="board-card" data-need-card data-need-id="{{$item.ID}}" data-project="{{$item.ProjectSlug}}" data-machine="{{$item.MachineID}}" data-machine-name="{{$item.MachineName}}" data-kind="{{$item.KindLabel}}" data-updated="{{$item.UpdatedLabel}}" data-headline="{{$item.Headline}}"{{if gt $idx 0}} hidden{{end}}>
+          <article class="board-card" data-need-card data-need-id="{{$item.ID}}" data-project="{{$item.ProjectSlug}}" data-feature="{{$item.FeatureSlug}}" data-machine="{{$item.MachineID}}" data-machine-name="{{$item.MachineName}}" data-kind="{{$item.KindLabel}}" data-updated="{{$item.UpdatedLabel}}" data-headline="{{$item.Headline}}"{{if gt $idx 0}} hidden{{end}}>
             <header class="board-card-head">
               <div class="board-card-meta-row">
-                {{if $item.ProjectTitle}}<span class="board-meta-project">{{$item.ProjectTitle}}</span>{{end}}
-                <span class="board-meta-kind {{$item.KindClass}}">{{$item.KindLabel}}</span>
-                <span class="meta-host">{{$item.MachineName}}</span>
+                {{if $item.FeatureTitle}}<span class="board-feature-chip">{{$item.FeatureTitle}}</span>{{end}}
+                {{if and $item.ProjectTitle (or $.MultiProject (not $item.FeatureTitle))}}<span class="board-meta-project">{{$item.ProjectTitle}}</span>{{end}}
+                <span class="board-kind-pill {{$item.KindClass}}">{{$item.KindLabel}}</span>
+                {{if $.MultiMachine}}<span class="meta-host">{{$item.MachineName}}</span>{{end}}
                 {{if $item.Branch}}<span class="board-meta-branch mono">{{$item.Branch}}</span>{{end}}
                 {{if $item.PRURL}}<a class="board-meta-pr mono" href="{{$item.PRURL}}" target="_blank" rel="noopener noreferrer">{{if $item.PRNumber}}PR #{{$item.PRNumber}}{{else}}PR{{end}} ↗</a>{{end}}
                 {{if $item.SubagentsLabel}}<span class="board-meta-sub">{{$item.SubagentsLabel}}</span>{{end}}
@@ -230,7 +239,7 @@
         <div class="board-calm-head">
           <div class="board-calm-badge" aria-hidden="true">✓</div>
           <div>
-            <h1 class="board-calm-title">No waiting threads match this filter.</h1>
+            <h1 class="board-calm-title">No waiting items match this filter.</h1>
             <p class="board-calm-sub">Other projects or machines still have {{.TotalNeedsCount}} open {{if eq .TotalNeedsCount 1}}item{{else}}items{{end}} waiting for you.</p>
           </div>
         </div>
@@ -242,7 +251,7 @@
           <div class="board-calm-badge" aria-hidden="true">✓</div>
           <div>
             <h1 class="board-calm-title">All clear — nothing waiting on you.</h1>
-            <p class="board-calm-sub">{{if not .Machines}}Paired machines with T3 Code report automatically.{{else}}No threads waiting for your input right now.{{end}}</p>
+            <p class="board-calm-sub">{{if not .Machines}}Paired machines with T3 Code report automatically.{{else}}Everything is moving along.{{end}}</p>
           </div>
         </div>
         <div class="board-sent-log" data-session-sent-log hidden></div>
@@ -255,47 +264,67 @@
       </div>
     </section>
 
-    {{/* ================================================================ RUNNING TAB */}}
-    <section id="board-workstreams-section" class="board-tab-panel board-list-panel" data-tab-panel="running" aria-label="Running workstreams and live threads"{{if ne .ActiveTab "running"}} hidden{{end}}>
+    {{/* ================================================================ TAB 2: RUNNING (2-LEVEL CALM HIERARCHY) */}}
+    <section id="board-workstreams-section" class="board-tab-panel board-list-panel" data-tab-panel="running" aria-label="Running work and live threads"{{if ne .ActiveTab "running"}} hidden{{end}}>
       <div class="board-list-stack" data-running-list>
-        {{if and (not .Groups) (not .RunningThreads)}}
-        <div class="board-calm-card">
+        {{if .HasFeatureSummaries}}
+        <section class="board-feature-grid" aria-label="Feature progress" data-feature-grid>
+          {{range .FeatureSummaries}}
+          <button type="button" class="board-feature-card" data-feature-card="{{.Slug}}" data-feature-title="{{.Title}}" data-feature-total="{{.TotalCount}}" data-feature-tone="{{.Tone}}" aria-pressed="{{if .Selected}}true{{else}}false{{end}}">
+            <div class="board-feature-top">
+              <h2 class="board-feature-title">{{.Title}}</h2>
+              <span class="board-feature-pill tone-{{.Tone}}">
+                <span class="board-feature-dot" aria-hidden="true"></span>
+                <span>{{.StatusLabel}}</span>
+              </span>
+            </div>
+            <div class="board-feature-progress">
+              <progress class="board-feature-bar tone-{{.Tone}}" value="{{.DoneCount}}" max="{{.TotalCount}}" aria-hidden="true"></progress>
+              <span class="board-feature-count">{{.DoneCount}} of {{.TotalCount}} done</span>
+            </div>
+          </button>
+          {{end}}
+        </section>
+        {{end}}
+
+        <div class="board-active-filter-row" data-feature-filter-row="running"{{if not .SelectedFeature}} hidden{{end}}>
+          <span class="board-active-filter-chip" data-active-feature-chip>
+            <span data-feature-filter-label>{{.SelectedFeatureTitle}}</span>
+            <button type="button" class="board-active-filter-clear" data-clear-feature aria-label="Clear feature filter" title="Clear filter">×</button>
+          </span>
+        </div>
+
+        {{if not .HasAnyRunningContent}}
+        <div class="board-calm-card" data-running-empty>
           <div class="board-calm-head">
             <span class="board-led idle" aria-hidden="true"></span>
             <div>
-              <h2 class="board-calm-title">No active workstreams or threads right now.</h2>
-              <p class="board-calm-sub">Active T3 Code sessions and workstreams appear here automatically.</p>
+              <h2 class="board-calm-title">Nothing running right now.</h2>
+              <p class="board-calm-sub">Active work appears here automatically.</p>
             </div>
           </div>
         </div>
         {{else}}
-        {{range .Groups}}
-        <section class="board-group-sheet" data-ws-group="{{.Key}}">
+
+        {{if .ReadyToDeploy}}
+        <section class="board-group-sheet" data-ws-group="ready-to-deploy">
           <header class="board-group-head">
             <div class="board-group-head-left">
-              <span class="board-led {{.LEDClass}}" aria-hidden="true"></span>
-              <span class="board-group-name">{{.Label}}</span>
-              {{if .Subtitle}}<span class="board-group-sub">{{.Subtitle}}</span>{{end}}
+              <span class="board-led warn" aria-hidden="true"></span>
+              <h2 class="board-group-name">Ready to deploy</h2>
             </div>
-            <span class="count">{{len .Rows}}</span>
+            <span class="count" data-group-count>{{len .ReadyToDeploy}}</span>
           </header>
           <div class="board-group-body">
-            {{range .Rows}}
-            <button type="button" class="board-list-row {{.PhaseClass}}" data-open-reader="{{.ReaderKey}}" data-ws-id="{{.MachineID}}:{{.ID}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}">
-              <span class="board-led {{.LEDClass}}" aria-hidden="true"></span>
-              <span class="board-list-row-main">
-                <span class="board-card-meta-row">
-                  <span class="board-meta-project">{{.ProjectTitle}}</span>
-                  {{if $.MultiMachine}}<span class="meta-host">{{.MachineName}}</span>{{end}}
-                  {{if .Branch}}<span class="board-meta-branch mono">{{.Branch}}</span>{{end}}
-                  {{if .PRNumber}}<span class="board-meta-pr mono">PR #{{.PRNumber}}</span>{{end}}
-                </span>
-                <span class="board-list-row-title">{{.Title}}</span>
-                {{if .Notes}}<span class="board-list-row-sub">{{.Notes}}</span>{{else if .Verification}}<span class="board-list-row-sub">{{.Verification}}</span>{{end}}
-              </span>
-              <span class="board-list-row-right">
-                {{if .Previews}}<span class="meta-preview">Preview</span>{{end}}
-                <span class="board-meta-{{.StatusTone}}">{{.StatusLabel}}</span>
+            {{range .ReadyToDeploy}}
+            <button type="button" class="board-list-row ready-deploy" data-running-row data-open-reader="{{.ReaderKey}}" data-feature="{{.FeatureSlug}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}">
+              <span class="board-led warn" aria-hidden="true"></span>
+              <span class="board-task-title">{{.Title}}</span>
+              <span class="board-task-right">
+                {{if .FeatureTitle}}<span class="board-feature-chip" data-row-feature-chip>{{.FeatureTitle}}</span>{{else if $.MultiProject}}<span class="board-feature-chip">{{.ProjectTitle}}</span>{{end}}
+                {{if $.MultiMachine}}<span class="meta-host">{{.MachineName}}</span>{{end}}
+                {{if .UpdatedLabel}}<span class="board-task-time">{{.UpdatedLabel}}</span>{{end}}
+                <span class="board-row-chev" aria-hidden="true">›</span>
               </span>
             </button>
             {{end}}
@@ -303,69 +332,113 @@
         </section>
         {{end}}
 
-        {{if .RunningThreads}}
-        <section class="board-group-sheet" data-ws-group="threads">
+        {{if .HasWorkingNow}}
+        <section class="board-group-sheet" data-ws-group="working-now">
           <header class="board-group-head">
             <div class="board-group-head-left">
               <span class="board-led pulse" aria-hidden="true"></span>
-              <span class="board-group-name">Live threads</span>
+              <h2 class="board-group-name">Working now</h2>
             </div>
-            <span class="count">{{len .RunningThreads}}</span>
+            <span class="count" data-group-count>{{.WorkingNowCount}}</span>
           </header>
           <div class="board-group-body">
-            {{range .RunningThreads}}
-            <button type="button" class="board-list-row {{.StatusClass}}" data-open-reader="{{.ReaderKey}}" data-thread-id="{{.ThreadID}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}">
+            {{range .WorkingRows}}
+            <button type="button" class="board-list-row working" data-running-row data-open-reader="{{.ReaderKey}}" data-feature="{{.FeatureSlug}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}">
               <span class="board-led {{.LEDClass}}" aria-hidden="true"></span>
-              <span class="board-list-row-main">
-                <span class="board-card-meta-row">
-                  <span class="board-meta-project">{{.ProjectTitle}}</span>
-                  {{if $.MultiMachine}}<span class="meta-host">{{.MachineName}}</span>{{end}}
-                  {{if .Branch}}<span class="board-meta-branch mono">{{.Branch}}</span>{{end}}
-                  {{if .PRNumber}}<span class="board-meta-pr mono">PR #{{.PRNumber}}</span>{{end}}
-                  {{if .SubagentsLabel}}<span class="board-meta-sub">{{.SubagentsLabel}}</span>{{end}}
-                </span>
-                <span class="board-list-row-title">{{.Title}}</span>
+              <span class="board-task-title">{{.Title}}</span>
+              <span class="board-task-right">
+                {{if .FeatureTitle}}<span class="board-feature-chip" data-row-feature-chip>{{.FeatureTitle}}</span>{{else if $.MultiProject}}<span class="board-feature-chip">{{.ProjectTitle}}</span>{{end}}
+                {{if $.MultiMachine}}<span class="meta-host">{{.MachineName}}</span>{{end}}
+                {{if .UpdatedLabel}}<span class="board-task-time">{{.UpdatedLabel}}</span>{{end}}
+                <span class="board-row-chev" aria-hidden="true">›</span>
               </span>
-              <span class="board-list-row-right">
-                {{if .Previews}}<span class="meta-preview">Preview</span>{{end}}
+            </button>
+            {{end}}
+            {{range .RunningThreads}}
+            <button type="button" class="board-list-row {{.StatusClass}}" data-running-row data-open-reader="{{.ReaderKey}}" data-thread-id="{{.ThreadID}}" data-feature="{{.FeatureSlug}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}">
+              <span class="board-led {{.LEDClass}}" aria-hidden="true"></span>
+              <span class="board-task-title">{{.Title}}</span>
+              <span class="board-task-right">
+                {{if $.MultiProject}}<span class="board-feature-chip">{{.ProjectTitle}}</span>{{end}}
+                {{if $.MultiMachine}}<span class="meta-host">{{.MachineName}}</span>{{end}}
                 <span class="board-meta-{{.StatusTone}}">{{.StatusLabel}}</span>
-                {{if .UpdatedLabel}}<span class="board-meta-time">{{.UpdatedLabel}}</span>{{end}}
+                {{if .UpdatedLabel}}<span class="board-task-time">{{.UpdatedLabel}}</span>{{end}}
+                <span class="board-row-chev" aria-hidden="true">›</span>
               </span>
             </button>
             {{end}}
           </div>
         </section>
         {{end}}
+
+        {{if .UpNext}}
+        <details class="board-up-next-sheet" data-ws-group="up-next" data-up-next-fold>
+          <summary class="board-up-next-toggle">
+            <span class="board-up-next-left">
+              <span class="board-led idle" aria-hidden="true"></span>
+              <span class="board-up-next-label">Up next</span>
+            </span>
+            <span class="board-up-next-right">
+              <span class="count" data-group-count>{{len .UpNext}}</span>
+              <span class="board-up-next-chev" aria-hidden="true">▶</span>
+            </span>
+          </summary>
+          <div class="board-up-next-body">
+            {{range .UpNext}}
+            <button type="button" class="board-list-row up-next" data-running-row data-open-reader="{{.ReaderKey}}" data-feature="{{.FeatureSlug}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}">
+              <span class="board-led idle" aria-hidden="true"></span>
+              <span class="board-task-title">{{.Title}}</span>
+              <span class="board-task-right">
+                {{if .FeatureTitle}}<span class="board-feature-chip" data-row-feature-chip>{{.FeatureTitle}}</span>{{else if $.MultiProject}}<span class="board-feature-chip">{{.ProjectTitle}}</span>{{end}}
+                <span class="board-row-chev" aria-hidden="true">›</span>
+              </span>
+            </button>
+            {{end}}
+          </div>
+        </details>
+        {{end}}
+
+        <div class="board-calm-card" data-running-filtered-empty hidden>
+          <div class="board-calm-head">
+            <div class="board-calm-badge" aria-hidden="true">✓</div>
+            <div>
+              <h2 class="board-calm-title" data-filtered-empty-title>All done and live.</h2>
+              <p class="board-calm-sub" data-filtered-empty-sub>Nothing running in this feature right now.</p>
+            </div>
+          </div>
+          <div class="board-calm-actions">
+            <button type="button" class="board-tactile-btn" data-jump-tab="done">View in Done</button>
+            <button type="button" class="board-tactile-btn quiet" data-clear-feature>Clear filter</button>
+          </div>
+        </div>
         {{end}}
       </div>
 
+      {{/* Running Reader Sheets */}}
       <div class="board-card-wrap board-reader-host" data-running-readers hidden>
-        {{range .Groups}}
-        {{range .Rows}}
+        {{range .ReadyToDeploy}}
         <article class="board-card board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}" hidden>
           <header class="board-card-head">
             <div class="board-card-meta-row">
               <button type="button" class="board-tactile-btn board-back-btn" data-close-reader>← Running</button>
-              <span class="board-meta-project">{{.ProjectTitle}}</span>
-              <span class="board-meta-kind">{{.StatusLabel}}</span>
-              <span class="meta-host">{{.MachineName}}</span>
-              {{if .Branch}}<span class="board-meta-branch mono">{{.Branch}}</span>{{end}}
-              {{if .PRURL}}<a class="board-meta-pr mono" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">{{if .PRNumber}}View PR #{{.PRNumber}}{{else}}View PR{{end}} ↗</a>{{end}}
-              {{if .SubagentsLabel}}<span class="board-meta-sub">{{.SubagentsLabel}}</span>{{end}}
+              {{if .FeatureTitle}}<span class="board-feature-chip">{{.FeatureTitle}}</span>{{else}}<span class="board-meta-project">{{.ProjectTitle}}</span>{{end}}
+              <span class="board-kind-pill tone-approval">{{.StatusLabel}}</span>
+              {{if $.MultiMachine}}<span class="meta-host">{{.MachineName}}</span>{{end}}
+              {{if .PRURL}}<a class="board-meta-pr mono" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">{{if .PRNumber}}PR #{{.PRNumber}}{{else}}View PR{{end}} ↗</a>{{end}}
               {{if .UpdatedLabel}}<span class="board-meta-time">{{.UpdatedLabel}}</span>{{end}}
             </div>
             <h1 class="board-card-title">{{.Title}}</h1>
           </header>
-
           <div class="board-card-body">
-            {{if or .ID .OwnedPaths .Verification}}
-            <div class="board-facts-strip">
-              {{if .ID}}<span class="mono">{{.ID}}</span>{{end}}
-              {{if .OwnedPaths}}<span class="mono">{{.OwnedPaths}}</span>{{end}}
-              {{if .Verification}}<span><strong>Verification:</strong> {{.Verification}}</span>{{end}}
+            {{if .Verification}}
+            <div class="board-verify-callout">
+              <span class="board-verify-check" aria-hidden="true">✓</span>
+              <div class="board-verify-copy">
+                <span class="board-verify-title">Verified</span>
+                <span class="board-verify-desc">{{.Verification}}</span>
+              </div>
             </div>
             {{end}}
-
             {{if .EarlierMessages}}
             <details class="board-earlier-fold" data-earlier-fold="{{.ReaderKey}}">
               <summary>
@@ -385,13 +458,11 @@
               </div>
             </details>
             {{end}}
-
             {{if .LatestMessageHTML}}
             <div class="board-md">{{.LatestMessageHTML}}</div>
             {{else}}
-            <p class="board-meta-quiet">No transcript messages captured for this workstream yet.</p>
+            <p class="board-meta-quiet">Merged and waiting to go out in the next update.</p>
             {{end}}
-
             {{range .Previews}}
             <div class="board-embed" data-preview-card>
               <div class="board-embed-head">
@@ -411,7 +482,6 @@
             </div>
             {{end}}
           </div>
-
           {{if .ThreadID}}
           <footer class="board-reply-dock">
             {{if not .RemoteActionsEnabled}}
@@ -434,7 +504,7 @@
               <input type="hidden" name="action_type" value="reply_thread">
               <input type="hidden" name="thread_id" value="{{.ThreadID}}">
               <label class="sr" for="reply-{{.ReaderKey}}">Send follow-up to {{.ProjectTitle}}</label>
-              <textarea id="reply-{{.ReaderKey}}" class="board-reply-input" name="message" rows="1" placeholder="Send a follow-up to {{.ProjectTitle}}…" required autocomplete="off"></textarea>
+              <textarea id="reply-{{.ReaderKey}}" class="board-reply-input" name="message" rows="1" placeholder="Send a follow-up note…" required autocomplete="off"></textarea>
               <button type="submit" class="board-send-btn">
                 <span>Send</span>
                 <span class="board-send-hint" aria-hidden="true">⌘↵</span>
@@ -445,25 +515,32 @@
           {{end}}
         </article>
         {{end}}
-        {{end}}
 
-        {{range .RunningThreads}}
+        {{range .WorkingRows}}
         <article class="board-card board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}" hidden>
           <header class="board-card-head">
             <div class="board-card-meta-row">
               <button type="button" class="board-tactile-btn board-back-btn" data-close-reader>← Running</button>
-              <span class="board-meta-project">{{.ProjectTitle}}</span>
-              <span class="board-meta-kind">{{.StatusLabel}}</span>
-              <span class="meta-host">{{.MachineName}}</span>
+              {{if .FeatureTitle}}<span class="board-feature-chip">{{.FeatureTitle}}</span>{{else}}<span class="board-meta-project">{{.ProjectTitle}}</span>{{end}}
+              <span class="board-kind-pill tone-decision">{{.StatusLabel}}</span>
+              {{if $.MultiMachine}}<span class="meta-host">{{.MachineName}}</span>{{end}}
               {{if .Branch}}<span class="board-meta-branch mono">{{.Branch}}</span>{{end}}
-              {{if .PRURL}}<a class="board-meta-pr mono" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">{{if .PRNumber}}View PR #{{.PRNumber}}{{else}}View PR{{end}} ↗</a>{{end}}
+              {{if .PRURL}}<a class="board-meta-pr mono" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">{{if .PRNumber}}PR #{{.PRNumber}}{{else}}View PR{{end}} ↗</a>{{end}}
               {{if .SubagentsLabel}}<span class="board-meta-sub">{{.SubagentsLabel}}</span>{{end}}
               {{if .UpdatedLabel}}<span class="board-meta-time">{{.UpdatedLabel}}</span>{{end}}
             </div>
             <h1 class="board-card-title">{{.Title}}</h1>
           </header>
-
           <div class="board-card-body">
+            {{if .Verification}}
+            <div class="board-verify-callout">
+              <span class="board-verify-check" aria-hidden="true">✓</span>
+              <div class="board-verify-copy">
+                <span class="board-verify-title">Checks</span>
+                <span class="board-verify-desc">{{.Verification}}</span>
+              </div>
+            </div>
+            {{end}}
             {{if .EarlierMessages}}
             <details class="board-earlier-fold" data-earlier-fold="{{.ReaderKey}}">
               <summary>
@@ -483,13 +560,11 @@
               </div>
             </details>
             {{end}}
-
             {{if .LatestMessageHTML}}
             <div class="board-md">{{.LatestMessageHTML}}</div>
             {{else}}
-            <p class="board-meta-quiet">No transcript messages captured for this thread yet.</p>
+            <p class="board-meta-quiet">Currently in progress.</p>
             {{end}}
-
             {{range .Previews}}
             <div class="board-embed" data-preview-card>
               <div class="board-embed-head">
@@ -509,7 +584,6 @@
             </div>
             {{end}}
           </div>
-
           {{if .ThreadID}}
           <footer class="board-reply-dock">
             {{if not .RemoteActionsEnabled}}
@@ -532,7 +606,120 @@
               <input type="hidden" name="action_type" value="reply_thread">
               <input type="hidden" name="thread_id" value="{{.ThreadID}}">
               <label class="sr" for="reply-{{.ReaderKey}}">Send follow-up to {{.ProjectTitle}}</label>
-              <textarea id="reply-{{.ReaderKey}}" class="board-reply-input" name="message" rows="1" placeholder="Send a follow-up to {{.ProjectTitle}}…" required autocomplete="off"></textarea>
+              <textarea id="reply-{{.ReaderKey}}" class="board-reply-input" name="message" rows="1" placeholder="Send a follow-up note…" required autocomplete="off"></textarea>
+              <button type="submit" class="board-send-btn">
+                <span>Send</span>
+                <span class="board-send-hint" aria-hidden="true">⌘↵</span>
+              </button>
+            </form>
+            {{end}}
+          </footer>
+          {{end}}
+        </article>
+        {{end}}
+
+        {{range .UpNext}}
+        <article class="board-card is-compact-sheet board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}" hidden>
+          <header class="board-card-head">
+            <div class="board-card-meta-row">
+              <button type="button" class="board-tactile-btn board-back-btn" data-close-reader>← Running</button>
+              {{if .FeatureTitle}}<span class="board-feature-chip">{{.FeatureTitle}}</span>{{else}}<span class="board-meta-project">{{.ProjectTitle}}</span>{{end}}
+              <span class="board-kind-pill">Up next</span>
+            </div>
+            <h1 class="board-card-title">{{.Title}}</h1>
+          </header>
+          <div class="board-card-body">
+            {{if .LatestMessageHTML}}
+            <div class="board-md">{{.LatestMessageHTML}}</div>
+            {{else}}
+            <p class="board-meta-quiet">Queued to start as soon as an open slot is ready.</p>
+            {{end}}
+          </div>
+        </article>
+        {{end}}
+
+        {{range .RunningThreads}}
+        <article class="board-card board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}" hidden>
+          <header class="board-card-head">
+            <div class="board-card-meta-row">
+              <button type="button" class="board-tactile-btn board-back-btn" data-close-reader>← Running</button>
+              <span class="board-meta-project">{{.ProjectTitle}}</span>
+              <span class="board-kind-pill tone-decision">{{.StatusLabel}}</span>
+              {{if $.MultiMachine}}<span class="meta-host">{{.MachineName}}</span>{{end}}
+              {{if .Branch}}<span class="board-meta-branch mono">{{.Branch}}</span>{{end}}
+              {{if .PRURL}}<a class="board-meta-pr mono" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">{{if .PRNumber}}PR #{{.PRNumber}}{{else}}View PR{{end}} ↗</a>{{end}}
+              {{if .SubagentsLabel}}<span class="board-meta-sub">{{.SubagentsLabel}}</span>{{end}}
+              {{if .UpdatedLabel}}<span class="board-meta-time">{{.UpdatedLabel}}</span>{{end}}
+            </div>
+            <h1 class="board-card-title">{{.Title}}</h1>
+          </header>
+          <div class="board-card-body">
+            {{if .EarlierMessages}}
+            <details class="board-earlier-fold" data-earlier-fold="{{.ReaderKey}}">
+              <summary>
+                <span class="board-earlier-chevron" aria-hidden="true">▶</span>
+                <span>Earlier in thread ({{len .EarlierMessages}} {{if eq (len .EarlierMessages) 1}}message{{else}}messages{{end}}){{if .Truncated}} · recent of {{.TotalTurns}}{{end}}</span>
+              </summary>
+              <div class="board-earlier-content">
+                {{range .EarlierMessages}}
+                <div class="board-earlier-turn role-{{.RoleClass}}">
+                  <div class="board-earlier-turn-head">
+                    <span class="board-earlier-role role-{{.RoleClass}}">{{.RoleLabel}}</span>
+                    {{if .TimeLabel}}<span class="board-earlier-time">{{.TimeLabel}}</span>{{end}}
+                  </div>
+                  <div class="board-md board-md-compact">{{.BodyHTML}}</div>
+                </div>
+                {{end}}
+              </div>
+            </details>
+            {{end}}
+            {{if .LatestMessageHTML}}
+            <div class="board-md">{{.LatestMessageHTML}}</div>
+            {{else}}
+            <p class="board-meta-quiet">No updates captured for this thread yet.</p>
+            {{end}}
+            {{range .Previews}}
+            <div class="board-embed" data-preview-card>
+              <div class="board-embed-head">
+                <div class="board-embed-label">
+                  <span class="board-embed-tag">{{.KindLabel}}</span>
+                  <span class="board-embed-title">{{.Title}}</span>
+                </div>
+                <button type="button" class="board-tactile-btn" data-open-lightbox data-lb-url="{{.URL}}" data-lb-title="{{.KindLabel}} · {{.Title}}" data-lb-kind="{{if .IsHTML}}html{{else}}image{{end}}">Expand ⤢</button>
+              </div>
+              <div class="board-embed-body">
+                {{if .IsHTML}}
+                <iframe class="board-preview-frame" src="{{.URL}}" sandbox="allow-scripts allow-forms" referrerpolicy="no-referrer" loading="lazy" title="{{.Title}}" data-preview-src="{{.URL}}"></iframe>
+                {{else}}
+                <img class="board-preview-img" src="{{.URL}}" alt="{{.Title}}" loading="lazy">
+                {{end}}
+              </div>
+            </div>
+            {{end}}
+          </div>
+          {{if .ThreadID}}
+          <footer class="board-reply-dock">
+            {{if not .RemoteActionsEnabled}}
+            <div class="board-hint-row board-consent-hint">
+              {{if .IsThisMachine}}
+              <span class="board-meta-quiet">Remote replies are off on this machine.</span>
+              <a class="button-ink button-small" href="/_desktop/this-machine#work-board">Enable on this machine</a>
+              {{else}}
+              <span class="board-meta-quiet">Enable remote replies on <strong>{{.MachineName}}</strong> in Mixtape Desktop → This machine to send a follow-up.</span>
+              {{end}}
+            </div>
+            {{else if not $.Page.SignedIn}}
+            <div class="board-hint-row">
+              <a class="button-plain button-small" href="/signin?next=/board">Sign in to reply</a>
+            </div>
+            {{else}}
+            <form method="post" action="/board/action" class="board-composer-row" data-board-action data-reader-key="{{.ReaderKey}}" data-project="{{.ProjectTitle}}" data-machine-name="{{.MachineName}}" data-headline="{{.Title}}">
+              <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+              <input type="hidden" name="machine" value="{{.MachineID}}">
+              <input type="hidden" name="action_type" value="reply_thread">
+              <input type="hidden" name="thread_id" value="{{.ThreadID}}">
+              <label class="sr" for="reply-{{.ReaderKey}}">Send follow-up to {{.ProjectTitle}}</label>
+              <textarea id="reply-{{.ReaderKey}}" class="board-reply-input" name="message" rows="1" placeholder="Send a follow-up note…" required autocomplete="off"></textarea>
               <button type="submit" class="board-send-btn">
                 <span>Send</span>
                 <span class="board-send-hint" aria-hidden="true">⌘↵</span>
@@ -546,50 +733,53 @@
       </div>
     </section>
 
-    {{/* ================================================================ DONE TAB */}}
+    {{/* ================================================================ TAB 3: DONE (SHIPPED & LIVE + READER) */}}
     <section id="board-done-section" class="board-tab-panel board-list-panel" data-tab-panel="done" aria-label="Done, recent replies, and machines"{{if ne .ActiveTab "done"}} hidden{{end}}>
-      <div class="board-list-stack">
+      <div class="board-list-stack" data-done-list>
+        <div class="board-active-filter-row" data-feature-filter-row="done"{{if not .SelectedFeature}} hidden{{end}}>
+          <span class="board-active-filter-chip" data-active-feature-chip>
+            <span data-feature-filter-label>{{.SelectedFeatureTitle}}</span>
+            <button type="button" class="board-active-filter-clear" data-clear-feature aria-label="Clear feature filter" title="Clear filter">×</button>
+          </span>
+        </div>
+
         <section class="board-group-sheet" data-ws-done>
           <header class="board-group-head">
             <div class="board-group-head-left">
               <span class="board-led live" aria-hidden="true"></span>
-              <span class="board-group-name">Done (recent)</span>
+              <h2 class="board-group-name">Shipped &amp; live</h2>
             </div>
-            <span class="count">{{len .Done}}</span>
+            <span class="count" data-done-group-count>{{len .Done}}</span>
           </header>
-          <div class="board-group-body board-done-list">
+          <div class="board-group-body">
             {{if not .Done}}
-            <p class="board-meta-quiet board-empty-pad">No recently completed items reported yet.</p>
+            <p class="board-meta-quiet board-empty-pad">Nothing shipped recently yet.</p>
             {{else}}
             {{range .Done}}
-            <div class="done-row" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}">
+            <button type="button" class="board-list-row board-done-btn" data-done-row data-open-done-reader="{{.ReaderKey}}" data-feature="{{.FeatureSlug}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}">
               <span class="done-ck" aria-hidden="true">✓</span>
-              <span class="done-title"><strong>{{.ProjectTitle}}</strong> · {{.Title}}</span>
-              {{if .PRURL}}
-              <a class="mono done-link" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">{{if not .PROrCommit}}PR{{else}}{{.PROrCommit}}{{end}}</a>
-              {{else if .PROrCommit}}
-              <span class="mono board-meta-quiet">{{.PROrCommit}}</span>
-              {{end}}
-              {{if .CompletedAt}}
-              <span class="board-meta-quiet">{{.CompletedAt}}</span>
-              {{end}}
-            </div>
+              <span class="board-task-title">{{.Title}}</span>
+              <span class="board-task-right">
+                {{if .FeatureTitle}}<span class="board-feature-chip" data-row-feature-chip>{{.FeatureTitle}}</span>{{else if $.MultiProject}}<span class="board-feature-chip">{{.ProjectTitle}}</span>{{end}}
+                {{if .CompletedAt}}<span class="board-task-time">{{.CompletedAt}}</span>{{end}}
+                <span class="board-row-chev" aria-hidden="true">›</span>
+              </span>
+            </button>
             {{end}}
+            <p class="board-meta-quiet board-empty-pad" data-done-filtered-empty hidden>Nothing shipped in this feature yet.</p>
             {{end}}
           </div>
         </section>
 
+        {{if .RecentResults}}
         <section id="board-activity-section" class="board-group-sheet" aria-labelledby="board-activity-heading">
           <header class="board-group-head">
             <div class="board-group-head-left">
-              <h2 id="board-activity-heading" class="board-group-name">Recent replies</h2>
+              <h2 id="board-activity-heading" class="board-group-name">Your recent replies</h2>
             </div>
             <span class="count">{{len .RecentResults}}</span>
           </header>
           <div class="board-group-body board-done-list">
-            {{if not .RecentResults}}
-            <p class="board-meta-quiet board-empty-pad">Remote replies you send from this board appear here once executed on the target machine.</p>
-            {{else}}
             {{range .RecentResults}}
             <div class="done-row">
               <span class="{{if .OK}}done-ck{{else}}board-meta-err{{end}}" aria-hidden="true">{{if .OK}}✓{{else}}!{{end}}</span>
@@ -597,9 +787,9 @@
               <span class="board-meta-quiet">{{.When}}</span>
             </div>
             {{end}}
-            {{end}}
           </div>
         </section>
+        {{end}}
 
         <section id="board-machines-section" class="board-group-sheet" aria-labelledby="board-machines-heading">
           <header class="board-group-head">
@@ -610,7 +800,7 @@
           </header>
           <div class="board-group-body board-machines-pad">
             {{if not .Machines}}
-            <p class="board-meta-quiet">No paired machines have sent a Work Board report yet.</p>
+            <p class="board-meta-quiet">No paired machines have reported yet.</p>
             {{else}}
             <ul class="board-machine-list">
               {{range .Machines}}
@@ -621,7 +811,6 @@
                   <span class="board-meta-quiet">{{.FreshnessLabel}} · {{.LastSeen}}</span>
                 </span>
                 <span class="board-machine-right">
-                  <span class="board-meta-quiet">{{.ProjectsCount}} proj · {{.ThreadsCount}} threads</span>
                   {{if .RemoteActionsEnabled}}
                   <span class="board-meta-ok">Remote replies on</span>
                   {{else if .IsThisMachine}}
@@ -629,9 +818,6 @@
                   <a class="link-cap" href="/_desktop/this-machine#work-board">Enable</a>
                   {{else}}
                   <span class="board-meta-quiet">Read-only</span>
-                  {{end}}
-                  {{if gt .PendingActions 0}}
-                  <span class="board-meta-warn">{{.PendingActions}} queued</span>
                   {{end}}
                 </span>
               </li>
@@ -641,8 +827,93 @@
           </div>
         </section>
       </div>
+
+      {{/* Done Reader Sheets */}}
+      <div class="board-card-wrap board-reader-host" data-done-readers hidden>
+        {{range .Done}}
+        <article class="board-card is-compact-sheet board-reader-sheet" data-done-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}" hidden>
+          <header class="board-card-head">
+            <div class="board-card-meta-row">
+              <button type="button" class="board-tactile-btn board-back-btn" data-close-done-reader>← Done</button>
+              {{if .FeatureTitle}}<span class="board-feature-chip">{{.FeatureTitle}}</span>{{else}}<span class="board-meta-project">{{.ProjectTitle}}</span>{{end}}
+              <span class="board-kind-pill tone-live">{{.ReleaseLabel}}</span>
+              {{if .CompletedAt}}<span class="board-meta-time">{{.CompletedAt}}</span>{{end}}
+            </div>
+            <h1 class="board-card-title">{{.Title}}</h1>
+          </header>
+          <div class="board-card-body">
+            {{if .Verification}}
+            <div class="board-verify-callout">
+              <span class="board-verify-check" aria-hidden="true">✓</span>
+              <div class="board-verify-copy">
+                <span class="board-verify-title">Verified before shipping</span>
+                <span class="board-verify-desc">{{.Verification}}</span>
+              </div>
+            </div>
+            {{end}}
+            {{if .Summary}}
+            <div class="board-md"><p>{{.Summary}}</p></div>
+            {{end}}
+            {{if or .PRURL .PROrCommit $.MultiMachine}}
+            <div class="board-detail-foot-meta">
+              {{if .PRURL}}<a class="board-meta-pr mono" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">{{if .PROrCommit}}{{.PROrCommit}}{{else}}View PR{{end}} ↗</a>{{else if .PROrCommit}}<span class="mono">{{.PROrCommit}}</span>{{end}}
+              {{if $.MultiMachine}}<span>{{.MachineName}}</span>{{end}}
+            </div>
+            {{end}}
+          </div>
+        </article>
+        {{end}}
+      </div>
     </section>
   </div>
+
+  {{/* Slide-Over Activity Drawer (Coordinated projects with locks or notes ONLY) */}}
+  {{if .ShowActivity}}
+  <div class="board-drawer-backdrop" id="board-drawer-backdrop" data-drawer-backdrop aria-hidden="true"></div>
+  <aside class="board-activity-drawer" id="activity-drawer" data-activity-drawer role="dialog" aria-modal="true" aria-labelledby="activity-drawer-title" aria-hidden="true">
+    <header class="board-drawer-head">
+      <h2 class="board-drawer-title" id="activity-drawer-title">Activity</h2>
+      <button type="button" class="board-tactile-btn" data-activity-close>Close</button>
+    </header>
+    <div class="board-drawer-body" data-activity-drawer-body>
+      {{if .HasBusyLocks}}
+      <section class="board-drawer-section" aria-label="Busy right now">
+        <h3 class="board-drawer-section-title">Busy right now</h3>
+        <div class="board-busy-list">
+          {{range .ActiveLocks}}
+          <div class="board-busy-item">
+            <span class="board-led warn" aria-hidden="true"></span>
+            <div class="board-busy-copy">
+              <span class="board-busy-name">{{.ResourceLabel}}</span>
+              <span class="board-busy-detail"> · {{.TaskLabel}} · </span>
+              <span class="board-busy-ttl" data-lock-expires-unix="{{.ExpiresUnix}}">{{.TTLLabel}}</span>
+            </div>
+          </div>
+          {{end}}
+        </div>
+      </section>
+      {{end}}
+
+      {{if .AgentNotes}}
+      <section class="board-drawer-section" aria-label="Agent notes">
+        <h3 class="board-drawer-section-title">Agent notes</h3>
+        <div class="board-notes-list">
+          {{range .AgentNotes}}
+          <div class="board-note-item">
+            <div class="board-note-head">
+              <span class="board-note-topic">{{.TopicLabel}}</span>
+              {{if .TimeLabel}}<span class="board-note-time">{{.TimeLabel}}</span>{{end}}
+            </div>
+            <p class="board-note-body">{{range .Segments}}{{if .IsMasked}}<span class="board-note-masked-pill">Hidden token</span>{{else}}{{.Text}}{{end}}{{end}}</p>
+            {{if .Redacted}}<p class="board-note-quiet-cue">A sensitive token was automatically hidden.</p>{{end}}
+          </div>
+          {{end}}
+        </div>
+      </section>
+      {{end}}
+    </div>
+  </aside>
+  {{end}}
 
   <div class="board-toast" data-board-toast role="status" aria-live="polite" hidden>
     <span data-board-toast-text></span>
