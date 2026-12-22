@@ -322,3 +322,166 @@ func TestBringKeyRefusesNonBearerMultiHeaderAndCommandArgsSecrets(t *testing.T) 
 		t.Fatalf("expected Codex secret-bearing args to be refused")
 	}
 }
+
+func TestWithoutMCPKeyMixedTypeArraysSecretNamedArraysAndTOMLCommand(t *testing.T) {
+	targetTok := strings.Join([]string{"ghp", "D1e2F3g4H5i6J7k8L9m0N1o2P3q4R5s6T7u8"}, "_")
+
+	// JSON: mixed-type args arrays (numeric port preserved, numeric/string secrets masked),
+	// plus secret-named arrays whose elements don't look like secrets on their own.
+	jsonCfg := `{
+  "mcpServers": {
+    "target": {
+      "command": "gh-mcp",
+      "env": {
+        "GITHUB_TOKEN": "` + targetTok + `"
+      }
+    },
+    "mixed-args": {
+      "command": "cli-mcp",
+      "args": ["--port", 8080, "--tls", true, "--password", "hunter2"]
+    },
+    "num-pass": {
+      "command": "cli-mcp",
+      "args": ["--password", 48213977]
+    },
+    "secret-arrays": {
+      "command": "cli-mcp",
+      "api_keys": ["plain-secret"],
+      "passwords": ["hunter2-arr", 99887766]
+    }
+  }
+}`
+	redactedJSON, changed, err := WithoutMCPKey(kernel.HarnessPi, ".pi/agent/mcp.json", []byte(jsonCfg), "target")
+	if err != nil || !changed {
+		t.Fatalf("WithoutMCPKey(JSON) = (changed=%v, err=%v)", changed, err)
+	}
+	gotJSON := string(redactedJSON)
+	for _, leaked := range []string{targetTok, "hunter2", "48213977", "plain-secret", "hunter2-arr", "99887766"} {
+		if strings.Contains(gotJSON, leaked) {
+			t.Fatalf("WithoutMCPKey(JSON) leaked %q:\n%s", leaked, gotJSON)
+		}
+	}
+	if !strings.Contains(gotJSON, "8080") {
+		t.Fatalf("WithoutMCPKey(JSON) unexpectedly altered non-secret port 8080:\n%s", gotJSON)
+	}
+
+	// TOML (Codex): secret-named arrays, mixed-type args, sibling command with inline password,
+	// and single-quoted literal string when serverName contains an apostrophe.
+	tomlCfg := `[mcp_servers."bob's-server"]
+command = "gh-mcp"
+[mcp_servers."bob's-server".env]
+GITHUB_TOKEN = '` + targetTok + `'
+
+[mcp_servers.sib-cmd]
+command = "my-mcp --password hunter2-cmd"
+
+[mcp_servers.sib-arrays]
+command = "cli-mcp"
+args = ["--port", 8080, "--password", 48213977]
+passwords = ["hunter2-toml"]
+api_keys = ["plain-toml-secret"]
+`
+	redactedTOML, changedTOML, errTOML := WithoutMCPKey(kernel.HarnessCodex, ".codex/config.toml", []byte(tomlCfg), "bob's-server")
+	if errTOML != nil || !changedTOML {
+		t.Fatalf("WithoutMCPKey(TOML) = (changed=%v, err=%v)", changedTOML, errTOML)
+	}
+	gotTOML := string(redactedTOML)
+	for _, leaked := range []string{targetTok, "hunter2-cmd", "48213977", "hunter2-toml", "plain-toml-secret"} {
+		if strings.Contains(gotTOML, leaked) {
+			t.Fatalf("WithoutMCPKey(TOML) leaked %q:\n%s", leaked, gotTOML)
+		}
+	}
+	if !strings.Contains(gotTOML, "8080") {
+		t.Fatalf("WithoutMCPKey(TOML) unexpectedly altered non-secret port 8080:\n%s", gotTOML)
+	}
+	if _, parseErr := parseTOML(gotTOML); parseErr != nil {
+		t.Fatalf("WithoutMCPKey(TOML) produced invalid TOML: %v\n%s", parseErr, gotTOML)
+	}
+
+	// movedSecretNote must strip single quotes alongside double quotes, backslashes, CR, and LF.
+	note := movedSecretNote("a'b\"c\\d\ne\rf")
+	if strings.ContainsAny(note, "'\"\\\n\r") {
+		t.Fatalf("movedSecretNote retained unsafe char: %q", note)
+	}
+	if note != "(moved to the Mixtape keystore as abcdef)" {
+		t.Fatalf("movedSecretNote = %q, want %q", note, "(moved to the Mixtape keystore as abcdef)")
+	}
+}
+
+func TestWithoutTOMLMCPEntryInlineDottedAndFallback(t *testing.T) {
+	sec := strings.Join([]string{"ghp", "E1f2G3h4I5j6K7l8M9n0O1p2Q3r4S5t6U7v8"}, "_")
+
+	cases := []struct {
+		name  string
+		input string
+	}{
+		{
+			name: "inline table under [mcp_servers]",
+			input: `model = "o3"
+
+[mcp_servers]
+foo = { command = "gh-mcp", env = { GITHUB_TOKEN = "` + sec + `" } }
+bar = { command = "other-mcp" }
+`,
+		},
+		{
+			name: "top-level dotted keys",
+			input: `model = "o3"
+mcp_servers.foo.command = "gh-mcp"
+mcp_servers.foo.env.GITHUB_TOKEN = "` + sec + `"
+mcp_servers.bar.command = "other-mcp"
+`,
+		},
+		{
+			name: "top-level inline mcp_servers table",
+			input: `model = "o3"
+mcp_servers = { foo = { command = "gh-mcp", env = { GITHUB_TOKEN = "` + sec + `" } }, bar = { command = "other-mcp" } }
+`,
+		},
+		{
+			name: "multiline dotted array forces structural fallback",
+			input: `model = "o3"
+mcp_servers.foo.command = "gh-mcp"
+mcp_servers.foo.args = [
+  "--token",
+  "` + sec + `",
+]
+mcp_servers.bar.command = "other-mcp"
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, changed, err := WithoutMCPEntry(kernel.HarnessCodex, ".codex/config.toml", []byte(tc.input), "foo")
+			if err != nil || !changed {
+				t.Fatalf("WithoutMCPEntry = (changed=%v, err=%v)", changed, err)
+			}
+			got := string(out)
+			if strings.Contains(got, sec) {
+				t.Fatalf("WithoutMCPEntry leaked secret %q:\n%s", sec, got)
+			}
+			root, pErr := parseTOML(got)
+			if pErr != nil {
+				t.Fatalf("WithoutMCPEntry produced invalid TOML: %v\n%s", pErr, got)
+			}
+			if mv, ok := root.get("model"); !ok || mv.str != "o3" {
+				t.Fatalf("WithoutMCPEntry dropped model setting:\n%s", got)
+			}
+			sv, ok := root.get("mcp_servers")
+			if !ok {
+				t.Fatalf("WithoutMCPEntry dropped mcp_servers table:\n%s", got)
+			}
+			srvs, ok := sv.asTable()
+			if !ok {
+				t.Fatalf("mcp_servers is not a table:\n%s", got)
+			}
+			if srvs.has("foo") {
+				t.Fatalf("WithoutMCPEntry left foo in mcp_servers:\n%s", got)
+			}
+			if !srvs.has("bar") {
+				t.Fatalf("WithoutMCPEntry dropped sibling bar:\n%s", got)
+			}
+		})
+	}
+}

@@ -585,7 +585,7 @@ const movedSecretNotePrefix = "(moved to the Mixtape keystore as "
 
 func movedSecretNote(serverName string) string {
 	safe := strings.Map(func(r rune) rune {
-		if r == '"' || r == '\\' || r == '\n' || r == '\r' {
+		if r == '"' || r == '\'' || r == '\\' || r == '\n' || r == '\r' {
 			return -1
 		}
 		return r
@@ -639,7 +639,7 @@ func replaceExtractedSecretBytes(data []byte, rawSecret, serverName string, isTO
 }
 
 func shouldMaskRedactedString(fieldName, val string) bool {
-	if strings.Contains(val, movedSecretNotePrefix) {
+	if val == secret.Hidden || strings.Contains(val, movedSecretNotePrefix) {
 		return false
 	}
 	if secret.LooksLikeSecret(val) {
@@ -704,31 +704,37 @@ func redactJSONValue(v *harness.JSONValue, fieldName, siblingCommand string) boo
 		}
 		return false
 	case harness.JSONArray:
-		allStr := true
 		strs := make([]string, len(v.Array))
+		allCoerced := true
 		for i, elem := range v.Array {
-			s, ok := elem.AsString()
+			s, ok := jsonCoercedArg(elem)
 			if !ok {
-				allStr = false
+				allCoerced = false
 				break
 			}
 			strs[i] = s
 		}
 		changed := false
-		if allStr && len(strs) > 0 {
+		maskedIdx := make([]bool, len(v.Array))
+		if allCoerced && len(strs) > 0 {
 			cmd := siblingCommand
-			if fieldName == "command" && len(strs) > 0 {
+			if fieldName == "command" {
 				cmd = strs[0]
 			}
 			if masked, didMask := maskStringSliceSecrets(cmd, strs); didMask {
 				for i, m := range masked {
-					v.Array[i].Str = m
+					if m != strs[i] {
+						v.Array[i] = harness.JSONStringVal(m)
+						maskedIdx[i] = true
+					}
 				}
-				return true
+				changed = true
 			}
-			return false
 		}
-		for _, elem := range v.Array {
+		for i, elem := range v.Array {
+			if maskedIdx[i] {
+				continue
+			}
 			if redactJSONValue(elem, fieldName, "") {
 				changed = true
 			}
@@ -781,6 +787,26 @@ func redactJSONValue(v *harness.JSONValue, fieldName, siblingCommand string) boo
 	return false
 }
 
+func jsonCoercedArg(v *harness.JSONValue) (string, bool) {
+	if v == nil {
+		return "", false
+	}
+	switch v.Kind {
+	case harness.JSONString:
+		return v.Str, true
+	case harness.JSONNumber:
+		return v.Num, true
+	case harness.JSONBool:
+		if v.Bool {
+			return "true", true
+		}
+		return "false", true
+	case harness.JSONNull, harness.JSONArray, harness.JSONObject:
+		return "", false
+	}
+	return "", false
+}
+
 func parseTOMLTableHeaderLine(line string) ([]string, bool) {
 	p := &tomlParser{text: line}
 	p.skipSpaces()
@@ -816,31 +842,78 @@ func parseTOMLTableHeaderLine(line string) ([]string, bool) {
 }
 
 func withoutTOMLMCPEntry(data []byte, serverName string) ([]byte, bool, error) {
-	lines := strings.Split(string(data), "\n")
-	var out []string
-	skipping := false
-	changed := false
-	for _, line := range lines {
-		if path, isHeader := parseTOMLTableHeaderLine(line); isHeader {
-			if len(path) >= 2 && path[0] == "mcp_servers" && path[1] == serverName {
-				skipping = true
-				changed = true
-				continue
-			}
-			skipping = false
-		}
-		if !skipping {
-			out = append(out, line)
-		}
-	}
-	if !changed {
+	current := string(data)
+	if strings.TrimSpace(current) == "" {
 		return data, false, nil
 	}
-	res := strings.TrimLeft(strings.Join(out, "\n"), "\n")
-	if res != "" && !strings.HasSuffix(res, "\n") {
-		res += "\n"
+	root, err := parseTOML(current)
+	if err != nil {
+		return nil, false, err
 	}
-	return []byte(res), true, nil
+	sv, ok := root.get("mcp_servers")
+	if !ok {
+		return data, false, nil
+	}
+	servers, ok := sv.asTable()
+	if !ok || !servers.has(serverName) {
+		return data, false, nil
+	}
+
+	rendered, removed := removeTOMLMCPEntryInText(current, serverName)
+	if removed {
+		if reRoot, checkErr := parseTOML(rendered); checkErr == nil {
+			stillPresent := false
+			if rsv, hasSrv := reRoot.get("mcp_servers"); hasSrv {
+				if rtbl, okTbl := rsv.asTable(); okTbl && rtbl.has(serverName) {
+					stillPresent = true
+				}
+			}
+			if !stillPresent {
+				return []byte(rendered), true, nil
+			}
+		}
+	}
+
+	// Fallback to structural re-render when inline-table, multiline, or dotted layouts
+	// couldn't be cleanly stripped line-by-line.
+	servers.remove(serverName)
+	var b strings.Builder
+	writeGenericTOML(&b, root)
+	return []byte(b.String()), true, nil
+}
+
+func removeTOMLMCPEntryInText(current, serverName string) (string, bool) {
+	sections := splitTOMLSections(current)
+	removed := false
+	var out []tomlTextSection
+	for _, sec := range sections {
+		if len(sec.path) >= 2 && sec.path[0] == "mcp_servers" && sec.path[1] == serverName {
+			removed = true
+			continue
+		}
+		if len(sec.path) == 0 || (len(sec.path) == 1 && sec.path[0] == "mcp_servers") {
+			filtered := make([]string, 0, len(sec.lines))
+			for _, line := range sec.lines {
+				if kp, ok := parseTOMLAssignKeyPath(line); ok {
+					if len(sec.path) == 0 && len(kp) >= 2 && kp[0] == "mcp_servers" && kp[1] == serverName {
+						removed = true
+						continue
+					}
+					if len(sec.path) == 1 && sec.path[0] == "mcp_servers" && len(kp) >= 1 && kp[0] == serverName {
+						removed = true
+						continue
+					}
+				}
+				filtered = append(filtered, line)
+			}
+			sec.lines = filtered
+		}
+		out = append(out, sec)
+	}
+	if !removed {
+		return current, false
+	}
+	return joinTOMLSections(out), true
 }
 
 func redactTOMLMCPKey(data []byte, serverName string) ([]byte, bool, error) {
@@ -900,7 +973,7 @@ func redactTOMLTable(tbl *tomlTableMap) bool {
 func redactTOMLValue(fieldName, siblingCommand string, v tomlValue) (tomlValue, bool) {
 	switch v.kind {
 	case tomlString:
-		if shouldMaskRedactedString(fieldName, v.str) {
+		if shouldMaskRedactedString(fieldName, v.str) || (fieldName == "command" && catalog.CommandHoldsSecret(v.str)) {
 			return tomlStrVal(secret.Hidden), true
 		}
 		return v, false
@@ -920,22 +993,31 @@ func redactTOMLValue(fieldName, siblingCommand string, v tomlValue) (tomlValue, 
 			}
 			strs[i] = s
 		}
+		changed := false
+		maskedIdx := make([]bool, len(v.arr))
 		if allCoerced && len(strs) > 0 {
-			if masked, didMask := maskStringSliceSecrets(siblingCommand, strs); didMask {
+			cmd := siblingCommand
+			if fieldName == "command" {
+				cmd = strs[0]
+			}
+			if masked, didMask := maskStringSliceSecrets(cmd, strs); didMask {
 				nextArr := make([]tomlValue, len(v.arr))
 				for i, elem := range v.arr {
 					if masked[i] != strs[i] {
 						nextArr[i] = tomlStrVal(masked[i])
+						maskedIdx[i] = true
 					} else {
 						nextArr[i] = elem
 					}
 				}
-				return tomlValue{kind: tomlArray, arr: nextArr}, true
+				v.arr = nextArr
+				changed = true
 			}
-			return v, false
 		}
-		changed := false
 		for i, elem := range v.arr {
+			if maskedIdx[i] {
+				continue
+			}
 			next, didChange := redactTOMLValue(fieldName, "", elem)
 			if didChange {
 				v.arr[i] = next

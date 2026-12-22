@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -475,6 +476,8 @@ func reviewSourceRepo(repo *git.Repo, id kernel.SourceID, base, head string, rev
 		case ReviewCatCaseVariant:
 			if _, dup := seenVariants[cls.Name]; !dup {
 				seenVariants[cls.Name] = c.Change == git.ChangeDeleted
+			} else if c.Change != git.ChangeDeleted {
+				seenVariants[cls.Name] = false
 			}
 		case ReviewCatActed:
 			rev.Others.Add(cls.Acted)
@@ -534,15 +537,41 @@ func reviewSourceRepo(repo *git.Repo, id kernel.SourceID, base, head string, rev
 
 	if mcpChanged {
 		var oldText, newText string
+		var baseErr, headErr error
 		if base != "" {
-			if data, ok, fErr := repo.FileAt(base, catalog.MCPFile, reviewShowMax); fErr == nil && ok {
+			var data []byte
+			var ok bool
+			data, ok, baseErr = repo.FileAt(base, catalog.MCPFile, maxMCPFileBytes)
+			if baseErr == nil && ok {
 				oldText = string(data)
 			}
 		}
-		if data, ok, fErr := repo.FileAt(head, catalog.MCPFile, reviewShowMax); fErr == nil && ok {
-			newText = string(data)
+		{
+			var data []byte
+			var ok bool
+			data, ok, headErr = repo.FileAt(head, catalog.MCPFile, maxMCPFileBytes)
+			if headErr == nil && ok {
+				newText = string(data)
+			}
 		}
-		rev.MCP = append(rev.MCP, ReviewMCPChanges(oldText, newText)...)
+		if baseErr != nil || headErr != nil {
+			errToReport := headErr
+			if errToReport == nil {
+				errToReport = baseErr
+			}
+			summary := "Couldn't read mcp.toml to review changes."
+			if errors.Is(errToReport, git.ErrTooLarge) {
+				summary = "mcp.toml is too large to review here."
+			}
+			rev.MCP = append(rev.MCP, MCPChange{
+				Name:    catalog.MCPFile,
+				Action:  "changed",
+				Kind:    "unparsed",
+				Summary: summary,
+			})
+		} else {
+			rev.MCP = append(rev.MCP, ReviewMCPChanges(oldText, newText)...)
+		}
 	}
 }
 
@@ -700,8 +729,20 @@ func ClassifyReviewPath(id kernel.SourceID, path string) ClassifiedPath {
 }
 
 func scanChangedFile(repo *git.Repo, id kernel.SourceID, head, rel string, rev *Review) {
-	data, ok, err := repo.FileAt(head, rel, uint64(scan.MaxScanBytes)+1)
-	if err != nil || !ok {
+	data, ok, err := repo.FileAt(head, rel, uint64(scan.MaxScanBytes))
+	if err != nil {
+		reason := "file could not be read for scanning"
+		if errors.Is(err, git.ErrTooLarge) {
+			reason = "file exceeds scanner size limit"
+		}
+		rev.Flagged = append(rev.Flagged, FlaggedFile{
+			Source: id,
+			Path:   rel,
+			Flags:  []scan.Flag{scan.NotScanned(reason)},
+		})
+		return
+	}
+	if !ok {
 		return
 	}
 	if len(data) > scan.MaxScanBytes {
@@ -744,7 +785,26 @@ func buildHookChange(repo *git.Repo, base, head, name string) (HookChange, bool)
 
 	tomlPath := dir + "/hook.toml"
 	tomlBytes, hasToml, fErr := repo.FileAt(head, tomlPath, reviewShowMax)
-	if fErr != nil || !hasToml {
+	if fErr != nil {
+		hadHook := false
+		if base != "" {
+			if _, okOld, errOld := repo.FileAt(base, tomlPath, reviewShowMax); errOld != nil || okOld {
+				hadHook = true
+			}
+		}
+		link := "Couldn't read its hook.toml to review this hook."
+		if errors.Is(fErr, git.ErrTooLarge) {
+			link = "Its hook.toml is too large to read for review."
+		}
+		return HookChange{
+			Name:  name,
+			Place: dir,
+			New:   !hadHook,
+			When:  "Couldn't read hook.toml",
+			Link:  link,
+		}, true
+	}
+	if !hasToml {
 		return HookChange{}, false
 	}
 
@@ -786,7 +846,7 @@ func buildHookChange(repo *git.Repo, base, head, name string) (HookChange, bool)
 
 	hadHook := false
 	if base != "" {
-		if _, okOld, errOld := repo.FileAt(base, tomlPath, reviewShowMax); errOld == nil && okOld {
+		if _, okOld, errOld := repo.FileAt(base, tomlPath, reviewShowMax); errOld != nil || okOld {
 			hadHook = true
 		}
 	}
@@ -836,7 +896,18 @@ func buildHookChange(repo *git.Repo, base, head, name string) (HookChange, bool)
 	for _, e := range ordered {
 		relName := strings.TrimPrefix(e.Path, dir+"/")
 		data, ok, rErr := repo.FileAt(head, e.Path, reviewShowMax)
-		if rErr != nil || !ok {
+		if rErr != nil {
+			note := "Couldn't read this file."
+			if errors.Is(rErr, git.ErrTooLarge) {
+				note = "Too large to show here."
+			}
+			change.Files = append(change.Files, HookFile{
+				Name: relName,
+				Note: note,
+			})
+			continue
+		}
+		if !ok {
 			continue
 		}
 		if e.Mode == gitModeSymlink {
@@ -954,18 +1025,39 @@ func startingSkillChange(repo *git.Repo, base, head, dir, name string) HookChang
 
 func skillHookChange(repo *git.Repo, base, head, dir, name string) (HookChange, bool) {
 	md := dir + "/SKILL.md"
-	readFM := func(commit string) (string, bool) {
+	readFM := func(commit string) (string, bool, error) {
 		if commit == "" {
-			return "", false
+			return "", false, nil
 		}
-		data, ok, err := repo.FileAt(commit, md, reviewShowMax)
-		if err != nil || !ok || !utf8.Valid(data) {
-			return "", false
+		data, ok, err := repo.FileAt(commit, md, uint64(catalogMaxFileBytes))
+		if err != nil {
+			return "", false, err
 		}
-		return FrontmatterHooks(string(data))
+		if !ok || !utf8.Valid(data) {
+			return "", false, nil
+		}
+		fm, has := FrontmatterHooks(string(data))
+		return fm, has, nil
 	}
-	now, hasNow := readFM(head)
-	_, hasBefore := readFM(base)
+	now, hasNow, headErr := readFM(head)
+	_, hasBefore, baseErr := readFM(base)
+	if headErr != nil || baseErr != nil {
+		errToReport := headErr
+		if errToReport == nil {
+			errToReport = baseErr
+		}
+		link := "Couldn't read SKILL.md to check for frontmatter hooks."
+		if errors.Is(errToReport, git.ErrTooLarge) {
+			link = "SKILL.md is too large to check for frontmatter hooks."
+		}
+		return HookChange{
+			Name:  name,
+			Place: "in the skill " + name,
+			New:   !hasBefore && baseErr == nil,
+			When:  "While the skill is in use",
+			Link:  link,
+		}, true
+	}
 	if !hasNow && !hasBefore {
 		return HookChange{}, false
 	}
@@ -1029,21 +1121,43 @@ func skillHookChange(repo *git.Repo, base, head, dir, name string) (HookChange, 
 }
 
 func frontmatterHookChange(repo *git.Repo, base, head, path, name string) (HookChange, bool) {
-	readFM := func(commit string) (string, bool) {
+	readFM := func(commit string) (string, bool, error) {
 		if commit == "" {
-			return "", false
+			return "", false, nil
 		}
-		data, ok, err := repo.FileAt(commit, path, reviewShowMax)
-		if err != nil || !ok || !utf8.Valid(data) {
-			return "", false
+		data, ok, err := repo.FileAt(commit, path, uint64(catalogMaxFileBytes))
+		if err != nil {
+			return "", false, err
 		}
-		return FrontmatterHooks(string(data))
+		if !ok || !utf8.Valid(data) {
+			return "", false, nil
+		}
+		fm, has := FrontmatterHooks(string(data))
+		return fm, has, nil
 	}
-	now, hasNow := readFM(head)
+	now, hasNow, headErr := readFM(head)
+	before, hasBefore, baseErr := readFM(base)
+	if headErr != nil || baseErr != nil {
+		errToReport := headErr
+		if errToReport == nil {
+			errToReport = baseErr
+		}
+		file := filepath.Base(path)
+		link := fmt.Sprintf("Couldn't read %s to check for frontmatter hooks.", file)
+		if errors.Is(errToReport, git.ErrTooLarge) {
+			link = fmt.Sprintf("%s is too large to check for frontmatter hooks.", file)
+		}
+		return HookChange{
+			Name:  name,
+			Place: "in the subagent " + name,
+			New:   !hasBefore && baseErr == nil,
+			When:  "While the subagent is in use",
+			Link:  link,
+		}, true
+	}
 	if !hasNow {
 		return HookChange{}, false
 	}
-	before, hasBefore := readFM(base)
 	if hasBefore && before == now {
 		return HookChange{}, false
 	}

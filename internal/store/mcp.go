@@ -239,7 +239,7 @@ func ParseMCP(text string) MCPList {
 		default:
 			out.Unparsed = append(out.Unparsed, MCPFileError{
 				Server: displayName,
-				Reason: fmt.Sprintf("unknown server kind `%s`", shownMCPName(kindStr)),
+				Reason: scrubMCPErrorForTable(fmt.Errorf("unknown server kind `%s`", shownMCPName(kindStr)), rawEntry),
 			})
 		}
 	}

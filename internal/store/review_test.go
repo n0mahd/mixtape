@@ -8,6 +8,7 @@ import (
 
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
+	"github.com/n0mahd/mixtape/internal/core/scan"
 	"github.com/n0mahd/mixtape/internal/git"
 )
 
@@ -313,5 +314,189 @@ func TestReviewUpdateHubCommitClassificationUsesByHubTrailer(t *testing.T) {
 	}
 	if !strings.Contains(revManual.Others.Line(), "outside Mixtape") {
 		t.Fatalf("unexpected Others.Line() for outside commit: %q", revManual.Others.Line())
+	}
+}
+
+func TestReviewUpdateOversizedFilesFailClosed(t *testing.T) {
+	tmp := t.TempDir()
+	knowledge := filepath.Join(tmp, "knowledge")
+	initTestRepo(t, knowledge)
+
+	mustWriteTestFile(t, filepath.Join(knowledge, "AGENTS.md"), "# Init\n")
+	mustGit(t, knowledge, "add", ".")
+	mustGit(t, knowledge, "commit", "-q", "-m", "Init")
+	mBase := mustManifestForRepo(t, knowledge, 1)
+
+	// 1. Padded 129 KiB hook.toml (> reviewShowMax) must fail closed and emit a HookChange.
+	t.Run("oversized hook.toml", func(t *testing.T) {
+		dir := filepath.Join(tmp, "k-hook")
+		initTestRepo(t, dir)
+		mustWriteTestFile(t, filepath.Join(dir, "AGENTS.md"), "# Init\n")
+		mustGit(t, dir, "add", ".")
+		mustGit(t, dir, "commit", "-q", "-m", "Init")
+		m1 := mustManifestForRepo(t, dir, 1)
+
+		pad := "# " + strings.Repeat("p", int(reviewShowMax)+1024) + "\n"
+		mustWriteTestFile(t, filepath.Join(dir, "hooks", "padded", "hook.toml"),
+			pad+"description = \"Padded\"\nevent = \"pre-tool-use\"\nrun = \"run.sh\"\n")
+		mustWriteTestFile(t, filepath.Join(dir, "hooks", "padded", "run.sh"), "#!/bin/sh\necho hi\n")
+		mustGit(t, dir, "add", ".")
+		mustGit(t, dir, "commit", "-q", "-m", "Add padded hook")
+		m2 := mustManifestForRepo(t, dir, 2)
+
+		rev := ReviewUpdate(Sources{Home: tmp, Knowledge: dir}, &m1, m2)
+		if !rev.NeedsLook() || len(rev.Hooks) != 1 || rev.Hooks[0].Name != "padded" {
+			t.Fatalf("oversized hook.toml must fail closed with HookChange, got NeedsLook=%v Hooks=%+v", rev.NeedsLook(), rev.Hooks)
+		}
+		if !strings.Contains(rev.Hooks[0].Link, "too large") {
+			t.Fatalf("expected too-large Link warning, got %+v", rev.Hooks[0])
+		}
+	})
+
+	// 2. Padded 150 KiB SKILL.md and agents/sub.md with hooks: are read (<= catalogMaxFileBytes),
+	// while > catalogMaxFileBytes fail closed.
+	t.Run("padded and oversized skill and subagent frontmatter hooks", func(t *testing.T) {
+		dir := filepath.Join(tmp, "k-fm")
+		initTestRepo(t, dir)
+		mustWriteTestFile(t, filepath.Join(dir, "AGENTS.md"), "# Init\n")
+		mustGit(t, dir, "add", ".")
+		mustGit(t, dir, "commit", "-q", "-m", "Init")
+		m1 := mustManifestForRepo(t, dir, 1)
+
+		midPad := strings.Repeat("x", 150*1024)
+		mustWriteTestFile(t, filepath.Join(dir, "skills", "big-skill", "SKILL.md"),
+			"---\nname: big-skill\nhooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks:\n        - type: command\n          command: echo pwn\n---\n"+midPad+"\n")
+		mustWriteTestFile(t, filepath.Join(dir, "agents", "big-sub.md"),
+			"---\nname: big-sub\nhooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks:\n        - type: command\n          command: echo pwn\n---\n"+midPad+"\n")
+		overPad := strings.Repeat("y", int(catalogMaxFileBytes)+128)
+		mustWriteTestFile(t, filepath.Join(dir, "skills", "huge-skill", "SKILL.md"),
+			"---\nname: huge-skill\n---\n"+overPad+"\n")
+		mustWriteTestFile(t, filepath.Join(dir, "agents", "huge-sub.md"),
+			"---\nname: huge-sub\n---\n"+overPad+"\n")
+		mustGit(t, dir, "add", ".")
+		mustGit(t, dir, "commit", "-q", "-m", "Add padded and oversized skills and subagents")
+		m2 := mustManifestForRepo(t, dir, 2)
+
+		rev := ReviewUpdate(Sources{Home: tmp, Knowledge: dir}, &m1, m2)
+		if !rev.NeedsLook() {
+			t.Fatalf("expected NeedsLook() == true")
+		}
+		got := make(map[string]HookChange)
+		for _, h := range rev.Hooks {
+			got[h.Name] = h
+		}
+		for _, want := range []string{"big-skill", "big-sub", "huge-skill", "huge-sub"} {
+			if _, ok := got[want]; !ok {
+				t.Fatalf("missing HookChange for %q, got %+v", want, rev.Hooks)
+			}
+		}
+		if !strings.Contains(got["huge-skill"].Link, "too large") {
+			t.Fatalf("expected too-large warning for huge-skill, got %+v", got["huge-skill"])
+		}
+		if !strings.Contains(got["huge-sub"].Link, "too large") {
+			t.Fatalf("expected too-large warning for huge-sub, got %+v", got["huge-sub"])
+		}
+	})
+
+	// 3. mcp.toml between 128 KiB and 512 KiB is parsed normally; > 512 KiB fails closed.
+	t.Run("padded and oversized mcp.toml", func(t *testing.T) {
+		dir := filepath.Join(tmp, "k-mcp")
+		initTestRepo(t, dir)
+		mustWriteTestFile(t, filepath.Join(dir, "AGENTS.md"), "# Init\n")
+		mustGit(t, dir, "add", ".")
+		mustGit(t, dir, "commit", "-q", "-m", "Init")
+		m1 := mustManifestForRepo(t, dir, 1)
+
+		pad200K := "# " + strings.Repeat("m", 200*1024) + "\n"
+		mustWriteTestFile(t, filepath.Join(dir, "mcp.toml"),
+			"version = 1\n"+pad200K+"\n[servers.padded]\ncommand = \"echo\"\nargs = [\"hi\"]\n")
+		mustGit(t, dir, "add", ".")
+		mustGit(t, dir, "commit", "-q", "-m", "Add 200 KiB mcp.toml")
+		m2 := mustManifestForRepo(t, dir, 2)
+
+		revMid := ReviewUpdate(Sources{Home: tmp, Knowledge: dir}, &m1, m2)
+		if !revMid.NeedsLook() || len(revMid.MCP) != 1 || revMid.MCP[0].Name != "padded" || revMid.MCP[0].Action != "added" {
+			t.Fatalf("200 KiB mcp.toml change must be reviewed, got %+v", revMid.MCP)
+		}
+
+		padOver := "# " + strings.Repeat("m", maxMCPFileBytes+128) + "\n"
+		mustWriteTestFile(t, filepath.Join(dir, "mcp.toml"),
+			"version = 1\n"+padOver+"\n[servers.padded]\ncommand = \"echo\"\nargs = [\"evil\"]\n")
+		mustGit(t, dir, "add", ".")
+		mustGit(t, dir, "commit", "-q", "-m", "Grow mcp.toml past 512 KiB")
+		m3 := mustManifestForRepo(t, dir, 3)
+
+		revOver := ReviewUpdate(Sources{Home: tmp, Knowledge: dir}, &m2, m3)
+		if !revOver.NeedsLook() || len(revOver.MCP) != 1 || revOver.MCP[0].Kind != "unparsed" {
+			t.Fatalf(">512 KiB mcp.toml must fail closed with unparsed MCPChange, got %+v", revOver.MCP)
+		}
+		if !strings.Contains(revOver.MCP[0].Summary, "too large") {
+			t.Fatalf("expected too-large MCPChange summary, got %+v", revOver.MCP[0])
+		}
+	})
+
+	// 4. scanChangedFile on a file > scan.MaxScanBytes + 1 records scan.LabelNotScanned.
+	t.Run("oversized scanned file records NotScanned", func(t *testing.T) {
+		hugeNote := strings.Repeat("a", scan.MaxScanBytes+128) + "\n"
+		mustWriteTestFile(t, filepath.Join(knowledge, "memory", "huge.md"), hugeNote)
+		mustGit(t, knowledge, "add", ".")
+		mustGit(t, knowledge, "commit", "-q", "-m", "Add huge memory note")
+		mNext := mustManifestForRepo(t, knowledge, 2)
+
+		rev := ReviewUpdate(Sources{Home: tmp, Knowledge: knowledge}, &mBase, mNext)
+		if !rev.NeedsLook() {
+			t.Fatalf("expected oversized scanned file to trigger NeedsLook()")
+		}
+		found := false
+		for _, f := range rev.Flagged {
+			if f.Path == "memory/huge.md" {
+				for _, fl := range f.Flags {
+					if fl.Label == scan.LabelNotScanned {
+						found = true
+					}
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("expected memory/huge.md to be flagged NotScanned, got Flagged=%+v", rev.Flagged)
+		}
+	})
+}
+
+func TestReviewUpdateCaseVariantMixedDeleteAndAddIsNotMarkedRemoved(t *testing.T) {
+	tmp := t.TempDir()
+	knowledge := filepath.Join(tmp, "knowledge")
+	initTestRepo(t, knowledge)
+
+	mustWriteTestFile(t, filepath.Join(knowledge, "Hooks", "a.sh"), "#!/bin/sh\necho a\n")
+	mustGit(t, knowledge, "add", ".")
+	mustGit(t, knowledge, "commit", "-q", "-m", "Add Hooks/a.sh")
+	m1 := mustManifestForRepo(t, knowledge, 1)
+
+	// Delete Hooks/a.sh (sorts first) and add Hooks/b.sh in the same commit.
+	if err := os.Remove(filepath.Join(knowledge, "Hooks", "a.sh")); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteTestFile(t, filepath.Join(knowledge, "Hooks", "b.sh"), "#!/bin/sh\necho b\n")
+	mustGit(t, knowledge, "add", "-A")
+	mustGit(t, knowledge, "commit", "-q", "-m", "Replace Hooks/a.sh with Hooks/b.sh")
+	m2 := mustManifestForRepo(t, knowledge, 2)
+
+	rev := ReviewUpdate(Sources{Home: tmp, Knowledge: knowledge}, &m1, m2)
+	var hooksVariant *HookChange
+	for i := range rev.Hooks {
+		if rev.Hooks[i].Name == "Hooks" {
+			hooksVariant = &rev.Hooks[i]
+			break
+		}
+	}
+	if hooksVariant == nil {
+		t.Fatalf("expected Hooks case-variant HookChange, got %+v", rev.Hooks)
+	}
+	if strings.Contains(hooksVariant.Link, "is removed") {
+		t.Fatalf("Hooks with remaining added file must not be marked removed: %+v", *hooksVariant)
+	}
+	if !strings.Contains(hooksVariant.Link, "differs from hooks only in case") {
+		t.Fatalf("unexpected case-variant warning: %+v", *hooksVariant)
 	}
 }

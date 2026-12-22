@@ -487,3 +487,18 @@ func TestScanOutsideMCPKnownRecordsSSEKeepAndLargeConfig(t *testing.T) {
 		t.Fatalf("Claude Desktop known-record filtering mismatch: %+v", cdNames)
 	}
 }
+
+func TestParseMCPScrubsUnknownServerKindError(t *testing.T) {
+	rawKind := "custom-leaked-kind-value-99"
+	parsed := ParseMCP("version = 1\n\n[servers.demo]\nkind = \"" + rawKind + "\"\ncommand = \"echo\"\n")
+	if len(parsed.Unparsed) != 1 {
+		t.Fatalf("expected 1 Unparsed entry, got %+v", parsed.Unparsed)
+	}
+	reason := parsed.Unparsed[0].Reason
+	if strings.Contains(reason, rawKind) {
+		t.Fatalf("ParseMCP leaked unknown server kind value %q in error: %q", rawKind, reason)
+	}
+	if !strings.Contains(reason, "unknown server kind") {
+		t.Fatalf("unexpected unknown server kind reason: %q", reason)
+	}
+}
