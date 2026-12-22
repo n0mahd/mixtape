@@ -140,6 +140,198 @@ func TestBoardMdParserAndMergedNotDone(t *testing.T) {
 	}
 }
 
+func TestBoardMdParserCoordPyRenderedFormat(t *testing.T) {
+	// Exact format emitted by project-coordinator's coord.py render_board().
+	coordMD := `# Project Board
+
+> Auto-rendered from ` + "`.t3-project/coord.db`" + ` by ` + "`coord.py`" + `.
+
+## Workstreams (Sub-Projects)
+| Workstream | Outcome / Goal | Progress | Live for User? | Next Milestone |
+| :--- | :--- | :--- | :--- | :--- |
+| Board | Live Work Board v2 | 1/5 done, 1 awaiting deploy | Not yet | Ship Slice 1 |
+
+## Waiting on You
+| ID | Workstream | Task | Stage | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| T-140 | Board | Approve rollout timing [choices: Ship now \| Hold] | waiting | Choose deploy window |
+| T-141 | Board | Pick default tab density | sign-off | Confirm layout [choices: Compact \| Spacious] |
+| T-142 | Infra | Confirm DNS record | awaiting DNS | — |
+| — | — | _Nothing currently blocked on user input._ | — | — |
+| — | — | — | — | — |
+| T-143 | Security | Rotate token | waiting | Use key ghp_1234567890abcdef1234567890abcdef |
+
+## Working (Active Ownership & Deployment)
+| ID | Workstream | Task | Stage | Owned Paths / Resources | Branch / PR | Delegate / Owner | Notes |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| T-139a | Board | Coord DB collector & MD parser | building | ` + "`internal/core/board/, internal/board/`" + ` | ` + "`feat/t139a`" + ` / https://github.com/n0mahd/mixtape/pull/220 | worker-a / thr-139a | Implementing Slice 1 |
+| T-139b | Board | Fallback PR in notes | verifying | ` + "`internal/board/`" + ` | ` + "`feat/t139b`" + ` | worker-b | Tracking PR #221 with secret API_KEY=supersecretvalue1234567890 |
+| T-139c | Board | Stage fallback when notes dash | deploying | ` + "`internal/web/`" + ` | ` + "`feat/t139c`" + ` | worker-c | — |
+
+## Ready for Review (Not Done Yet)
+| ID | Workstream | Task | PR | Tests & Real-Target Proof | Stage |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| T-138 | Hub | Pending hook proposals | https://github.com/n0mahd/mixtape/pull/215 | go test + playwright PNGs | awaiting review |
+
+## Merged (Awaiting Deploy — Not Done Yet)
+| ID | Workstream | Task | PR / Branch | Verification Proof | Next Gate |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| T-137 | Desktop | Local-first UI | https://github.com/n0mahd/mixtape/pull/213 | desktop e2e green | Deploy to hub & verify live |
+
+## Queued (Sequenced / Pull Pool)
+| ID | Workstream | Task | Pool / Kind | Target Paths | Blocked By |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| T-139d | Board | Live Work Board UI polish | subtask (frontend) | ` + "`internal/webviews/`" + ` | T-139a |
+
+## Open Gaps
+| ID | Workstream | Gap | Status | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| G-1 | Board | Missing dark mode check | queued | Tracked separately |
+
+## Canceled / Deferred (Explicit Exit Only)
+| ID | Workstream | Task | Reason | Updated |
+| :--- | :--- | :--- | :--- | :--- |
+| T-100 | Legacy | Old experiment | Superseded | 2026-12-18 |
+
+## Done (Fully Verified & Shipped — Latest 15 in View; Full History in coord.db)
+| ID | Workstream | Task | PR / Branch | Verification & Deploy Status | Completed |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| T-136 | Desktop | Dual-origin IPC | https://github.com/n0mahd/mixtape/pull/212 | check.sh green · Live (2026-12-20T01:00) | 2026-12-20 |
+`
+	parsed := ParseMarkdown(coordMD)
+	parsed.Sanitize()
+
+	// Waiting on You: 4 real rows (2 placeholder rows filtered), choices parsed from Task & Notes, secret scrubbed.
+	if len(parsed.WaitingOnYou) != 4 {
+		t.Fatalf("waiting count = %d, want 4: %+v", len(parsed.WaitingOnYou), parsed.WaitingOnYou)
+	}
+	if parsed.WaitingOnYou[0].Headline != "Approve rollout timing" ||
+		!slices.Equal(parsed.WaitingOnYou[0].Choices, []string{"Ship now", "Hold"}) ||
+		parsed.WaitingOnYou[0].Detail == nil || *parsed.WaitingOnYou[0].Detail != "Choose deploy window" {
+		t.Fatalf("waiting[0] mismatch: %+v", parsed.WaitingOnYou[0])
+	}
+	if parsed.WaitingOnYou[1].Headline != "Pick default tab density" ||
+		!slices.Equal(parsed.WaitingOnYou[1].Choices, []string{"Compact", "Spacious"}) ||
+		parsed.WaitingOnYou[1].Detail == nil || *parsed.WaitingOnYou[1].Detail != "sign-off — Confirm layout" {
+		t.Fatalf("waiting[1] mismatch: %+v", parsed.WaitingOnYou[1])
+	}
+	if parsed.WaitingOnYou[2].Headline != "Confirm DNS record" ||
+		parsed.WaitingOnYou[2].Detail == nil || *parsed.WaitingOnYou[2].Detail != "awaiting DNS" {
+		t.Fatalf("waiting[2] mismatch: %+v", parsed.WaitingOnYou[2])
+	}
+	if parsed.WaitingOnYou[3].Detail == nil || strings.Contains(*parsed.WaitingOnYou[3].Detail, "ghp_") {
+		t.Fatalf("waiting[3] secret leaked: %+v", parsed.WaitingOnYou[3])
+	}
+
+	// Workstreams: 3 Working + 1 Ready + 1 Merged + 1 Queued = 6 (Workstreams summary, Open Gaps, Canceled excluded).
+	if len(parsed.Workstreams) != 6 {
+		t.Fatalf("workstreams count = %d, want 6: %+v", len(parsed.Workstreams), parsed.Workstreams)
+	}
+
+	// Working row 0: Title from Task (not Workstream), PR from Branch/PR, ThreadRef from Delegate/Owner.
+	ws0 := parsed.Workstreams[0]
+	if ws0.ID != "T-139a" || ws0.Title != "Coord DB collector & MD parser" || ws0.Phase != WorkstreamWorking {
+		t.Fatalf("ws0 identity mismatch: %+v", ws0)
+	}
+	if ws0.OwnedPaths == nil || !strings.Contains(*ws0.OwnedPaths, "internal/core/board/") {
+		t.Fatalf("ws0 OwnedPaths mismatch: %+v", ws0.OwnedPaths)
+	}
+	if ws0.PRNumber == nil || *ws0.PRNumber != 220 || ws0.PRURL == nil || *ws0.PRURL != "https://github.com/n0mahd/mixtape/pull/220" {
+		t.Fatalf("ws0 PR mismatch: num=%v url=%v", ws0.PRNumber, ws0.PRURL)
+	}
+	if ws0.ThreadRef == nil || *ws0.ThreadRef != "worker-a / thr-139a" {
+		t.Fatalf("ws0 ThreadRef mismatch: %v", ws0.ThreadRef)
+	}
+	if ws0.Notes == nil || *ws0.Notes != "Implementing Slice 1" {
+		t.Fatalf("ws0 Notes mismatch: %v", ws0.Notes)
+	}
+
+	// Working row 1: PR fallback from Notes + secret redacted.
+	ws1 := parsed.Workstreams[1]
+	if ws1.ID != "T-139b" || ws1.PRNumber == nil || *ws1.PRNumber != 221 {
+		t.Fatalf("ws1 PR fallback mismatch: %+v", ws1)
+	}
+	if ws1.Notes == nil || strings.Contains(*ws1.Notes, "supersecretvalue") {
+		t.Fatalf("ws1 secret leaked in Notes: %v", ws1.Notes)
+	}
+
+	// Working row 2: Stage fallback into Notes when Notes cell is dash.
+	ws2 := parsed.Workstreams[2]
+	if ws2.ID != "T-139c" || ws2.Notes == nil || *ws2.Notes != "deploying" {
+		t.Fatalf("ws2 stage fallback mismatch: %+v", ws2)
+	}
+
+	// Ready for Review row: Tests & Real-Target Proof -> Verification, Stage -> ReviewStatus.
+	ws3 := parsed.Workstreams[3]
+	if ws3.ID != "T-138" || ws3.Title != "Pending hook proposals" || ws3.Phase != WorkstreamReadyForReview ||
+		ws3.PRNumber == nil || *ws3.PRNumber != 215 ||
+		ws3.Verification == nil || *ws3.Verification != "go test + playwright PNGs" ||
+		ws3.ReviewStatus == nil || *ws3.ReviewStatus != "awaiting review" {
+		t.Fatalf("ws3 ready row mismatch: %+v", ws3)
+	}
+
+	// Merged row: Merged != Done, Next Gate -> Notes, Verification Proof -> Verification.
+	ws4 := parsed.Workstreams[4]
+	if ws4.ID != "T-137" || ws4.Title != "Local-first UI" || ws4.Phase != WorkstreamMergedAwaitingDeploy ||
+		ws4.Phase.IsDone() ||
+		ws4.PRNumber == nil || *ws4.PRNumber != 213 ||
+		ws4.Verification == nil || *ws4.Verification != "desktop e2e green" ||
+		ws4.Notes == nil || *ws4.Notes != "Deploy to hub & verify live" {
+		t.Fatalf("ws4 merged row mismatch: %+v", ws4)
+	}
+
+	// Queued row: mapped to WorkstreamBlocked, Target Paths -> OwnedPaths, Branch/ThreadRef nil, Blocked By + Pool/Kind in Notes.
+	ws5 := parsed.Workstreams[5]
+	if ws5.ID != "T-139d" || ws5.Title != "Live Work Board UI polish" || ws5.Phase != WorkstreamBlocked {
+		t.Fatalf("ws5 queued identity mismatch: %+v", ws5)
+	}
+	if ws5.OwnedPaths == nil || !strings.Contains(*ws5.OwnedPaths, "internal/webviews/") {
+		t.Fatalf("ws5 OwnedPaths mismatch: %v", ws5.OwnedPaths)
+	}
+	if ws5.Branch != nil || ws5.ThreadRef != nil {
+		t.Fatalf("ws5 should not leak shifted columns into Branch/ThreadRef: branch=%v thread=%v", ws5.Branch, ws5.ThreadRef)
+	}
+	if ws5.Notes == nil || !strings.Contains(*ws5.Notes, "Blocked by: T-139a") || !strings.Contains(*ws5.Notes, "subtask (frontend)") {
+		t.Fatalf("ws5 Notes mismatch: %v", ws5.Notes)
+	}
+
+	// Done row: Verification & Deploy Status -> Notes, PR / Branch -> PROrCommit + PRNumber/PRURL, Merged row absent.
+	if len(parsed.RecentDone) != 1 {
+		t.Fatalf("recent_done count = %d, want 1: %+v", len(parsed.RecentDone), parsed.RecentDone)
+	}
+	done := parsed.RecentDone[0]
+	if done.ID != "T-136" || done.Title != "Dual-origin IPC" ||
+		done.PRNumber == nil || *done.PRNumber != 212 ||
+		done.PRURL == nil || *done.PRURL != "https://github.com/n0mahd/mixtape/pull/212" ||
+		done.PROrCommit == nil || *done.PROrCommit != "https://github.com/n0mahd/mixtape/pull/212" ||
+		done.Notes == nil || !strings.Contains(*done.Notes, "check.sh green") ||
+		done.CompletedAt == nil || *done.CompletedAt != "2026-12-20" {
+		t.Fatalf("done row mismatch: %+v", done)
+	}
+
+	// Empty Waiting on You placeholder line produces zero items; legacy table with Workstream-as-Title
+	// and custom column headers still keeps positional fallbacks.
+	emptyAndLegacy := `## Waiting on You
+_Nothing currently blocked on user input._
+
+## Working
+| ID | Workstream | Scope | Git Ref | Assignee | Summary |
+|---|---|---|---|---|---|
+| T-1 | Legacy workstream title | internal/core/ | feat/legacy | thr-1 | Active |
+`
+	p2 := ParseMarkdown(emptyAndLegacy)
+	if len(p2.WaitingOnYou) != 0 {
+		t.Fatalf("expected 0 waiting items for placeholder text, got %+v", p2.WaitingOnYou)
+	}
+	if len(p2.Workstreams) != 1 || p2.Workstreams[0].Title != "Legacy workstream title" ||
+		p2.Workstreams[0].OwnedPaths == nil || *p2.Workstreams[0].OwnedPaths != "internal/core/" ||
+		p2.Workstreams[0].Branch == nil || *p2.Workstreams[0].Branch != "feat/legacy" ||
+		p2.Workstreams[0].ThreadRef == nil || *p2.Workstreams[0].ThreadRef != "thr-1" ||
+		p2.Workstreams[0].Notes == nil || *p2.Workstreams[0].Notes != "Active" {
+		t.Fatalf("legacy workstream-as-title positional fallback failed: %+v", p2.Workstreams)
+	}
+}
+
 func TestClassifySettledSnoozeAndQuestions(t *testing.T) {
 	if NeedsYouPriority(BlockerApprovalRequest) <= NeedsYouPriority(BlockerWorkflowWait) ||
 		NeedsYouPriority(BlockerWorkflowWait) <= NeedsYouPriority(BlockerBoardMdWaiting) ||

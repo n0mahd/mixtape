@@ -1334,3 +1334,678 @@ INSERT INTO orchestration_v2_projection_messages VALUES (
 		})
 	}
 }
+
+const testCoordSchemaSQL = `
+PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS tasks (
+    id TEXT PRIMARY KEY,
+    workstream TEXT NOT NULL,
+    title TEXT NOT NULL,
+    details TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL CHECK (status IN ('queued','working','ready','waiting','merged','done','canceled')),
+    stage TEXT NOT NULL DEFAULT 'queued',
+    kind TEXT NOT NULL DEFAULT 'assigned' CHECK (kind IN ('assigned','subtask','gap')),
+    pool TEXT NOT NULL DEFAULT '',
+    owner TEXT NOT NULL DEFAULT '',
+    owned_paths TEXT NOT NULL DEFAULT '',
+    branch TEXT NOT NULL DEFAULT '',
+    pr_url TEXT NOT NULL DEFAULT '',
+    thread_ref TEXT NOT NULL DEFAULT '',
+    blocked_by TEXT NOT NULL DEFAULT '',
+    requires_deploy INTEGER NOT NULL DEFAULT 0 CHECK (requires_deploy IN (0, 1)),
+    verification TEXT NOT NULL DEFAULT '',
+    deployed_at TEXT,
+    cancel_reason TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    completed_at TEXT,
+    CHECK (NOT (status = 'done' AND requires_deploy = 1 AND (deployed_at IS NULL OR trim(deployed_at) = ''))),
+    CHECK (NOT (status = 'canceled' AND trim(cancel_reason) = ''))
+);
+`
+
+func TestReadProjectCoordDBAndFallbackAndCollect(t *testing.T) {
+	sqlite3Bin := FindSQLite3Binary()
+	if sqlite3Bin == "" {
+		t.Skip("sqlite3 binary not on PATH")
+	}
+
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	// 1. Real WAL-mode coord.db with all 6 statuses + canceled + secrets.
+	wsCoord := filepath.Join(tmp, "proj-coord")
+	coordDir := filepath.Join(wsCoord, ".t3-project")
+	if err := os.MkdirAll(coordDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Stale board.md that should NOT be preferred when coord.db is valid.
+	if err := os.WriteFile(filepath.Join(coordDir, "board.md"), []byte("## Waiting on You\n- **Stale:** from markdown\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	coordDB := filepath.Join(coordDir, "coord.db")
+	seedCoordSQL := testCoordSchemaSQL + `
+INSERT INTO tasks VALUES (
+  'T-1', 'Board', 'Approve release window [choices: Now | Tomorrow]',
+  'Needs owner decision [choices: Skip] token ghp_1234567890abcdef1234567890abcdef',
+  'waiting', 'sign-off', 'assigned', '', '', '', '', '', '', '', 0, '', NULL, '',
+  '2026-12-20T01:00:00Z', '2026-12-20T01:10:00Z', NULL
+);
+INSERT INTO tasks VALUES (
+  'T-2', 'Board', 'Coord DB collector',
+  'Active implementation',
+  'working', 'building', 'assigned', '', 'worker-2', 'internal/board/',
+  'feat/t139a', 'https://github.com/n0mahd/mixtape/pull/220', 'thr-coord-2', '',
+  0, '', NULL, '',
+  '2026-12-20T01:00:00Z', '2026-12-20T01:09:00Z', NULL
+);
+INSERT INTO tasks VALUES (
+  'T-2b', 'Board', 'Owner fallback & PR in details',
+  'Tracking #225 with API_KEY=supersecretvalue9999999999',
+  'working', 'working', 'assigned', '', 'worker-2b', 'internal/core/board/',
+  'feat/t139b', '', '', '',
+  0, '', NULL, '',
+  '2026-12-20T01:00:00Z', '2026-12-20T01:08:00Z', NULL
+);
+INSERT INTO tasks VALUES (
+  'T-3', 'Hub', 'Hook proposal mode',
+  'Ready for final review',
+  'ready', 'awaiting review', 'assigned', '', 'worker-3', 'internal/web/',
+  'fix/t138', 'https://github.com/n0mahd/mixtape/pull/215', '', '',
+  0, 'go test + playwright PNGs', NULL, '',
+  '2026-12-20T01:00:00Z', '2026-12-20T01:07:00Z', NULL
+);
+INSERT INTO tasks VALUES (
+  'T-4', 'Desktop', 'Local-first UI',
+  'Roll out to hub',
+  'merged', 'deploy & verify live', 'assigned', '', 'worker-4', 'desktop/',
+  'feat/t136', 'https://github.com/n0mahd/mixtape/pull/213', '', '',
+  1, 'desktop e2e green', NULL, '',
+  '2026-12-20T01:00:00Z', '2026-12-20T01:06:00Z', NULL
+);
+INSERT INTO tasks VALUES (
+  'T-5', 'Board', 'UI polish follow-up',
+  '',
+  'queued', 'queued', 'subtask', 'frontend', '', 'internal/webviews/',
+  '', '', '', 'T-2',
+  0, '', NULL, '',
+  '2026-12-20T01:00:00Z', '2026-12-20T01:05:00Z', NULL
+);
+INSERT INTO tasks VALUES (
+  'T-6', 'Desktop', 'Dual-origin IPC',
+  '',
+  'done', 'live', 'assigned', '', 'worker-6', 'desktop/',
+  'feat/t136c', 'https://github.com/n0mahd/mixtape/pull/212', '', '',
+  1, 'check.sh green', '2026-12-20T01:00:00Z', '',
+  '2026-12-19T12:00:00Z', '2026-12-20T01:00:00Z', '2026-12-20T01:00:00Z'
+);
+INSERT INTO tasks VALUES (
+  'T-7', 'Docs', 'Architecture doc update',
+  '',
+  'done', 'complete', 'assigned', '', 'worker-7', 'docs/',
+  'docs/t136e', 'https://github.com/n0mahd/mixtape/pull/214', '', '',
+  0, 'docs build check green', NULL, '',
+  '2026-12-19T12:00:00Z', '2026-12-20T02:00:00Z', '2026-12-20T02:00:00Z'
+);
+INSERT INTO tasks VALUES (
+  'T-99', 'Legacy', 'Canceled experiment',
+  'Should never appear',
+  'canceled', 'canceled', 'assigned', '', '', '',
+  '', '', '', '',
+  0, '', NULL, 'Superseded by T-2',
+  '2026-12-18T00:00:00Z', '2026-12-18T01:00:00Z', NULL
+);
+`
+	//nolint:gosec // G204: test seeds a temporary sqlite3 database inside t.TempDir().
+	seedCmd := exec.CommandContext(ctx, sqlite3Bin, coordDB)
+	seedCmd.Stdin = strings.NewReader(seedCoordSQL)
+	if out, err := seedCmd.CombinedOutput(); err != nil {
+		t.Fatalf("seed coord.db failed: %v: %s", err, string(out))
+	}
+
+	parsed, ok := ReadProjectCoordDB(ctx, wsCoord, sqlite3Bin, DefaultSQLiteTimeout)
+	if !ok {
+		t.Fatal("expected ReadProjectCoordDB to succeed")
+	}
+
+	// Waiting: T-1 with choices from title & details, secret scrubbed.
+	if len(parsed.WaitingOnYou) != 1 {
+		t.Fatalf("expected 1 waiting item, got %+v", parsed.WaitingOnYou)
+	}
+	w0 := parsed.WaitingOnYou[0]
+	if w0.Headline != "Approve release window" {
+		t.Fatalf("waiting headline = %q", w0.Headline)
+	}
+	if len(w0.Choices) != 3 || w0.Choices[0] != "Now" || w0.Choices[1] != "Tomorrow" || w0.Choices[2] != "Skip" {
+		t.Fatalf("waiting choices = %+v", w0.Choices)
+	}
+	if w0.Detail == nil || strings.Contains(*w0.Detail, "ghp_") || !strings.Contains(*w0.Detail, "sign-off") {
+		t.Fatalf("waiting detail mismatch or secret leak: %v", w0.Detail)
+	}
+
+	// Workstreams: T-2 (working), T-2b (working), T-3 (ready), T-4 (merged), T-5 (queued). T-99 (canceled) excluded!
+	if len(parsed.Workstreams) != 5 {
+		t.Fatalf("expected 5 workstreams, got %d: %+v", len(parsed.Workstreams), parsed.Workstreams)
+	}
+	byID := make(map[string]coreboard.Workstream, len(parsed.Workstreams))
+	for _, ws := range parsed.Workstreams {
+		byID[ws.ID] = ws
+		if ws.ID == "T-99" {
+			t.Fatal("canceled task T-99 must be excluded")
+		}
+	}
+	if ws := byID["T-2"]; ws.Phase != coreboard.WorkstreamWorking ||
+		ws.ThreadRef == nil || *ws.ThreadRef != "thr-coord-2" ||
+		ws.PRNumber == nil || *ws.PRNumber != 220 ||
+		ws.PRURL == nil || *ws.PRURL != "https://github.com/n0mahd/mixtape/pull/220" ||
+		ws.OwnedPaths == nil || *ws.OwnedPaths != "internal/board/" ||
+		ws.Branch == nil || *ws.Branch != "feat/t139a" {
+		t.Fatalf("T-2 working mismatch: %+v", ws)
+	}
+	if ws := byID["T-2b"]; ws.Phase != coreboard.WorkstreamWorking ||
+		ws.ThreadRef == nil || *ws.ThreadRef != "worker-2b" ||
+		ws.PRNumber == nil || *ws.PRNumber != 225 ||
+		ws.Notes == nil || strings.Contains(*ws.Notes, "supersecretvalue") {
+		t.Fatalf("T-2b working mismatch or secret leak: %+v", ws)
+	}
+	if ws := byID["T-3"]; ws.Phase != coreboard.WorkstreamReadyForReview ||
+		ws.PRNumber == nil || *ws.PRNumber != 215 ||
+		ws.Verification == nil || *ws.Verification != "go test + playwright PNGs" ||
+		ws.ReviewStatus == nil || *ws.ReviewStatus != "awaiting review" {
+		t.Fatalf("T-3 ready mismatch: %+v", ws)
+	}
+	if ws := byID["T-4"]; ws.Phase != coreboard.WorkstreamMergedAwaitingDeploy || ws.Phase.IsDone() ||
+		ws.PRNumber == nil || *ws.PRNumber != 213 ||
+		ws.Verification == nil || *ws.Verification != "desktop e2e green" ||
+		ws.Notes == nil || !strings.Contains(*ws.Notes, "deploy & verify live") {
+		t.Fatalf("T-4 merged mismatch: %+v", ws)
+	}
+	if ws := byID["T-5"]; ws.Phase != coreboard.WorkstreamBlocked ||
+		ws.OwnedPaths == nil || *ws.OwnedPaths != "internal/webviews/" ||
+		ws.Notes == nil || !strings.Contains(*ws.Notes, "Blocked by: T-2") || !strings.Contains(*ws.Notes, "subtask (frontend)") {
+		t.Fatalf("T-5 queued mismatch: %+v", ws)
+	}
+
+	// RecentDone: T-7 (2026-12-20T02:00:00Z) before T-6 (2026-12-20T01:00:00Z); T-4 (merged) & T-99 (canceled) excluded.
+	if len(parsed.RecentDone) != 2 {
+		t.Fatalf("expected 2 recent_done items, got %d: %+v", len(parsed.RecentDone), parsed.RecentDone)
+	}
+	if parsed.RecentDone[0].ID != "T-7" || parsed.RecentDone[1].ID != "T-6" {
+		t.Fatalf("expected T-7 then T-6 ordered by completed_at DESC, got %+v", parsed.RecentDone)
+	}
+	if parsed.RecentDone[0].Notes == nil || !strings.Contains(*parsed.RecentDone[0].Notes, "Deploy: N/A") ||
+		parsed.RecentDone[0].PRNumber == nil || *parsed.RecentDone[0].PRNumber != 214 {
+		t.Fatalf("T-7 done mismatch: %+v", parsed.RecentDone[0])
+	}
+	if parsed.RecentDone[1].Notes == nil || !strings.Contains(*parsed.RecentDone[1].Notes, "Live (2026-12-20T01:00)") ||
+		parsed.RecentDone[1].CompletedAt == nil || *parsed.RecentDone[1].CompletedAt != "2026-12-20T01:00:00Z" {
+		t.Fatalf("T-6 done mismatch: %+v", parsed.RecentDone[1])
+	}
+
+	// 2. Symlink refusal on .t3-project and coord.db, empty DB, and leading '-'.
+	wsSymDir := filepath.Join(tmp, "proj-sym-dir")
+	if err := os.MkdirAll(wsSymDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(coordDir, filepath.Join(wsSymDir, ".t3-project")); err != nil {
+		t.Fatal(err)
+	}
+	if _, okSym := ReadProjectCoordDB(ctx, wsSymDir, sqlite3Bin, DefaultSQLiteTimeout); okSym {
+		t.Fatal("expected symlinked .t3-project dir to be refused")
+	}
+
+	wsSymFile := filepath.Join(tmp, "proj-sym-file")
+	if err := os.MkdirAll(filepath.Join(wsSymFile, ".t3-project"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(coordDB, filepath.Join(wsSymFile, ".t3-project", "coord.db")); err != nil {
+		t.Fatal(err)
+	}
+	if _, okSymFile := ReadProjectCoordDB(ctx, wsSymFile, sqlite3Bin, DefaultSQLiteTimeout); okSymFile {
+		t.Fatal("expected symlinked coord.db to be refused")
+	}
+
+	wsEmpty := filepath.Join(tmp, "proj-empty-db")
+	if err := os.MkdirAll(filepath.Join(wsEmpty, ".t3-project"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsEmpty, ".t3-project", "coord.db"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, okEmpty := ReadProjectCoordDB(ctx, wsEmpty, sqlite3Bin, DefaultSQLiteTimeout); okEmpty {
+		t.Fatal("expected empty 0-byte coord.db to return false")
+	}
+
+	if _, okDash := ReadProjectCoordDB(ctx, "-bad-workspace", sqlite3Bin, DefaultSQLiteTimeout); okDash {
+		t.Fatal("expected leading '-' workspaceRoot to be refused")
+	}
+
+	// 3. Fallback projects: missing coord.db, corrupt coord.db, and coord.db missing tasks table.
+	wsAbsent := filepath.Join(tmp, "proj-absent")
+	if err := os.MkdirAll(filepath.Join(wsAbsent, ".t3-project"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsAbsent, ".t3-project", "board.md"),
+		[]byte("## Working\n| ID | Task | Owned Paths | Branch | Delegate / Thread | Notes |\n|---|---|---|---|---|---|\n| L-1 | Legacy task | pkg/ | main | thr-l1 | From absent fallback |\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wsCorrupt := filepath.Join(tmp, "proj-corrupt")
+	if err := os.MkdirAll(filepath.Join(wsCorrupt, ".t3-project"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsCorrupt, ".t3-project", "coord.db"), []byte("not-a-sqlite-database"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsCorrupt, ".t3-project", "board.md"),
+		[]byte("## Working\n| ID | Task | Owned Paths | Branch | Delegate / Thread | Notes |\n|---|---|---|---|---|---|\n| C-1 | Corrupt fallback | pkg/ | main | thr-c1 | From corrupt fallback |\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	wsNoTable := filepath.Join(tmp, "proj-notable")
+	if err := os.MkdirAll(filepath.Join(wsNoTable, ".t3-project"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	//nolint:gosec // G204: test seeds a temporary sqlite3 database inside t.TempDir().
+	noTableCmd := exec.CommandContext(ctx, sqlite3Bin, filepath.Join(wsNoTable, ".t3-project", "coord.db"))
+	noTableCmd.Stdin = strings.NewReader("CREATE TABLE other_table (id TEXT PRIMARY KEY); INSERT INTO other_table VALUES ('x');\n")
+	if out, err := noTableCmd.CombinedOutput(); err != nil {
+		t.Fatalf("seed notable db failed: %v: %s", err, string(out))
+	}
+	if err := os.WriteFile(filepath.Join(wsNoTable, ".t3-project", "board.md"),
+		[]byte("## Working\n| ID | Task | Owned Paths | Branch | Delegate / Thread | Notes |\n|---|---|---|---|---|---|\n| N-1 | Missing table fallback | pkg/ | main | thr-n1 | From missing table fallback |\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. End-to-end CollectMachineBoardWithContexts picking up coord.db + all 3 fallbacks.
+	userdata := filepath.Join(tmp, ".t3", "userdata")
+	if err := os.MkdirAll(userdata, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	stateDB := filepath.Join(userdata, "statev2.sqlite")
+	stateSQL := fmt.Sprintf(`
+CREATE TABLE projection_projects (
+  project_id TEXT PRIMARY KEY,
+  title TEXT,
+  workspace_root TEXT,
+  updated_at TEXT,
+  deleted_at TEXT,
+  archived_at TEXT
+);
+INSERT INTO projection_projects VALUES ('p-coord', 'CoordProj', '%s', '2026-12-20T04:00:00Z', NULL, NULL);
+INSERT INTO projection_projects VALUES ('p-absent', 'AbsentProj', '%s', '2026-12-20T03:00:00Z', NULL, NULL);
+INSERT INTO projection_projects VALUES ('p-corrupt', 'CorruptProj', '%s', '2026-12-20T02:00:00Z', NULL, NULL);
+INSERT INTO projection_projects VALUES ('p-notable', 'NoTableProj', '%s', '2026-12-20T01:00:00Z', NULL, NULL);
+`,
+		strings.ReplaceAll(wsCoord, "'", "''"),
+		strings.ReplaceAll(wsAbsent, "'", "''"),
+		strings.ReplaceAll(wsCorrupt, "'", "''"),
+		strings.ReplaceAll(wsNoTable, "'", "''"),
+	)
+	//nolint:gosec // G204: test seeds a temporary sqlite3 database inside t.TempDir().
+	stateCmd := exec.CommandContext(ctx, sqlite3Bin, stateDB)
+	stateCmd.Stdin = strings.NewReader(stateSQL)
+	if out, err := stateCmd.CombinedOutput(); err != nil {
+		t.Fatalf("seed statev2.sqlite failed: %v: %s", err, string(out))
+	}
+
+	collected, err := CollectMachineBoardWithContexts(ctx, CollectorConfig{
+		T3UserdataDir: userdata,
+		MachineID:     "devbox",
+		MachineName:   "Devbox",
+		SQLite3Bin:    sqlite3Bin,
+		SQLiteTimeout: DefaultSQLiteTimeout,
+	})
+	if err != nil {
+		t.Fatalf("CollectMachineBoardWithContexts failed: %v", err)
+	}
+	if len(collected.Report.Projects) != 4 {
+		t.Fatalf("expected 4 projects, got %d", len(collected.Report.Projects))
+	}
+	for _, p := range collected.Report.Projects {
+		if !p.HasBoardMd {
+			t.Fatalf("expected HasBoardMd=true for project %s", p.ProjectID)
+		}
+	}
+	if len(collected.ProjectRoots) != 4 {
+		t.Fatalf("expected 4 tracked ProjectRoots, got %+v", collected.ProjectRoots)
+	}
+	// Verify coord.db took precedence over stale board.md for p-coord, and all 3 fallbacks worked.
+	wsIDs := make(map[string]coreboard.WorkstreamPhase)
+	for _, ws := range collected.Report.Workstreams {
+		wsIDs[ws.ID] = ws.Phase
+	}
+	for _, want := range []struct {
+		id    string
+		phase coreboard.WorkstreamPhase
+	}{
+		{"T-2", coreboard.WorkstreamWorking},
+		{"T-3", coreboard.WorkstreamReadyForReview},
+		{"T-4", coreboard.WorkstreamMergedAwaitingDeploy},
+		{"T-5", coreboard.WorkstreamBlocked},
+		{"L-1", coreboard.WorkstreamWorking},
+		{"C-1", coreboard.WorkstreamWorking},
+		{"N-1", coreboard.WorkstreamWorking},
+	} {
+		if got, exists := wsIDs[want.id]; !exists || got != want.phase {
+			t.Fatalf("workstream %s = (%q, %v), want %q", want.id, got, exists, want.phase)
+		}
+	}
+	if len(collected.Report.WaitingOnYou) != 1 || collected.Report.WaitingOnYou[0].Headline != "Approve release window" {
+		t.Fatalf("expected coord.db waiting item (not stale board.md), got %+v", collected.Report.WaitingOnYou)
+	}
+
+	// 5. Verify cheap stat fingerprint in sync.go detects coord.db / board.md updates and ignores symlinks.
+	fp1 := ReadProjectBoardsStamp(collected.ProjectRoots)
+	fp2 := ReadProjectBoardsStamp(collected.ProjectRoots)
+	if fp1 != fp2 {
+		t.Fatal("ReadProjectBoardsStamp should be deterministic when unchanged")
+	}
+	if writeErr := os.WriteFile(filepath.Join(wsAbsent, ".t3-project", "board.md"), []byte("## Waiting on You\n- **Updated:** now\n"), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	fp3 := ReadProjectBoardsStamp(collected.ProjectRoots)
+	if fp3 == fp1 {
+		t.Fatal("ReadProjectBoardsStamp failed to detect board.md change")
+	}
+	// Symlinked .t3-project directory must not be followed by ReadProjectBoardsStamp.
+	fpSym1 := ReadProjectBoardsStamp([]string{wsSymDir})
+	if writeErr := os.WriteFile(filepath.Join(coordDir, "board.md"), []byte("mutated via target"), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	fpSym2 := ReadProjectBoardsStamp([]string{wsSymDir})
+	if fpSym1 != fpSym2 {
+		t.Fatal("ReadProjectBoardsStamp followed symlinked .t3-project directory")
+	}
+
+	// Symlinked workspaceRoot itself must not be followed by ReadProjectBoardsStamp.
+	wsSymRoot := filepath.Join(tmp, "proj-sym-root")
+	if symErr := os.Symlink(wsCoord, wsSymRoot); symErr != nil {
+		t.Fatal(symErr)
+	}
+	fpRoot1 := ReadProjectBoardsStamp([]string{wsSymRoot})
+	if writeErr := os.WriteFile(filepath.Join(coordDir, "board.md"), []byte("mutated via root target"), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	fpRoot2 := ReadProjectBoardsStamp([]string{wsSymRoot})
+	if fpRoot1 != fpRoot2 {
+		t.Fatal("ReadProjectBoardsStamp followed symlinked workspaceRoot")
+	}
+
+	// 6. Symlinked coord.db-wal and coord.db-shm sidecars must be refused before invoking sqlite3.
+	wsSymSidecar := filepath.Join(tmp, "proj-sym-sidecar")
+	sidecarDir := filepath.Join(wsSymSidecar, ".t3-project")
+	if mkErr := os.MkdirAll(sidecarDir, 0o700); mkErr != nil {
+		t.Fatal(mkErr)
+	}
+	//nolint:gosec // G204: test seeds a temporary sqlite3 database inside t.TempDir().
+	sidecarSeed := exec.CommandContext(ctx, sqlite3Bin, filepath.Join(sidecarDir, "coord.db"))
+	sidecarSeed.Stdin = strings.NewReader(seedCoordSQL + "\nPRAGMA wal_checkpoint(TRUNCATE);\n")
+	if out, seedErr := sidecarSeed.CombinedOutput(); seedErr != nil {
+		t.Fatalf("seed sidecar coord.db failed: %v: %s", seedErr, string(out))
+	}
+	sidecarTarget := filepath.Join(tmp, "sidecar-target.bin")
+	if writeErr := os.WriteFile(sidecarTarget, []byte("dummy"), 0o600); writeErr != nil {
+		t.Fatal(writeErr)
+	}
+	walLink := filepath.Join(sidecarDir, "coord.db-wal")
+	if rmErr := os.Remove(walLink); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		t.Fatal(rmErr)
+	}
+	if symErr := os.Symlink(sidecarTarget, walLink); symErr != nil {
+		t.Fatal(symErr)
+	}
+	if _, okWal := ReadProjectCoordDB(ctx, wsSymSidecar, sqlite3Bin, DefaultSQLiteTimeout); okWal {
+		t.Fatal("expected symlinked coord.db-wal to be refused")
+	}
+	if rmErr := os.Remove(walLink); rmErr != nil {
+		t.Fatal(rmErr)
+	}
+	shmLink := filepath.Join(sidecarDir, "coord.db-shm")
+	if rmErr := os.Remove(shmLink); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		t.Fatal(rmErr)
+	}
+	if symErr := os.Symlink(sidecarTarget, shmLink); symErr != nil {
+		t.Fatal(symErr)
+	}
+	if _, okShm := ReadProjectCoordDB(ctx, wsSymSidecar, sqlite3Bin, DefaultSQLiteTimeout); okShm {
+		t.Fatal("expected symlinked coord.db-shm to be refused")
+	}
+	if rmErr := os.Remove(shmLink); rmErr != nil {
+		t.Fatal(rmErr)
+	}
+	if _, okClean := ReadProjectCoordDB(ctx, wsSymSidecar, sqlite3Bin, DefaultSQLiteTimeout); !okClean {
+		t.Fatal("expected valid coord.db without symlinked sidecars to succeed")
+	}
+
+	// 7. Multi-megabyte details & verification cells + >128 waiting rows must succeed,
+	// truncate cleanly under MaxSQLiteStdoutBytes, and not starve workstreams.
+	wsBig := filepath.Join(tmp, "proj-big-cells")
+	bigDir := filepath.Join(wsBig, ".t3-project")
+	if mkErr := os.MkdirAll(bigDir, 0o700); mkErr != nil {
+		t.Fatal(mkErr)
+	}
+	bigDB := filepath.Join(bigDir, "coord.db")
+	var bigSQL strings.Builder
+	bigSQL.WriteString(`
+PRAGMA journal_mode=WAL;
+CREATE TABLE tasks (
+  id TEXT PRIMARY KEY,
+  workstream TEXT,
+  title TEXT,
+  details TEXT,
+  status TEXT,
+  stage TEXT,
+  kind TEXT,
+  pool TEXT,
+  owner TEXT,
+  owned_paths TEXT,
+  branch TEXT,
+  pr_url TEXT,
+  thread_ref TEXT,
+  blocked_by TEXT,
+  requires_deploy INTEGER,
+  verification TEXT,
+  deployed_at TEXT,
+  cancel_reason TEXT,
+  created_at TEXT,
+  updated_at TEXT,
+  completed_at TEXT
+);
+INSERT INTO tasks VALUES (
+  'T-BIG', 'Board', 'Huge cell task',
+  'prefix-detail-' || replace(hex(zeroblob(3000000)), '00', 'A'),
+  'ready', 'awaiting review', 'assigned', '', 'worker-big', 'internal/board/',
+  'feat/big', 'https://github.com/n0mahd/mixtape/pull/999', 'thr-big', '',
+  0, 'prefix-verify-' || replace(hex(zeroblob(3000000)), '00', 'B'), NULL, '',
+  '2026-12-20T01:00:00Z', '2026-12-20T05:00:00Z', NULL
+);
+`)
+	for i := range coreboard.MaxNeeds + 12 {
+		fmt.Fprintf(&bigSQL,
+			"INSERT INTO tasks VALUES ('W-%03d', 'Ops', 'Waiting item %d', 'detail %d', 'waiting', 'waiting', 'assigned', '', '', '', '', '', '', '', 0, '', NULL, '', '2026-12-20T01:00:00Z', '2026-12-20T04:00:%02dZ', NULL);\n",
+			i, i, i, i%60,
+		)
+	}
+	//nolint:gosec // G204: test seeds a temporary sqlite3 database inside t.TempDir().
+	bigCmd := exec.CommandContext(ctx, sqlite3Bin, bigDB)
+	bigCmd.Stdin = strings.NewReader(bigSQL.String())
+	if out, seedErr := bigCmd.CombinedOutput(); seedErr != nil {
+		t.Fatalf("seed big coord.db failed: %v: %s", seedErr, string(out))
+	}
+
+	bigParsed, okBig := ReadProjectCoordDB(ctx, wsBig, sqlite3Bin, DefaultSQLiteTimeout)
+	if !okBig {
+		t.Fatal("expected ReadProjectCoordDB to succeed on multi-megabyte cells")
+	}
+	if len(bigParsed.WaitingOnYou) != coreboard.MaxNeeds {
+		t.Fatalf("expected %d waiting items, got %d", coreboard.MaxNeeds, len(bigParsed.WaitingOnYou))
+	}
+	if len(bigParsed.Workstreams) != 1 || bigParsed.Workstreams[0].ID != "T-BIG" {
+		t.Fatalf("expected T-BIG workstream not to be starved by >%d waiting rows, got %+v", coreboard.MaxNeeds, bigParsed.Workstreams)
+	}
+	bigWS := bigParsed.Workstreams[0]
+	if bigWS.Notes == nil || !strings.HasPrefix(*bigWS.Notes, "prefix-detail-") || len(*bigWS.Notes) > coreboard.MaxSnippetBytes {
+		t.Fatalf("expected truncated Notes starting with prefix-detail-, got len=%d val=%v", len(derefStr(bigWS.Notes)), bigWS.Notes)
+	}
+	if bigWS.Verification == nil || !strings.HasPrefix(*bigWS.Verification, "prefix-verify-") || len(*bigWS.Verification) > coreboard.MaxHeadlineBytes {
+		t.Fatalf("expected truncated Verification starting with prefix-verify-, got len=%d val=%v", len(derefStr(bigWS.Verification)), bigWS.Verification)
+	}
+}
+
+func derefStr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
+func TestCoordDBReadOnlyImmutableFallbackAndURIEncoding(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "plain absolute path",
+			in:   "/tmp/proj/.t3-project/coord.db",
+			want: "file:/tmp/proj/.t3-project/coord.db?mode=ro&immutable=1",
+		},
+		{
+			name: "spaces and percent question hash",
+			in:   "/tmp/my proj 100% ?v=1#frag/.t3-project/coord.db",
+			want: "file:/tmp/my proj 100%25 %3Fv=1%23frag/.t3-project/coord.db?mode=ro&immutable=1",
+		},
+		{
+			name: "double leading slash collapsed",
+			in:   "//tmp/proj/.t3-project/coord.db",
+			want: "file:/tmp/proj/.t3-project/coord.db?mode=ro&immutable=1",
+		},
+	}
+	for _, tc := range cases {
+		if got := sqlite3ReadOnlyImmutableURI(tc.in); got != tc.want {
+			t.Fatalf("%s: sqlite3ReadOnlyImmutableURI(%q) = %q, want %q", tc.name, tc.in, got, tc.want)
+		}
+	}
+
+	sqlite3Bin := FindSQLite3Binary()
+	if sqlite3Bin == "" {
+		t.Skip("sqlite3 CLI not found on PATH")
+	}
+	ctx := t.Context()
+
+	// Guardrails: runSQLite3JSON rejects leading '-' and 'file:' URIs;
+	// runSQLite3JSONImmutable rejects relative paths, leading '-', and 'file:' URIs.
+	if _, err := runSQLite3JSON(ctx, sqlite3Bin, "-readonly", "SELECT 1;", DefaultSQLiteTimeout); err == nil {
+		t.Fatal("expected runSQLite3JSON to reject leading '-'")
+	}
+	if _, err := runSQLite3JSON(ctx, sqlite3Bin, "file:/tmp/x.db?mode=ro", "SELECT 1;", DefaultSQLiteTimeout); err == nil {
+		t.Fatal("expected runSQLite3JSON to reject file: URI")
+	}
+	if _, err := runSQLite3JSONImmutable(ctx, sqlite3Bin, "relative/coord.db", "SELECT 1;", DefaultSQLiteTimeout); err == nil {
+		t.Fatal("expected runSQLite3JSONImmutable to reject relative path")
+	}
+	if _, err := runSQLite3JSONImmutable(ctx, sqlite3Bin, "file:/tmp/x.db", "SELECT 1;", DefaultSQLiteTimeout); err == nil {
+		t.Fatal("expected runSQLite3JSONImmutable to reject file: URI")
+	}
+
+	// End-to-end: checkpointed WAL coord.db with no -wal/-shm sidecars inside a
+	// workspace path containing spaces, '?', '#', and '%'.
+	tmp := t.TempDir()
+	wsSpecial := filepath.Join(tmp, "proj with spaces 100% ?q=1#hash")
+	t3Dir := filepath.Join(wsSpecial, ".t3-project")
+	if err := os.MkdirAll(t3Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(t3Dir, "coord.db")
+	seedSQL := `
+PRAGMA journal_mode=WAL;
+CREATE TABLE tasks (
+  id TEXT PRIMARY KEY,
+  workstream TEXT,
+  title TEXT,
+  details TEXT,
+  status TEXT,
+  stage TEXT,
+  kind TEXT,
+  pool TEXT,
+  owner TEXT,
+  owned_paths TEXT,
+  branch TEXT,
+  pr_url TEXT,
+  thread_ref TEXT,
+  blocked_by TEXT,
+  requires_deploy INTEGER,
+  verification TEXT,
+  deployed_at TEXT,
+  cancel_reason TEXT,
+  created_at TEXT,
+  updated_at TEXT,
+  completed_at TEXT
+);
+INSERT INTO tasks VALUES (
+  'T-IMM', 'Board', 'Immutable WAL fallback task', 'verified via URI',
+  'working', 'implementing', 'assigned', '', 'worker-imm', 'internal/board/',
+  'feat/imm', '', 'thr-imm', '', 0, '', NULL, '',
+  '2026-12-21T01:00:00Z', '2026-12-21T02:00:00Z', NULL
+);
+PRAGMA wal_checkpoint(TRUNCATE);
+`
+	//nolint:gosec // G204: test seeds a temporary sqlite3 database inside t.TempDir().
+	seedCmd := exec.CommandContext(ctx, sqlite3Bin, dbPath)
+	seedCmd.Stdin = strings.NewReader(seedSQL)
+	if out, err := seedCmd.CombinedOutput(); err != nil {
+		t.Fatalf("seed special coord.db failed: %v: %s", err, string(out))
+	}
+	for _, sidecar := range []string{"coord.db-wal", "coord.db-shm"} {
+		if err := os.Remove(filepath.Join(t3Dir, sidecar)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+	}
+
+	// Directly verify runSQLite3JSONImmutable opens the special-char WAL DB.
+	immRows, err := runSQLite3JSONImmutable(ctx, sqlite3Bin, dbPath, "SELECT id, title FROM tasks;", DefaultSQLiteTimeout)
+	if err != nil {
+		t.Fatalf("runSQLite3JSONImmutable failed: %v", err)
+	}
+	if len(immRows) != 1 || mapStr(immRows[0], "id") != "T-IMM" {
+		t.Fatalf("unexpected immutable rows: %+v", immRows)
+	}
+
+	// Verify ReadProjectCoordDB succeeds with no sidecars in normal mode.
+	parsed, ok := ReadProjectCoordDB(ctx, wsSpecial, sqlite3Bin, DefaultSQLiteTimeout)
+	if !ok || len(parsed.Workstreams) != 1 || parsed.Workstreams[0].ID != "T-IMM" {
+		t.Fatalf("expected ReadProjectCoordDB to succeed on special-char WAL DB without sidecars, ok=%v parsed=%+v", ok, parsed)
+	}
+
+	// Force the immutable fallback path deterministically on Linux/macOS by removing
+	// any sidecars and making .t3-project read-only (0500) so plain `sqlite3 -readonly`
+	// cannot create -shm.
+	if os.Geteuid() != 0 {
+		for _, sidecar := range []string{"coord.db-wal", "coord.db-shm"} {
+			if err := os.Remove(filepath.Join(t3Dir, sidecar)); err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+		}
+		//nolint:gosec // G302: directory requires execute bit (0500) for traversal while blocking -shm creation.
+		if err := os.Chmod(t3Dir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			//nolint:gosec // G302: restore owner-only directory permissions for t.TempDir cleanup.
+			if err := os.Chmod(t3Dir, 0o700); err != nil {
+				t.Errorf("restore dir permissions: %v", err)
+			}
+		})
+
+		if _, plainErr := runSQLite3JSON(ctx, sqlite3Bin, dbPath, "SELECT id FROM tasks;", DefaultSQLiteTimeout); plainErr == nil {
+			t.Fatal("expected plain sqlite3 -readonly to fail on 0500 dir without -shm")
+		}
+		parsedRO, okRO := ReadProjectCoordDB(ctx, wsSpecial, sqlite3Bin, DefaultSQLiteTimeout)
+		if !okRO || len(parsedRO.Workstreams) != 1 || parsedRO.Workstreams[0].ID != "T-IMM" {
+			t.Fatalf("expected ReadProjectCoordDB immutable fallback to succeed on read-only dir without sidecars, ok=%v parsed=%+v", okRO, parsedRO)
+		}
+	}
+}
