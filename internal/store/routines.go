@@ -6,6 +6,8 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -17,6 +19,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/routines"
 	"github.com/n0mahd/mixtape/internal/core/scan"
 	"github.com/n0mahd/mixtape/internal/safefs"
+	"golang.org/x/sys/unix"
 )
 
 // LoadRoutines reads all backed-up routines under <knowledge>/routines/<slug>/
@@ -260,11 +263,10 @@ func loadOneRoutine(
 			addProblem(gatePath, "is a symlink; Mixtape doesn't follow links in the store")
 		case !gInfo.Mode().IsRegular():
 			addProblem(gatePath, "skipped: not a regular file")
+		case gInfo.Mode().Perm()&0o111 != 0:
+			addProblem(gatePath, "gate.sh has executable permissions; backed-up gate scripts must be non-executable (0644)")
 		default:
-			if gInfo.Mode().Perm()&0o111 != 0 {
-				addProblem(gatePath, "gate.sh has executable permissions; backed-up gate scripts must be non-executable (0644)")
-			}
-			if gateText, gateOK := readRoutineFileText(folder, rtPath, routines.GateScriptFile, int64(routines.MaxGateScriptBytes), true, budget, maxBytes, budgetExhausted, noteBudgetExceeded, addProblem); gateOK {
+			if gateText, gateOK := readNonExecutableGateFile(folder, rtPath, gInfo, int64(routines.MaxGateScriptBytes), budget, maxBytes, budgetExhausted, noteBudgetExceeded, addProblem); gateOK {
 				gateFlags := scanWith(gateText, scan.FormatCode)
 				view.GateScript = &routines.RoutineFile{
 					RelPath: routines.GateScriptFile,
@@ -290,6 +292,109 @@ func loadOneRoutine(
 	}
 	view.Flags = combinedFlags
 	return view, true
+}
+
+func readNonExecutableGateFile(
+	folder *safefs.Root,
+	rtPath string,
+	expectedInfo os.FileInfo,
+	maxFileBytes int64,
+	budget *int64,
+	maxBytes int64,
+	budgetExhausted *bool,
+	noteBudgetExceeded func(fullPath string),
+	addProblem func(fullPath, msg string),
+) (string, bool) {
+	fullPath := filepath.Join(rtPath, routines.GateScriptFile)
+	if *budgetExhausted || *budget >= maxBytes {
+		noteBudgetExceeded(fullPath)
+		return "", false
+	}
+	rem := maxBytes - *budget
+	capBytes := maxFileBytes
+	budgetCapped := false
+	if rem < capBytes {
+		capBytes = rem
+		budgetCapped = true
+	}
+	if expectedInfo.Size() > capBytes {
+		if budgetCapped {
+			noteBudgetExceeded(fullPath)
+		} else {
+			addProblem(fullPath, fmt.Sprintf("skipped: larger than %d bytes", maxFileBytes))
+		}
+		return "", false
+	}
+
+	f, openErr := folder.OpenFile(routines.GateScriptFile, os.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
+	if openErr != nil {
+		switch {
+		case errors.Is(openErr, os.ErrNotExist):
+			return "", false
+		case errors.Is(openErr, unix.ELOOP):
+			addProblem(fullPath, "is a symlink; Mixtape doesn't follow links in the store")
+		default:
+			addProblem(fullPath, fmt.Sprintf("can't read: %s", describeRootErr(openErr)))
+		}
+		return "", false
+	}
+	defer closeQuiet(f)
+
+	finfo, statErr := f.Stat()
+	if statErr != nil {
+		addProblem(fullPath, fmt.Sprintf("can't stat: %s", describeRootErr(statErr)))
+		return "", false
+	}
+	if !finfo.Mode().IsRegular() {
+		addProblem(fullPath, "skipped: not a regular file")
+		return "", false
+	}
+	if !sameDeviceInode(expectedInfo, finfo) {
+		addProblem(fullPath, "file changed while opening")
+		return "", false
+	}
+	if finfo.Mode().Perm()&0o111 != 0 {
+		addProblem(fullPath, "gate.sh has executable permissions; backed-up gate scripts must be non-executable (0644)")
+		return "", false
+	}
+	if finfo.Size() > capBytes {
+		if budgetCapped {
+			noteBudgetExceeded(fullPath)
+		} else {
+			addProblem(fullPath, fmt.Sprintf("skipped: larger than %d bytes", maxFileBytes))
+		}
+		return "", false
+	}
+
+	limit := int64(math.MaxInt64)
+	if capBytes < math.MaxInt64 {
+		limit = capBytes + 1
+	}
+	data, readErr := io.ReadAll(io.LimitReader(f, limit))
+	if readErr != nil {
+		addProblem(fullPath, fmt.Sprintf("can't read: %s", describeRootErr(readErr)))
+		return "", false
+	}
+	if int64(len(data)) > capBytes {
+		if budgetCapped {
+			noteBudgetExceeded(fullPath)
+		} else {
+			addProblem(fullPath, fmt.Sprintf("skipped: larger than %d bytes", maxFileBytes))
+		}
+		return "", false
+	}
+
+	*budget += int64(len(data))
+	if !utf8.Valid(data) {
+		addProblem(fullPath, "can't read: file is not UTF-8")
+		return "", false
+	}
+	text := string(data)
+	if strings.ContainsRune(text, 0) {
+		addProblem(fullPath, "can't read: file contains a NUL byte")
+		return "", false
+	}
+	return text, true
 }
 
 func readRoutineFileText(

@@ -100,7 +100,10 @@ func applyTopLevelEntry(cfg *RoutineConfig, entry tomlEntry, hasSchema, hasSourc
 		if !ok {
 			return errors.New("`schema` must be a non-negative integer")
 		}
-		cfg.Schema = int(n)
+		if n != SchemaVersion {
+			return fmt.Errorf("unsupported routine.toml schema %d (expected %d)", n, SchemaVersion)
+		}
+		cfg.Schema = SchemaVersion
 		*hasSchema = true
 	case "source":
 		s, ok := entry.val.asString()

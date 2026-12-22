@@ -10,6 +10,7 @@ import (
 
 	"github.com/n0mahd/mixtape/internal/core/routines"
 	"github.com/n0mahd/mixtape/internal/core/scan"
+	"github.com/n0mahd/mixtape/internal/safefs"
 )
 
 func TestLoadRoutinesEmptyAndValid(t *testing.T) {
@@ -160,6 +161,9 @@ func TestLoadRoutinesSymlinkNonUTF8NULAndExecutableGate(t *testing.T) {
 	if views[0].Config.Slug != "exec-gate" || views[1].Config.Slug != "sym-gate" {
 		t.Fatalf("unexpected slugs: %q, %q", views[0].Config.Slug, views[1].Config.Slug)
 	}
+	if views[0].GateScript != nil {
+		t.Fatalf("executable gate.sh must never be populated in RoutineView: %+v", views[0].GateScript)
+	}
 	if views[1].GateScript != nil {
 		t.Fatalf("symlinked gate.sh leaked: %+v", views[1].GateScript)
 	}
@@ -196,4 +200,100 @@ func TestLoadRoutinesSharedBudgetEnforced(t *testing.T) {
 	if !sawBudget {
 		t.Fatalf("expected read budget problem, got %+v", probs)
 	}
+}
+
+func TestReadNonExecutableGateFileTOCTOU(t *testing.T) {
+	t.Run("chmod executable between lstat and open is rejected on fd", func(t *testing.T) {
+		rtDir := t.TempDir()
+		gatePath := filepath.Join(rtDir, routines.GateScriptFile)
+		if err := os.WriteFile(gatePath, []byte("echo ok\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		folder, err := safefs.OpenRootNoSymlinkAncestors(rtDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeQuiet(folder)
+
+		preInfo, err := folder.Lstat(routines.GateScriptFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Simulate chmod +x race between Lstat and OpenFile.
+		if err := os.Chmod(gatePath, 0o755); err != nil { //nolint:gosec // intentional test fixture for chmod TOCTOU detection
+			t.Fatal(err)
+		}
+
+		var used int64
+		var exhausted bool
+		var msgs []string
+		got, ok := readNonExecutableGateFile(
+			folder,
+			rtDir,
+			preInfo,
+			int64(routines.MaxGateScriptBytes),
+			&used,
+			catalogMaxSnapshotBytes,
+			&exhausted,
+			func(string) { exhausted = true },
+			func(_, msg string) { msgs = append(msgs, msg) },
+		)
+		if ok || got != "" {
+			t.Fatalf("expected fd-pinned permission check to reject executable gate.sh, got ok=%v text=%q", ok, got)
+		}
+		if len(msgs) == 0 || !strings.Contains(msgs[0], "non-executable (0644)") {
+			t.Fatalf("expected non-executable (0644) problem, got %v", msgs)
+		}
+	})
+
+	t.Run("inode swap between lstat and open is rejected on fd", func(t *testing.T) {
+		rtDir := t.TempDir()
+		gatePath := filepath.Join(rtDir, routines.GateScriptFile)
+		if err := os.WriteFile(gatePath, []byte("echo old\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		folder, err := safefs.OpenRootNoSymlinkAncestors(rtDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeQuiet(folder)
+
+		preInfo, err := folder.Lstat(routines.GateScriptFile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Hold the old inode open so the filesystem allocates a distinct inode for the replacement.
+		hold, err := os.Open(gatePath) //nolint:gosec // test fixture
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeQuiet(hold)
+		if err := os.Remove(gatePath); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(gatePath, []byte("echo swapped\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		var used int64
+		var exhausted bool
+		var msgs []string
+		got, ok := readNonExecutableGateFile(
+			folder,
+			rtDir,
+			preInfo,
+			int64(routines.MaxGateScriptBytes),
+			&used,
+			catalogMaxSnapshotBytes,
+			&exhausted,
+			func(string) { exhausted = true },
+			func(_, msg string) { msgs = append(msgs, msg) },
+		)
+		if ok || got != "" {
+			t.Fatalf("expected fd-pinned (dev, ino) check to reject swapped gate.sh, got ok=%v text=%q", ok, got)
+		}
+		if len(msgs) == 0 || !strings.Contains(msgs[0], "file changed while opening") {
+			t.Fatalf("expected file changed while opening problem, got %v", msgs)
+		}
+	})
 }

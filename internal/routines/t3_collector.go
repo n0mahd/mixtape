@@ -106,7 +106,10 @@ func CollectT3Routines(ctx context.Context, opts T3CollectOptions) (coreroutines
 		nowFn = time.Now
 	}
 	fetchedAt := nowFn().Unix()
-	cleanMachine := sanitizeOptionalLabel(opts.Machine, coreroutines.MaxMachineLen)
+	cleanMachine, machineOK := sanitizeMetadataField(opts.Machine, coreroutines.MaxMachineLen)
+	if !machineOK {
+		return coreroutines.RemoteSnapshot{}, errors.New("t3 machine label contains secret-shaped content")
+	}
 
 	baseSnap := coreroutines.RemoteSnapshot{
 		Source:            coreroutines.SourceT3,
@@ -252,11 +255,30 @@ func validateT3DB(dataRoot *safefs.Root, cleanDir string) (string, bool, error) 
 		}
 		return "", false, fmt.Errorf("cannot inspect %s: %w", t3DBFilename, err)
 	}
+	dbPath := filepath.Join(cleanDir, t3DBFilename)
+	if strings.ContainsRune(dbPath, 0) || strings.HasPrefix(dbPath, "-") || strings.HasPrefix(strings.ToLower(dbPath), "file:") {
+		return "", false, fmt.Errorf("%w: unsafe sqlite3 database path", safefs.ErrInvalidPath)
+	}
+	verifiedInfo, vErr := verifyT3DBFiles(dataRoot, dbPath)
+	if vErr != nil {
+		return "", false, vErr
+	}
+	if verifiedInfo.Size() == 0 && linfo.Size() == 0 {
+		return "", false, nil
+	}
+	return dbPath, true, nil
+}
+
+func verifyT3DBFiles(dataRoot *safefs.Root, dbPath string) (os.FileInfo, error) {
+	linfo, err := dataRoot.Lstat(t3DBFilename)
+	if err != nil {
+		return nil, fmt.Errorf("cannot inspect %s: %w", t3DBFilename, err)
+	}
 	if linfo.Mode()&os.ModeSymlink != 0 {
-		return "", false, fmt.Errorf("%w: refusing symlinked %s", safefs.ErrSymlink, t3DBFilename)
+		return nil, fmt.Errorf("%w: refusing symlinked %s", safefs.ErrSymlink, t3DBFilename)
 	}
 	if !linfo.Mode().IsRegular() {
-		return "", false, fmt.Errorf("%w: refusing non-regular %s", safefs.ErrNotRegular, t3DBFilename)
+		return nil, fmt.Errorf("%w: refusing non-regular %s", safefs.ErrNotRegular, t3DBFilename)
 	}
 	for _, sidecar := range t3DBSidecars {
 		sinfo, sErr := dataRoot.Lstat(sidecar)
@@ -264,27 +286,19 @@ func validateT3DB(dataRoot *safefs.Root, cleanDir string) (string, bool, error) 
 			if errors.Is(sErr, os.ErrNotExist) {
 				continue
 			}
-			return "", false, fmt.Errorf("cannot inspect %s: %w", sidecar, sErr)
+			return nil, fmt.Errorf("cannot inspect %s: %w", sidecar, sErr)
 		}
 		if sinfo.Mode()&os.ModeSymlink != 0 {
-			return "", false, fmt.Errorf("%w: refusing symlinked %s", safefs.ErrSymlink, sidecar)
+			return nil, fmt.Errorf("%w: refusing symlinked %s", safefs.ErrSymlink, sidecar)
 		}
 		if !sinfo.Mode().IsRegular() {
-			return "", false, fmt.Errorf("%w: refusing non-regular %s", safefs.ErrNotRegular, sidecar)
+			return nil, fmt.Errorf("%w: refusing non-regular %s", safefs.ErrNotRegular, sidecar)
 		}
 	}
-
-	dbPath := filepath.Join(cleanDir, t3DBFilename)
-	if strings.ContainsRune(dbPath, 0) || strings.HasPrefix(dbPath, "-") || strings.HasPrefix(strings.ToLower(dbPath), "file:") {
-		return "", false, fmt.Errorf("%w: unsafe sqlite3 database path", safefs.ErrInvalidPath)
-	}
 	if err := safefs.CheckNoSymlinksAlong(dbPath); err != nil {
-		return "", false, fmt.Errorf("refusing symlinked path to %s: %w", t3DBFilename, err)
+		return nil, fmt.Errorf("refusing symlinked path to %s: %w", t3DBFilename, err)
 	}
-	if linfo.Size() == 0 {
-		return "", false, nil
-	}
-	return dbPath, true, nil
+	return linfo, nil
 }
 
 func t3SidecarsAbsent(root *safefs.Root) bool {
@@ -298,12 +312,18 @@ func t3SidecarsAbsent(root *safefs.Root) bool {
 }
 
 func queryT3SQLite(ctx context.Context, sqlite3Bin string, dataRoot *safefs.Root, dbPath, sqlScript string, timeout time.Duration) ([]map[string]any, error) {
+	if _, err := verifyT3DBFiles(dataRoot, dbPath); err != nil {
+		return nil, err
+	}
 	rows, err := runSQLite3JSON(ctx, sqlite3Bin, dbPath, sqlScript, timeout)
 	if err == nil {
 		return rows, nil
 	}
 	if !t3SidecarsAbsent(dataRoot) {
 		return nil, err
+	}
+	if _, vErr := verifyT3DBFiles(dataRoot, dbPath); vErr != nil {
+		return nil, vErr
 	}
 	absDBPath := dbPath
 	if !filepath.IsAbs(absDBPath) {
@@ -490,8 +510,13 @@ type rawT3TaskRow struct {
 	updatedAt             string
 }
 
-func parseT3SQLRows(rows []map[string]any) (projects map[string]string, tasks []rawT3TaskRow, truncated bool) {
-	projects = make(map[string]string)
+type t3ProjectEntry struct {
+	label     string
+	hasSecret bool
+}
+
+func parseT3SQLRows(rows []map[string]any) (projects map[string]t3ProjectEntry, tasks []rawT3TaskRow, truncated bool) {
+	projects = make(map[string]t3ProjectEntry)
 	for _, row := range rows {
 		switch mapStr(row, "_k") {
 		case "project":
@@ -499,9 +524,11 @@ func parseT3SQLRows(rows []map[string]any) (projects map[string]string, tasks []
 			if pid == "" {
 				continue
 			}
-			label := sanitizeProjectName(mapStr(row, "title"), mapStr(row, "workspace_root"))
-			if label != "" {
-				projects[pid] = label
+			label, ok := sanitizeProjectName(mapStr(row, "title"), mapStr(row, "workspace_root"))
+			if !ok {
+				projects[pid] = t3ProjectEntry{hasSecret: true}
+			} else if label != "" {
+				projects[pid] = t3ProjectEntry{label: label}
 			}
 		case "task":
 			if len(tasks) >= coreroutines.MaxRoutines {
@@ -509,24 +536,24 @@ func parseT3SQLRows(rows []map[string]any) (projects map[string]string, tasks []
 				continue
 			}
 			tasks = append(tasks, rawT3TaskRow{
-				taskID:                strings.TrimSpace(mapStr(row, "task_id")),
-				title:                 strings.TrimSpace(mapStr(row, "title")),
+				taskID:                mapStr(row, "task_id"),
+				title:                 mapStr(row, "title"),
 				prompt:                mapStr(row, "prompt"),
 				enabled:               parseSQLiteBool(mapStr(row, "enabled")),
 				scheduleJSON:          strings.TrimSpace(mapStr(row, "schedule_json")),
 				projectID:             strings.TrimSpace(mapStr(row, "project_id")),
-				threadID:              strings.TrimSpace(mapStr(row, "thread_id")),
+				threadID:              mapStr(row, "thread_id"),
 				workspaceStrategyJSON: strings.TrimSpace(mapStr(row, "workspace_strategy_json")),
 				modelSelectionJSON:    strings.TrimSpace(mapStr(row, "model_selection_json")),
-				runtimeMode:           strings.TrimSpace(mapStr(row, "runtime_mode")),
-				interactionMode:       strings.TrimSpace(mapStr(row, "interaction_mode")),
-				threadMode:            strings.TrimSpace(mapStr(row, "thread_mode")),
-				sendMode:              strings.TrimSpace(mapStr(row, "send_mode")),
+				runtimeMode:           mapStr(row, "runtime_mode"),
+				interactionMode:       mapStr(row, "interaction_mode"),
+				threadMode:            mapStr(row, "thread_mode"),
+				sendMode:              mapStr(row, "send_mode"),
 				gateScript:            mapStr(row, "gate_script"),
-				createdBy:             strings.TrimSpace(mapStr(row, "created_by")),
-				creationSource:        strings.TrimSpace(mapStr(row, "creation_source")),
-				createdAt:             strings.TrimSpace(mapStr(row, "created_at")),
-				updatedAt:             strings.TrimSpace(mapStr(row, "updated_at")),
+				createdBy:             mapStr(row, "created_by"),
+				creationSource:        mapStr(row, "creation_source"),
+				createdAt:             mapStr(row, "created_at"),
+				updatedAt:             mapStr(row, "updated_at"),
 			})
 		}
 	}
@@ -566,17 +593,14 @@ type rawT3ModelSelection struct {
 	Options    *rawT3ModelOptions `json:"options"`
 }
 
-func projectT3TaskRow(raw rawT3TaskRow, projects map[string]string, machine string) (coreroutines.RemoteRoutine, bool) {
-	// Title is required and must never contain secrets.
-	title := sanitizeSingleLine(raw.title, coreroutines.MaxTitleLen)
-	if title == "" {
-		return coreroutines.RemoteRoutine{}, false
-	}
-	if _, hasSecret := secret.FirstLine(title); hasSecret {
+func projectT3TaskRow(raw rawT3TaskRow, projects map[string]t3ProjectEntry, machine string) (coreroutines.RemoteRoutine, bool) {
+	// Title is required and must never contain secrets or PEM blocks (pre- or post-sanitization).
+	title, okTitle := sanitizeMetadataField(raw.title, coreroutines.MaxTitleLen)
+	if !okTitle || title == "" {
 		return coreroutines.RemoteRoutine{}, false
 	}
 
-	// Strictly project schedule_json; fail closed if invalid or unknown type.
+	// Strictly project schedule_json; fail closed if invalid, unknown type, or secret-bearing.
 	sched, hasWebhook, okSched := projectScheduleJSON(raw.scheduleJSON)
 	if !okSched {
 		return coreroutines.RemoteRoutine{}, false
@@ -604,24 +628,51 @@ func projectT3TaskRow(raw rawT3TaskRow, projects map[string]string, machine stri
 		}
 	}
 
-	extID := sanitizeOptionalIdentifier(raw.taskID, coreroutines.MaxExternalIDLen)
+	extID, okExtID := sanitizeMetadataIdentifier(raw.taskID, coreroutines.MaxExternalIDLen)
+	if !okExtID {
+		return coreroutines.RemoteRoutine{}, false
+	}
 	slug := coreroutines.DeriveRoutineSlug(machine, title, extID)
 
-	projectLabel := projects[raw.projectID]
+	proj := projects[raw.projectID]
+	if proj.hasSecret {
+		return coreroutines.RemoteRoutine{}, false
+	}
+	projectLabel := proj.label
 	if projectLabel != "" && coreroutines.ValidateProjectLabel(projectLabel) != nil {
 		projectLabel = ""
 	}
 
-	execSpec := coreroutines.ExecutionSpec{
-		RuntimeMode:     sanitizeOptionalLabel(raw.runtimeMode, coreroutines.MaxLabelLen),
-		InteractionMode: sanitizeOptionalLabel(raw.interactionMode, coreroutines.MaxLabelLen),
-		ThreadMode:      sanitizeOptionalLabel(raw.threadMode, coreroutines.MaxLabelLen),
-		SendMode:        sanitizeOptionalLabel(raw.sendMode, coreroutines.MaxLabelLen),
-		ThreadID:        sanitizeOptionalIdentifier(raw.threadID, coreroutines.MaxExternalIDLen),
+	runtimeMode, okRuntime := sanitizeMetadataField(raw.runtimeMode, coreroutines.MaxLabelLen)
+	interactionMode, okInteraction := sanitizeMetadataField(raw.interactionMode, coreroutines.MaxLabelLen)
+	threadMode, okThreadMode := sanitizeMetadataField(raw.threadMode, coreroutines.MaxLabelLen)
+	sendMode, okSendMode := sanitizeMetadataField(raw.sendMode, coreroutines.MaxLabelLen)
+	threadID, okThreadID := sanitizeMetadataIdentifier(raw.threadID, coreroutines.MaxExternalIDLen)
+	createdBy, okCreatedBy := sanitizeMetadataField(raw.createdBy, coreroutines.MaxLabelLen)
+	creationSource, okCreationSrc := sanitizeMetadataField(raw.creationSource, coreroutines.MaxLabelLen)
+	remoteRev, okUpdatedAt := sanitizeMetadataField(raw.updatedAt, coreroutines.MaxTimestampLen)
+	createdAt, okCreatedAt := sanitizeMetadataField(raw.createdAt, coreroutines.MaxTimestampLen)
+	if !okRuntime || !okInteraction || !okThreadMode || !okSendMode || !okThreadID ||
+		!okCreatedBy || !okCreationSrc || !okUpdatedAt || !okCreatedAt {
+		return coreroutines.RemoteRoutine{}, false
 	}
 
-	wsSpec := projectWorkspaceStrategyJSON(raw.workspaceStrategyJSON)
-	modelSpec := projectModelSelectionJSON(raw.modelSelectionJSON)
+	execSpec := coreroutines.ExecutionSpec{
+		RuntimeMode:     runtimeMode,
+		InteractionMode: interactionMode,
+		ThreadMode:      threadMode,
+		SendMode:        sendMode,
+		ThreadID:        threadID,
+	}
+
+	wsSpec, okWS := projectWorkspaceStrategyJSON(raw.workspaceStrategyJSON)
+	if !okWS {
+		return coreroutines.RemoteRoutine{}, false
+	}
+	modelSpec, okModel := projectModelSelectionJSON(raw.modelSelectionJSON)
+	if !okModel {
+		return coreroutines.RemoteRoutine{}, false
+	}
 
 	cfg := coreroutines.RoutineConfig{
 		Schema:            coreroutines.SchemaVersion,
@@ -634,16 +685,13 @@ func projectT3TaskRow(raw rawT3TaskRow, projects map[string]string, machine stri
 		Project:           projectLabel,
 		HasGateScript:     cleanGate != "",
 		HasWebhookTrigger: hasWebhook,
-		CreatedBy:         sanitizeOptionalLabel(raw.createdBy, coreroutines.MaxLabelLen),
-		CreationSource:    sanitizeOptionalLabel(raw.creationSource, coreroutines.MaxLabelLen),
+		CreatedBy:         createdBy,
+		CreationSource:    creationSource,
 		Schedule:          sched,
 		Execution:         execSpec,
 		WorkspaceStrategy: wsSpec,
 		Model:             modelSpec,
 	}
-
-	remoteRev := sanitizeOptionalLabel(raw.updatedAt, coreroutines.MaxTimestampLen)
-	createdAt := sanitizeOptionalLabel(raw.createdAt, coreroutines.MaxTimestampLen)
 
 	rt := coreroutines.RemoteRoutine{
 		Slug:       slug,
@@ -685,8 +733,13 @@ func projectScheduleJSON(rawJSON string) (coreroutines.ScheduleSpec, bool, bool)
 			spec.EveryMS = *raw.EveryMS
 		}
 	case coreroutines.ScheduleFixedTime:
-		spec.TimeOfDay = sanitizeOptionalLabel(raw.TimeOfDay, coreroutines.MaxScheduleFieldLen)
-		spec.Timezone = sanitizeOptionalLabel(raw.Timezone, coreroutines.MaxScheduleFieldLen)
+		tod, okTOD := sanitizeMetadataField(raw.TimeOfDay, coreroutines.MaxScheduleFieldLen)
+		tz, okTZ := sanitizeMetadataField(raw.Timezone, coreroutines.MaxScheduleFieldLen)
+		if !okTOD || !okTZ {
+			return coreroutines.ScheduleSpec{}, false, false
+		}
+		spec.TimeOfDay = tod
+		spec.Timezone = tz
 		if len(raw.Weekdays) > 0 {
 			wds := make([]int, 0, min(len(raw.Weekdays), coreroutines.MaxWeekdays))
 			for _, wd := range raw.Weekdays {
@@ -702,11 +755,21 @@ func projectScheduleJSON(rawJSON string) (coreroutines.ScheduleSpec, bool, bool)
 			spec.Weekdays = wds
 		}
 	case coreroutines.ScheduleOnce:
-		spec.RunAt = sanitizeOptionalLabel(raw.RunAt, coreroutines.MaxScheduleFieldLen)
-		spec.Timezone = sanitizeOptionalLabel(raw.Timezone, coreroutines.MaxScheduleFieldLen)
+		runAt, okRunAt := sanitizeMetadataField(raw.RunAt, coreroutines.MaxScheduleFieldLen)
+		tz, okTZ := sanitizeMetadataField(raw.Timezone, coreroutines.MaxScheduleFieldLen)
+		if !okRunAt || !okTZ {
+			return coreroutines.ScheduleSpec{}, false, false
+		}
+		spec.RunAt = runAt
+		spec.Timezone = tz
 	case coreroutines.ScheduleCron:
-		spec.Cron = sanitizeOptionalLabel(raw.Cron, coreroutines.MaxScheduleFieldLen)
-		spec.Timezone = sanitizeOptionalLabel(raw.Timezone, coreroutines.MaxScheduleFieldLen)
+		cronExpr, okCron := sanitizeMetadataField(raw.Cron, coreroutines.MaxScheduleFieldLen)
+		tz, okTZ := sanitizeMetadataField(raw.Timezone, coreroutines.MaxScheduleFieldLen)
+		if !okCron || !okTZ {
+			return coreroutines.ScheduleSpec{}, false, false
+		}
+		spec.Cron = cronExpr
+		spec.Timezone = tz
 	case coreroutines.ScheduleWebhook:
 		// SECURITY INVARIANT: reduce signature to boolean has_signature ONLY.
 		spec.HasSignature = jsonRawIsTruthyNonNull(raw.Signature)
@@ -714,7 +777,11 @@ func projectScheduleJSON(rawJSON string) (coreroutines.ScheduleSpec, bool, bool)
 			spec.MaxDeliveryAgeMinutes = *raw.MaxDeliveryAgeMinutes
 		}
 	case coreroutines.ScheduleEvent:
-		spec.Event = sanitizeOptionalLabel(raw.Event, coreroutines.MaxScheduleFieldLen)
+		ev, okEv := sanitizeMetadataField(raw.Event, coreroutines.MaxScheduleFieldLen)
+		if !okEv {
+			return coreroutines.ScheduleSpec{}, false, false
+		}
+		spec.Event = ev
 	}
 
 	if err := spec.Validate(); err != nil {
@@ -736,64 +803,86 @@ func jsonRawIsTruthyNonNull(raw json.RawMessage) bool {
 	}
 }
 
-func projectWorkspaceStrategyJSON(rawJSON string) coreroutines.WorkspaceStrategySpec {
+func projectWorkspaceStrategyJSON(rawJSON string) (coreroutines.WorkspaceStrategySpec, bool) {
 	if rawJSON == "" {
-		return coreroutines.WorkspaceStrategySpec{}
+		return coreroutines.WorkspaceStrategySpec{}, true
 	}
 	var raw rawT3WorkspaceStrategy
 	if err := json.Unmarshal([]byte(rawJSON), &raw); err != nil {
-		return coreroutines.WorkspaceStrategySpec{}
+		return coreroutines.WorkspaceStrategySpec{}, true
 	}
 	typ := raw.Type
 	if typ == "" {
 		typ = raw.Mode
 	}
+	cleanType, okType := sanitizeMetadataField(typ, coreroutines.MaxLabelLen)
+	cleanBaseRef, okBaseRef := sanitizeMetadataField(raw.BaseRef, coreroutines.MaxBaseRefLen)
+	if !okType || !okBaseRef {
+		return coreroutines.WorkspaceStrategySpec{}, false
+	}
 	spec := coreroutines.WorkspaceStrategySpec{
-		Type:            sanitizeOptionalLabel(typ, coreroutines.MaxLabelLen),
-		BaseRef:         sanitizeOptionalLabel(raw.BaseRef, coreroutines.MaxBaseRefLen),
+		Type:            cleanType,
+		BaseRef:         cleanBaseRef,
 		StartFromOrigin: raw.StartFromOrigin,
 	}
 	if spec.Validate() != nil {
-		return coreroutines.WorkspaceStrategySpec{}
+		return coreroutines.WorkspaceStrategySpec{}, true
 	}
-	return spec
+	return spec, true
 }
 
-func projectModelSelectionJSON(rawJSON string) coreroutines.ModelSpec {
+func projectModelSelectionJSON(rawJSON string) (coreroutines.ModelSpec, bool) {
 	if rawJSON == "" {
-		return coreroutines.ModelSpec{}
+		return coreroutines.ModelSpec{}, true
 	}
 	var raw rawT3ModelSelection
 	if err := json.Unmarshal([]byte(rawJSON), &raw); err != nil {
-		return coreroutines.ModelSpec{}
+		return coreroutines.ModelSpec{}, true
+	}
+	provider, okProv := sanitizeMetadataField(raw.Provider, coreroutines.MaxLabelLen)
+	instanceID, okInst := sanitizeMetadataIdentifier(raw.InstanceID, coreroutines.MaxExternalIDLen)
+	model, okModel := sanitizeMetadataField(raw.Model, coreroutines.MaxModelLen)
+	if !okProv || !okInst || !okModel {
+		return coreroutines.ModelSpec{}, false
 	}
 	spec := coreroutines.ModelSpec{
-		Provider:   sanitizeOptionalLabel(raw.Provider, coreroutines.MaxLabelLen),
-		InstanceID: sanitizeOptionalIdentifier(raw.InstanceID, coreroutines.MaxExternalIDLen),
-		Model:      sanitizeOptionalLabel(raw.Model, coreroutines.MaxModelLen),
+		Provider:   provider,
+		InstanceID: instanceID,
+		Model:      model,
 	}
 	if raw.Options != nil {
-		spec.ReasoningEffort = sanitizeOptionalLabel(raw.Options.ReasoningEffort, coreroutines.MaxLabelLen)
+		effort, okEffort := sanitizeMetadataField(raw.Options.ReasoningEffort, coreroutines.MaxLabelLen)
+		if !okEffort {
+			return coreroutines.ModelSpec{}, false
+		}
+		spec.ReasoningEffort = effort
 		if raw.Options.FastMode != nil {
 			v := *raw.Options.FastMode
 			spec.FastMode = &v
 		}
 	}
 	if spec.Validate() != nil {
-		return coreroutines.ModelSpec{}
+		return coreroutines.ModelSpec{}, true
 	}
-	return spec
+	return spec, true
 }
 
 // sanitizeProjectName derives a safe project slug/title without ever emitting a raw filesystem path.
-func sanitizeProjectName(title, workspaceRoot string) string {
-	candidate := sanitizeSingleLine(title, coreroutines.MaxProjectLen)
+// Returns ("", false) fail-closed if the raw or sanitized project metadata contains a secret or PEM block.
+func sanitizeProjectName(title, workspaceRoot string) (string, bool) {
+	candidate, okTitle := sanitizeMetadataField(title, coreroutines.MaxProjectLen)
+	if !okTitle {
+		return "", false
+	}
 	if candidate != "" && coreroutines.ValidateProjectLabel(candidate) == nil {
-		return candidate
+		return candidate, true
 	}
 	root := strings.TrimSpace(workspaceRoot)
 	if root == "" {
-		return ""
+		return "", true
+	}
+	if containsSecretOrPEM(root) {
+		return "", false
 	}
 	// Normalize both POSIX and Windows separators to extract only the final path basename.
 	normalized := strings.ReplaceAll(root, "\\", "/")
@@ -801,14 +890,31 @@ func sanitizeProjectName(title, workspaceRoot string) string {
 	if idx := strings.LastIndexByte(normalized, '/'); idx >= 0 {
 		normalized = normalized[idx+1:]
 	}
-	base := sanitizeSingleLine(normalized, coreroutines.MaxProjectLen)
+	base, okBase := sanitizeMetadataField(normalized, coreroutines.MaxProjectLen)
+	if !okBase {
+		return "", false
+	}
 	if base == "" || base == "." || base == ".." {
-		return ""
+		return "", true
 	}
 	if coreroutines.ValidateProjectLabel(base) != nil {
-		return ""
+		return "", true
 	}
-	return base
+	return base, true
+}
+
+func containsSecretOrPEM(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	if _, hasSecret := secret.FirstLine(raw); hasSecret {
+		return true
+	}
+	redacted, ok := secret.RedactFailClosed(raw, secret.DefaultRedactedLineMarker)
+	if !ok || redacted != raw {
+		return true
+	}
+	return false
 }
 
 func sanitizeSingleLine(raw string, maxRunes int) string {
@@ -830,32 +936,44 @@ func sanitizeSingleLine(raw string, maxRunes int) string {
 	return strings.TrimSpace(b.String())
 }
 
-func sanitizeOptionalLabel(raw string, maxRunes int) string {
+func sanitizeMetadataField(raw string, maxRunes int) (string, bool) {
+	if containsSecretOrPEM(raw) {
+		return "", false
+	}
+	if untruncated := sanitizeSingleLine(raw, len(raw)); untruncated != "" && untruncated != raw && containsSecretOrPEM(untruncated) {
+		return "", false
+	}
 	clean := sanitizeSingleLine(raw, maxRunes)
 	if clean == "" {
-		return ""
+		return "", true
 	}
-	if _, hasSecret := secret.FirstLine(clean); hasSecret {
-		return ""
+	if containsSecretOrPEM(clean) {
+		return "", false
 	}
-	return clean
+	return clean, true
 }
 
-func sanitizeOptionalIdentifier(raw string, maxBytes int) string {
+func sanitizeMetadataIdentifier(raw string, maxBytes int) (string, bool) {
+	if containsSecretOrPEM(raw) {
+		return "", false
+	}
+	if stripped := sanitizeSingleLine(raw, len(raw)); stripped != "" && stripped != raw && containsSecretOrPEM(stripped) {
+		return "", false
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || len(trimmed) > maxBytes || strings.Contains(trimmed, "..") {
-		return ""
+		return "", true
 	}
 	for i := range len(trimmed) {
 		b := trimmed[i]
 		if b <= 0x20 || b >= 0x7f || b == '/' || b == '\\' {
-			return ""
+			return "", true
 		}
 	}
-	if _, hasSecret := secret.FirstLine(trimmed); hasSecret {
-		return ""
+	if containsSecretOrPEM(trimmed) {
+		return "", false
 	}
-	return trimmed
+	return trimmed, true
 }
 
 func parseSQLiteBool(raw string) bool {

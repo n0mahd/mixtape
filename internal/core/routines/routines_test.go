@@ -208,6 +208,10 @@ func TestParseRoutineConfigStrictRejections(t *testing.T) {
 			raw:  "schema = 2\nsource = \"t3\"\ntitle = \"Test\"\n[schedule]\ntype = \"interval\"\n",
 		},
 		{
+			name: "schema 32-bit overflow wrap",
+			raw:  "schema = 4294967297\nsource = \"t3\"\ntitle = \"Test\"\n[schedule]\ntype = \"interval\"\n",
+		},
+		{
 			name: "unknown top-level key",
 			raw:  "schema = 1\nsource = \"t3\"\ntitle = \"Test\"\nwebhook_token = \"abc\"\n[schedule]\ntype = \"interval\"\n",
 		},
@@ -267,6 +271,24 @@ func TestParseRoutineConfigStrictRejections(t *testing.T) {
 				t.Fatalf("expected error for %s, got nil", tc.name)
 			}
 		})
+	}
+}
+
+func TestRemoteRoutineValidateGateScriptConsistency(t *testing.T) {
+	slug := kernel.Slug("box-gate-check-112233")
+
+	// HasGateScript == true with empty GateScript must be rejected.
+	missingBody := sampleRemoteRoutine(slug, "task-1", "Gate Check", "# Prompt\n", "")
+	missingBody.Config.HasGateScript = true
+	if err := missingBody.Validate(); err == nil {
+		t.Fatal("expected RemoteRoutine.Validate to reject HasGateScript=true with empty GateScript")
+	}
+
+	// GateScript != "" with HasGateScript == false must be rejected.
+	unsetFlag := sampleRemoteRoutine(slug, "task-1", "Gate Check", "# Prompt\n", "echo ok\n")
+	unsetFlag.Config.HasGateScript = false
+	if err := unsetFlag.Validate(); err == nil {
+		t.Fatal("expected RemoteRoutine.Validate to reject non-empty GateScript with HasGateScript=false")
 	}
 }
 
@@ -451,6 +473,31 @@ func TestReconcileBackupOnlyScenarios(t *testing.T) {
 		})
 		if len(completePlan.Actions) != 1 || completePlan.Actions[0].Kind != ActionMarkRemoteRemoved {
 			t.Fatalf("expected ActionMarkRemoteRemoved on complete snapshot, got %+v", completePlan)
+		}
+
+		// Corrupted/invalid remote slug inside a CompleteInventory: true snapshot must
+		// clear completeInventory so existing local routines are never marked removed.
+		badSlugRT := sampleRemoteRoutine(kernel.Slug("INVALID_SLUG!"), "task-1", "Morning Brief", rt.Prompt, rt.GateScript)
+		corruptedSlugPlan := Reconcile(base, local, RemoteSnapshot{
+			Source:            SourceT3,
+			FetchedAt:         1700000550,
+			CompleteInventory: true,
+			Routines:          []RemoteRoutine{badSlugRT},
+		})
+		var sawInvalid, sawIncomplete, sawRemoved bool
+		for _, act := range corruptedSlugPlan.Actions {
+			if act.Slug == kernel.Slug("INVALID_SLUG!") && act.Kind == ActionSkipNoop && act.SkipReason == SkipInvalidRoutine {
+				sawInvalid = true
+			}
+			if act.Slug == slug && act.Kind == ActionSkipNoop && act.SkipReason == SkipIncompleteInventory {
+				sawIncomplete = true
+			}
+			if act.Kind == ActionMarkRemoteRemoved {
+				sawRemoved = true
+			}
+		}
+		if !sawInvalid || !sawIncomplete || sawRemoved {
+			t.Fatalf("invalid remote slug must clear completeInventory and block ActionMarkRemoteRemoved: %+v", corruptedSlugPlan)
 		}
 	})
 

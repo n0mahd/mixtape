@@ -152,6 +152,7 @@ func Reconcile(base SyncState, local map[kernel.Slug]LocalRoutineState, remote R
 	for _, rt := range remote.Routines[:limit] {
 		slug, slugErr := kernel.NewSlug(string(rt.Slug))
 		if slugErr != nil {
+			completeInventory = false
 			msg := fmt.Sprintf("refused routine with invalid slug %q: %s", rt.Slug, slugErr)
 			plan.RefusedRoutines = append(plan.RefusedRoutines, rt.Slug)
 			plan.Warnings = append(plan.Warnings, msg)

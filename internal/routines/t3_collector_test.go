@@ -5,6 +5,7 @@ package routines
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -16,6 +17,7 @@ import (
 
 	coreroutines "github.com/n0mahd/mixtape/internal/core/routines"
 	"github.com/n0mahd/mixtape/internal/core/secret"
+	"github.com/n0mahd/mixtape/internal/safefs"
 )
 
 func requireSQLite3(t *testing.T) string {
@@ -482,5 +484,199 @@ INSERT INTO scheduled_tasks (
 	}
 	if !snap.CompleteInventory || len(snap.Routines) != 1 || snap.Routines[0].Config.ExternalID != "task-ro" {
 		t.Fatalf("unexpected readonly snapshot: %+v", snap)
+	}
+}
+
+func TestCollectT3RoutinesMetadataSecretsFailClosed(t *testing.T) {
+	sqlite3Bin := requireSQLite3(t)
+	userdata := t.TempDir()
+	dbPath := filepath.Join(userdata, t3DBFilename)
+
+	// 1. Secret straddling the 256-char title truncation boundary (must be caught pre-truncation).
+	straddlingToken := "ghp_0123456789abcdefghij0123456789abcd"
+	straddlingTitle := strings.Repeat("a", 240) + " " + straddlingToken
+	// 2. Control-character-split secret in title (must be caught post-sanitization).
+	ctrlSplitTitle := "Prefix ghp_0123456789\x07abcdefghij0123456789abcd"
+	// 3. Multiline PEM block in title, project title, created_by, schedule timezone, and model.
+	//nolint:gosec // G101: synthetic RSA PEM test fixture for metadata secret rejection.
+	pemBlock := "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA0123456789abcdefghij\n-----END RSA PRIVATE KEY-----" // pre-commit:allow-secret
+
+	escSQL := func(s string) string {
+		return strings.ReplaceAll(s, "'", "''")
+	}
+	schedWithPEM, err := json.Marshal(map[string]any{
+		"type":     "cron",
+		"cron":     "0 9 * * *",
+		"timezone": pemBlock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	modelWithPEM, err := json.Marshal(map[string]any{
+		"provider": "google",
+		"model":    pemBlock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sqlScript := fullT3FixtureDDL + fmt.Sprintf(`
+INSERT INTO projection_projects (project_id, title, workspace_root) VALUES
+  ('proj-clean', 'Clean Repo', '/srv/repos/clean'),
+  ('proj-pem', '%s', '/srv/repos/pem-repo');
+
+INSERT INTO scheduled_tasks (
+  task_id, title, prompt, enabled, schedule_json, project_id,
+  workspace_strategy_json, model_selection_json, created_by
+) VALUES
+(
+  'task-clean', 'Clean Routine', '# Clean\nAll good.\n', 1,
+  '{"type":"interval","everyMs":60000}', 'proj-clean', '{}', '{}', 'user'
+),
+(
+  'task-straddle', '%s', '# Clean\n', 1,
+  '{"type":"interval","everyMs":60000}', 'proj-clean', '{}', '{}', 'user'
+),
+(
+  'task-ctrl-split', '%s', '# Clean\n', 1,
+  '{"type":"interval","everyMs":60000}', 'proj-clean', '{}', '{}', 'user'
+),
+(
+  'task-title-pem', '%s', '# Clean\n', 1,
+  '{"type":"interval","everyMs":60000}', 'proj-clean', '{}', '{}', 'user'
+),
+(
+  'task-proj-pem', 'Routine With PEM Project', '# Clean\n', 1,
+  '{"type":"interval","everyMs":60000}', 'proj-pem', '{}', '{}', 'user'
+),
+(
+  'task-label-pem', 'Routine With PEM Label', '# Clean\n', 1,
+  '{"type":"interval","everyMs":60000}', 'proj-clean', '{}', '{}', '%s'
+),
+(
+  'task-sched-pem', 'Routine With PEM Schedule', '# Clean\n', 1,
+  '%s', 'proj-clean', '{}', '{}', 'user'
+),
+(
+  'task-model-pem', 'Routine With PEM Model', '# Clean\n', 1,
+  '{"type":"interval","everyMs":60000}', 'proj-clean', '{}', '%s', 'user'
+);
+`,
+		escSQL(pemBlock),
+		escSQL(straddlingTitle),
+		escSQL(ctrlSplitTitle),
+		escSQL(pemBlock),
+		escSQL(pemBlock),
+		escSQL(string(schedWithPEM)),
+		escSQL(string(modelWithPEM)),
+	)
+
+	execFixtureSQL(t, sqlite3Bin, dbPath, sqlScript)
+
+	snap, err := CollectT3Routines(context.Background(), T3CollectOptions{
+		UserdataDir: userdata,
+		Machine:     "dev-box",
+		SQLite3Bin:  sqlite3Bin,
+	})
+	if err != nil {
+		t.Fatalf("CollectT3Routines: %v", err)
+	}
+	if snap.CompleteInventory {
+		t.Fatal("expected CompleteInventory = false when metadata-secret routines are omitted fail-closed")
+	}
+	if len(snap.Routines) != 1 || snap.Routines[0].Config.ExternalID != "task-clean" {
+		t.Fatalf("expected only task-clean to survive, got %+v", snap.Routines)
+	}
+	rawJSON, err := json.Marshal(snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := string(rawJSON)
+	for _, forbidden := range []string{"ghp_", "BEGIN", "PRIVATE KEY", "MIIEow"} {
+		if strings.Contains(out, forbidden) {
+			t.Fatalf("secret fragment %q leaked into collected snapshot: %s", forbidden, out)
+		}
+	}
+}
+
+func TestCollectT3RoutinesImmutableFallbackAndSidecarBlocking(t *testing.T) {
+	sqlite3Bin := requireSQLite3(t)
+	dirImm := t.TempDir()
+	dbImm := filepath.Join(dirImm, t3DBFilename)
+	execFixtureSQL(t, sqlite3Bin, dbImm, fullT3FixtureDDL)
+
+	// Fake sqlite3 script: fails on normal path open (simulating read-only dir / lock),
+	// succeeds ONLY when invoked with an immutable=1 URI.
+	fakeBin := filepath.Join(t.TempDir(), "fake-sqlite3.sh")
+	script := `#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    *"immutable=1"*)
+      printf '[{"ok":"immutable"}]\n'
+      exit 0
+      ;;
+  esac
+done
+echo "database is locked" >&2
+exit 1
+`
+	//nolint:gosec // G306: test-only executable wrapper script in t.TempDir().
+	if err := os.WriteFile(fakeBin, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake sqlite3: %v", err)
+	}
+
+	root, err := safefs.OpenRootNoSymlinkAncestors(dirImm)
+	if err != nil {
+		t.Fatalf("open root: %v", err)
+	}
+	defer closeQuiet(root)
+
+	// Every regular sidecar (-wal, -shm, -journal) must block immutable=1 fallback.
+	for _, sidecar := range t3DBSidecars {
+		t.Run("blocks_"+sidecar, func(t *testing.T) {
+			sidecarPath := filepath.Join(dirImm, sidecar)
+			if err := os.WriteFile(sidecarPath, []byte("active-sidecar"), 0o600); err != nil {
+				t.Fatalf("write %s: %v", sidecar, err)
+			}
+			defer func() {
+				if rmErr := os.Remove(sidecarPath); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+					t.Errorf("remove %s: %v", sidecar, rmErr)
+				}
+			}()
+
+			if t3SidecarsAbsent(root) {
+				t.Fatalf("expected t3SidecarsAbsent=false while %s exists", sidecar)
+			}
+			if _, qErr := queryT3SQLite(context.Background(), fakeBin, root, dbImm, "SELECT 1;", DefaultSQLiteTimeout); qErr == nil {
+				t.Fatalf("expected queryT3SQLite to refuse immutable=1 fallback while %s exists", sidecar)
+			}
+		})
+	}
+
+	// With all three sidecars absent, immutable=1 fallback must succeed.
+	if !t3SidecarsAbsent(root) {
+		t.Fatal("expected t3SidecarsAbsent=true once all sidecars are absent")
+	}
+	rows, qErr := queryT3SQLite(context.Background(), fakeBin, root, dbImm, "SELECT 1;", DefaultSQLiteTimeout)
+	if qErr != nil || len(rows) != 1 || mapStr(rows[0], "ok") != "immutable" {
+		t.Fatalf("expected immutable=1 fallback to succeed when all sidecars are absent, got rows=%v err=%v", rows, qErr)
+	}
+
+	// Re-check before each pass: swapping in a symlinked sidecar must be refused with ErrSymlink.
+	dummy := filepath.Join(t.TempDir(), "dummy")
+	if err := os.WriteFile(dummy, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symSidecar := filepath.Join(dirImm, t3DBFilename+"-wal")
+	if err := os.Symlink(dummy, symSidecar); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if rmErr := os.Remove(symSidecar); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+			t.Errorf("remove symlink sidecar: %v", rmErr)
+		}
+	}()
+	if _, qErr := queryT3SQLite(context.Background(), fakeBin, root, dbImm, "SELECT 1;", DefaultSQLiteTimeout); !errors.Is(qErr, safefs.ErrSymlink) {
+		t.Fatalf("expected ErrSymlink on per-pass sidecar re-check, got %v", qErr)
 	}
 }

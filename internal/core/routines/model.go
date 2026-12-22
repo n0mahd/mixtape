@@ -754,6 +754,9 @@ func (r RemoteRoutine) Validate() error {
 	if r.GateScript != "" && !cfg.HasGateScript {
 		return fmt.Errorf("%s provides gate_script but config.has_gate_script is false", validSlug)
 	}
+	if r.GateScript == "" && cfg.HasGateScript {
+		return fmt.Errorf("%s sets config.has_gate_script true but provides no gate_script", validSlug)
+	}
 	for _, pair := range [...]struct {
 		field string
 		val   string
