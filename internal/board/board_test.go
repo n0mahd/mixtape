@@ -2768,3 +2768,200 @@ INSERT INTO orchestration_v2_projection_threads VALUES ('thr-d-worker-archived',
 		t.Fatalf("expected only p-d agent note, got %+v", report.AgentNotes)
 	}
 }
+
+func TestCoordDBOlderMinimalSchemaBackwardCompat(t *testing.T) {
+	sqlite3Bin := FindSQLite3Binary()
+	if sqlite3Bin == "" {
+		t.Skip("sqlite3 binary not on PATH")
+	}
+	ctx := t.Context()
+	tmp := t.TempDir()
+	nowISO := "2026-12-21T12:00:00Z"
+
+	// Older coord.db schema: tasks lacks workstream/stage/kind/pool/blocked_by/requires_deploy/deployed_at/completed_at,
+	// workstreams lacks goal/next_milestone/updated_at, locks lacks task_id/acquired_at,
+	// announce lacks scope, notes lacks task_id/topic.
+	ws := filepath.Join(tmp, "proj-old-schema")
+	t3Dir := filepath.Join(ws, ".t3-project")
+	if err := os.MkdirAll(t3Dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	oldSQL := `
+CREATE TABLE tasks (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  details TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL,
+  owner TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE workstreams (
+  name TEXT PRIMARY KEY
+);
+CREATE TABLE locks (
+  resource TEXT PRIMARY KEY,
+  owner TEXT NOT NULL,
+  expires_at TEXT NOT NULL
+);
+CREATE TABLE announce (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  author TEXT NOT NULL,
+  message TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE notes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  author TEXT NOT NULL,
+  message TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+INSERT INTO workstreams VALUES ('Legacy Stream');
+INSERT INTO tasks VALUES ('L-1', 'Active legacy task', 'Working cleanly', 'working', 'worker-1', '2026-12-21T11:50:00Z');
+INSERT INTO tasks VALUES ('L-2', 'Waiting legacy task', 'Need sign-off', 'waiting', '', '2026-12-21T11:55:00Z');
+INSERT INTO tasks VALUES ('L-3', 'Done legacy task', 'Verified', 'done', 'worker-1', '2026-12-21T11:00:00Z');
+INSERT INTO locks VALUES ('mac-build', 'worker-1', '2026-12-21T12:30:00Z');
+INSERT INTO announce(author, message, created_at) VALUES ('coordinator', 'Legacy announce ok', '2026-12-21T11:52:00Z');
+INSERT INTO notes(author, message, created_at) VALUES ('worker-1', 'Legacy note ok', '2026-12-21T11:51:00Z');
+`
+	//nolint:gosec // G204: test seeds a temporary sqlite3 database inside t.TempDir().
+	cmd := exec.CommandContext(ctx, sqlite3Bin, filepath.Join(t3Dir, "coord.db"))
+	cmd.Stdin = strings.NewReader(oldSQL)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("seed old coord.db: %v: %s", err, string(out))
+	}
+
+	parsed, ok := ReadProjectCoordDBAt(ctx, ws, sqlite3Bin, DefaultSQLiteTimeout, nowISO)
+	if !ok {
+		t.Fatal("expected ReadProjectCoordDBAt to succeed on older minimal schema")
+	}
+	if len(parsed.WaitingOnYou) != 1 || parsed.WaitingOnYou[0].Headline != "Waiting legacy task" {
+		t.Fatalf("waiting mismatch: %+v", parsed.WaitingOnYou)
+	}
+	if len(parsed.Workstreams) != 1 || parsed.Workstreams[0].ID != "L-1" {
+		t.Fatalf("workstreams mismatch: %+v", parsed.Workstreams)
+	}
+	if len(parsed.RecentDone) != 1 || parsed.RecentDone[0].ID != "L-3" {
+		t.Fatalf("done mismatch: %+v", parsed.RecentDone)
+	}
+	if len(parsed.ActiveLocks) != 1 || parsed.ActiveLocks[0].Resource != "mac-build" || parsed.ActiveLocks[0].TaskTitle != "" {
+		t.Fatalf("active locks mismatch: %+v", parsed.ActiveLocks)
+	}
+	if len(parsed.AgentNotes) != 2 {
+		t.Fatalf("expected 2 agent notes from minimal announce/notes, got %+v", parsed.AgentNotes)
+	}
+}
+
+func TestThreadRefMatchesInactiveAndBoardMdWaitingAndNullSafeSQL(t *testing.T) {
+	sqlite3Bin := FindSQLite3Binary()
+	if sqlite3Bin == "" {
+		t.Skip("sqlite3 binary not on PATH")
+	}
+	ctx := t.Context()
+	tmp := t.TempDir()
+	fixedNow := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+
+	// 1. Unit checks for URL query/fragment, t3:/thread: prefix, and mixed-case thread_ref matching.
+	inactive := map[string]bool{
+		"thr-dead-1": true,
+		"Thr-Mixed":  true,
+	}
+	for _, ref := range []string{
+		"thr-dead-1",
+		"THR-DEAD-1",
+		"t3:thr-dead-1",
+		"thread:THR-DEAD-1",
+		"https://t3.local/threads/THR-DEAD-1?tab=chat#msg=42",
+		"https://t3.local/open?thread=thr-dead-1&mode=split",
+		"t3:thr-mixed",
+	} {
+		if !threadRefMatchesInactive(ref, inactive) {
+			t.Errorf("expected threadRefMatchesInactive(%q) = true", ref)
+		}
+	}
+	if threadRefMatchesInactive("t3:thr-alive-99?tab=chat", inactive) {
+		t.Errorf("expected active ref not to match inactive")
+	}
+
+	// 2. board.md waiting table thread_ref exclusion + NULL thread_id safety in inactive_thread SQL.
+	ws := filepath.Join(tmp, "proj-md")
+	if err := os.MkdirAll(filepath.Join(ws, ".t3-project"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	md := "## Waiting on You\n" +
+		"| ID | Task | Thread | Notes |\n" +
+		"|---|---|---|---|\n" +
+		"| W-1 | Drop stale waiting | `https://t3.local/threads/THR-SETTLED-MD?tab=1#top` | Old |\n" +
+		"| W-2 | Drop prefixed waiting | `t3:thr-archived-md` | Archived |\n" +
+		"| W-3 | Keep live waiting | `thr-live-md` | Still open |\n"
+	if err := os.WriteFile(filepath.Join(ws, ".t3-project", "board.md"), []byte(md), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	userdata := filepath.Join(tmp, "userdata")
+	if err := os.MkdirAll(userdata, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	longTitle := strings.Repeat("A", 400)
+	stateSQL := fmt.Sprintf(`
+CREATE TABLE projection_projects (
+  project_id TEXT PRIMARY KEY,
+  title TEXT,
+  workspace_root TEXT,
+  updated_at TEXT,
+  deleted_at TEXT,
+  archived_at TEXT
+);
+CREATE TABLE orchestration_v2_projection_threads (
+  thread_id TEXT,
+  project_id TEXT,
+  title TEXT,
+  updated_at TEXT,
+  deleted_at TEXT,
+  archived_at TEXT,
+  payload_json TEXT
+);
+INSERT INTO projection_projects VALUES ('p-md', 'MDProj', '%s', '2026-12-21T11:00:00Z', NULL, NULL);
+INSERT INTO orchestration_v2_projection_threads VALUES (NULL, 'p-md', 'Null ID row', '2026-12-21T11:00:00Z', NULL, NULL, '{}');
+INSERT INTO orchestration_v2_projection_threads VALUES ('thr-live-md', 'p-md', 'MDProj — Coordinator', '2026-12-21T11:55:00Z', NULL, NULL, '{}');
+INSERT INTO orchestration_v2_projection_threads VALUES ('thr-settled-md', 'p-md', '%s', '2026-12-21T11:00:00Z', NULL, NULL, '{"settledAt":"2026-12-21T11:10:00Z"}');
+INSERT INTO orchestration_v2_projection_threads VALUES ('thr-archived-md', 'p-md', 'Archived worker', '2026-12-21T11:00:00Z', NULL, '2026-12-21T11:15:00Z', '{}');
+`, strings.ReplaceAll(ws, "'", "''"), longTitle)
+	//nolint:gosec // G204: test seeds a temporary sqlite3 database inside t.TempDir().
+	stateCmd := exec.CommandContext(ctx, sqlite3Bin, filepath.Join(userdata, "statev2.sqlite"))
+	stateCmd.Stdin = strings.NewReader(stateSQL)
+	if out, err := stateCmd.CombinedOutput(); err != nil {
+		t.Fatalf("seed statev2.sqlite: %v: %s", err, string(out))
+	}
+
+	snap, found, err := ReadT3Snapshot(ctx, userdata, sqlite3Bin, DefaultSQLiteTimeout)
+	if err != nil || !found {
+		t.Fatalf("ReadT3Snapshot: found=%v err=%v", found, err)
+	}
+	var sawSettled bool
+	for _, inact := range snap.InactiveThreads {
+		if inact.ThreadID == "thr-settled-md" {
+			sawSettled = true
+			if len(inact.Title) > 256 {
+				t.Fatalf("expected inactive thread title capped at 256, got %d", len(inact.Title))
+			}
+		}
+	}
+	if !sawSettled {
+		t.Fatalf("expected thr-settled-md in InactiveThreads despite NULL thread_id row, got %+v", snap.InactiveThreads)
+	}
+
+	report, err := CollectMachineBoard(ctx, CollectorConfig{
+		T3UserdataDir: userdata,
+		MachineID:     "devbox",
+		MachineName:   "Devbox",
+		SQLite3Bin:    sqlite3Bin,
+		SQLiteTimeout: DefaultSQLiteTimeout,
+		Now:           func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatalf("CollectMachineBoard: %v", err)
+	}
+	if len(report.WaitingOnYou) != 1 || report.WaitingOnYou[0].Headline != "Keep live waiting" {
+		t.Fatalf("expected only W-3 to survive waiting exclusion, got %+v", report.WaitingOnYou)
+	}
+}

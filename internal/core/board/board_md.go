@@ -562,6 +562,7 @@ func pushWaitingTableRow(headers, cells []string, out *ParsedMarkdown) {
 	}
 	notesRaw, notesOK := cellByHeader(headers, cells, []string{"notes", "details", "detail"}, -1)
 	stageRaw, stageOK := cellByHeader(headers, cells, []string{"stage", "status"}, -1)
+	threadRaw, threadOK := cellByHeader(headers, cells, []string{"thread_ref", "thread", "delegate / thread", "delegate"}, -1)
 
 	var notesCleaned string
 	if notesOK {
@@ -579,6 +580,7 @@ func pushWaitingTableRow(headers, cells []string, out *ParsedMarkdown) {
 
 	notesOpt := cleanOptCell(notesCleaned, notesOK, MaxSnippetBytes, false)
 	stageOpt := cleanOptCell(stageRaw, stageOK, MaxHeadlineBytes, false)
+	threadOpt := cleanOptCell(threadRaw, threadOK, MaxHeadlineBytes, true)
 	var wsOpt *string
 	if hasNamedHeaders(headers, "workstream") && hasNamedHeaders(headers, "task", "title", "item") {
 		wsRaw, wsOK := cellByHeader(headers, cells, []string{"workstream"}, -1)
@@ -589,6 +591,7 @@ func pushWaitingTableRow(headers, cells []string, out *ParsedMarkdown) {
 		Detail:         combineWaitingDetail(stageOpt, notesOpt),
 		Choices:        choices,
 		WorkstreamName: wsOpt,
+		ThreadRef:      threadOpt,
 	})
 }
 

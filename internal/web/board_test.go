@@ -469,4 +469,45 @@ func TestBoardV2CalmUXCoordinatedVsPlainProject(t *testing.T) {
 			t.Errorf("plain non-coordinator /board leaked coordinator chrome %q", leaked)
 		}
 	}
+
+	// 3. ws-* prefixed workstream names normalize to bare feature slugs across cards, rows, and ?feature= links.
+	wsPrefixed := "ws-offline-sync"
+	wsOther := "ws-fast-search"
+	repPrefixed := board.MachineReport{
+		SchemaVersion: board.SchemaVersion,
+		MachineID:     "studio-mac",
+		MachineName:   "studio-mac",
+		CollectedAt:   1_800_000_010,
+		Projects: []board.Project{
+			{ProjectID: "p-ws", Title: "Sync Engine", RepoName: "sync-engine", HasBoardMd: true},
+		},
+		Workstreams: []board.Workstream{
+			{ID: "T-201", ProjectID: "p-ws", WorkstreamName: &wsPrefixed, Title: "Retry offline queue", Phase: board.WorkstreamWorking},
+			{ID: "T-202", ProjectID: "p-ws", WorkstreamName: &wsOther, Title: "Warm search index", Phase: board.WorkstreamWorking},
+		},
+		WorkstreamSummaries: []board.WorkstreamSummary{
+			{ProjectID: "p-ws", Slug: "ws-offline-sync", Title: "ws-offline-sync", Status: board.SummaryInProgress, DoneCount: 1, TotalCount: 2},
+			{ProjectID: "p-ws", Slug: "ws-fast-search", Title: "ws-fast-search", Status: board.SummaryInProgress, DoneCount: 0, TotalCount: 1},
+		},
+	}
+	if _, err := env.state.Board.UpsertReport(repPrefixed); err != nil {
+		t.Fatalf("UpsertReport prefixed: %v", err)
+	}
+	resWS, bodyWS := env.do(http.MethodGet, "/board?tab=running&project=Sync+Engine&feature=offline-sync", nil, map[string]string{"Accept": "text/html"})
+	if resWS.StatusCode != http.StatusOK {
+		t.Fatalf("GET ws-prefixed board status = %d", resWS.StatusCode)
+	}
+	if !strings.Contains(bodyWS, `data-feature-card="offline-sync"`) ||
+		!strings.Contains(bodyWS, `aria-pressed="true"`) ||
+		!strings.Contains(bodyWS, `data-feature="offline-sync"`) ||
+		!strings.Contains(bodyWS, `Retry offline queue`) ||
+		!strings.Contains(bodyWS, `data-feature-filter-row="running">`) {
+		t.Errorf("expected ?feature=offline-sync to select ws-offline-sync card and match row feature slug")
+	}
+	if !strings.Contains(bodyWS, `data-feature-card="fast-search"`) || !strings.Contains(bodyWS, `data-feature="fast-search"`) {
+		t.Errorf("expected ws-fast-search card and row to normalize to fast-search")
+	}
+	if strings.Contains(bodyWS, `feature=ws-`) || strings.Contains(bodyWS, `data-feature-card="ws-`) || strings.Contains(bodyWS, `data-feature="ws-`) {
+		t.Errorf("rendered HTML leaked ws- prefix into feature filter links/slugs")
+	}
 }

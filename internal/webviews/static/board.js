@@ -1235,7 +1235,9 @@
     if (curTrigger && nextTrigger) {
       var importedTrig = document.importNode(nextTrigger, true);
       importedTrig.setAttribute("aria-expanded", activityOpen ? "true" : "false");
-      curTrigger.replaceWith(importedTrig);
+      if (!nodesEqualIgnoringDynamic(curTrigger, importedTrig)) {
+        curTrigger.replaceWith(importedTrig);
+      }
     } else if (!curTrigger && nextTrigger && curTopRight) {
       curTopRight.appendChild(document.importNode(nextTrigger, true));
     } else if (curTrigger && !nextTrigger) {

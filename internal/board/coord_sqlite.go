@@ -36,6 +36,11 @@ const coordDiscoverySQL = `SELECT 'table' AS _k, name FROM sqlite_master WHERE t
   'announce',
   'notes'
 );
+SELECT 'col' AS _k, 'tasks' AS tbl, name FROM pragma_table_info('tasks');
+SELECT 'col' AS _k, 'workstreams' AS tbl, name FROM pragma_table_info('workstreams');
+SELECT 'col' AS _k, 'locks' AS tbl, name FROM pragma_table_info('locks');
+SELECT 'col' AS _k, 'announce' AS tbl, name FROM pragma_table_info('announce');
+SELECT 'col' AS _k, 'notes' AS tbl, name FROM pragma_table_info('notes');
 `
 
 // ReadProjectCoordDB reads a project's `.t3-project/coord.db` SQLite WAL ledger read-only
@@ -115,19 +120,31 @@ func ReadProjectCoordDBAt(ctx context.Context, workspaceRoot, sqlite3Bin string,
 	if err != nil {
 		return coreboard.ParsedMarkdown{}, false
 	}
-	tables := make(map[string]bool, len(discRows))
+	tables := make(map[string]bool, 5)
+	cols := make(map[string]map[string]bool, 5)
 	for _, row := range discRows {
-		if mapStr(row, "_k") == "table" {
+		switch mapStr(row, "_k") {
+		case "table":
 			if name := mapStr(row, "name"); name != "" {
 				tables[name] = true
 			}
+		case "col":
+			tbl := mapStr(row, "tbl")
+			name := mapStr(row, "name")
+			if tbl != "" && name != "" {
+				if cols[tbl] == nil {
+					cols[tbl] = make(map[string]bool)
+				}
+				cols[tbl][name] = true
+			}
 		}
 	}
-	if !tables["tasks"] {
+	taskCols := cols["tasks"]
+	if !tables["tasks"] || !taskCols["id"] || !taskCols["status"] {
 		return coreboard.ParsedMarkdown{}, false
 	}
 
-	sqlScript := buildCoordSQL(tables)
+	sqlScript := buildCoordSQL(tables, cols)
 	rows, err := runCoordSQLite(ctx, root, resolvedBin, dbPath, sqlScript, queryTimeout)
 	if err != nil {
 		return coreboard.ParsedMarkdown{}, false
@@ -175,56 +192,87 @@ func coordCapExpr(expr, alias string, maxChars int) string {
 	return fmt.Sprintf("substr(COALESCE(CAST(%s AS TEXT), ''), 1, %d) AS %s", expr, maxChars, alias)
 }
 
-func buildCoordSQL(tables map[string]bool) string {
+func coordOptCol(cols map[string]bool, col string, maxChars int) string {
+	if !cols[col] {
+		return fmt.Sprintf("'' AS %s", col)
+	}
+	return coordCapCol(col, maxChars)
+}
+
+func coordOptExpr(cols map[string]bool, col, expr, alias string, maxChars int) string {
+	if !cols[col] {
+		return fmt.Sprintf("'' AS %s", alias)
+	}
+	return coordCapExpr(expr, alias, maxChars)
+}
+
+func buildCoordSQL(tables map[string]bool, cols map[string]map[string]bool) string {
 	var sql strings.Builder
 	sql.Grow(4096)
 
+	taskCols := cols["tasks"]
 	waitingCols := strings.Join([]string{
 		coordCapCol("id", 256),
-		coordCapCol("workstream", 256),
-		coordCapCol("title", 2048),
-		coordCapCol("details", 2048),
+		coordOptCol(taskCols, "workstream", 256),
+		coordOptCol(taskCols, "title", 2048),
+		coordOptCol(taskCols, "details", 2048),
 		coordCapCol("status", 64),
-		coordCapCol("stage", 256),
-		coordCapCol("thread_ref", 256),
+		coordOptCol(taskCols, "stage", 256),
+		coordOptCol(taskCols, "thread_ref", 256),
 	}, ", ")
 	workstreamCols := strings.Join([]string{
 		coordCapCol("id", 256),
-		coordCapCol("workstream", 256),
-		coordCapCol("title", 2048),
-		coordCapCol("details", 2048),
+		coordOptCol(taskCols, "workstream", 256),
+		coordOptCol(taskCols, "title", 2048),
+		coordOptCol(taskCols, "details", 2048),
 		coordCapCol("status", 64),
-		coordCapCol("stage", 256),
-		coordCapCol("kind", 256),
-		coordCapCol("pool", 256),
-		coordCapCol("owner", 256),
-		coordCapCol("owned_paths", 1024),
-		coordCapCol("branch", 1024),
-		coordCapCol("pr_url", 1024),
-		coordCapCol("thread_ref", 256),
-		coordCapCol("blocked_by", 512),
-		coordCapCol("verification", 1024),
+		coordOptCol(taskCols, "stage", 256),
+		coordOptCol(taskCols, "kind", 256),
+		coordOptCol(taskCols, "pool", 256),
+		coordOptCol(taskCols, "owner", 256),
+		coordOptCol(taskCols, "owned_paths", 1024),
+		coordOptCol(taskCols, "branch", 1024),
+		coordOptCol(taskCols, "pr_url", 1024),
+		coordOptCol(taskCols, "thread_ref", 256),
+		coordOptCol(taskCols, "blocked_by", 512),
+		coordOptCol(taskCols, "verification", 1024),
 	}, ", ")
 	doneCols := strings.Join([]string{
 		coordCapCol("id", 256),
-		coordCapCol("workstream", 256),
-		coordCapCol("title", 2048),
-		coordCapCol("details", 2048),
+		coordOptCol(taskCols, "workstream", 256),
+		coordOptCol(taskCols, "title", 2048),
+		coordOptCol(taskCols, "details", 2048),
 		coordCapCol("status", 64),
-		coordCapCol("branch", 1024),
-		coordCapCol("pr_url", 1024),
-		coordCapCol("requires_deploy", 16),
-		coordCapCol("verification", 1024),
-		coordCapCol("deployed_at", 256),
-		coordCapCol("updated_at", 256),
-		coordCapCol("completed_at", 256),
+		coordOptCol(taskCols, "branch", 1024),
+		coordOptCol(taskCols, "pr_url", 1024),
+		coordOptCol(taskCols, "requires_deploy", 16),
+		coordOptCol(taskCols, "verification", 1024),
+		coordOptCol(taskCols, "deployed_at", 256),
+		coordOptCol(taskCols, "updated_at", 256),
+		coordOptCol(taskCols, "completed_at", 256),
 	}, ", ")
+
+	waitingOrder := "id ASC"
+	workstreamOrderTail := "id ASC"
+	if taskCols["updated_at"] {
+		waitingOrder = "updated_at DESC, id ASC"
+		workstreamOrderTail = "updated_at DESC, id ASC"
+	}
+	doneOrder := "id ASC"
+	switch {
+	case taskCols["completed_at"] && taskCols["updated_at"]:
+		doneOrder = "COALESCE(NULLIF(trim(completed_at), ''), updated_at) DESC, id ASC"
+	case taskCols["completed_at"]:
+		doneOrder = "completed_at DESC, id ASC"
+	case taskCols["updated_at"]:
+		doneOrder = "updated_at DESC, id ASC"
+	}
 
 	fmt.Fprintf(&sql,
 		"SELECT 'waiting' AS _k, %s "+
 			"FROM tasks "+
 			"WHERE status = 'waiting' "+
-			"ORDER BY updated_at DESC, id ASC "+
+			"ORDER BY %s "+
 			"LIMIT %d;\n"+
 			"SELECT 'workstream' AS _k, %s "+
 			"FROM tasks "+
@@ -234,84 +282,125 @@ func buildCoordSQL(tables map[string]bool) string {
 			"WHEN 'ready' THEN 2 "+
 			"WHEN 'merged' THEN 3 "+
 			"WHEN 'queued' THEN 4 "+
-			"ELSE 5 END, updated_at DESC, id ASC "+
+			"ELSE 5 END, %s "+
 			"LIMIT %d;\n"+
 			"SELECT 'done' AS _k, %s "+
 			"FROM tasks "+
 			"WHERE status = 'done' "+
-			"ORDER BY COALESCE(NULLIF(trim(completed_at), ''), updated_at) DESC, id ASC "+
+			"ORDER BY %s "+
 			"LIMIT %d;\n",
-		waitingCols, coordMaxWaitingTasks,
-		workstreamCols, coordMaxWorkstreamTasks,
-		doneCols, coordMaxDoneTasks,
+		waitingCols, waitingOrder, coordMaxWaitingTasks,
+		workstreamCols, workstreamOrderTail, coordMaxWorkstreamTasks,
+		doneCols, doneOrder, coordMaxDoneTasks,
 	)
 
-	if tables["workstreams"] {
+	wsCols := cols["workstreams"]
+	if tables["workstreams"] && wsCols["name"] {
+		wsOrder := "name ASC"
+		if wsCols["updated_at"] {
+			wsOrder = "updated_at DESC, name ASC"
+		}
 		fmt.Fprintf(&sql,
 			"SELECT 'workstream_meta' AS _k, %s, %s, %s "+
 				"FROM workstreams "+
-				"ORDER BY updated_at DESC, name ASC "+
-				"LIMIT %d;\n"+
-				"SELECT 'ws_rollup' AS _k, %s, "+
+				"ORDER BY %s "+
+				"LIMIT %d;\n",
+			coordCapCol("name", 256),
+			coordOptCol(wsCols, "goal", 512),
+			coordOptCol(wsCols, "next_milestone", 256),
+			wsOrder,
+			coreboard.MaxWorkstreamSummaries,
+		)
+	}
+	if tables["workstreams"] && taskCols["workstream"] {
+		rollupOrder := "workstream ASC"
+		if taskCols["updated_at"] {
+			rollupOrder = "MAX(updated_at) DESC, workstream ASC"
+		}
+		fmt.Fprintf(&sql,
+			"SELECT 'ws_rollup' AS _k, %s, "+
 				"COUNT(*) AS total_count, "+
 				"SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS done_count, "+
 				"SUM(CASE WHEN status = 'merged' THEN 1 ELSE 0 END) AS merged_count "+
 				"FROM tasks "+
 				"WHERE status != 'canceled' AND length(trim(COALESCE(CAST(workstream AS TEXT), ''))) > 0 "+
 				"GROUP BY workstream "+
-				"ORDER BY MAX(updated_at) DESC, workstream ASC "+
+				"ORDER BY %s "+
 				"LIMIT %d;\n",
-			coordCapCol("name", 256),
-			coordCapCol("goal", 512),
-			coordCapCol("next_milestone", 256),
-			coreboard.MaxWorkstreamSummaries,
 			coordCapCol("workstream", 256),
+			rollupOrder,
 			coreboard.MaxWorkstreamSummaries,
 		)
 	}
 
-	if tables["locks"] {
+	lockCols := cols["locks"]
+	if tables["locks"] && lockCols["resource"] && lockCols["expires_at"] {
+		joinClause := ""
+		taskTitleExpr := "'' AS task_title"
+		if lockCols["task_id"] && taskCols["title"] {
+			joinClause = "LEFT JOIN tasks t ON t.id = l.task_id "
+			taskTitleExpr = coordCapExpr("t.title", "task_title", 512)
+		}
 		fmt.Fprintf(&sql,
 			"SELECT 'lock' AS _k, %s, %s, %s, %s, %s, %s "+
 				"FROM locks l "+
-				"LEFT JOIN tasks t ON t.id = l.task_id "+
+				"%s"+
 				"ORDER BY l.expires_at ASC, l.resource ASC "+
 				"LIMIT %d;\n",
 			coordCapExpr("l.resource", "resource", 256),
-			coordCapExpr("l.owner", "owner", 256),
-			coordCapExpr("l.task_id", "task_id", 256),
-			coordCapExpr("t.title", "task_title", 512),
-			coordCapExpr("l.acquired_at", "acquired_at", 64),
+			coordOptExpr(lockCols, "owner", "l.owner", "owner", 256),
+			coordOptExpr(lockCols, "task_id", "l.task_id", "task_id", 256),
+			taskTitleExpr,
+			coordOptExpr(lockCols, "acquired_at", "l.acquired_at", "acquired_at", 64),
 			coordCapExpr("l.expires_at", "expires_at", 64),
+			joinClause,
 			coordMaxLockQueryRows,
 		)
 	}
 
-	if tables["announce"] {
+	annCols := cols["announce"]
+	if tables["announce"] && annCols["message"] {
+		annOrder := "rowid DESC"
+		switch {
+		case annCols["id"]:
+			annOrder = "id DESC"
+		case annCols["created_at"]:
+			annOrder = "created_at DESC"
+		}
 		fmt.Fprintf(&sql,
 			"SELECT 'announce' AS _k, %s, %s, %s, %s "+
 				"FROM announce "+
-				"ORDER BY id DESC "+
+				"ORDER BY %s "+
 				"LIMIT %d;\n",
-			coordCapCol("author", 128),
-			coordCapCol("scope", 128),
+			coordOptCol(annCols, "author", 128),
+			coordOptCol(annCols, "scope", 128),
 			coordCapCol("message", 2048),
-			coordCapCol("created_at", 64),
+			coordOptCol(annCols, "created_at", 64),
+			annOrder,
 			coordMaxAnnounceRows,
 		)
 	}
 
-	if tables["notes"] {
+	noteCols := cols["notes"]
+	if tables["notes"] && noteCols["message"] {
+		noteOrder := "rowid DESC"
+		switch {
+		case noteCols["id"]:
+			noteOrder = "id DESC"
+		case noteCols["created_at"]:
+			noteOrder = "created_at DESC"
+		}
 		fmt.Fprintf(&sql,
 			"SELECT 'note' AS _k, %s, %s, %s, %s, %s "+
 				"FROM notes "+
-				"ORDER BY id DESC "+
+				"ORDER BY %s "+
 				"LIMIT %d;\n",
-			coordCapCol("author", 128),
-			coordCapCol("task_id", 128),
-			coordCapCol("topic", 128),
+			coordOptCol(noteCols, "author", 128),
+			coordOptCol(noteCols, "task_id", 128),
+			coordOptCol(noteCols, "topic", 128),
 			coordCapCol("message", 2048),
-			coordCapCol("created_at", 64),
+			coordOptCol(noteCols, "created_at", 64),
+			noteOrder,
 			coordMaxNoteRows,
 		)
 	}

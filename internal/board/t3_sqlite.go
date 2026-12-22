@@ -415,13 +415,14 @@ func appendThreadQueries(sql *strings.Builder, tables map[string]bool) {
 		hasSubagentExpr = "(EXISTS(SELECT 1 FROM orchestration_v2_projection_subagents s WHERE s.thread_id = t.thread_id) OR " + hasSubagentExpr + ")"
 	}
 	fmt.Fprintf(sql,
-		"SELECT 'inactive_thread' AS _k, t.thread_id, t.project_id, t.title, "+
+		"SELECT 'inactive_thread' AS _k, t.thread_id, t.project_id, substr(COALESCE(t.title, ''), 1, 256) AS title, "+
 			"CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END AS parent_thread_id, "+
 			"CASE WHEN %s THEN 1 ELSE 0 END AS has_subagents "+
 			"FROM orchestration_v2_projection_threads t "+
-			"WHERE t.thread_id NOT IN (SELECT thread_id FROM orchestration_v2_projection_threads WHERE %s) "+
+			"WHERE t.thread_id IS NOT NULL "+
+			"AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_threads a WHERE a.thread_id = t.thread_id AND %s) "+
 			"ORDER BY t.updated_at DESC LIMIT 1024;\n",
-		hasSubagentExpr, activeWhere,
+		hasSubagentExpr, strings.ReplaceAll(activeWhere, "payload_json", "a.payload_json"),
 	)
 
 	if tables["orchestration_v2_projection_runs"] {

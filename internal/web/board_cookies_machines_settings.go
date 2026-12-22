@@ -587,9 +587,9 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 				if title == "" {
 					continue
 				}
-				slug := sum.Slug
+				slug := board.SlugifyWorkstream(title)
 				if slug == "" {
-					slug = board.SlugifyWorkstream(title)
+					slug = board.SlugifyWorkstream(sum.Slug)
 				}
 				if _, dup := seenFeatureSlugs[slug]; dup {
 					continue

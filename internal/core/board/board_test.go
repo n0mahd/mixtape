@@ -754,4 +754,98 @@ func TestCoordExtrasValidationRedactionAndCompat(t *testing.T) {
 	if len(legacy.WorkstreamSummaries) != 0 || len(legacy.ActiveLocks) != 0 || len(legacy.AgentNotes) != 0 {
 		t.Fatalf("expected empty coord extras on legacy report")
 	}
+
+	// Secret redaction matrix across multiline PEM keys, Bearer tokens, URL userinfo,
+	// env assignments, and JSON-escaped credentials in RedactSecrets and MachineReport.Sanitize().
+	pemKey := "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7\n-----END PRIVATE KEY-----" // pre-commit:allow-secret
+	urlUserinfo := "postgres://" + "admin:supersecretpass99@db.example.internal:5432/prod"
+	envSecret := "API_KEY=" + "sk_" + "live_9876543210abcdef9876543210abcdef"
+	bearerVal := "Bearer " + "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig"
+	jsonEscaped := `{"token":"` + "ghp_" + `1234567890abcdef1234567890abcdef","ok":true}`
+	secretCases := []struct {
+		name      string
+		input     string
+		forbidden string
+	}{
+		{name: "multiline_pem", input: "Key:\n" + pemKey + "\nDone", forbidden: "MIIEvQIBADAN"},
+		{name: "bearer_token", input: "Authorization: " + bearerVal, forbidden: "eyJhbGciOiJIUzI1NiIs"},
+		{name: "url_userinfo", input: urlUserinfo, forbidden: "supersecretpass99"},
+		{name: "env_assignment", input: envSecret, forbidden: "9876543210abcdef"},
+		{name: "json_escaped", input: jsonEscaped, forbidden: "ghp_1234567890"},
+	}
+	for _, sc := range secretCases {
+		got, did := RedactSecrets(sc.input)
+		if !did || strings.Contains(got, sc.forbidden) {
+			t.Errorf("RedactSecrets(%s): did=%v got=%q still contains %q", sc.name, did, got, sc.forbidden)
+		}
+	}
+
+	dirtyRep := MachineReport{
+		SchemaVersion: SchemaVersion,
+		MachineID:     "devbox",
+		MachineName:   "Devbox",
+		CollectedAt:   101,
+		WorkstreamSummaries: []WorkstreamSummary{
+			{
+				ProjectID:     "p1",
+				Title:         "Auth " + envSecret,
+				Status:        SummaryInProgress,
+				DoneCount:     1,
+				TotalCount:    2,
+				NextMilestone: "Deploy " + urlUserinfo,
+			},
+		},
+		ActiveLocks: []ActiveLock{
+			{
+				ProjectID: "p1",
+				Resource:  "mac-build",
+				Owner:     bearerVal,
+				TaskID:    "T-9",
+				TaskTitle: "Rotate " + jsonEscaped,
+				ExpiresAt: "2026-12-21T12:15:00Z",
+			},
+		},
+		AgentNotes: []AgentNote{
+			{
+				ProjectID: "p1",
+				Kind:      AgentNoteEntry,
+				Author:    "worker-1",
+				Topic:     "TLS",
+				Message:   "Found key:\n" + pemKey,
+				CreatedAt: "2026-12-21T12:05:00Z",
+			},
+		},
+	}
+	dirtyRep.Sanitize()
+	if err := dirtyRep.Validate(); err != nil {
+		t.Fatalf("dirtyRep Validate after Sanitize: %v", err)
+	}
+	if strings.Contains(dirtyRep.WorkstreamSummaries[0].Title, "sk_live_") ||
+		strings.Contains(dirtyRep.WorkstreamSummaries[0].NextMilestone, "supersecretpass99") {
+		t.Fatalf("WorkstreamSummary leaked secret: %+v", dirtyRep.WorkstreamSummaries[0])
+	}
+	if strings.Contains(dirtyRep.ActiveLocks[0].Owner, "eyJhbGciOiJIUzI1NiIs") ||
+		strings.Contains(dirtyRep.ActiveLocks[0].TaskTitle, "ghp_1234567890") {
+		t.Fatalf("ActiveLock leaked secret: %+v", dirtyRep.ActiveLocks[0])
+	}
+	if !dirtyRep.AgentNotes[0].Redacted || strings.Contains(dirtyRep.AgentNotes[0].Message, "MIIEvQIBADAN") {
+		t.Fatalf("AgentNote leaked PEM key or missed Redacted=true: %+v", dirtyRep.AgentNotes[0])
+	}
+
+	// Waiting table in board.md extracts optional thread / thread_ref column.
+	waitingMD := "## Waiting on You\n" +
+		"| ID | Task | Thread | Notes |\n" +
+		"|---|---|---|---|\n" +
+		"| W-1 | Approve release | `thr-wait-1` | Needs sign-off |\n" +
+		"| W-2 | Pick color | `t3:thr-wait-2` | Blue or green |\n"
+	parsedWait := ParseMarkdown(waitingMD)
+	if len(parsedWait.WaitingOnYou) != 2 {
+		t.Fatalf("expected 2 waiting items, got %+v", parsedWait.WaitingOnYou)
+	}
+	if parsedWait.WaitingOnYou[0].ThreadRef == nil || *parsedWait.WaitingOnYou[0].ThreadRef != "thr-wait-1" {
+		t.Fatalf("expected W-1 ThreadRef=thr-wait-1, got %v", parsedWait.WaitingOnYou[0].ThreadRef)
+	}
+	if parsedWait.WaitingOnYou[1].ThreadRef == nil || *parsedWait.WaitingOnYou[1].ThreadRef != "t3:thr-wait-2" {
+		t.Fatalf("expected W-2 ThreadRef=t3:thr-wait-2, got %v", parsedWait.WaitingOnYou[1].ThreadRef)
+	}
 }

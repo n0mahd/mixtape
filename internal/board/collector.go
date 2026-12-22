@@ -188,13 +188,46 @@ func threadRefMatchesInactive(ref string, inactive map[string]bool) bool {
 	if trimmed == "" {
 		return false
 	}
-	if inactive[trimmed] {
+	lower := strings.ToLower(trimmed)
+	if inactive[trimmed] || inactive[lower] {
 		return true
 	}
-	for tok := range strings.FieldsFuncSeq(trimmed, func(r rune) bool {
-		return unicode.IsSpace(r) || r == '/' || r == ',' || r == '(' || r == ')' || r == '[' || r == ']' || r == '`' || r == ';'
-	}) {
+	var candidates []string
+	addCandidate := func(tok string) bool {
+		if tok == "" {
+			return false
+		}
 		if inactive[tok] {
+			return true
+		}
+		candidates = append(candidates, tok)
+		if _, after, ok := strings.Cut(tok, ":"); ok && after != "" {
+			if inactive[after] {
+				return true
+			}
+			candidates = append(candidates, after)
+		}
+		return false
+	}
+	if _, after, ok := strings.Cut(lower, ":"); ok && after != "" && inactive[after] {
+		return true
+	}
+	for tok := range strings.FieldsFuncSeq(lower, func(r rune) bool {
+		return unicode.IsSpace(r) ||
+			r == '/' || r == ',' || r == '(' || r == ')' ||
+			r == '[' || r == ']' || r == '`' || r == ';' ||
+			r == '?' || r == '#' || r == '&' || r == '='
+	}) {
+		if addCandidate(tok) {
+			return true
+		}
+	}
+	for id := range inactive {
+		lowID := strings.ToLower(strings.TrimSpace(id))
+		if lowID == "" {
+			continue
+		}
+		if lowID == lower || slices.Contains(candidates, lowID) {
 			return true
 		}
 	}
@@ -446,7 +479,7 @@ func collectThreads(snap *T3SqliteSnapshot, attDir, nowISO string) ([]coreboard.
 		if !coreboard.IsValidT3ID(inact.ThreadID) {
 			continue
 		}
-		state.inactiveThreadIDs[inact.ThreadID] = true
+		state.inactiveThreadIDs[strings.ToLower(inact.ThreadID)] = true
 		if isCoordinatorSignal(inact.ParentThreadID, inact.Title, inact.HasSubagents) {
 			state.inactiveCoordByProject[inact.ProjectID] = true
 		}
@@ -458,9 +491,9 @@ func collectThreads(snap *T3SqliteSnapshot, attDir, nowISO string) ([]coreboard.
 			continue
 		}
 		if !isEligibleBoardThread(raw, nowISO) {
-			state.inactiveThreadIDs[raw.ThreadID] = true
+			state.inactiveThreadIDs[strings.ToLower(raw.ThreadID)] = true
 			counts := idx.subagentCounts[raw.ThreadID]
-			if isCoordinatorSignal(raw.ParentThreadID, raw.Title, counts.Total > 0) {
+			if isCoordinatorSignal(raw.ParentThreadID, raw.Title, counts.Total > 0 || idx.parentsWithActiveChild[raw.ThreadID]) {
 				state.inactiveCoordByProject[raw.ProjectID] = true
 			}
 			continue
