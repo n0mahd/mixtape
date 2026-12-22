@@ -81,6 +81,7 @@
     </div>
     <form class="agent-connect-form" method="post" action="{{.V.MigrateAction}}">
       <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <input type="hidden" name="categories_present" value="1">
       <fieldset class="agent-fieldset">
         <legend class="agent-legend">Choose destination</legend>
         <div class="agent-dest-grid">
@@ -111,7 +112,7 @@
         </fieldset>
       </div>
       <div class="agent-form-foot">
-        <a class="button-plain" href="{{route .Page.Base .V.BundleHref}}">Export portable bundle</a>
+        <a class="button-plain" href="{{route .Page.Base .V.BundleHref}}" download="{{.V.Slug}}-bundle.zip" data-no-pjax>Export portable bundle</a>
         <a class="button-plain" href="{{route .Page.Base (printf "/agents/%s" .V.Slug)}}">Cancel</a>
         <button class="button-ink" type="submit">Migrate agent</button>
       </div>

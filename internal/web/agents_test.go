@@ -1123,3 +1123,129 @@ func TestHubAgentsPhase2Flow2TabsAndFlow3MigrationUndoAndBundleZip(t *testing.T)
 		t.Fatalf("undo banner should be cleared after successful undo")
 	}
 }
+
+func TestHubAgentsSignInProbeAuthOrderZeroAgentsAndSelectionJSON(t *testing.T) {
+	env := newTestHub(t)
+
+	// 1. Unauthenticated malformed JSON to POST /agents/signin/probe must return 401/403
+	// BEFORE json.Unmarshal (never 400).
+	unauthResp, unauthBody := env.do(http.MethodPost, "/agents/signin/probe", strings.NewReader(`{not-valid-json`), map[string]string{
+		"Content-Type": "application/json",
+		"Accept":       "application/json",
+		"Origin":       env.origin,
+	})
+	if unauthResp.StatusCode != http.StatusUnauthorized && unauthResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("unauthenticated malformed JSON probe: status=%d want 401 or 403 body=%s", unauthResp.StatusCode, unauthBody)
+	}
+
+	env.enrolAndSignIn()
+
+	// Bad CSRF + malformed JSON must also return 403 before json.Unmarshal.
+	badCSRFResp, badCSRFBody := env.do(http.MethodPost, "/agents/signin/probe", strings.NewReader(`{not-valid-json`), map[string]string{
+		"Content-Type":   "application/json",
+		"Accept":         "application/json",
+		"Origin":         env.origin,
+		"X-Mixtape-CSRF": "wrong",
+	})
+	if badCSRFResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("bad CSRF malformed JSON probe: status=%d want 403 body=%s", badCSRFResp.StatusCode, badCSRFBody)
+	}
+
+	// 2. Non-JS form probe returning 0 agents renders a clear notice instead of an empty form.
+	emptySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if _, wErr := w.Write([]byte(`{"agents":[]}`)); wErr != nil {
+			t.Errorf("write empty agents: %v", wErr)
+		}
+	}))
+	defer emptySrv.Close()
+
+	emptyForm := url.Values{
+		"csrf":     {env.csrf},
+		"provider": {"grokbot"},
+		"endpoint": {emptySrv.URL},
+	}
+	emptyResp, emptyBody := env.do(http.MethodPost, "/agents/signin/probe", strings.NewReader(emptyForm.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+		"Accept":       "text/html",
+	})
+	if emptyResp.StatusCode != http.StatusOK {
+		t.Fatalf("empty non-JS probe: status=%d body=%s", emptyResp.StatusCode, emptyBody)
+	}
+	if !strings.Contains(emptyBody, "Connected to server, but no agents were returned.") {
+		t.Fatalf("empty non-JS probe missing zero-agents notice")
+	}
+
+	// 3. Non-JS form probe with percent-encoded secret%5Fvalue and special chars in DisplayName/Role
+	// populates SelectionJSON cleanly via json.Marshal (never raw printf %q).
+	expectedToken := "form-tok-" + strings.Repeat("7", 12)
+	specialSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+expectedToken {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if _, wErr := w.Write([]byte(`{"agents":[{"id":"nova-q","display_name":"Nova \"Prime\" O'Neil","role":"Lead & Ops"}]}`)); wErr != nil {
+			t.Errorf("write special agents: %v", wErr)
+		}
+	}))
+	defer specialSrv.Close()
+
+	encodedFormBody := "csrf=" + url.QueryEscape(env.csrf) +
+		"&provider=grokbot&endpoint=" + url.QueryEscape(specialSrv.URL) +
+		"&secret%5Fvalue=" + url.QueryEscape(expectedToken)
+	specResp, specBody := env.do(http.MethodPost, "/agents/signin/probe", strings.NewReader(encodedFormBody), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+		"Accept":       "text/html",
+	})
+	if specResp.StatusCode != http.StatusOK {
+		t.Fatalf("non-JS probe with percent-encoded secret key: status=%d body=%s", specResp.StatusCode, specBody)
+	}
+	if strings.Contains(specBody, expectedToken) {
+		t.Fatalf("non-JS probe echoed raw secret token")
+	}
+	if !strings.Contains(specBody, `name="selected_agent" value="{&#34;display_name&#34;:`) {
+		t.Fatalf("non-JS probe did not render json.Marshal SelectionJSON attribute")
+	}
+}
+
+func TestHubAgentsNonJSMigrationEmptyCategoriesAndBundleLink(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	seedAgentWorkspace(t, env, "alfred", "Alfred", map[string]string{
+		"INSTRUCTIONS.md": "# Alfred\n\nKeep briefs crisp.\n",
+	})
+
+	// 1. Non-JS migration section includes categories_present=1 and download + data-no-pjax on bundle link.
+	resp, body := env.do(http.MethodGet, "/agents/alfred?migrate=1", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents/alfred?migrate=1: status=%d", resp.StatusCode)
+	}
+	for _, want := range []string{
+		`<input type="hidden" name="categories_present" value="1">`,
+		`href="/agents/alfred/bundle.zip" download="alfred-bundle.zip" data-no-pjax`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("GET /agents/alfred?migrate=1 missing %q", want)
+		}
+	}
+
+	// 2. Submitting categories_present=1 with zero category checkboxes returns 400 (not fallback to all categories).
+	emptyCatsForm := url.Values{
+		"csrf":               {env.csrf},
+		"categories_present": {"1"},
+		"target":             {"grokbot"},
+		"mode":               {"copy"},
+	}
+	migResp, migBody := env.do(http.MethodPost, "/agents/alfred/migrate", strings.NewReader(emptyCatsForm.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+		"Accept":       "text/html",
+	})
+	if migResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST /agents/alfred/migrate with categories_present=1 and no categories: status=%d want 400 body=%s", migResp.StatusCode, migBody)
+	}
+}

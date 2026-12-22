@@ -163,7 +163,7 @@
         {{range .V.SignIn.Probed}}
         <li>
           <label class="picker-row checked">
-            <input type="checkbox" name="selected_agent" value='{"display_name":{{printf "%q" .DisplayName}},"external_id":{{printf "%q" .ExternalID}},"machine":{{printf "%q" .Machine}},"role":{{printf "%q" .Role}}}' checked>
+            <input type="checkbox" name="selected_agent" value="{{.SelectionJSON}}" checked>
             <span class="picker-info">
               <span class="picker-name-line">
                 <span class="picker-name">{{.DisplayName}}</span>

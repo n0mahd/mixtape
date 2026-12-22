@@ -407,10 +407,11 @@ type State struct {
 	ArtifactSharePBKDF2Rounds uint32
 	ArtifactDomainProbe       func(ctx context.Context, host, challenge string) error
 
-	agentLocksMu   sync.Mutex
-	agentLocks     map[kernel.Slug]*agentSlugLock
-	routineLocksMu sync.Mutex
-	routineLocks   map[kernel.Slug]*agentSlugLock
+	agentLocksMu     sync.Mutex
+	agentLocks       map[kernel.Slug]*agentSlugLock
+	agentPushQueueMu sync.Mutex // pure leaf mutex for push-queue disk ops; never held while acquiring agentLocks
+	routineLocksMu   sync.Mutex
+	routineLocks     map[kernel.Slug]*agentSlugLock
 
 	skillUpdates adminSkillUpdatesCache
 }

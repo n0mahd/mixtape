@@ -1422,7 +1422,7 @@
       if (isFocusedEditable()) return true;
       if (document.documentElement.hasAttribute("data-saving")) return true;
       if (document.documentElement.getAttribute("data-nav-open") === "true") return true;
-      if (document.querySelector("dialog[open]")) return true;
+      if (document.querySelector('dialog[open], [data-signin-modal]:not([hidden]), [data-migrate-modal]:not([hidden])')) return true;
       if (document.querySelector("[data-handoff], [data-sending], [data-delegation-unlock]:disabled")) return true;
       if (document.querySelector('form[aria-busy="true"], form[data-busy] button[type="submit"]:disabled')) return true;
       if (document.querySelector("details.confirm-remove[open]")) return true;

@@ -513,23 +513,11 @@ func (s *Server) handleAgentsSignInProbe(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	rawBody, readErr := io.ReadAll(io.LimitReader(r.Body, maxSmallJSONBytes+1))
-	defer clear(rawBody)
-	if readErr != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid sign-in request.")
-		return
-	}
-	if int64(len(rawBody)) > maxSmallJSONBytes {
-		s.writeForbiddenOrJSON(w, r, http.StatusRequestEntityTooLarge, "Sign-in request exceeds size limit.")
-		return
-	}
-
 	var (
 		provider     string
 		endpoint     string
 		allowTailnet bool
 		secretKey    string
-		csrf         string
 		secretBuf    []byte
 		isJSONReq    bool
 	)
@@ -538,6 +526,19 @@ func (s *Server) handleAgentsSignInProbe(w http.ResponseWriter, r *http.Request)
 	ct := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
 	if strings.HasPrefix(ct, "application/json") {
 		isJSONReq = true
+		if _, ok := s.requireOwnerHeader(w, r); !ok {
+			return
+		}
+		rawBody, readErr := io.ReadAll(io.LimitReader(r.Body, maxSmallJSONBytes+1))
+		defer clear(rawBody)
+		if readErr != nil {
+			writeJSONError(w, http.StatusBadRequest, "Invalid sign-in request.")
+			return
+		}
+		if int64(len(rawBody)) > maxSmallJSONBytes {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "Sign-in request exceeds size limit.")
+			return
+		}
 		var req hubapi.AgentProbeRequest
 		defer req.SecretValue.Clear()
 		if err := json.Unmarshal(rawBody, &req); err != nil {
@@ -551,27 +552,35 @@ func (s *Server) handleAgentsSignInProbe(w http.ResponseWriter, r *http.Request)
 		if req.SecretValue.Len() > 0 {
 			secretBuf = append([]byte(nil), req.SecretValue.Bytes()...)
 		}
-		csrf = csrfHeader(r.Header)
 	} else {
+		rawBody, readErr := io.ReadAll(io.LimitReader(r.Body, maxSmallJSONBytes+1))
+		defer clear(rawBody)
+		if readErr != nil {
+			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid sign-in request.")
+			return
+		}
+		if int64(len(rawBody)) > maxSmallJSONBytes {
+			s.writeForbiddenOrJSON(w, r, http.StatusRequestEntityTooLarge, "Sign-in request exceeds size limit.")
+			return
+		}
 		vals, secBytes, pErr := parseFormBytesWithSecret(rawBody, "secret_value")
 		if pErr != nil {
 			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid sign-in form submission.")
 			return
 		}
 		secretBuf = secBytes
+		csrf := vals.Get("csrf")
+		if csrf == "" {
+			csrf = csrfHeader(r.Header)
+		}
+		if _, _, ok := s.state.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.state.Writer.Origin, csrf); !ok {
+			s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Your session ended. Sign in again; nothing changed.")
+			return
+		}
 		provider = strings.TrimSpace(vals.Get("provider"))
 		endpoint = strings.TrimSpace(vals.Get("endpoint"))
 		allowTailnet = isTruthyFormVal(vals.Get("allow_tailnet"))
 		secretKey = strings.TrimSpace(vals.Get("secret_key"))
-		csrf = vals.Get("csrf")
-		if csrf == "" {
-			csrf = csrfHeader(r.Header)
-		}
-	}
-
-	if _, _, ok := s.state.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.state.Writer.Origin, csrf); !ok {
-		s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Your session ended. Sign in again; nothing changed.")
-		return
 	}
 
 	if provider == "" {
@@ -631,6 +640,15 @@ func (s *Server) handleAgentsSignInProbe(w http.ResponseWriter, r *http.Request)
 
 	probed := make([]webviews.DiscoveredAgentItem, 0, len(res.Discovered))
 	for _, d := range res.Discovered {
+		selJSON, mErr := json.Marshal(signInImportAgentSelection{
+			DisplayName: d.DisplayName,
+			ExternalID:  d.ExternalID,
+			Machine:     d.Machine,
+			Role:        d.Role,
+		})
+		if mErr != nil {
+			continue
+		}
 		probed = append(probed, webviews.DiscoveredAgentItem{
 			Key:           webviews.DiscoveredAgentKey(d),
 			DisplayName:   d.DisplayName,
@@ -646,11 +664,16 @@ func (s *Server) handleAgentsSignInProbe(w http.ResponseWriter, r *http.Request)
 			RoutinesCount: d.RoutinesCount,
 			MCPCount:      d.MCPCount,
 			CountsSummary: webviews.FormatAgentInventoryCounts(true, d.NotesCount, d.SkillsCount, d.RoutinesCount, d.MCPCount),
+			SelectionJSON: string(selJSON),
 		})
 	}
 	probedHost := res.Endpoint
 	if u, uErr := url.Parse(res.Endpoint); uErr == nil && u.Host != "" {
 		probedHost = u.Host
+	}
+	var errNotice string
+	if len(probed) == 0 {
+		errNotice = "Connected to server, but no agents were returned."
 	}
 	s.renderSignInFallback(w, r, http.StatusOK, webviews.AgentSignInForm{
 		Open:         true,
@@ -659,6 +682,7 @@ func (s *Server) handleAgentsSignInProbe(w http.ResponseWriter, r *http.Request)
 		AllowTailnet: res.AllowTailnet,
 		SecretKey:    res.SecretKey,
 		SecretSaved:  res.SecretSaved,
+		Error:        errNotice,
 		Probed:       probed,
 		ProbedHost:   probedHost,
 	})
@@ -1101,6 +1125,9 @@ func (s *Server) parseWebMigrateRequest(w http.ResponseWriter, r *http.Request) 
 			return hubapi.AgentMigrateRequest{}, "", false, false
 		}
 		cats = &parsed
+	} else if formVals.Get("categories_present") == "1" {
+		empty := coreagents.MigrationCategories{}
+		cats = &empty
 	}
 	req = hubapi.AgentMigrateRequest{
 		Target: coreagents.MigrationTarget{
@@ -1467,13 +1494,17 @@ func deriveAgentSecretKeyName(provider, endpoint string, existing []string) stri
 func parseFormBytesWithSecret(raw []byte, secretField string) (url.Values, []byte, error) {
 	vals := make(url.Values)
 	var secretOut []byte
-	secretKeyBytes := []byte(secretField)
 	for _, pair := range bytes.Split(raw, []byte("&")) {
 		if len(pair) == 0 {
 			continue
 		}
 		kRaw, vRaw, _ := bytes.Cut(pair, []byte("="))
-		if bytes.Equal(kRaw, secretKeyBytes) {
+		k, kErr := url.QueryUnescape(string(kRaw))
+		if kErr != nil {
+			clear(secretOut)
+			return nil, nil, kErr
+		}
+		if k == secretField {
 			decoded, err := urlQueryUnescapeBytes(vRaw)
 			if err != nil {
 				clear(secretOut)
@@ -1482,11 +1513,6 @@ func parseFormBytesWithSecret(raw []byte, secretField string) (url.Values, []byt
 			clear(secretOut)
 			secretOut = decoded
 			continue
-		}
-		k, kErr := url.QueryUnescape(string(kRaw))
-		if kErr != nil {
-			clear(secretOut)
-			return nil, nil, kErr
 		}
 		v, vErr := url.QueryUnescape(string(vRaw))
 		if vErr != nil {

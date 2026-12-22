@@ -353,3 +353,31 @@ func TestIconsAndSpriteParity(t *testing.T) {
 		}
 	}
 }
+
+func TestMixtapeJSLiveReloadGuardsAgentsModals(t *testing.T) {
+	t.Parallel()
+
+	asset := LookupAsset("mixtape.js")
+	if asset == nil {
+		t.Fatal("mixtape.js asset missing")
+	}
+	src := string(asset.Raw)
+	start := strings.Index(src, "function isBlocked()")
+	if start < 0 {
+		t.Fatal("mixtape.js missing function isBlocked()")
+	}
+	rest := src[start:]
+	end := strings.Index(rest, "function doReload()")
+	if end < 0 {
+		t.Fatal("mixtape.js missing function doReload() after isBlocked()")
+	}
+	body := rest[:end]
+	for _, want := range []string{
+		"[data-signin-modal]:not([hidden])",
+		"[data-migrate-modal]:not([hidden])",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("mixtape.js isBlocked() missing live-reload modal guard %q", want)
+		}
+	}
+}

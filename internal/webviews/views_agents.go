@@ -68,6 +68,7 @@ type DiscoveredAgentItem struct {
 	RoutinesCount int
 	MCPCount      int
 	CountsSummary string
+	SelectionJSON string
 }
 
 // DiscoveredAgentGroup groups unimported discovered agents by (Provider, Machine).

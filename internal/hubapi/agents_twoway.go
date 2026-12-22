@@ -844,6 +844,9 @@ func (s *State) saveQueuedAgentPush(item QueuedAgentPush, now int64) error {
 		return errors.New("push payload exceeds 4 MiB limit")
 	}
 
+	s.agentPushQueueMu.Lock()
+	defer s.agentPushQueueMu.Unlock()
+
 	root, err := ensurePushQueueDir(s.agentPushQueueDir())
 	if err != nil {
 		return err
@@ -910,69 +913,72 @@ func (s *State) HandleAPIAgentsPendingPushes(w http.ResponseWriter, r *http.Requ
 	webauth.MarkNoCompress(w)
 	now := int64(nowUnix()) //nolint:gosec // current Unix timestamp fits int64
 
-	queueDir := s.agentPushQueueDir()
-	root, openErr := safefs.OpenRootNoSymlinkAncestors(queueDir)
-	if openErr != nil {
-		if errors.Is(openErr, os.ErrNotExist) {
-			writeJSONNoCompress(w, http.StatusOK, map[string]any{
-				"machine": client.Machine,
-				"pushes":  []QueuedAgentPush{},
-			})
-			return
-		}
-		writeJSONError(w, http.StatusInternalServerError, "Failed to inspect push queue.")
-		return
-	}
-	defer func() { ignoreErr(root.Close()) }()
+	out, statusCode, errMsg := func() ([]QueuedAgentPush, int, string) {
+		s.agentPushQueueMu.Lock()
+		defer s.agentPushQueueMu.Unlock()
 
-	f, fErr := root.OpenFile(".", os.O_RDONLY, 0)
-	if fErr != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to list push queue.")
-		return
-	}
-	entries, readErr := f.ReadDir(-1)
-	ignoreErr(f.Close())
-	if readErr != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to list push queue.")
-		return
-	}
-
-	out := make([]QueuedAgentPush, 0)
-	for _, entry := range entries {
-		name := entry.Name()
-		stem, okSuffix := strings.CutSuffix(name, ".json")
-		if !okSuffix || !isValidPushID(stem) {
-			continue
-		}
-		raw, rErr := root.ReadFileCapped(name, maxPushPayloadFileBytes)
-		if rErr != nil {
-			continue
-		}
-		var item QueuedAgentPush
-		if json.Unmarshal(raw, &item) != nil {
-			continue
-		}
-		if item.ExpiresAt <= now {
-			ignoreErr(root.Remove(name))
-			continue
-		}
-		// Strict machine isolation: machine A never sees machine B's pushes.
-		if !strings.EqualFold(item.Machine, client.Machine) {
-			continue
-		}
-		// Defense-in-depth secret check before emitting queued payload.
-		clean := true
-		for _, pf := range item.Files {
-			if _, hasSecret := secret.FirstLine(pf.Content); hasSecret {
-				clean = false
-				break
+		queueDir := s.agentPushQueueDir()
+		root, openErr := safefs.OpenRootNoSymlinkAncestors(queueDir)
+		if openErr != nil {
+			if errors.Is(openErr, os.ErrNotExist) {
+				return []QueuedAgentPush{}, http.StatusOK, ""
 			}
+			return nil, http.StatusInternalServerError, "Failed to inspect push queue."
 		}
-		if !clean {
-			ignoreErr(root.Remove(name))
-			continue
+		defer func() { ignoreErr(root.Close()) }()
+
+		f, fErr := root.OpenFile(".", os.O_RDONLY, 0)
+		if fErr != nil {
+			return nil, http.StatusInternalServerError, "Failed to list push queue."
 		}
-		out = append(out, item)
+		entries, readErr := f.ReadDir(-1)
+		ignoreErr(f.Close())
+		if readErr != nil {
+			return nil, http.StatusInternalServerError, "Failed to list push queue."
+		}
+
+		items := make([]QueuedAgentPush, 0)
+		for _, entry := range entries {
+			name := entry.Name()
+			stem, okSuffix := strings.CutSuffix(name, ".json")
+			if !okSuffix || !isValidPushID(stem) {
+				continue
+			}
+			raw, rErr := root.ReadFileCapped(name, maxPushPayloadFileBytes)
+			if rErr != nil {
+				continue
+			}
+			var item QueuedAgentPush
+			if json.Unmarshal(raw, &item) != nil {
+				continue
+			}
+			if item.ExpiresAt <= now {
+				ignoreErr(root.Remove(name))
+				continue
+			}
+			// Strict machine isolation: machine A never sees machine B's pushes.
+			if !strings.EqualFold(item.Machine, client.Machine) {
+				continue
+			}
+			// Defense-in-depth secret check before emitting queued payload.
+			clean := true
+			for _, pf := range item.Files {
+				if _, hasSecret := secret.FirstLine(pf.Content); hasSecret {
+					clean = false
+					break
+				}
+			}
+			if !clean {
+				ignoreErr(root.Remove(name))
+				continue
+			}
+			items = append(items, item)
+		}
+		return items, http.StatusOK, ""
+	}()
+	if errMsg != "" {
+		writeJSONError(w, statusCode, errMsg)
+		return
 	}
 	slices.SortFunc(out, func(a, b QueuedAgentPush) int {
 		if c := cmp.Compare(a.CreatedAt, b.CreatedAt); c != 0 {
@@ -1010,44 +1016,48 @@ func (s *State) HandleAPIAgentsPushAck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	root, openErr := safefs.OpenRootNoSymlinkAncestors(s.agentPushQueueDir())
-	if openErr != nil {
-		if errors.Is(openErr, os.ErrNotExist) {
-			writeJSONError(w, http.StatusNotFound, "Pending push not found.")
-			return
-		}
-		writeJSONError(w, http.StatusInternalServerError, "Failed to open push queue.")
-		return
-	}
-	defer func() { ignoreErr(root.Close()) }()
+	// Leaf-only lock scope: release agentPushQueueMu before acquiring
+	// lockAgentWorkspace(item.Slug) so lock order stays strictly
+	// lockAgentWorkspace -> agentPushQueueMu (zero AB-BA lock inversion).
+	item, statusCode, errMsg := func() (QueuedAgentPush, int, string) {
+		s.agentPushQueueMu.Lock()
+		defer s.agentPushQueueMu.Unlock()
 
-	filename := pushID + ".json"
-	raw, rErr := root.ReadFileCapped(filename, maxPushPayloadFileBytes)
-	if rErr != nil {
-		if errors.Is(rErr, os.ErrNotExist) {
-			writeJSONError(w, http.StatusNotFound, "Pending push not found.")
-			return
+		root, openErr := safefs.OpenRootNoSymlinkAncestors(s.agentPushQueueDir())
+		if openErr != nil {
+			if errors.Is(openErr, os.ErrNotExist) {
+				return QueuedAgentPush{}, http.StatusNotFound, "Pending push not found."
+			}
+			return QueuedAgentPush{}, http.StatusInternalServerError, "Failed to open push queue."
 		}
-		writeJSONError(w, http.StatusInternalServerError, "Failed to read pending push.")
-		return
-	}
-	var item QueuedAgentPush
-	if json.Unmarshal(raw, &item) != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Corrupted push queue entry.")
-		return
-	}
-	// Strict machine isolation: refuse cross-machine ACKs as 404 (no existence oracle).
-	if !strings.EqualFold(item.Machine, client.Machine) {
-		writeJSONError(w, http.StatusNotFound, "Pending push not found.")
-		return
-	}
+		defer func() { ignoreErr(root.Close()) }()
 
-	if rmErr := root.Remove(filename); rmErr != nil {
-		if errors.Is(rmErr, os.ErrNotExist) {
-			writeJSONError(w, http.StatusNotFound, "Pending push not found.")
-			return
+		filename := pushID + ".json"
+		raw, rErr := root.ReadFileCapped(filename, maxPushPayloadFileBytes)
+		if rErr != nil {
+			if errors.Is(rErr, os.ErrNotExist) {
+				return QueuedAgentPush{}, http.StatusNotFound, "Pending push not found."
+			}
+			return QueuedAgentPush{}, http.StatusInternalServerError, "Failed to read pending push."
 		}
-		writeJSONError(w, http.StatusInternalServerError, "Failed to remove acknowledged push.")
+		var queued QueuedAgentPush
+		if json.Unmarshal(raw, &queued) != nil {
+			return QueuedAgentPush{}, http.StatusInternalServerError, "Corrupted push queue entry."
+		}
+		// Strict machine isolation: refuse cross-machine ACKs as 404 (no existence oracle).
+		if !strings.EqualFold(queued.Machine, client.Machine) {
+			return QueuedAgentPush{}, http.StatusNotFound, "Pending push not found."
+		}
+		if rmErr := root.Remove(filename); rmErr != nil {
+			if errors.Is(rmErr, os.ErrNotExist) {
+				return QueuedAgentPush{}, http.StatusNotFound, "Pending push not found."
+			}
+			return QueuedAgentPush{}, http.StatusInternalServerError, "Failed to remove acknowledged push."
+		}
+		return queued, http.StatusOK, ""
+	}()
+	if errMsg != "" {
+		writeJSONError(w, statusCode, errMsg)
 		return
 	}
 
