@@ -151,7 +151,7 @@ func TestOfflineHelpForAllCLINouns(t *testing.T) {
 		}
 	}
 
-	// Nit #2: `mxtp sync --help` must include `sync lock`.
+	// Nit #2 & #3: `mxtp sync --help` and `AdminUsage` must include `sync lock`.
 	t.Run("sync_includes_lock", func(t *testing.T) {
 		var out, errOut bytes.Buffer
 		code := RunCLI(context.Background(), []string{"sync", "--help"}, strings.NewReader(""), &out, &errOut)
@@ -160,6 +160,9 @@ func TestOfflineHelpForAllCLINouns(t *testing.T) {
 		}
 		if !strings.Contains(out.String(), "mxtp sync lock") {
 			t.Fatalf("mxtp sync --help missing sync lock:\n%s", out.String())
+		}
+		if !strings.Contains(AdminUsage, "mxtp sync status|pause|lock") {
+			t.Fatalf("AdminUsage missing mxtp sync status|pause|lock:\n%s", AdminUsage)
 		}
 	})
 

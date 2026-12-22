@@ -859,17 +859,19 @@ func TestBoardRedactionPreservesBenignIdentifiersAndCatchesAllSecrets(t *testing
 
 	// 1. Benign T3 project IDs, git SHAs, worktree IDs, lowercase branch slugs, and prose must NEVER be redacted.
 	benignTexts := []string{
-		"e86c0d0b-9e66-4a5e-b747-3d2ea03fee71",
-		"mcp:e86c0d0b-9e66-4a5e-b747-3d2ea03fee71",
-		"project-e86c0d0b-9e66-4a5e-b747-3d2ea03fee71",
+		"00112233-4455-4666-8777-8899aabbccdd",
+		"mcp:00112233-4455-4666-8777-8899aabbccdd",
+		"t3:00112233-4455-4666-8777-8899aabbccdd",
+		"v2-00112233-4455-4666-8777-8899aabbccdd",
+		"project-00112233-4455-4666-8777-8899aabbccdd",
 		"78c8600131033e08efbd51e95aea9eed3c770025 Committed 3 fixes",
-		"t3-cd488261-93b130f81a0faf6c Committed 3 fixes",
+		"t3-01234567-89abcdef01234567 Committed 3 fixes",
 		"fix/t146b-cli-help-board-redaction-and-mcp-discover merged cleanly",
 		"Commit https://github.com/n0mahd/mixtape/commit/78c8600131033e08efbd51e95aea9eed3c770025",
 		"Blob https://github.com/n0mahd/mixtape/blob/78c8600131033e08efbd51e95aea9eed3c770025/internal/core/board/redact.go",
-		"alf-layla-growth",
-		"growthOS",
-		"boox-OS",
+		"alpha-growth",
+		"acme-os",
+		"beta-OS",
 		"T-146a",
 		"Fixed webhook retry handling for webhooks",
 	}
@@ -890,15 +892,15 @@ func TestBoardRedactionPreservesBenignIdentifiersAndCatchesAllSecrets(t *testing
 		MachineName:   "Devbox",
 		CollectedAt:   200,
 		Projects: []Project{
-			{ProjectID: "a1b2c3d4-9e66-4a5e-b747-3d2ea03fee71", Title: "alf-layla-growth", RepoName: "alf-layla-growth"},
-			{ProjectID: "mcp:e86c0d0b-9e66-4a5e-b747-3d2ea03fee71", Title: "mixtape", RepoName: "mixtape"},
-			{ProjectID: "01JFK8A9B2C3D4E5F6G7H8J9K0", Title: "growthOS", RepoName: "growthOS"},
-			{ProjectID: "project_e86c0d0b-9e66-4a5e-b747-3d2ea03fee71", Title: "boox-OS", RepoName: "boox-OS"},
+			{ProjectID: "a1b2c3d4-1111-4222-8333-444455556666", Title: "alpha-growth", RepoName: "alpha-growth"},
+			{ProjectID: "mcp:00112233-4455-4666-8777-8899aabbccdd", Title: "mixtape", RepoName: "mixtape"},
+			{ProjectID: "01JFK8A9B2C3D4E5F6G7H8J9K0", Title: "acme-os", RepoName: "acme-os"},
+			{ProjectID: "project_00112233-4455-4666-8777-8899aabbccdd", Title: "beta-OS", RepoName: "beta-OS"},
 		},
 		Threads: []Thread{
 			{
-				ThreadID:  "a6544253-af22-4cb2-b941-2f73ce8aceeb",
-				ProjectID: "a1b2c3d4-9e66-4a5e-b747-3d2ea03fee71",
+				ThreadID:  "11111111-2222-4333-8444-555555555555",
+				ProjectID: "a1b2c3d4-1111-4222-8333-444455556666",
 				Title:     "T-146a Committed 3 fixes",
 				Branch:    strPtr("fix/t146b-cli-help-board-redaction-and-mcp-discover"),
 				Status:    ThreadActive,
@@ -907,7 +909,7 @@ func TestBoardRedactionPreservesBenignIdentifiersAndCatchesAllSecrets(t *testing
 		Workstreams: []Workstream{
 			{
 				ID:        "T-146a",
-				ProjectID: "a1b2c3d4-9e66-4a5e-b747-3d2ea03fee71",
+				ProjectID: "a1b2c3d4-1111-4222-8333-444455556666",
 				Title:     "Offline CLI help & board redaction",
 				Branch:    strPtr("fix/t146b-cli-help-board-redaction-and-mcp-discover"),
 				PRURL:     strPtr("https://github.com/n0mahd/mixtape/commit/78c8600131033e08efbd51e95aea9eed3c770025"),
@@ -917,15 +919,15 @@ func TestBoardRedactionPreservesBenignIdentifiersAndCatchesAllSecrets(t *testing
 		RecentDone: []DoneItem{
 			{
 				ID:         "t146b-cli-board-done-1",
-				ProjectID:  "a1b2c3d4-9e66-4a5e-b747-3d2ea03fee71",
+				ProjectID:  "a1b2c3d4-1111-4222-8333-444455556666",
 				Title:      "78c8600131033e08efbd51e95aea9eed3c770025 Committed 3 fixes",
 				PROrCommit: strPtr("78c8600131033e08efbd51e95aea9eed3c770025"),
-				Notes:      strPtr("t3-cd488261-93b130f81a0faf6c verified cleanly"),
+				Notes:      strPtr("t3-01234567-89abcdef01234567 verified cleanly"),
 			},
 		},
 		AgentNotes: []AgentNote{
 			{
-				ProjectID: "a1b2c3d4-9e66-4a5e-b747-3d2ea03fee71",
+				ProjectID: "a1b2c3d4-1111-4222-8333-444455556666",
 				Kind:      AgentNoteEntry,
 				Author:    "worker-1",
 				Topic:     "t146b-cli-help-board-redaction",
@@ -940,10 +942,10 @@ func TestBoardRedactionPreservesBenignIdentifiersAndCatchesAllSecrets(t *testing
 		t.Fatalf("sanitized benign report failed Validate: %v", err)
 	}
 	wantProjectIDs := []string{
-		"a1b2c3d4-9e66-4a5e-b747-3d2ea03fee71",
-		"mcp:e86c0d0b-9e66-4a5e-b747-3d2ea03fee71",
+		"a1b2c3d4-1111-4222-8333-444455556666",
+		"mcp:00112233-4455-4666-8777-8899aabbccdd",
 		"01JFK8A9B2C3D4E5F6G7H8J9K0",
-		"project_e86c0d0b-9e66-4a5e-b747-3d2ea03fee71",
+		"project_00112233-4455-4666-8777-8899aabbccdd",
 	}
 	for i, want := range wantProjectIDs {
 		if rep.Projects[i].ProjectID != want {
@@ -1194,7 +1196,7 @@ func TestBoardRedactionAdversarialREV247(t *testing.T) {
 	}
 
 	// 5. Secret concatenated before :UUID, -UUID, _UUID -> redacted!
-	const sampleUUID = "e86c0d0b-9e66-4a5e-b747-3d2ea03fee71"
+	const sampleUUID = "00112233-4455-4666-8777-8899aabbccdd"
 	for _, sep := range []string{":", "-", "_"} {
 		for _, badPrefix := range []string{
 			"a1B2c3D4e5F6g7H8i9J0",
@@ -1260,4 +1262,117 @@ func TestBoardRedactionAdversarialREV247(t *testing.T) {
 	if _, found := secret.FirstLine(outPEM); found {
 		t.Errorf("secret.FirstLine flagged redacted doublePEM: %q", outPEM)
 	}
+}
+
+func TestBoardRedactionAdversarialREV247b(t *testing.T) {
+	t.Parallel()
+
+	assertRedacted := func(t *testing.T, label, input string, forbiddens ...string) {
+		t.Helper()
+		out, did := RedactSecrets(input)
+		if !did {
+			t.Errorf("%s not redacted: input=%q out=%q", label, input, out)
+		}
+		for _, forbidden := range forbiddens {
+			if strings.Contains(out, forbidden) {
+				t.Errorf("%s leaked %q: input=%q out=%q", label, forbidden, input, out)
+			}
+		}
+		if ln, found := secret.FirstLine(out); found {
+			t.Errorf("%s: secret.FirstLine(RedactText(%q) = %q) still flagged line %d", label, input, out, ln)
+		}
+	}
+
+	const (
+		sha40      = "78c8600131033e08efbd51e95aea9eed3c770025"
+		sampleUUID = "00112233-4455-4666-8777-8899aabbccdd"
+	)
+
+	// Blocker #1: Quoted JSON/shell auth & multi-word secret assignments.
+	assertRedacted(t, "json-auth-bearer", `{"Authorization":"Bearer mySecretToken123"}`, "mySecretToken123")
+	assertRedacted(t, "json-auth-basic", `{"auth":"Basic dXNlcjpwYXNz"}`, "dXNlcjpwYXNz")
+	assertRedacted(t, "json-headers-bearer", `{"headers":"Bearer shorttok99"}`, "shorttok99")
+	assertRedacted(t, "json-token-bearer", `{"token":"Bearer shorttok99"}`, "shorttok99")
+	assertRedacted(t, "json-nonsecret-key-bearer", `{"x":"Bearer shorttok99"}`, "shorttok99")
+	assertRedacted(t, "env-auth-bearer", `AUTHORIZATION="Bearer shorttok99"`, "shorttok99")
+	assertRedacted(t, "env-api-token-bearer", `API_TOKEN="Bearer mySecret123"`, "mySecret123")
+	assertRedacted(t, "env-auth-header-basic", `AUTH_HEADER="Basic dXNlcjpwYXNz"`, "dXNlcjpwYXNz")
+	assertRedacted(t, "curl-h-quoted-bearer", `-H Authorization:"Bearer mysecret123"`, "mysecret123")
+	assertRedacted(t, "multiword-password-double", `PASSWORD="correct horse battery staple"`, "correct", "horse", "battery", "staple")
+	assertRedacted(t, "multiword-password-single", `PASSWORD='correct horse battery staple'`, "correct", "horse", "battery", "staple")
+	assertRedacted(t, "quoted-auth-header-sha", `Sent "Authorization": `+sha40, sha40)
+	assertRedacted(t, "backtick-auth-header-sha", "Sent `Authorization`: "+sha40, sha40)
+
+	// Safe prose after a closed multi-word secret assignment stays intact.
+	outAfter, didAfter := RedactSecrets(`PASSWORD="correct horse battery staple" rotated cleanly`)
+	if !didAfter || strings.Contains(outAfter, "horse") || strings.Contains(outAfter, "staple") || !strings.Contains(outAfter, "rotated cleanly") {
+		t.Errorf("safe trailing prose after quoted assignment mismatch: did=%v out=%q", didAfter, outAfter)
+	}
+
+	// Blocker #2: Tightened isBenignKebabOrWorktreeSlug in BOTH RedactSecrets and sanitizeIdentifier.
+	for _, poc := range []string{
+		"9f8e7d6c5b4a3210-a1b2c3d4e5f67890",
+		"9f8e7d6c5b4a3210-a1b2c3d4e5f67890-0123456789abcdef-fedcba9876543210",
+		"a-sk-1234567890abcdef-1234567890abcdef",
+		"a-xoxb-1234567890-abcdef123456",
+		"apikey-9f8e7d6c5b4a3210-a1b2c3d4e5f67890",
+		"t3-01234567-89abcdef01234567-9f8e7d6c5b4a3210",
+	} {
+		assertRedacted(t, "kebab-poc-"+poc[:8], "Leaked "+poc+" here", poc[:12])
+		if got := sanitizeIdentifier(poc, MaxHeadlineBytes); got != secret.Hidden {
+			t.Errorf("sanitizeIdentifier(%q) = %q, want %q", poc, got, secret.Hidden)
+		}
+		if got, did := sanitizeIdentifierFlag(poc, MaxHeadlineBytes); !did || got != secret.Hidden {
+			t.Errorf("sanitizeIdentifierFlag(%q) = (%q, %v), want (%q, true)", poc, got, did, secret.Hidden)
+		}
+	}
+
+	// Blocker #3: Tightened isStrictBoardUUID in BOTH RedactSecrets and sanitizeIdentifier.
+	for _, poc := range []string{
+		"atg_0123456789abcdef0123-" + sampleUUID,
+		"mxtp_at_0123456789abcdef-" + sampleUUID,
+		"0123456789abcdef012-" + sampleUUID,
+		"a1b2c3d4e5f6_78901234567-" + sampleUUID,
+	} {
+		assertRedacted(t, "uuid-poc-"+poc[:8], "Token "+poc+" leaked", poc[:12])
+		if got := sanitizeIdentifier(poc, MaxHeadlineBytes); got != secret.Hidden {
+			t.Errorf("sanitizeIdentifier(%q) = %q, want %q", poc, got, secret.Hidden)
+		}
+		if got, did := sanitizeIdentifierFlag(poc, MaxHeadlineBytes); !did || got != secret.Hidden {
+			t.Errorf("sanitizeIdentifierFlag(%q) = (%q, %v), want (%q, true)", poc, got, did, secret.Hidden)
+		}
+	}
+
+	// Blocker #5: Bounded PEM marker scan (END CERTIFICATE + BEGIN EC private key on same line while inPrivateKey).
+	nestedPEM := "Before\n" +
+		"-----BEGIN RSA PRIVATE KEY-----\n" + // pre-commit:allow-secret
+		"FIRST_KEY_BODY_LINE\n" +
+		"-----END CERTIFICATE----- foo -----BEGIN EC PRIVATE KEY-----\n" + // pre-commit:allow-secret
+		"SECOND_EC_KEY_BODY_SECRET\n" +
+		"-----END EC PRIVATE KEY-----\n" +
+		"After safe line"
+	outPEM, didPEM := RedactSecrets(nestedPEM)
+	if !didPEM ||
+		strings.Contains(outPEM, "FIRST_KEY_BODY_LINE") ||
+		strings.Contains(outPEM, "SECOND_EC_KEY_BODY_SECRET") ||
+		strings.Contains(outPEM, "BEGIN RSA") ||
+		strings.Contains(outPEM, "BEGIN EC") {
+		t.Errorf("bounded PEM scan leaked key body: did=%v out=%q", didPEM, outPEM)
+	}
+	if !strings.Contains(outPEM, "Before") || !strings.Contains(outPEM, "After safe line") {
+		t.Errorf("bounded PEM scan corrupted safe surrounding lines: %q", outPEM)
+	}
+	if _, found := secret.FirstLine(outPEM); found {
+		t.Errorf("secret.FirstLine flagged redacted nestedPEM: %q", outPEM)
+	}
+
+	// Nit #1: Decode \/ -> / and run line-level decoded checks.
+	assertRedacted(t, "json-escaped-slash-aws", `{"v":"wJalrXUtnFEMI\/K7MDENG\/bPxRfiCYEXAMPLEKEY"}`, "K7MDENG", "bPxRfiCYEXAMPLEKEY") // pre-commit:allow-secret
+	assertRedacted(t, "json-escaped-slash-slack", `{"url":"https:\/\/hooks.slack.com\/services\/T00000000\/B00000000\/XXXXXXXXXXXXXXXXXXXX"}`, "hooks.slack.com", "XXXXXXXXXXXXXXXXXXXX")
+	assertRedacted(t, "json-unicode-key", `{"\u006bey": "mysecretval123"}`, "mysecretval123")
+	assertRedacted(t, "json-unicode-bearer", `{"h": "\u0042earer mysecretval123"}`, "mysecretval123")
+
+	// Nit #2: Double-spaced credential flags.
+	assertRedacted(t, "double-space-api-key-flag", "curl --api-key  mysecret123", "mysecret123")
+	assertRedacted(t, "double-space-k-flag", "curl -k  mysecret123", "mysecret123")
 }

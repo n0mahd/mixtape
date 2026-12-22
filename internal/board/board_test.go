@@ -3194,8 +3194,8 @@ func TestCollectMachineBoardPreservesUUIDProjectIDsAndBenignTitles(t *testing.T)
 	}
 
 	const (
-		uuidAlpha  = "a1b2c3d4-9e66-4a5e-b747-3d2ea03fee71"
-		uuidMCP    = "mcp:e86c0d0b-9e66-4a5e-b747-3d2ea03fee71"
+		uuidAlpha  = "a1b2c3d4-1111-4222-8333-444455556666"
+		uuidMCP    = "mcp:00112233-4455-4666-8777-8899aabbccdd"
 		uuidNoProj = "f0e1d2c3-1111-4222-8333-444455556666"
 		gitSHA     = "78c8600131033e08efbd51e95aea9eed3c770025"
 	)
@@ -3226,7 +3226,7 @@ INSERT INTO tasks VALUES (
   'T-146b-cli-board',
   'Board',
   '%s Committed 3 fixes',
-  'Verified t3-cd488261-93b130f81a0faf6c cleanly',
+  'Verified t3-01234567-89abcdef01234567 cleanly',
   'done',
   'fix/t146b-cli-help-board-redaction-and-mcp-discover',
   'https://github.com/n0mahd/mixtape/pull/245',
@@ -3279,7 +3279,7 @@ INSERT INTO projection_projects VALUES ('%s', 'alpha-growth', '%s', '2026-12-22T
 INSERT INTO projection_projects VALUES ('%s', 'mixtape', '%s', '2026-12-22T11:59:00Z', NULL, NULL);
 INSERT INTO projection_projects VALUES ('%s', 'No project', '%s', '2026-12-22T11:58:00Z', NULL, NULL);
 INSERT INTO orchestration_v2_projection_threads VALUES (
-  'a6544253-af22-4cb2-b941-2f73ce8aceeb',
+  '11111111-2222-4333-8444-555555555555',
   '%s',
   't146b-cli-help-board-redaction',
   '2026-12-22T12:05:00Z',

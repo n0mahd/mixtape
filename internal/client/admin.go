@@ -60,7 +60,7 @@ const AdminUsage = `  mxtp skills list|show|add|edit|toggle|machines|scope|outsi
   mxtp machines [list]|add <user@host>|track <name>|remove <name-or-id>
   mxtp projects [list]
   mxtp settings show|set|artifacts on|off
-  mxtp sync status|pause
+  mxtp sync status|pause|lock
   mxtp cookies enable|disable|status|doctor|sync|discover|launch|list|revoke|off|revoke-all
   mxtp board status|reply|signal|resume|withdraw|context|previews|actions|remote-actions|sync
   mxtp agents list|show|connect|discovered|import-discovered|probe|sync|migrate|migrate-undo|export|push|remove

@@ -240,12 +240,62 @@ func cutAnyPrefix(s string, prefixes ...string) (string, bool) {
 	return s, false
 }
 
+func decodedJSONHasSecret(v any) bool {
+	switch val := v.(type) {
+	case string:
+		if val == "" || val == secret.Hidden || isBenignBoardToken(val) {
+			return false
+		}
+		lower := strings.ToLower(val)
+		if lower == "webhook" || lower == "webhooks" {
+			return false
+		}
+		return secret.LooksLikeSecret(val) || hasSecretSuffix(val)
+	case []any:
+		for _, elem := range val {
+			if decodedJSONHasSecret(elem) {
+				return true
+			}
+		}
+	case map[string]any:
+		for k, elem := range val {
+			if s, ok := elem.(string); ok {
+				if s == "" || s == secret.Hidden {
+					continue
+				}
+				if secret.InEnv(k, s) && (secret.IsName(k) || !isBenignBoardToken(s)) {
+					return true
+				}
+			}
+			if decodedJSONHasSecret(elem) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func lineHasSecret(line string) bool {
 	if _, ok := secret.FirstLine(line); ok {
 		return true
 	}
-	_, ok := secret.FirstLine(stripCommentAndMDPrefixes(line))
-	return ok
+	stripped := stripCommentAndMDPrefixes(line)
+	if _, ok := secret.FirstLine(stripped); ok {
+		return true
+	}
+	if decoded, ok := decodeUnicodeEscapes(stripped); ok {
+		if _, found := secret.FirstLine(decoded); found {
+			return true
+		}
+		trimmed := strings.TrimSpace(decoded)
+		if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[") {
+			var obj any
+			if err := json.Unmarshal([]byte(trimmed), &obj); err == nil && decodedJSONHasSecret(obj) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func textHasSecret(text string) bool {
@@ -274,7 +324,7 @@ func isCredentialFlagCandidate(trimmed string, lineFlagged bool) bool {
 	return lineFlagged && strings.HasPrefix(trimmed, "-p")
 }
 
-func redactFlagToken(tok, trimmed string, nextRaw string, hasNext, lineFlagged bool, tokens *[]string) int {
+func redactFlagToken(tok, trimmed string, rest []string, lineFlagged bool, tokens *[]string) int {
 	if !isCredentialFlagCandidate(trimmed, lineFlagged) {
 		return 0
 	}
@@ -288,54 +338,89 @@ func redactFlagToken(tok, trimmed string, nextRaw string, hasNext, lineFlagged b
 		}
 		return 1
 	}
-	if hasNext {
-		nextTrimmed := strings.Trim(nextRaw, "\"'`()[]{}<>,;")
-		if nextTrimmed != "" {
-			pair := []string{trimmed, nextTrimmed}
-			if secret.InArgs(pair) {
-				masked := secret.MaskArgs(pair)
-				*tokens = append(*tokens, tok)
-				if len(masked) > 1 {
-					*tokens = append(*tokens, masked[1])
-				} else {
-					*tokens = append(*tokens, secret.Hidden)
-				}
-				return 2
+	nextIdx := -1
+	nextTrimmed := ""
+	for j, cand := range rest {
+		if cand == "" {
+			continue
+		}
+		nextIdx = j
+		nextTrimmed = strings.Trim(cand, "\"'`()[]{}<>,;")
+		break
+	}
+	if nextIdx >= 0 && nextTrimmed != "" {
+		pair := []string{trimmed, nextTrimmed}
+		if secret.InArgs(pair) {
+			masked := secret.MaskArgs(pair)
+			*tokens = append(*tokens, tok)
+			for range nextIdx {
+				*tokens = append(*tokens, "")
 			}
+			if len(masked) > 1 {
+				*tokens = append(*tokens, masked[1])
+			} else {
+				*tokens = append(*tokens, secret.Hidden)
+			}
+			return nextIdx + 2
 		}
 	}
 	return 0
 }
 
 func updatePrivateKeyState(line string, inPrivateKey bool) (nextInKey, sawPEM bool) {
+	const (
+		beginMarker = "-----BEGIN "
+		endMarker   = "-----END "
+		closeMarker = "-----"
+	)
 	pos := 0
 	for pos < len(line) {
 		if inPrivateKey {
-			endIdx := strings.Index(line[pos:], "-----END ")
+			endIdx := strings.Index(line[pos:], endMarker)
 			if endIdx < 0 {
 				return true, sawPEM
 			}
-			rest := line[pos+endIdx+len("-----END "):]
-			pkIdx := strings.Index(rest, "PRIVATE KEY")
-			if pkIdx < 0 {
-				return true, sawPEM
+			labelStart := pos + endIdx + len(endMarker)
+			rest := line[labelStart:]
+			closeIdx := strings.Index(rest, closeMarker)
+			if closeIdx < 0 {
+				pos = labelStart
+				continue
 			}
-			inPrivateKey = false
-			sawPEM = true
-			pos = pos + endIdx + len("-----END ") + pkIdx + len("PRIVATE KEY")
+			if strings.Contains(rest[:closeIdx], "PRIVATE KEY") {
+				inPrivateKey = false
+				sawPEM = true
+				pos = labelStart + closeIdx + len(closeMarker)
+				continue
+			}
+			if strings.HasPrefix(rest[closeIdx:], endMarker) || strings.HasPrefix(rest[closeIdx:], beginMarker) {
+				pos = labelStart + closeIdx
+				continue
+			}
+			pos = labelStart + closeIdx + len(closeMarker)
 		} else {
-			beginIdx := strings.Index(line[pos:], "-----BEGIN ")
+			beginIdx := strings.Index(line[pos:], beginMarker)
 			if beginIdx < 0 {
 				return false, sawPEM
 			}
-			rest := line[pos+beginIdx+len("-----BEGIN "):]
-			pkIdx := strings.Index(rest, "PRIVATE KEY")
-			if pkIdx < 0 {
-				return false, sawPEM
+			labelStart := pos + beginIdx + len(beginMarker)
+			rest := line[labelStart:]
+			closeIdx := strings.Index(rest, closeMarker)
+			if closeIdx < 0 {
+				pos = labelStart
+				continue
 			}
-			inPrivateKey = true
-			sawPEM = true
-			pos = pos + beginIdx + len("-----BEGIN ") + pkIdx + len("PRIVATE KEY")
+			if strings.Contains(rest[:closeIdx], "PRIVATE KEY") {
+				inPrivateKey = true
+				sawPEM = true
+				pos = labelStart + closeIdx + len(closeMarker)
+				continue
+			}
+			if strings.HasPrefix(rest[closeIdx:], beginMarker) || strings.HasPrefix(rest[closeIdx:], endMarker) {
+				pos = labelStart + closeIdx
+				continue
+			}
+			pos = labelStart + closeIdx + len(closeMarker)
 		}
 	}
 	return inPrivateKey, sawPEM
@@ -368,14 +453,48 @@ func isUUIDToken(s string) bool {
 	return true
 }
 
+func isValidBoardUUIDNamespace(ns string) bool {
+	if len(ns) < 1 || len(ns) > 16 {
+		return false
+	}
+	if ns[0] < 'a' || ns[0] > 'z' {
+		return false
+	}
+	for _, bad := range [...]string{"atg_", "mxtp_", "sk_", "sk-", "ghp_", "xox"} {
+		if strings.HasPrefix(ns, bad) {
+			return false
+		}
+	}
+	trailingDigits := 0
+	for i := range len(ns) {
+		b := ns[i]
+		if b >= '0' && b <= '9' {
+			trailingDigits++
+			if trailingDigits > 2 {
+				return false
+			}
+			continue
+		}
+		if trailingDigits > 0 {
+			return false
+		}
+		if (b >= 'a' && b <= 'z') || b == '_' || b == '-' {
+			continue
+		}
+		return false
+	}
+	return !secret.IsName(ns) && !secret.LooksLikeSecret(ns)
+}
+
 // isStrictBoardUUID reports whether s is an exact 36-char UUID or
-// `<ns>:<UUID>` / `<ns>-<UUID>` / `<ns>_<UUID>` where `<ns>` is 1..24 chars
-// of strictly lowercase `[a-z0-9_-]`, not a credential name, and not secret-shaped.
+// `<ns>:<UUID>` / `<ns>-<UUID>` / `<ns>_<UUID>` where `<ns>` is 1..16 chars
+// of strictly lowercase `[a-z]` plus `-`/`_` (with at most 1..2 trailing digits,
+// zero internal digits/hex runs), not a credential name, and not secret-prefixed.
 func isStrictBoardUUID(s string) bool {
 	if isUUIDToken(s) {
 		return true
 	}
-	if len(s) < 38 || len(s) > 24+1+36 {
+	if len(s) < 38 || len(s) > 16+1+36 {
 		return false
 	}
 	sep := s[len(s)-37]
@@ -385,18 +504,7 @@ func isStrictBoardUUID(s string) bool {
 	if !isUUIDToken(s[len(s)-36:]) {
 		return false
 	}
-	ns := s[:len(s)-37]
-	if len(ns) < 1 || len(ns) > 24 {
-		return false
-	}
-	for i := range len(ns) {
-		b := ns[i]
-		ok := (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
-		if !ok {
-			return false
-		}
-	}
-	return !secret.IsName(ns) && !secret.LooksLikeSecret(ns)
+	return isValidBoardUUIDNamespace(s[:len(s)-37])
 }
 
 // isStrictGitSHA1 reports whether s is a standalone 40-char lowercase hex git SHA-1.
@@ -478,39 +586,90 @@ func replaceDigitsWithA(s string) string {
 	return string(b)
 }
 
+func isHexOrDigitHeavySegment(seg string) bool {
+	if len(seg) < 8 {
+		return false
+	}
+	digits := 0
+	allHex := true
+	for i := range len(seg) {
+		b := seg[i]
+		if b >= '0' && b <= '9' {
+			digits++
+		}
+		if !isLowerASCIIHex(b) {
+			allHex = false
+		}
+	}
+	if digits >= 4 {
+		return true
+	}
+	return len(seg) >= 10 && allHex && digits >= 1
+}
+
 // isBenignKebabOrWorktreeSlug reports whether s is an exact `t3-<8hex>-<16hex>`
-// worktree slug or a strictly lowercase `[a-z0-9/-]` kebab slug/branch containing `-`
-// where every `-`/`/`-separated segment is 1..18 chars.
+// worktree slug or a bounded (<= 80 chars) lowercase `[a-z0-9/-]` kebab slug/branch
+// containing `-` whose segments are 1..18 chars, non-secret, not hex/digit-heavy,
+// and whose overall digit ratio does not exceed 25%.
 func isBenignKebabOrWorktreeSlug(s string) bool {
 	if isWorktreeSlug(s) {
 		return true
 	}
-	if len(s) < 3 || !strings.Contains(s, "-") {
+	if len(s) < 3 || len(s) > 80 || !strings.Contains(s, "-") {
 		return false
 	}
-	segLen := 0
+	var segStarts [48]int
+	segCount := 0
+	segStart := 0
+	totalDigits := 0
+	totalAlnum := 0
+	checkSeg := func(start, end int) bool {
+		segLen := end - start
+		if segLen == 0 || segLen > 18 {
+			return false
+		}
+		seg := s[start:end]
+		if secret.IsName(seg) || isHexOrDigitHeavySegment(seg) {
+			return false
+		}
+		if segCount < len(segStarts) {
+			segStarts[segCount] = start
+			segCount++
+		}
+		return true
+	}
 	for i := range len(s) {
 		b := s[i]
 		if b == '-' || b == '/' {
-			if segLen == 0 || segLen > 18 {
+			if !checkSeg(segStart, i) {
 				return false
 			}
-			segLen = 0
+			segStart = i + 1
 			continue
 		}
-		if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
-			segLen++
-			if segLen > 18 {
-				return false
-			}
+		if b >= 'a' && b <= 'z' {
+			totalAlnum++
+			continue
+		}
+		if b >= '0' && b <= '9' {
+			totalAlnum++
+			totalDigits++
 			continue
 		}
 		return false
 	}
-	if segLen == 0 || segLen > 18 {
+	if !checkSeg(segStart, len(s)) {
 		return false
 	}
-	return !secret.LooksLikeSecret(replaceDigitsWithA(s))
+	if totalDigits*4 > totalAlnum {
+		return false
+	}
+	for i := range segCount {
+		if secret.LooksLikeSecret(replaceDigitsWithA(s[segStarts[i]:])) {
+			return false
+		}
+	}
+	return true
 }
 
 func isBenignBoardToken(trimmed string) bool {
@@ -588,7 +747,7 @@ func parseHex4(s string) (rune, bool) {
 }
 
 func decodeUnicodeEscapes(s string) (string, bool) {
-	if !strings.Contains(s, `\u`) {
+	if !strings.Contains(s, `\u`) && !strings.Contains(s, `\/`) {
 		return s, false
 	}
 	var b strings.Builder
@@ -603,28 +762,131 @@ func decodeUnicodeEscapes(s string) (string, bool) {
 				continue
 			}
 		}
+		if i+2 <= len(s) && s[i] == '\\' && s[i+1] == '/' {
+			b.WriteByte('/')
+			i += 2
+			changed = true
+			continue
+		}
 		b.WriteByte(s[i])
 		i++
 	}
 	return b.String(), changed
 }
 
+func hasSecretSubvalue(s string) bool {
+	if !strings.ContainsAny(s, ":=") {
+		return false
+	}
+	for _, sep := range [...]string{":", "="} {
+		rest := s
+		for {
+			_, after, ok := strings.Cut(rest, sep)
+			if !ok {
+				break
+			}
+			rest = after
+			cand := after
+			if cut := strings.IndexAny(cand, ",;&"); cut >= 0 {
+				cand = cand[:cut]
+			}
+			cand = strings.Trim(cand, "\"'`()[]{}<>,;")
+			lower := strings.ToLower(cand)
+			if cand != "" && lower != "webhook" && lower != "webhooks" &&
+				!isBenignBoardToken(cand) && secret.LooksLikeSecret(cand) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func hasSecretSuffix(s string) bool {
+	if !strings.ContainsAny(s, "-/") {
+		return false
+	}
+	for i := 0; i < len(s)-1; i++ {
+		if s[i] == '-' || s[i] == '/' {
+			suffix := s[i+1:]
+			lower := strings.ToLower(suffix)
+			if suffix != "" && lower != "webhook" && lower != "webhooks" &&
+				!isBenignBoardToken(suffix) && secret.LooksLikeSecret(suffix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func tokenLooksLikeSecret(tok, trimmed string) bool {
 	if trimmed == "" {
 		return false
 	}
-	if secret.LooksLikeSecret(trimmed) {
+	if secret.LooksLikeSecret(trimmed) || hasSecretSubvalue(trimmed) || hasSecretSuffix(trimmed) {
 		return true
 	}
 	if _, frag, hasFrag := strings.Cut(trimmed, "#"); hasFrag && frag != "" && secret.LooksLikeSecret(frag) {
 		return true
 	}
 	if unescaped, ok := decodeUnicodeEscapes(tok); ok {
-		if secret.LooksLikeSecret(unescaped) || lineHasSecret(unescaped) {
+		unescTrimmed := strings.Trim(unescaped, "\"'`()[]{}<>,;")
+		if secret.LooksLikeSecret(unescaped) ||
+			(unescTrimmed != "" && (secret.LooksLikeSecret(unescTrimmed) || hasSecretSubvalue(unescTrimmed) || hasSecretSuffix(unescTrimmed))) ||
+			lineHasSecret(unescaped) {
 			return true
 		}
 	}
 	return false
+}
+
+func hasClosingQuote(s string, q byte) bool {
+	escaped := false
+	for i := range len(s) {
+		if escaped {
+			escaped = false
+			continue
+		}
+		if q == '"' && s[i] == '\\' {
+			escaped = true
+			continue
+		}
+		if s[i] == q {
+			return true
+		}
+	}
+	return false
+}
+
+func unclosedQuote(s string) byte {
+	if len(s) == 0 || (s[0] != '"' && s[0] != '\'') {
+		return 0
+	}
+	q := s[0]
+	if hasClosingQuote(s[1:], q) {
+		return 0
+	}
+	return q
+}
+
+func secretAssignmentOpenQuote(tok string) byte {
+	if rawName, rawVal, hasEq := strings.Cut(tok, "="); hasEq {
+		name := strings.Trim(rawName, "\"'`()[]{}<>,;")
+		if q := unclosedQuote(rawVal); q != 0 && isCleanAssignmentName(name) && (secret.IsName(name) || hasSecretEnvHint(name)) {
+			return q
+		}
+	}
+	if idx := strings.LastIndexByte(tok, ':'); idx >= 0 {
+		rawName := tok[:idx]
+		if comma := strings.LastIndexByte(rawName, ','); comma >= 0 {
+			rawName = rawName[comma+1:]
+		}
+		name := strings.Trim(rawName, "\"'`()[]{}<>,;")
+		rawVal := tok[idx+1:]
+		if q := unclosedQuote(rawVal); q != 0 && isCleanAssignmentName(name) && (secret.IsName(name) || hasSecretEnvHint(name)) {
+			return q
+		}
+	}
+	return 0
 }
 
 func redactLine(rawLine string) string {
@@ -635,11 +897,23 @@ func redactLine(rawLine string) string {
 	tokens := make([]string, 0, len(rawTokens))
 	afterScheme := false
 	afterAuthHeader := false
+	var openSecretQuote byte
 	for i := 0; i < len(rawTokens); {
 		tok := rawTokens[i]
+		if openSecretQuote != 0 {
+			if hasClosingQuote(tok, openSecretQuote) {
+				openSecretQuote = 0
+			}
+			afterScheme = false
+			afterAuthHeader = false
+			i++
+			continue
+		}
+
 		trimmed := strings.Trim(tok, "\"'`()[]{}<>,;")
 		lower := strings.ToLower(trimmed)
-		schemeWord := strings.ToLower(strings.TrimRight(trimmed, ":"))
+		decodedTok, _ := decodeUnicodeEscapes(tok)
+		schemeWord := strings.ToLower(strings.Trim(decodedTok, ":\"'`()[]{}<>,;"))
 
 		if afterScheme {
 			if trimmed == "" {
@@ -654,18 +928,21 @@ func redactLine(rawLine string) string {
 				continue
 			}
 			tokens = append(tokens, secret.Hidden)
+			if q := unclosedQuote(tok); q != 0 {
+				openSecretQuote = q
+			}
 			afterScheme = false
 			afterAuthHeader = false
 			i++
 			continue
 		}
 
-		nextRaw := ""
-		hasNext := i+1 < len(rawTokens)
-		if hasNext {
-			nextRaw = rawTokens[i+1]
-		}
-		if consumed := redactFlagToken(tok, trimmed, nextRaw, hasNext, lineFlagged, &tokens); consumed > 0 {
+		if consumed := redactFlagToken(tok, trimmed, rawTokens[i+1:], lineFlagged, &tokens); consumed > 0 {
+			if consumed >= 2 {
+				if q := unclosedQuote(rawTokens[i+consumed-1]); q != 0 {
+					openSecretQuote = q
+				}
+			}
 			afterScheme = false
 			afterAuthHeader = false
 			i += consumed
@@ -677,26 +954,34 @@ func redactLine(rawLine string) string {
 		isSecretTok := !benign && (trimmedSecretLine || (lower != "webhook" && lower != "webhooks" && tokenLooksLikeSecret(tok, trimmed)))
 		isSecretURL := !benign && strings.Contains(trimmed, "://") &&
 			(strings.Contains(lower, "webhook") || strings.Contains(lower, "://hooks.") || trimmedSecretLine || tokenLooksLikeSecret(tok, trimmed))
+		openQ := secretAssignmentOpenQuote(tok)
 
 		var replaced string
 		if isSecretURL {
 			replaced = secret.Hidden
 		} else if name, val, hasEq := strings.Cut(trimmed, "="); hasEq &&
 			isCleanSecretAssignment(trimmed, name, val) &&
-			isSecretTok {
+			(isSecretTok || openQ != 0) {
 			replaced = name + "=" + secret.Hidden
-		} else if trimmed != "" && isSecretTok {
+		} else if (trimmed != "" && isSecretTok) || openQ != 0 {
 			replaced = secret.Hidden
 		} else {
 			replaced = tok
 		}
+		if openQ != 0 {
+			openSecretQuote = openQ
+		}
 
 		schemeSuffix := schemeWord
-		if _, afterColon, hasColon := strings.Cut(schemeWord, ":"); hasColon && afterColon != "" {
-			schemeSuffix = afterColon
+		if idx := strings.LastIndexAny(schemeWord, ":="); idx >= 0 {
+			if after := strings.Trim(schemeWord[idx+1:], ":\"'`()[]{}<>,;"); after != "" {
+				schemeSuffix = after
+			}
 		}
 		afterAuthHeader = schemeWord == "authorization"
+		afterDecodedSecretKey := decodedTok != tok && strings.HasSuffix(decodedTok, ":") && secret.IsName(schemeWord)
 		afterScheme = afterAuthHeader ||
+			afterDecodedSecretKey ||
 			schemeSuffix == "bearer" ||
 			schemeSuffix == "basic" ||
 			(lineFlagged && schemeSuffix == "token")
@@ -810,7 +1095,7 @@ func isSafeBoardIdentifier(id string) bool {
 	if !IsValidT3ID(id) || lineHasSecret(id) {
 		return false
 	}
-	return isStrictBoardUUID(id) || isBenignKebabOrWorktreeSlug(id) || !secret.LooksLikeSecret(id)
+	return isStrictBoardUUID(id) || isBenignKebabOrWorktreeSlug(id) || !tokenLooksLikeSecret(id, id)
 }
 
 func sanitizeIdentifier(id string, maxBytes int) string {
