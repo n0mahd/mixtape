@@ -19,7 +19,28 @@ test.use({ worldOptions: { purpose: "perf", seedWith: (world) => { seed(world); 
 test.use({ sync: false });
 
 const BASELINE = path.join(import.meta.dirname, "../../perf-baseline.json");
-const FLOOR = { fcp: 1000, load: 1000, save: 2000, send: 3000, mxtp_run: 3000 };
+// Absolute regression floors (ms): a timing fails when it exceeds BOTH 2x its
+// baseline AND its absolute floor, catching real regressions while tolerating
+// minor host jitter.
+const FLOOR = { fcp: 500, load: 600, save: 1500, send: 2500, mxtp_run: 2500 };
+
+// Structural payload & DOM budgets for the big store (300 skills, 300 notes,
+// 5 projects, 3 agents on hub). Default applies to normal/detail/form pages;
+// bulk 300-row list routes get explicit ceilings grounded in baseline telemetry.
+const DEFAULT_BUDGET = { maxHtmlKB: 128, maxNodes: 1500 };
+const SCREEN_BUDGETS = {
+  "/skills": { maxHtmlKB: 850, maxSentKB: 80, maxNodes: 9500 },
+  "/memory": { maxHtmlKB: 450, maxNodes: 5500 },
+  "/memory?select=1": { maxHtmlKB: 500, maxNodes: 6000 },
+};
+
+// Interactive feel budgets (ms) on the 300-skill store:
+// - drawerOpenMs: clicking a collapsed <details> row summary to open its drawer.
+// - liveFilterMs: typing in /skills form[data-live] input[name="q"] (includes
+//   the intentional 200ms debounce + GET + DOM swap).
+// - clientFilterMs: synchronous [data-filter-list] input pass on /hooks.
+const INTERACTION_BUDGET = { drawerOpenMs: 400, liveFilterMs: 1500, clientFilterMs: 100 };
+
 // Pages share one read of the store for 3 s; wait it out so each page reads the store.
 const CACHE_MS = 3100;
 
@@ -33,20 +54,35 @@ function merge(file, project, numbers) {
 test("a big store stays quick to read, save, send and apply", async ({ owner, world }, info) => {
   test.setTimeout(240000);
   const project = info.project.name;
-  const numbers = { store: { bulkSkills: 300, bulkNotes: 300, projects: 5 }, screens: {} };
+  const numbers = { store: { bulkSkills: 300, bulkNotes: 300, projects: 5 }, screens: {}, interactions: {} };
 
-  // Every screen, cold: Navigation Timing and the first contentful paint.
+  // Every screen, cold: Navigation Timing, first contentful paint, HTML KB, and DOM nodes.
   for (const screen of SCREENS) {
     await owner.waitForTimeout(CACHE_MS);
     const res = await owner.goto(screen.path);
     expect(res.status(), screen.path).toBe(200);
     await owner.waitForLoadState("load");
-    numbers.screens[screen.path] = await owner.evaluate(() => {
+    const m = await owner.evaluate(() => {
       const n = performance.getEntriesByType("navigation")[0];
       const fcp = performance.getEntriesByName("first-contentful-paint")[0];
       const ms = (v) => Math.round(v);
-      return { ttfb: ms(n.responseStart), fcp: ms(fcp ? fcp.startTime : n.domContentLoadedEventEnd), load: ms(n.loadEventEnd) };
+      const decoded = n.decodedBodySize || new TextEncoder().encode(document.documentElement.outerHTML).length;
+      return {
+        ttfb: ms(n.responseStart),
+        fcp: ms(fcp ? fcp.startTime : n.domContentLoadedEventEnd),
+        load: ms(n.loadEventEnd),
+        htmlKB: Math.round((decoded / 1024) * 10) / 10,
+        sentKB: Math.round(((n.encodedBodySize || 0) / 1024) * 10) / 10,
+        nodes: document.getElementsByTagName("*").length,
+      };
     });
+    numbers.screens[screen.path] = m;
+    const budget = SCREEN_BUDGETS[screen.path] ?? DEFAULT_BUDGET;
+    expect(m.htmlKB, `${screen.path} HTML payload (${m.htmlKB} KB > ${budget.maxHtmlKB} KB)`).toBeLessThanOrEqual(budget.maxHtmlKB);
+    expect(m.nodes, `${screen.path} DOM nodes (${m.nodes} > ${budget.maxNodes})`).toBeLessThanOrEqual(budget.maxNodes);
+    if (budget.maxSentKB !== undefined && m.sentKB > 0) {
+      expect(m.sentKB, `${screen.path} wire payload (${m.sentKB} KB > ${budget.maxSentKB} KB)`).toBeLessThanOrEqual(budget.maxSentKB);
+    }
   }
   await owner.goto("/skills");
   await expect(owner.locator(".row-name", { hasText: "bulk-skill-299" })).toHaveCount(1);
@@ -56,6 +92,51 @@ test("a big store stays quick to read, save, send and apply", async ({ owner, wo
     const n = performance.getEntriesByType("navigation")[0];
     return { sent: n.encodedBodySize, html: n.decodedBodySize, nodes: document.getElementsByTagName("*").length };
   });
+
+  // Interactive drawer latency on the 300-skill page.
+  const firstSummary = owner.locator("#main details > summary").first();
+  const drawerT0 = Date.now();
+  await firstSummary.click();
+  await expect(firstSummary.locator("..")).toHaveAttribute("open", "");
+  numbers.interactions.drawerOpenMs = Date.now() - drawerT0;
+  expect(
+    numbers.interactions.drawerOpenMs,
+    `opening a skill drawer on 300-skill page (${numbers.interactions.drawerOpenMs} ms > ${INTERACTION_BUDGET.drawerOpenMs} ms)`,
+  ).toBeLessThanOrEqual(INTERACTION_BUDGET.drawerOpenMs);
+  await firstSummary.click();
+
+  // Interactive live search filter latency on the 300-skill page (includes 200ms debounce).
+  const searchInput = owner.locator('#main form[data-live] input[name="q"]');
+  const filterT0 = Date.now();
+  await searchInput.fill("bulk-skill-150");
+  await expect(owner).toHaveURL(/\/skills\?.*q=bulk-skill-150/);
+  await expect(owner.locator(".row-name", { hasText: "bulk-skill-150" })).toHaveCount(1);
+  await expect(owner.locator(".row-name", { hasText: "bulk-skill-299" })).toHaveCount(0);
+  numbers.interactions.liveFilterMs = Date.now() - filterT0;
+  expect(
+    numbers.interactions.liveFilterMs,
+    `live search filter on 300-skill page (${numbers.interactions.liveFilterMs} ms > ${INTERACTION_BUDGET.liveFilterMs} ms)`,
+  ).toBeLessThanOrEqual(INTERACTION_BUDGET.liveFilterMs);
+
+  // Interactive client-side filter latency on /hooks.
+  await owner.goto("/hooks");
+  const hooksFilter = owner.locator("input[data-filter-list]").first();
+  if ((await hooksFilter.count()) > 0 && (await hooksFilter.isVisible())) {
+    numbers.interactions.clientFilterMs = await owner.evaluate(() => {
+      const input = document.querySelector("input[data-filter-list]");
+      const t = performance.now();
+      input.value = "no-rm";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      const dt = performance.now() - t;
+      input.value = "";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      return Math.round(dt * 10) / 10;
+    });
+    expect(
+      numbers.interactions.clientFilterMs,
+      `client-side filter on /hooks (${numbers.interactions.clientFilterMs} ms > ${INTERACTION_BUDGET.clientFilterMs} ms)`,
+    ).toBeLessThanOrEqual(INTERACTION_BUDGET.clientFilterMs);
+  }
 
   // Save alone: sync is paused, so the save only commits.
   const before = git(world, world.knowledge, "rev-parse", "HEAD");
@@ -128,6 +209,18 @@ test("a big store stays quick to read, save, send and apply", async ({ owner, wo
     if (!b) continue;
     check(`${p} first render`, t.fcp, b.fcp, FLOOR.fcp);
     check(`${p} load`, t.load, b.load, FLOOR.load);
+  }
+  if (base.skills_page) {
+    const maxHtml = Math.round(base.skills_page.html * 1.35);
+    const maxNodes = Math.round(base.skills_page.nodes * 1.35);
+    expect.soft(
+      numbers.skills_page.html <= maxHtml,
+      `/skills HTML bytes regressed: ${numbers.skills_page.html} > ${maxHtml} (1.35x baseline ${base.skills_page.html})`,
+    ).toBe(true);
+    expect.soft(
+      numbers.skills_page.nodes <= maxNodes,
+      `/skills DOM nodes regressed: ${numbers.skills_page.nodes} > ${maxNodes} (1.35x baseline ${base.skills_page.nodes})`,
+    ).toBe(true);
   }
   for (const k of ["save", "send", "mxtp_run"]) check(k, numbers[k], base[k], FLOOR[k]);
 });
