@@ -1507,4 +1507,74 @@ func TestAgentHelpersSanitizeAndGroupedScopes(t *testing.T) {
 	if !groups[2].Choices[0].Checked || groups[2].Choices[0].Value != "agent:openbot-ops" {
 		t.Fatalf("expected agent option checked, got %#v", groups[2].Choices[0])
 	}
+
+	// Routine files are included in WorkspaceAllFiles in deterministic order,
+	// labeled "Routine", excluded from Instructions/Memory agent views, and counted on view structs.
+	wsWithRoutines := coreagents.WorkspaceView{
+		Config: coreagents.WorkspaceConfig{
+			Slug:        kernel.Slug("openbot-ops"),
+			Provider:    coreagents.ProviderOpenBot,
+			DisplayName: "OpenBot · Ops",
+			Mode:        coreagents.SyncModeBackup,
+		},
+		Instructions: &coreagents.WorkspaceFile{
+			RelPath: coreagents.InstructionsFile,
+			Name:    "INSTRUCTIONS",
+			Kind:    coreagents.FileKindInstruction,
+			Body:    kernel.NewUntrusted(kernel.Markdown("# Instructions\n")),
+		},
+		Channels: []coreagents.WorkspaceFile{{
+			RelPath: "channels/ops.md",
+			Name:    "ops",
+			Kind:    coreagents.FileKindChannel,
+			Body:    kernel.NewUntrusted(kernel.Markdown("# Ops\n")),
+		}},
+		Routines: []coreagents.WorkspaceFile{{
+			RelPath: "routines/daily-brief.md",
+			Name:    "daily-brief",
+			Kind:    coreagents.FileKindRoutine,
+			Body:    kernel.NewUntrusted(kernel.Markdown("# Daily Brief\n\nCheck overnight alerts.\n")),
+		}},
+		SkillsDoc: &coreagents.WorkspaceFile{
+			RelPath: coreagents.SkillsDocFile,
+			Name:    "skills",
+			Kind:    coreagents.FileKindSkills,
+			Body:    kernel.NewUntrusted(kernel.Markdown("# Skills\n")),
+		},
+	}
+
+	all := WorkspaceAllFiles(&wsWithRoutines)
+	if len(all) != 4 {
+		t.Fatalf("WorkspaceAllFiles len = %d, want 4", len(all))
+	}
+	wantOrder := []string{"INSTRUCTIONS.md", "channels/ops.md", "routines/daily-brief.md", "skills.md"}
+	for i, want := range wantOrder {
+		if all[i].RelPath != want {
+			t.Fatalf("WorkspaceAllFiles[%d] = %q, want %q", i, all[i].RelPath, want)
+		}
+	}
+	routineFile := wsWithRoutines.Routines[0]
+	if got := AgentFileKindLabel(routineFile); got != "Routine" {
+		t.Fatalf("AgentFileKindLabel(routine) = %q, want Routine", got)
+	}
+	if IsAgentInstructionFile(routineFile) {
+		t.Fatal("IsAgentInstructionFile must exclude FileKindRoutine")
+	}
+	if IsAgentMemoryFile(routineFile) {
+		t.Fatal("IsAgentMemoryFile must exclude FileKindRoutine")
+	}
+
+	in := LocalInput{
+		Catalog: &catalog.StoreCatalog{
+			Workspaces: []coreagents.WorkspaceView{wsWithRoutines},
+		},
+	}
+	listPage := BuildAgentsView(in)
+	if len(listPage.V.Rows) != 1 || listPage.V.Rows[0].RoutineCount != 1 || listPage.V.Rows[0].FileCount != 4 {
+		t.Fatalf("BuildAgentsView row counts = %+v, want RoutineCount=1 FileCount=4", listPage.V.Rows)
+	}
+	detailPage, found := BuildAgentDetailView(in, kernel.Slug("openbot-ops"), "routines/daily-brief.md")
+	if !found || detailPage.V.RoutineCount != 1 || detailPage.V.Selected == nil || detailPage.V.Selected.KindLabel != "Routine" {
+		t.Fatalf("BuildAgentDetailView routine = (found=%v, count=%d, selected=%+v)", found, detailPage.V.RoutineCount, detailPage.V.Selected)
+	}
 }

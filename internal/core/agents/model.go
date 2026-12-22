@@ -39,6 +39,8 @@ const (
 	MemoryDir = "memory"
 	// ChannelsDir is the subdirectory holding agent channel Markdown documents.
 	ChannelsDir = "channels"
+	// RoutinesDir is the subdirectory holding agent routine Markdown documents.
+	RoutinesDir = "routines"
 
 	// MaxFileBytes is the maximum byte size of one workspace file (matches catalog.MaxEditBytes).
 	MaxFileBytes = 512 * 1024
@@ -46,7 +48,7 @@ const (
 	MaxConfigBytes = 64 * 1024
 	// MaxFilesPerWorkspace caps the number of files in a single workspace or remote snapshot.
 	MaxFilesPerWorkspace = 500
-	// MaxWorkspaceWalkDepth is the maximum subdirectory depth under memory/ or channels/
+	// MaxWorkspaceWalkDepth is the maximum subdirectory depth under memory/, channels/, or routines/
 	// indexed by store.LoadWorkspaces and accepted by remote sync.
 	MaxWorkspaceWalkDepth = 4
 	// MaxRelPathLen caps the byte length of a workspace-relative path.
@@ -265,6 +267,8 @@ const (
 	FileKindMemory WorkspaceFileKind = "memory"
 	// FileKindChannel is a workspace channel file under channels/*.md.
 	FileKindChannel WorkspaceFileKind = "channel"
+	// FileKindRoutine is a workspace routine file under routines/*.md.
+	FileKindRoutine WorkspaceFileKind = "routine"
 	// FileKindMCP is the workspace mcp-servers.md summary.
 	FileKindMCP WorkspaceFileKind = "mcp"
 	// FileKindSkills is the workspace skills.md summary.
@@ -279,6 +283,7 @@ func AllWorkspaceFileKinds() []WorkspaceFileKind {
 		FileKindInstruction,
 		FileKindMemory,
 		FileKindChannel,
+		FileKindRoutine,
 		FileKindMCP,
 		FileKindSkills,
 		FileKindMeta,
@@ -294,6 +299,8 @@ func ParseWorkspaceFileKind(raw string) (WorkspaceFileKind, error) {
 		return FileKindMemory, nil
 	case string(FileKindChannel):
 		return FileKindChannel, nil
+	case string(FileKindRoutine):
+		return FileKindRoutine, nil
 	case string(FileKindMCP):
 		return FileKindMCP, nil
 	case string(FileKindSkills):
@@ -308,7 +315,7 @@ func ParseWorkspaceFileKind(raw string) (WorkspaceFileKind, error) {
 // Valid reports whether k is a known WorkspaceFileKind.
 func (k WorkspaceFileKind) Valid() bool {
 	switch k {
-	case FileKindInstruction, FileKindMemory, FileKindChannel, FileKindMCP, FileKindSkills, FileKindMeta:
+	case FileKindInstruction, FileKindMemory, FileKindChannel, FileKindRoutine, FileKindMCP, FileKindSkills, FileKindMeta:
 		return true
 	}
 	return false
@@ -347,6 +354,8 @@ func ClassifyWorkspacePath(relPath string) (WorkspaceFileKind, error) {
 		return FileKindMemory, nil
 	case strings.HasPrefix(relPath, ChannelsDir+"/") && strings.HasSuffix(strings.ToLower(relPath), ".md"):
 		return FileKindChannel, nil
+	case strings.HasPrefix(relPath, RoutinesDir+"/") && strings.HasSuffix(strings.ToLower(relPath), ".md"):
+		return FileKindRoutine, nil
 	default:
 		return FileKindMeta, nil
 	}
@@ -983,7 +992,7 @@ func ValidateRemoteRelPath(relPath string) error {
 // ValidateIndexedMarkdownPath validates that relPath matches the exact Markdown
 // layout indexed by store.LoadWorkspaces:
 //   - a visible top-level *.md file (case-insensitive .md, non-dotfile), or
-//   - a visible *.md file under memory/ or channels/ with subdirectory depth <= MaxWorkspaceWalkDepth
+//   - a visible *.md file under memory/, channels/, or routines/ with subdirectory depth <= MaxWorkspaceWalkDepth
 //     (no dot-prefixed segments).
 func ValidateIndexedMarkdownPath(relPath string) error {
 	if err := ValidateRemoteRelPath(relPath); err != nil {
@@ -1002,8 +1011,8 @@ func ValidateIndexedMarkdownPath(relPath string) error {
 	if len(segs) == 1 {
 		return nil
 	}
-	if segs[0] != MemoryDir && segs[0] != ChannelsDir {
-		return fmt.Errorf("path %q must be top-level *.md or under %s/ or %s/", relPath, MemoryDir, ChannelsDir)
+	if segs[0] != MemoryDir && segs[0] != ChannelsDir && segs[0] != RoutinesDir {
+		return fmt.Errorf("path %q must be top-level *.md or under %s/, %s/, or %s/", relPath, MemoryDir, ChannelsDir, RoutinesDir)
 	}
 	dirDepth := len(segs) - 2
 	if dirDepth > MaxWorkspaceWalkDepth {
@@ -1205,6 +1214,7 @@ type WorkspaceView struct {
 	Instructions *WorkspaceFile  `json:"instructions,omitempty"`
 	Memory       []WorkspaceFile `json:"memory,omitempty"`
 	Channels     []WorkspaceFile `json:"channels,omitempty"`
+	Routines     []WorkspaceFile `json:"routines,omitempty"`
 	MCPServers   *WorkspaceFile  `json:"mcp_servers,omitempty"`
 	SkillsDoc    *WorkspaceFile  `json:"skills_doc,omitempty"`
 	Flags        []scan.Flag     `json:"flags,omitempty"`
@@ -1218,5 +1228,6 @@ func (v *WorkspaceView) Sort() {
 	}
 	slices.SortFunc(v.Memory, cmpFile)
 	slices.SortFunc(v.Channels, cmpFile)
+	slices.SortFunc(v.Routines, cmpFile)
 	slices.SortFunc(v.ExtraFiles, cmpFile)
 }

@@ -56,11 +56,18 @@ func TestEnumsAndParsing(t *testing.T) {
 		t.Fatal("ParseSyncMode accepted unknown mode")
 	}
 
+	foundRoutine := false
 	for _, k := range agents.AllWorkspaceFileKinds() {
 		parsed, err := agents.ParseWorkspaceFileKind(k.String())
 		if err != nil || parsed != k || !k.Valid() {
 			t.Fatalf("file kind %q round-trip failed: (%q, %v)", k, parsed, err)
 		}
+		if k == agents.FileKindRoutine {
+			foundRoutine = true
+		}
+	}
+	if !foundRoutine {
+		t.Fatal("AllWorkspaceFileKinds missing FileKindRoutine")
 	}
 	if _, err := agents.ParseWorkspaceFileKind("binary"); err == nil {
 		t.Fatal("ParseWorkspaceFileKind accepted unknown kind")
@@ -389,12 +396,16 @@ func TestSecretKeyAndRelPathValidation(t *testing.T) {
 		}
 	}
 
-	for _, ok := range []string{"INSTRUCTIONS.md", "memory/today.md", "channels/ops/alerts.md", "mcp-servers.md", "skills.md"} {
+	for _, ok := range []string{"INSTRUCTIONS.md", "memory/today.md", "channels/ops/alerts.md", "routines/daily-brief.md", "routines/nested/check.MD", "mcp-servers.md", "skills.md"} {
 		if err := agents.ValidateRemoteRelPath(ok); err != nil {
 			t.Fatalf("ValidateRemoteRelPath(%q) unexpected error: %v", ok, err)
 		}
-		if _, err := agents.ClassifyWorkspacePath(ok); err != nil {
+		kind, err := agents.ClassifyWorkspacePath(ok)
+		if err != nil {
 			t.Fatalf("ClassifyWorkspacePath(%q) unexpected error: %v", ok, err)
+		}
+		if strings.HasPrefix(ok, "routines/") && kind != agents.FileKindRoutine {
+			t.Fatalf("ClassifyWorkspacePath(%q) = %q, want %q", ok, kind, agents.FileKindRoutine)
 		}
 	}
 
@@ -428,6 +439,8 @@ func TestSecretKeyAndRelPathValidation(t *testing.T) {
 		"memory/a/b/c/d/note.MD",
 		"channels/ops/alerts.md",
 		"channels/a/b/c/d/chan.md",
+		"routines/daily-brief.md",
+		"routines/a/b/c/d/check.MD",
 	} {
 		if err := agents.ValidateIndexedMarkdownPath(ok); err != nil {
 			t.Fatalf("ValidateIndexedMarkdownPath(%q) unexpected error: %v", ok, err)
@@ -440,12 +453,16 @@ func TestSecretKeyAndRelPathValidation(t *testing.T) {
 		"other/foo.md",
 		"Memory/foo.md",
 		"Channels/foo.md",
+		"Routines/foo.md",
 		".hidden.md",
 		"memory/.hidden.md",
 		"memory/.dir/note.md",
 		"memory/.md",
+		"routines/.hidden.md",
+		"routines/.md",
 		"memory/a/b/c/d/e/too-deep.md",
 		"channels/a/b/c/d/e/too-deep.md",
+		"routines/a/b/c/d/e/too-deep.md",
 		"workspace.toml",
 	} {
 		if err := agents.ValidateIndexedMarkdownPath(bad); err == nil {
@@ -1093,10 +1110,14 @@ func TestWorkspaceViewSortAndFlags(t *testing.T) {
 			{RelPath: "channels/ops.md", Kind: agents.FileKindChannel},
 			{RelPath: "channels/alerts.md", Kind: agents.FileKindChannel},
 		},
+		Routines: []agents.WorkspaceFile{
+			{RelPath: "routines/weekly.md", Kind: agents.FileKindRoutine},
+			{RelPath: "routines/daily.md", Kind: agents.FileKindRoutine},
+		},
 		Flags: []scan.Flag{{Label: scan.LabelOverride, Line: 1, File: "INSTRUCTIONS.md"}},
 	}
 	v.Sort()
-	if v.Memory[0].RelPath != "memory/a.md" || v.Channels[0].RelPath != "channels/alerts.md" {
-		t.Fatalf("WorkspaceView.Sort failed: mem=%+v ch=%+v", v.Memory, v.Channels)
+	if v.Memory[0].RelPath != "memory/a.md" || v.Channels[0].RelPath != "channels/alerts.md" || v.Routines[0].RelPath != "routines/daily.md" {
+		t.Fatalf("WorkspaceView.Sort failed: mem=%+v ch=%+v rt=%+v", v.Memory, v.Channels, v.Routines)
 	}
 }
