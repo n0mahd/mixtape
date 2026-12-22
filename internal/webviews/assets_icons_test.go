@@ -22,6 +22,7 @@ func TestStaticAssetsIntegrity(t *testing.T) {
 	t.Parallel()
 
 	expected := []string{
+		"agents.js",
 		"artifacts.js",
 		"board.js",
 		"emblem.svg",
@@ -120,6 +121,7 @@ func TestAssetURLsETagGzipAndHTTPServing(t *testing.T) {
 		"mixtape.css",
 		"optimistic.css",
 		"mixtape.js",
+		"agents.js",
 		"board.js",
 		"passkey.js",
 		"artifacts.js",

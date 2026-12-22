@@ -817,6 +817,30 @@ func (s *State) HandleAdminAgentMigrateUndo(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// ParseMigrationCategoriesSlice parses a list of migration category identifiers.
+func ParseMigrationCategoriesSlice(items []string) (coreagents.MigrationCategories, error) {
+	return parseMigrationCategoriesSlice(items)
+}
+
+// MigrationPlanSummaryMap builds the canonical JSON summary map for a MigrationPlan.
+func MigrationPlanSummaryMap(plan coreagents.MigrationPlan) map[string]any {
+	return migrationPlanSummaryMap(plan)
+}
+
+// BuildPortableBundleZip streams a deterministic secret-free portable .zip
+// archive for slug into memory using agents.WritePortableBundleZip.
+func (s *State) BuildPortableBundleZip(slug kernel.Slug, cats coreagents.MigrationCategories) ([]byte, int, error) {
+	view, found := loadWorkspaceViewBySlug(s.Sources.Knowledge, slug)
+	if !found {
+		return nil, http.StatusNotFound, fmt.Errorf("agent workspace %q was not found", slug)
+	}
+	var buf bytes.Buffer
+	if _, zErr := agents.WritePortableBundleZip(&buf, view, cats); zErr != nil {
+		return nil, http.StatusBadRequest, zErr
+	}
+	return buf.Bytes(), http.StatusOK, nil
+}
+
 // HandleAdminAgentBundleZip serves `GET /api/admin/agents/{slug}/bundle.zip`,
 // streaming a deterministic secret-free portable `.zip` archive via
 // agents.WritePortableBundleZip with safe download headers.
@@ -839,15 +863,9 @@ func (s *State) HandleAdminAgentBundleZip(w http.ResponseWriter, r *http.Request
 		cats = parsedCats
 	}
 
-	view, found := loadWorkspaceViewBySlug(s.Sources.Knowledge, slug)
-	if !found {
-		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("Agent workspace %q was not found.", slug))
-		return
-	}
-
-	var buf bytes.Buffer
-	if _, zErr := agents.WritePortableBundleZip(&buf, view, cats); zErr != nil {
-		writeJSONError(w, http.StatusBadRequest, zErr.Error())
+	zipBytes, statusCode, zErr := s.BuildPortableBundleZip(slug, cats)
+	if zErr != nil {
+		writeJSONError(w, statusCode, zErr.Error())
 		return
 	}
 
@@ -857,6 +875,6 @@ func (s *State) HandleAdminAgentBundleZip(w http.ResponseWriter, r *http.Request
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	_, wErr := w.Write(buf.Bytes())
+	_, wErr := w.Write(zipBytes) // #nosec G705 -- binary application/zip attachment with nosniff header
 	ignoreErr(wErr)
 }

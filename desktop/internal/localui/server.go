@@ -756,9 +756,10 @@ func (s *Server) handleAgentDetail(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	tabParam := strings.TrimSpace(r.URL.Query().Get("tab"))
 	snap := s.cache.Get()
 	in := s.buildLocalInput(snap, false)
-	view, found := webviews.BuildAgentDetailView(in, slug, fileParam)
+	view, found := webviews.BuildAgentDetailViewWithTab(in, slug, tabParam, fileParam)
 	if !found {
 		s.renderNotFound(w, r)
 		return

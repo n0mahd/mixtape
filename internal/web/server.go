@@ -481,10 +481,45 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /machines/{id}/remove", s.handleMachineUnpair)
 	mux.HandleFunc("POST /machines/{id}/gateway/revoke", s.handleMachineGatewayRevoke)
 
-	// Persistent Agent Workspaces (Phase 1C — Read-only backup & visibility)
+	// Persistent Agent Workspaces (Phase 1C + Phase 2 Flows 1A, 1B, 2, 3)
 	mux.HandleFunc("GET /agents", s.handleAgentsPage)
 	mux.HandleFunc("POST /agents/connect", s.handleAgentConnect)
+	mux.HandleFunc("POST /agents/import-discovered", s.handleAgentsImportDiscovered)
+	mux.HandleFunc("GET /agents/import-discovered", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", http.MethodPost)
+		s.writeForbiddenOrJSON(w, r, http.StatusMethodNotAllowed, "Use POST to import discovered agents.")
+	})
+	mux.HandleFunc("POST /agents/signin/probe", s.handleAgentsSignInProbe)
+	mux.HandleFunc("GET /agents/signin/probe", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", http.MethodPost)
+		s.writeForbiddenOrJSON(w, r, http.StatusMethodNotAllowed, "Use POST to probe a remote agent platform.")
+	})
+	mux.HandleFunc("POST /agents/signin/import", s.handleAgentsSignInImport)
+	mux.HandleFunc("GET /agents/signin/import", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", http.MethodPost)
+		s.writeForbiddenOrJSON(w, r, http.StatusMethodNotAllowed, "Use POST to import remote agents.")
+	})
 	mux.HandleFunc("GET /agents/{slug}", s.handleAgentDetail)
+	mux.HandleFunc("GET /agents/{slug}/bundle.zip", s.handleAgentBundleZip)
+	mux.HandleFunc("GET /agents/{slug}/migrate", func(w http.ResponseWriter, r *http.Request) {
+		slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+		if err != nil {
+			s.handleNotFound(w, r)
+			return
+		}
+		http.Redirect(w, r, "/agents/"+string(slug)+"?migrate=1#migrate-agent", http.StatusSeeOther)
+	})
+	mux.HandleFunc("POST /agents/{slug}/migrate/preview", s.handleAgentMigratePreview)
+	mux.HandleFunc("GET /agents/{slug}/migrate/preview", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", http.MethodPost)
+		s.writeForbiddenOrJSON(w, r, http.StatusMethodNotAllowed, "Use POST to preview an agent migration.")
+	})
+	mux.HandleFunc("POST /agents/{slug}/migrate", s.handleAgentMigrateExecute)
+	mux.HandleFunc("POST /agents/{slug}/migrate/undo", s.handleAgentMigrateUndo)
+	mux.HandleFunc("GET /agents/{slug}/migrate/undo", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", http.MethodPost)
+		s.writeForbiddenOrJSON(w, r, http.StatusMethodNotAllowed, "Use POST to undo an agent migration.")
+	})
 	mux.HandleFunc("POST /agents/{slug}/remove", s.handleAgentRemove)
 	mux.HandleFunc("GET /agents/{slug}/remove", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", http.MethodPost)
@@ -1186,13 +1221,33 @@ func (s *Server) buildNav(section, scope string) []webviews.NavItem {
 		Active: section == "/machines",
 		Sep:    true,
 	})
-	items = append(items, webviews.NavItem{
-		Stripe: "",
-		Icon:   webviews.SectionIcon("Agents"),
-		Label:  "Agents",
-		Href:   "/agents",
-		Active: section == "/agents",
-	})
+	agentsConnected := 0
+	agentsDiscovered := 0
+	if s.state != nil {
+		if cat, err := s.state.Catalog(); err == nil && cat != nil {
+			agentsConnected = len(cat.Workspaces)
+		}
+		agentsDiscovered = len(s.state.DiscoveredAgents())
+	}
+	agentsNav := webviews.NavItem{
+		Stripe:        "",
+		Icon:          webviews.SectionIcon("Agents"),
+		Label:         "Agents",
+		Href:          "/agents",
+		Active:        section == "/agents",
+		Badge:         agentsConnected,
+		BadgeReady:    agentsDiscovered > 0,
+		BadgeShowZero: agentsDiscovered > 0,
+		BadgeMuted:    agentsDiscovered == 0,
+	}
+	if agentsDiscovered > 0 {
+		agentsNav.BadgeAria = fmt.Sprintf("%d connected, %d ready to import", agentsConnected, agentsDiscovered)
+		agentsNav.BadgeTitle = fmt.Sprintf("%d connected · %d ready to import", agentsConnected, agentsDiscovered)
+	} else if agentsConnected > 0 {
+		agentsNav.BadgeAria = fmt.Sprintf("%d connected", agentsConnected)
+		agentsNav.BadgeTitle = fmt.Sprintf("%d connected", agentsConnected)
+	}
+	items = append(items, agentsNav)
 	items = append(items, webviews.NavItem{
 		Stripe: "",
 		Icon:   webviews.SectionIcon("Routines"),

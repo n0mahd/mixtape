@@ -3532,6 +3532,9 @@
           if (freshBadge) {
             if (curBadge) {
               curBadge.textContent = freshBadge.textContent;
+              curBadge.className = freshBadge.className;
+              if (freshBadge.hasAttribute("title")) curBadge.setAttribute("title", freshBadge.getAttribute("title"));
+              else curBadge.removeAttribute("title");
               if (freshBadge.hasAttribute("aria-label")) curBadge.setAttribute("aria-label", freshBadge.getAttribute("aria-label"));
               else curBadge.removeAttribute("aria-label");
             } else {

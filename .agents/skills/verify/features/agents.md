@@ -5,7 +5,15 @@ External agent workspace backup & inspection for Mixtape (`<knowledge>/workspace
 ## Routes
 - `GET /agents` (Hub Web UI & offline Desktop `localui`)
 - `POST /agents/connect` (Hub Web UI, CSRF-protected)
-- `GET /agents/{slug}` (Hub Web UI & offline Desktop `localui`, `?file=<relpath>`)
+- `POST /agents/import-discovered` (Hub Web UI, CSRF-protected batch discovery import)
+- `POST /agents/signin/probe` (Hub Web UI, CSRF-protected + `NoCompress` remote platform probe)
+- `POST /agents/signin/import` (Hub Web UI, CSRF-protected remote platform batch import & initial sync)
+- `GET /agents/{slug}` (Hub Web UI & offline Desktop `localui`, `?tab=identity|memory|skills|routines|mcp|files&file=<relpath>`)
+- `GET /agents/{slug}/bundle.zip` (Hub Web UI, owner session + `NoCompress` portable `.zip` export)
+- `GET /agents/{slug}/migrate` (Hub Web UI redirect to non-JS migration fallback)
+- `POST /agents/{slug}/migrate/preview` (Hub Web UI, CSRF-protected 3-bucket compatibility preview)
+- `POST /agents/{slug}/migrate` (Hub Web UI, CSRF-protected cross-platform migration)
+- `POST /agents/{slug}/migrate/undo` (Hub Web UI, CSRF-protected compensating git undo)
 - `POST /agents/{slug}/remove` (Hub Web UI, CSRF-protected)
 - `GET /instructions?scope=agent:<slug>` & `GET /memory?scope=agent:<slug>` (Hub Web UI & offline Desktop `localui`, read-only; mutating POSTs targeting `agent:` scopes return `405 Method Not Allowed`)
 - `POST /api/agents/sync`

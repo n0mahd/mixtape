@@ -35,6 +35,7 @@ type assetSpec struct {
 var staticAssetSpecs = []assetSpec{
 	{name: "mixtape.css", mime: "text/css; charset=utf-8", compress: true},
 	{name: "mixtape.js", mime: "text/javascript; charset=utf-8", compress: true},
+	{name: "agents.js", mime: "text/javascript; charset=utf-8", compress: true},
 	{name: "board.js", mime: "text/javascript; charset=utf-8", compress: true},
 	{name: "passkey.js", mime: "text/javascript; charset=utf-8", compress: true},
 	{name: "artifacts.js", mime: "text/javascript; charset=utf-8", compress: true},
