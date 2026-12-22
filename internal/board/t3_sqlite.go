@@ -349,14 +349,28 @@ func sqlThreadExplicitlyUnsettled(payloadCol string) string {
 }
 
 func sqlActiveThreadWhere() string {
-	notSnoozed := sqlThreadNotActivelySnoozed("payload_json")
+	return sqlActiveThreadWhereFor("")
+}
+
+func sqlActiveThreadWhereFor(alias string) string {
+	prefix := ""
+	if alias != "" {
+		prefix = alias + "."
+	}
+	payloadCol := prefix + "payload_json"
+	notSettled := sqlThreadNotSettledFor(payloadCol)
+	notSnoozed := sqlThreadNotActivelySnoozed(payloadCol)
 	return fmt.Sprintf(
-		"deleted_at IS NULL AND archived_at IS NULL AND instr(thread_id, '%%') = 0 "+
-			"AND (NOT json_valid(payload_json) OR ("+
-			"json_extract(payload_json, '$.deletedAt') IS NULL "+
-			"AND json_extract(payload_json, '$.archivedAt') IS NULL "+
+		"%sdeleted_at IS NULL AND %sarchived_at IS NULL AND instr(%sthread_id, '%%') = 0 "+
+			"AND (NOT json_valid(%s) OR ("+
+			"json_extract(%s, '$.deletedAt') IS NULL "+
+			"AND json_extract(%s, '$.archivedAt') IS NULL "+
 			"%s AND %s))",
-		sqlThreadNotSettled,
+		prefix, prefix, prefix,
+		payloadCol,
+		payloadCol,
+		payloadCol,
+		notSettled,
 		notSnoozed,
 	)
 }
@@ -410,19 +424,26 @@ func appendThreadQueries(sql *strings.Builder, tables map[string]bool) {
 		activeWhere, coreboard.MaxThreads,
 	)
 
-	hasSubagentExpr := "EXISTS(SELECT 1 FROM orchestration_v2_projection_threads c WHERE json_valid(c.payload_json) AND json_extract(c.payload_json, '$.lineage.parentThreadId') = t.thread_id)"
+	parentSubagentUnion := ""
 	if tables["orchestration_v2_projection_subagents"] {
-		hasSubagentExpr = "(EXISTS(SELECT 1 FROM orchestration_v2_projection_subagents s WHERE s.thread_id = t.thread_id) OR " + hasSubagentExpr + ")"
+		parentSubagentUnion = " UNION SELECT DISTINCT thread_id AS pid FROM orchestration_v2_projection_subagents WHERE thread_id IS NOT NULL"
 	}
 	fmt.Fprintf(sql,
-		"SELECT 'inactive_thread' AS _k, t.thread_id, t.project_id, substr(COALESCE(t.title, ''), 1, 256) AS title, "+
+		"WITH parent_ids AS ("+
+			"SELECT DISTINCT json_extract(payload_json, '$.lineage.parentThreadId') AS pid "+
+			"FROM orchestration_v2_projection_threads "+
+			"WHERE json_valid(payload_json) AND json_extract(payload_json, '$.lineage.parentThreadId') IS NOT NULL"+
+			"%s"+
+			") "+
+			"SELECT 'inactive_thread' AS _k, t.thread_id, t.project_id, substr(COALESCE(t.title, ''), 1, 256) AS title, "+
 			"CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END AS parent_thread_id, "+
-			"CASE WHEN %s THEN 1 ELSE 0 END AS has_subagents "+
+			"CASE WHEN t.thread_id IN (SELECT pid FROM parent_ids) THEN 1 ELSE 0 END AS has_subagents "+
 			"FROM orchestration_v2_projection_threads t "+
 			"WHERE t.thread_id IS NOT NULL "+
-			"AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_threads a WHERE a.thread_id = t.thread_id AND %s) "+
+			"AND COALESCE((%s), 0) = 0 "+
 			"ORDER BY t.updated_at DESC LIMIT 1024;\n",
-		hasSubagentExpr, strings.ReplaceAll(activeWhere, "payload_json", "a.payload_json"),
+		parentSubagentUnion,
+		sqlActiveThreadWhereFor("t"),
 	)
 
 	if tables["orchestration_v2_projection_runs"] {
