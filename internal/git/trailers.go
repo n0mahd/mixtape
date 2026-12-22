@@ -25,6 +25,10 @@ const (
 	ChangeAgentSync = "agent-sync"
 	// MixtapeAgentSyncTrailer is the trailer carried by commits produced by agent workspace sync.
 	MixtapeAgentSyncTrailer = "Mixtape-Change: " + ChangeAgentSync
+	// ChangeRoutineSync is the Mixtape-Change value for routine backup sync commits.
+	ChangeRoutineSync = "routine-sync"
+	// MixtapeRoutineSyncTrailer is the trailer carried by commits produced by routine sync.
+	MixtapeRoutineSyncTrailer = "Mixtape-Change: " + ChangeRoutineSync
 	// MixtapeCLITokenTrailerKey records which CLI token ID (never the token secret) made a commit.
 	//nolint:gosec // G101: git commit trailer key name, never a secret credential.
 	MixtapeCLITokenTrailerKey = "Mixtape-Cli-Token"
@@ -32,6 +36,8 @@ const (
 	MixtapeMachineTrailerKey = "Mixtape-Machine"
 	// TrailerAgent records which agent workspace slug produced an agent-sync commit.
 	TrailerAgent = "Mixtape-Agent"
+	// TrailerSource records which external routine source (e.g. t3) produced a routine-sync commit.
+	TrailerSource = "Mixtape-Source"
 )
 
 func hasMixtapeTrailer(message string) bool {
@@ -148,4 +154,34 @@ func WithAgentSyncTrailer(message, agentSlug string) string {
 		return fmt.Sprintf("%s\n\n%s", trimEndSpace(message), MixtapeAgentSyncTrailer)
 	}
 	return fmt.Sprintf("%s\n\n%s\n%s: %s", trimEndSpace(message), MixtapeAgentSyncTrailer, TrailerAgent, cleanAgent)
+}
+
+// WithRoutineSyncTrailer returns message with MixtapeRoutineSyncTrailer, the
+// sanitized routine source (restricted to slug runes [a-z0-9-]), and the
+// sanitized machine label as its last paragraph (once).
+func WithRoutineSyncTrailer(message, source, machine string) string {
+	if hasMixtapeTrailer(message) {
+		return message
+	}
+	cleanSource := sanitizeTrailerValue(source, 64, isSlugTrailerRune)
+	cleanMachine := sanitizeTrailerValue(machine, 64, func(r rune) bool {
+		return !unicode.IsControl(r)
+	})
+	var b strings.Builder
+	b.WriteString(trimEndSpace(message))
+	b.WriteString("\n\n")
+	b.WriteString(MixtapeRoutineSyncTrailer)
+	if cleanSource != "" {
+		b.WriteByte('\n')
+		b.WriteString(TrailerSource)
+		b.WriteString(": ")
+		b.WriteString(cleanSource)
+	}
+	if cleanMachine != "" {
+		b.WriteByte('\n')
+		b.WriteString(MixtapeMachineTrailerKey)
+		b.WriteString(": ")
+		b.WriteString(cleanMachine)
+	}
+	return b.String()
 }

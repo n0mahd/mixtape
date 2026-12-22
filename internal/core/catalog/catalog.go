@@ -8,6 +8,7 @@ import (
 
 	"github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
+	"github.com/n0mahd/mixtape/internal/core/routines"
 	"github.com/n0mahd/mixtape/internal/core/scan"
 )
 
@@ -40,6 +41,7 @@ type StoreCatalog struct {
 	MCPGateway      []GatewayServer
 	MCPGatewayMode  GatewayMode
 	Workspaces      []agents.WorkspaceView
+	Routines        []routines.RoutineView
 	PlacementsError *string
 	Problems        []Problem
 }
@@ -74,6 +76,9 @@ func (c *StoreCatalog) Sort() {
 		c.Workspaces[i].Sort()
 	}
 	slices.SortFunc(c.Workspaces, func(a, b agents.WorkspaceView) int {
+		return cmp.Compare(string(a.Config.Slug), string(b.Config.Slug))
+	})
+	slices.SortFunc(c.Routines, func(a, b routines.RoutineView) int {
 		return cmp.Compare(string(a.Config.Slug), string(b.Config.Slug))
 	})
 	slices.SortFunc(c.Problems, func(a, b Problem) int {

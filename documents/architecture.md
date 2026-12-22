@@ -58,6 +58,7 @@ about which `internal/` packages exist or when any living doc names a path that 
 | Artifacts (decision 0111) | `internal/core/artifacts/` (pure rules, policy & `ArtifactStore` port), `internal/store/artifacts_store.go`, `internal/store/artifact_mirror.go`, `internal/hubapi/artifacts_api.go`, `internal/web/artifacts_handlers.go`, `internal/hubapi/core_mcp_tools.go`, `internal/client/admin.go`, `internal/client/builtins.go` |
 | Live Work Board | `internal/core/board/` (bounded DTOs, zero-regex `.t3-project/board.md` parser, classifier, redactor, `BoardStore` port), `internal/store/board_store.go`, `internal/hubapi/board.go`, `internal/web/board_cookies_machines_settings.go`, `internal/board/` (read-only SQLite collector, allowlisted `t3` CLI runner, WAL-debounced daemon sync, `mxtp board` CLI) |
 | External agent workspaces | `internal/core/agents/` (workspace config, bounded snapshots, 3-way reconciler, `StateStore` & `Provider` ports), `internal/agents/` (`FileStateStore` under `<stateDir>/agents/`, read-only OpenBot SQLite & workspace collector), `internal/store/workspaces.go`, `internal/hubapi/agents.go` (`POST /api/agents/sync`, `/api/admin/agents*`, read-only Core MCP tools), `internal/web/agents_handlers.go`, `internal/webviews/views_agents.go`, `desktop/internal/localui/` (offline `/agents` & grouped scope picker), `internal/client/agents.go` (`mxtp agents`, opt-in daemon sync) |
+| Routines (scheduled tasks backup) | `internal/core/routines/` (schema v1 `routine.toml` parser/formatter, slug derivation, backup-only 3-way reconciler, `StateStore` port), `internal/routines/` (`FileStateStore` under `<stateDir>/routines/`, read-only T3 `scheduled_tasks` SQLite collector), `internal/store/routines.go` |
 | Standalone passkey setup, outbound tunnels & relay | `internal/hub/init.go` (`mxtp hub init`), `internal/relay/tunnel.go`, `internal/relay/frame.go`, `internal/relay/relay.go` (`mxtp relay`) |
 | Public documentation site (`docs.mxtp.dev`, human HTML + agent `llms.txt` / `.md`) | `docs/content/`, `docs/build.mjs` (zero-dependency builder and `--check` drift verifier), `docs/verify.mjs`, `docs/assets/`, `docs/wrangler.jsonc`, `docs/public/` |
 | iOS companion app & Safari Web Extension (decision 0113) | `ios/Mixtape/`, `ios/MixtapeExtension/`, `ios/MixtapeShared/`, `ios/MixtapeTests/` |
@@ -82,7 +83,7 @@ Built:
 
 | Package | Role |
 |---|---|
-| `internal/core` | Pure domain types, wire formats, content scanner (`scan/`), secret detector (`secret/`), catalog rules (`catalog/`), dreaming policy (`dream/`), shared kernel (`kernel/`), and hexagonal ports (`agents/`, `artifacts/`, `cookies/`, `board/`). Zero I/O enforced by `depguard` in `.golangci.yml` (with `internal/core/architecture_map_test.go` verifying doc/repo parity). |
+| `internal/core` | Pure domain types, wire formats, content scanner (`scan/`), secret detector (`secret/`), catalog rules (`catalog/`), dreaming policy (`dream/`), shared kernel (`kernel/`), and hexagonal ports (`agents/`, `artifacts/`, `cookies/`, `board/`, `routines/`). Zero I/O enforced by `depguard` in `.golangci.yml` (with `internal/core/architecture_map_test.go` verifying doc/repo parity). |
 | `internal/crypto` | Post-quantum and classical cryptography: hybrid `ML-KEM-768 + X25519` age encryption, strict Ed25519 + FIPS 204 ML-DSA-87 release/delegation signing & verification (`VerifiedRelease`), WebAuthn COSE/ES256/EdDSA verification, T3 overlay ML-DSA-44 proofs, and PBKDF2 share passwords. |
 | `internal/safefs` | Symlink-refused bounded file I/O (`Lstat` + `O_NOFOLLOW|O_NONBLOCK` + `(dev, ino)` check), `os.Root` containment, crash-safe atomic writes (`O_CREATE|O_EXCL` + `Sync` + `Rename`), advisory `flock` locking, and read-only sealing (APFS-safe rename-before-`0555` order). |
 | `internal/git` | Git through the `git` CLI (`exec.go`, `repo.go`, `objects.go`, `pack.go`, `checkout.go`, `trailers.go`): commit, push, clone, fetch, batched `git cat-file --batch`, bounded tree packs with `?have=` deltas, and strict staging unpack + tree-hash verification. |
@@ -101,6 +102,7 @@ Built:
 | `internal/cookies` | Client-side pure-Go cookie sync engine: zero-CGO read-only SQLite + WAL parser (`sqlite.go`), Chromium/Firefox decryption, OS keyring adapters, dedicated sink launcher, and UID-checked loopback DevTools injection (`cdp.go`, `ws.go`). |
 | `internal/board` | Client-side Live Work Board collector (`t3_sqlite.go`, `coord_sqlite.go`, `collector.go`), allowlisted `t3` CLI action runner (`actions.go`), WAL-debounced sync (`sync.go`), and `mxtp board` CLI (`cli.go`). |
 | `internal/agents` | External agent workspace adapters: symlink-safe atomic `FileStateStore` (`state_store.go`) under `<stateDir>/agents/` and read-only OpenBot SQLite/workspace collector (`openbot.go`). |
+| `internal/routines` | Scheduled tasks and routines adapters: symlink-safe atomic `FileStateStore` (`state_store.go`) under `<stateDir>/routines/` and read-only T3 Code `scheduled_tasks` SQLite collector (`t3_collector.go`). |
 | `internal/overlay` | T3 Code & Herdr Desktop overlays and app theme installer (`proxy.go`, `api.go`, `herdr.go`, `themes.go`, `onboarding.go`, `session.go`, `crypto.go`, and embedded JS/CSS/theme assets in `assets/`). |
 | `internal/client` | `mxtp` client composition root (`entry.go`), sync pass (`pass.go`, `plan.go`, `apply.go`, `desired.go`, `sources.go`, `keep.go`, `warm.go`), `daemon.go`, `wake.go`, `self_update.go`, `mcp_proxy.go`, `dream.go`, `ssh.go`, `admin.go`, built-in skills (`builtins.go`), and Local Mixtape (`ui/`). |
 
@@ -132,6 +134,7 @@ In `internal/core`:
 - **Artifacts** (`internal/core/artifacts/`): safe slugs/paths, manifests, routing, policy (`May`), and `ArtifactStore` port. Data outside git.
 - **Live Work Board** (`internal/core/board/`): bounded machine work reports, zero-regex `.t3-project/board.md` parser, assistant-question classifier, secret redaction, and `BoardStore` port.
 - **Agent Workspaces** (`internal/core/agents/`): external agent workspace config (`workspace.toml`), bounded remote snapshots, deterministic three-way reconciliation, and `StateStore` / `Provider` ports.
+- **Routines** (`internal/core/routines/`): schema v1 routine config (`routine.toml`), deterministic slug derivation, bounded remote snapshots, backup-only three-way reconciliation with independent secret refusal and scanning, and `StateStore` port.
 - **Dreaming** (`internal/core/dream/`): `mixtape/dream.toml` policy, 3-way `Off`/`Suggest`/`On` scopes, allowlisted agents, and report wire types.
 - **Shared kernel** (`internal/core/kernel/`): IDs, `Scope`, `HarnessKind`, `TreeHash`, problem kinds, contact errors.
 
@@ -235,6 +238,7 @@ covers real macOS APFS checks.
 | Slash commands | `<knowledge>/commands/<name>.md` (`internal/harness/HARNESSES.md`) |
 | Subagents | `<knowledge>/agents/<name>.md` |
 | Agent workspaces | `<knowledge>/workspaces/<slug>/` (`workspace.toml`, `INSTRUCTIONS.md`, `memory/*.md`, `channels/*.md`, `routines/*.md`, `mcp-servers.md`, `skills.md`) |
+| Routines | `<knowledge>/routines/<slug>/` (`routine.toml`, `PROMPT.md`, optional non-executable `0644` `gate.sh`) |
 | MCP servers | `<knowledge>/mcp.toml` |
 | MCP keys & Cookie vault | `<state>/keystore/` and `<state>/cookies/` on the hub, never in git |
 | Artifacts | `<state>/artifacts/` on the hub (switch in `<knowledge>/mixtape/artifacts.toml`); mirror in `~/.local/share/mixtape/artifacts/` |
