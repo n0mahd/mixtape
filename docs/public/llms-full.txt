@@ -1780,7 +1780,7 @@ Source: https://docs.mxtp.dev/agent-workspaces/
 
 **Agent Workspaces** (`/agents`) connects persistent external agents — such as **OpenBot** (with **GrokBot** and **Muse** workspaces supported in the same pluggable model) — to your Mixtape Hub so their instructions, identity documents, memory notes, channels, routines, skills, and sanitized MCP inventories are backed up to git and browsable alongside the rest of your setup.
 
-In **Phase 1 (Read-Only Backup & Visibility)**, external agents stay the source of truth for their own runtime state while Mixtape maintains clean, versioned, secret-free backups in `<knowledge>/workspaces/<slug>/`.
+In **Phase 1 (Read-Only Backup & Visibility)** and **Phase 2 (Discovery, Remote Probing, Migration, Portable Bundles & Opt-In Two-Way Sync)**, external agents stay safe by default (`mode = "backup"`) while Mixtape discovers local agents automatically across paired machines, probes remote endpoints with strict SSRF/Tailnet/redirect guards, migrates workspaces cleanly with compensating git undo, exports deterministic secret-free `.zip` bundles, and supports explicit, owner-confirmed two-way push when opted in.
 
 ## Persistent agents vs. coding harnesses & subagents
 
@@ -1829,12 +1829,19 @@ Depending on the provider and what the external agent maintains on disk or in it
 > [!NOTE]
 > **Read-only visibility in Dreaming:** When [Dreaming](/memory/#dreaming) runs, connected agent workspaces are visible as **read-only** context so Dreaming can stay consistent with your persistent agents without mutating their backed-up workspaces.
 
+## Phase 2: Auto-discovery, remote probing, migration, bundles & opt-in two-way sync
+
+- **Zero-config local discovery & batch import:** Paired machines report sanitized metadata and aggregate counts (`agents_discovered`, max 32 per machine, zero prompt/memory bodies or credentials) for local OpenBot, Grok Build, and Muse installs. Inspect unimported agents via `GET /api/admin/agents/discovered`, `mxtp agents discovered`, or Core MCP `list_discovered_agents`, and connect 1–32 agents atomically in one git commit via `POST /api/admin/agents/batch-connect` or `mxtp agents import-discovered`.
+- **Remote endpoint probing & Hub-initiated sync:** Probe remote OpenBot/GrokBot/Muse endpoints (`GET /v1/agents`, `/v1/bots`, or Streamable HTTP MCP `resources/list` fallback) via `POST /api/admin/agents/probe` or `mxtp agents probe <url>`. Supply an existing keystore `secret_key` or pipe a write-only token via `--secret-stdin` (`secret_value`, immediately wiped from `[]byte` buffers and stored in the hub keystore without ever echoing back). Pull snapshots on demand via `POST /api/admin/agents/{slug}/sync-remote`.
+- **Cross-platform migration, compensating undo & portable `.zip` bundles:** Preview any migration to `openbot`, `grokbot`, `muse`, or `mixtape-global` (including schema-v1 `routines/` conversion) with exact/adapted/relink buckets and a deterministic `plan_hash` via `POST /api/admin/agents/{slug}/migrate/preview`, `mxtp agents migrate <slug> --target <target>`, or Core MCP `preview_agent_migration`. Apply with `--apply` (`POST /api/admin/agents/{slug}/migrate`): secret-bearing files block migration, all written files are strictly `0644` non-executable and symlink-refused, `move` mode marks the source `workspace.toml` `paused = true` without deleting backup files, and the pre-migration Knowledge `HEAD` SHA is stored in `<state_dir>/agents/<slug>.json` (`last_migration_undo_sha`). Undo cleanly via `POST /api/admin/agents/{slug}/migrate/undo` or `mxtp agents migrate-undo <slug>`, which creates a compensating git commit restoring the pre-migration snapshot (never `git reset --hard` or force-push). Download deterministic, secret-free `.zip` archives via `GET /api/admin/agents/{slug}/bundle.zip` or `mxtp agents export <slug>`.
+- **Opt-in two-way sync, conflict resolution & machine-scoped push queue:** Workspaces start in `backup` mode. Switching `backup` → `two-way` (`POST /api/admin/agents/{slug}/mode`) enforces trust asymmetry — requiring explicit owner confirmation and passkey verification — while downgrading `two-way` → `backup` works immediately on either owner passkey or CLI token. Resolve three-way conflicts via `POST /api/admin/agents/{slug}/conflicts/resolve` (`keep-local` / `keep-remote`), preview outgoing files with `POST /api/admin/agents/{slug}/push/preview` (`mxtp agents push <slug>`), and execute with matching `plan_hash` (`POST /api/admin/agents/{slug}/push` or `mxtp agents push <slug> --apply`). Endpoint-backed agents push with `If-Match` optimistic revision checks (handling `404`/`405` cleanly as push-unsupported); local-collector agents (`grokbot`, `muse`) enqueue a bounded, secret-free `0600` payload (15-minute TTL) under `<state_dir>/agents/push-queue/` delivered strictly to the owning paired machine via `GET /api/agents/pending-pushes` and `POST /api/agents/push-ack`.
+
 ## Advanced / CLI & daemon configuration
 
 Every Hub UI action has full CLI and MCP parity for headless servers and scripts:
 
-- **CLI reference:** See [External agent workspaces (`mxtp agents`)](/cli/#external-agent-workspaces-mxtp-agents) for `mxtp agents list`, `show`, `connect`, `sync`, and `remove`.
-- **MCP reference:** Agents connected to the built-in `mixtape` MCP server (including read-only `mixtape:read` OAuth grants) can inspect workspaces with [`list_agent_workspaces`](/mcp-tools/#listagentworkspaces) and [`read_agent_workspace`](/mcp-tools/#readagentworkspace).
+- **CLI reference:** See [External agent workspaces (`mxtp agents`)](/cli/#external-agent-workspaces-mxtp-agents) for `mxtp agents list`, `show`, `connect`, `discovered`, `import-discovered`, `probe`, `sync`, `migrate`, `migrate-undo`, `export`, `push`, and `remove`.
+- **MCP reference:** Agents connected to the built-in `mixtape` MCP server (including read-only `mixtape:read` OAuth grants) can inspect workspaces, discovered agents, and migration previews with [`list_agent_workspaces`](/mcp-tools/#listagentworkspaces), [`read_agent_workspace`](/mcp-tools/#readagentworkspace), [`list_discovered_agents`](/mcp-tools/#listdiscoveredagents), and [`preview_agent_migration`](/mcp-tools/#previewagentmigration). All mutating agent actions stay owner-only and are never exposed on Core MCP.
 
 ### Automatic daemon backups & custom `client.toml` overrides
 
@@ -2049,6 +2056,29 @@ Reads an external agent workspace's metadata, sync state, and file listing — o
 |---|---|---|---|
 | `slug` | `string` | Yes | Agent workspace slug (lowercase letters, digits, single hyphens). |
 | `file` | `string` | No | Optional workspace-relative file path (e.g. `"INSTRUCTIONS.md"`, `"memory/notes.md"`, `"mcp-servers.md"`, `"skills.md"`). Omit to return metadata, sync state, and file listing. |
+
+### `list_discovered_agents`
+
+Lists unimported external agents auto-discovered across paired machines (bounded metadata and aggregate counts only; zero prompt/memory bodies or credentials). Permitted under read-only `mixtape:read` OAuth scope.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `provider` | `string` | No | Filter by `"all"` (default), `"openbot"`, `"grokbot"`, or `"muse"`. |
+| `machine` | `string` | No | Optional paired machine name filter. |
+
+### `preview_agent_migration`
+
+Previews a read-only cross-platform migration plan for a connected external agent workspace, returning exact/adapted/relink compatibility buckets, secret blocks, relink notices, and a deterministic `plan_hash` without modifying any files. Permitted under read-only `mixtape:read` OAuth scope. (Applying migrations, probing remote endpoints, changing sync modes, and executing pushes are owner-only and never exposed on Core MCP.)
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `slug` | `string` | Yes | Source agent workspace slug. |
+| `target` | `string` | Yes | Destination platform: `"openbot"`, `"grokbot"`, `"muse"`, or `"mixtape-global"`. |
+| `mode` | `string` | No | Migration mode: `"copy"` (default) or `"move"`. |
+| `target_slug` | `string` | No | Optional target workspace slug (for agent platform targets). |
+| `display_name` | `string` | No | Optional target display name. |
+| `machine` | `string` | No | Optional target machine name. |
+| `categories` | `string[]` | No | Optional subset of `"instructions"`, `"skills"`, `"memory"`, `"routines"`, `"mcp"` (defaults to all). |
 
 ### `list_routines`
 
@@ -2716,17 +2746,24 @@ mxtp board sync [--json]
 
 ### External agent workspaces (`mxtp agents`)
 
-Connect, inspect, and back up external agent workspaces (such as OpenBot) into `<knowledge>/workspaces/<slug>/` (backup-only; secrets are never read or committed):
+Discover, probe, connect, back up, migrate, export, and opt-in two-way push external agent workspaces (OpenBot, GrokBot, Muse) under `<knowledge>/workspaces/<slug>/` (secrets are never read into git or echoed):
 
 ```sh
 mxtp agents list [--provider P] [--json]
 mxtp agents show <slug> [--file <rel-path>] [--json]
 mxtp agents connect <slug> --provider <openbot|grokbot|muse> [--display-name NAME] [--machine M] [--endpoint URL] [--secret-key KEY] [--external-id ID] [--model M] [--provider-name P] [--poll-interval N] [--allow-tailnet] [--json]
-mxtp agents sync [--slug <slug> --data-dir <dir>] [--workspace-dir <dir>] [--external-id <id>] [--json]
+mxtp agents discovered [--provider P] [--machine M] [--json]
+mxtp agents import-discovered [--all | <slug>...] [--provider P] [--machine M] [--sync-now] [--json]
+mxtp agents probe <endpoint-url> [--provider P] [--secret-key KEY] [--secret-stdin] [--allow-tailnet] [--json]
+mxtp agents sync [--slug <slug> --data-dir <dir>] [--provider <openbot|grokbot|muse>] [--workspace-dir <dir>] [--external-id <id>] [--json]
+mxtp agents migrate <slug> --target <openbot|grokbot|muse|mixtape-global> [--target-slug SLUG] [--mode copy|move] [--categories <csv>] [--apply] [--plan-hash SHA] [--json]
+mxtp agents migrate-undo <slug> [--json]
+mxtp agents export <slug> [--out <file.zip>] [--categories <csv>] [--json]
+mxtp agents push <slug> [--apply] [--plan-hash SHA] [--json]
 mxtp agents remove <slug> [--json]
 ```
 
-`list`, `show`, `connect`, and `remove` use your saved CLI token (`/api/admin/agents*`). `sync` runs locally on a paired machine using `client.toml` (`POST /api/agents/sync`) to read an OpenBot install read-only and push a secret-scrubbed backup snapshot to the hub. When an OpenBot workspace is connected on `/agents` with this machine selected, both `mxtp daemon` and `mxtp agents sync` automatically discover standard local OpenBot directories (`$XDG_CONFIG_HOME/OpenBot`, `~/.config/OpenBot`, `~/Library/Application Support/OpenBot`, or `~/.openbot`, symlink-safe) with zero `client.toml` edits and zero overhead when unused. Add optional `[[agents]]` entries (`slug`, `provider`, `data_dir`, optional `workspace_dir`, `external_id`, `interval_secs`) to `~/.config/mixtape/client.toml` only when overriding custom paths or poll intervals.
+`list`, `show`, `connect`, `discovered`, `import-discovered`, `probe`, `migrate`, `migrate-undo`, `export`, `push`, and `remove` use your saved CLI token (`/api/admin/agents*`; `--help` works offline without a configured token). `probe --secret-stdin` reads a write-only credential from stdin into a wiped buffer so it never enters shell history or argv. `migrate` and `push` default to read-only dry-run previews returning a `plan_hash` unless `--apply` is passed. `sync` runs locally on a paired machine using `client.toml` (`POST /api/agents/sync`) to read local OpenBot, Grok Build, or Muse installs read-only and push a secret-scrubbed backup snapshot to the hub. When an agent workspace is connected on `/agents` with this machine selected, both `mxtp daemon` and `mxtp agents sync` automatically discover standard local directories (`$XDG_CONFIG_HOME/OpenBot`, `~/.config/OpenBot`, `~/Library/Application Support/OpenBot`, `~/.openbot`, `~/.grok`, `~/.config/muse`, symlink-safe) with zero `client.toml` edits and zero overhead when unused. Add optional `[[agents]]` entries (`slug`, `provider`, `data_dir`, optional `workspace_dir`, `external_id`, `interval_secs`) to `~/.config/mixtape/client.toml` only when overriding custom paths or poll intervals.
 
 ### Routines & scheduled tasks (`mxtp routines`)
 
@@ -3022,11 +3059,12 @@ Mixtape scans skills, instructions, memory, hooks, and incoming proposals for pr
 
 ## Agent Workspaces
 
-[Agent Workspaces](/agent-workspaces/) (Phase 1 backup & visibility) keeps external persistent agent backups isolated and secret-free:
+[Agent Workspaces](/agent-workspaces/) keeps external persistent agent discovery, remote probing, backups, migrations, and opt-in two-way sync isolated and secret-free:
 
-- **Keystore-only credentials:** `workspace.toml` stores only an optional keystore key name (`secret_key`), never raw tokens or URL passwords. Validation errors on `/agents` never echo secret-shaped input back in HTML, and rendered sync errors are scrubbed of secrets, URL userinfo, and local paths.
-- **SSRF & cleartext endpoint guard:** Public cleartext `http://`, link-local, and cloud metadata endpoints are rejected; `allow_tailnet = true` permits cleartext `http://` strictly for Tailscale IP literals (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`), while hostnames (including `*.ts.net`) always require `https://`.
-- **Read-only collection & fail-closed redaction:** Local OpenBot collection opens `openbot.db` strictly read-only, refuses symlinks on the database and its `-wal`/`-shm`/`-journal` sidecars, backs up routine definitions into `workspaces/<slug>/routines/*.md` using strict non-secret column allowlists, explicitly excludes all OpenBot webhook tables (`projection_routine_webhooks`, `projection_channel_routine_webhooks`, `projection_webhook_*`) and webhook/MCP credential columns (`webhook_token`, `webhook_secret`, `headers_json`, `env_json`, `args_json`), and redacts secret-shaped lines, multiline continuations/heredocs/quotes, and PEM private keys fail-closed via `secret.RedactFailClosed` before commit.
+- **Keystore-only credentials & wiped buffers:** `workspace.toml` stores only an optional keystore key name (`secret_key`), never raw tokens or URL passwords. Remote probes (`POST /api/admin/agents/probe`) accept write-only `secret_value` only alongside a validated `secret_key` name, store it directly into the encrypted hub keystore from wiped `[]byte` buffers, and never echo tokens in responses, errors, or logs. Validation errors on `/agents` never echo secret-shaped input back in HTML, and rendered sync errors are scrubbed of secrets, URL userinfo, and local paths.
+- **Dual-layer SSRF, Tailnet, DNS-rebinding & redirect guard:** `NewAgentHTTPClient` validates every remote request at BOTH URL validation (`ValidateEndpointWithOptions`) and TCP dial time after DNS resolution (`gateway.IsInwardIP` rules), dialing the validated IP directly to block DNS rebinding. Link-local/cloud metadata (`169.254.0.0/16`, `fe80::/10`), unspecified (`0.0.0.0/8`, `::`), multicast/broadcast, RFC1918 LAN, non-Tailscale ULA, DNS-resolved loopback, and IPv4-mapped/compatible IPv6 equivalents are unconditionally refused even when `allow_tailnet = true`. Plain `http://` is permitted strictly to explicit loopback IP literals (`127.0.0.1`, `[::1]`) or (when `allow_tailnet = true`) explicit Tailscale IP literals (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`); hostnames (including `*.ts.net`) always require `https://`. HTTP redirects are unconditionally disabled (`http.ErrUseLastResponse`) so `Authorization: Bearer` tokens never leak across redirects, and response bodies are capped at 4 MiB with 10 s connect / 20 s total timeouts.
+- **Read-only collection, non-executable migrations & fail-closed redaction:** Local OpenBot, Grok Build, and Muse collectors open data strictly read-only, refuse symlinks (including OpenBot `-wal`/`-shm`/`-journal` sidecars), exclude webhook tables and credential/session/env fields, and scrub bodies fail-closed via `secret.RedactFailClosed` (also applied on every remote `Fetch`). Migrations refuse any secret-blocked file, write strictly `0644` non-executable files via `safefs`, preserve source backups on `move`, and undo via compensating git commits (never `git reset --hard` or force-push).
+- **Two-way trust asymmetry & machine-isolated push queue:** Upgrading a workspace from `backup` → `two-way` requires explicit owner confirmation and passkey verification (while downgrading `two-way` → `backup` succeeds immediately on owner CLI or passkey). Executing a push requires a matching TOCTOU-safe `plan_hash`, zero open conflicts, `mode == "two-way"`, and independent `secret.FirstLine` refusal before transmitting. Local-collector push payloads live under `<state_dir>/agents/push-queue/` (`0600`, 15-minute TTL, bounded, secret-free) and `GET /api/agents/pending-pushes` / `POST /api/agents/push-ack` are strictly scoped to `client.Machine` so machine A can never read or ACK machine B's pushes. All mutating agent actions stay owner-only and are never exposed on Core MCP.
 
 ## Routines
 

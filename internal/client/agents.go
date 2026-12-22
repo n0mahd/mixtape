@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -314,8 +315,9 @@ func BuildDiscoveredAgents(home string, cfg Config) []coreagents.DiscoveredAgent
 
 // discoverSyncedAgentEntries inspects the local synced Knowledge mirror for
 // Hub-connected OpenBot, GrokBot, and Muse workspaces assigned to this machine,
-// returning synthesized backup entries for any slug not explicitly overridden
-// in cfg.Agents.
+// returning synthesized pull entries (for both backup and two-way workspaces;
+// push remains disabled until Slice 4's push worker) for any slug not
+// explicitly overridden in cfg.Agents.
 func discoverSyncedAgentEntries(paths Paths, cfg Config) []AgentSyncEntry {
 	knowledgeDir := filepath.Join(paths.Sources, "knowledge")
 	if !store.IsRealDir(filepath.Join(knowledgeDir, coreagents.WorkspacesDir)) {
@@ -349,7 +351,10 @@ func discoverSyncedAgentEntries(paths Paths, cfg Config) []AgentSyncEntry {
 		if _, exists := explicit[slug]; exists {
 			continue
 		}
-		if ws.Config.Mode != "" && ws.Config.Mode != coreagents.SyncModeBackup {
+		if ws.Config.Paused {
+			continue
+		}
+		if ws.Config.Mode != "" && ws.Config.Mode != coreagents.SyncModeBackup && ws.Config.Mode != coreagents.SyncModeTwoWay {
 			continue
 		}
 		wsMachine := strings.TrimSpace(ws.Config.Machine)
@@ -743,7 +748,450 @@ func (r *adminRunner) runAgents(ctx context.Context, a parsedAdminArgs, verb str
 	case "sync":
 		return errors.New("run `mxtp agents sync --slug <slug> --data-dir <dir>` on the paired machine")
 
+	case "discovered":
+		reqPath := "/api/admin/agents/discovered"
+		q := url.Values{}
+		if prov := strings.TrimSpace(a.values["--provider"]); prov != "" {
+			s, err := safeSeg(prov, "provider")
+			if err != nil {
+				return err
+			}
+			q.Set("provider", s)
+		}
+		if m := strings.TrimSpace(a.values["--machine"]); m != "" {
+			q.Set("machine", m)
+		}
+		if encoded := q.Encode(); encoded != "" {
+			reqPath += "?" + encoded
+		}
+		v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", reqPath, nil)
+		if err != nil {
+			return err
+		}
+		if a.isJSON() {
+			return r.printResp(a, v, "")
+		}
+		items, ok := v["discovered"].([]any)
+		if !ok || len(items) == 0 {
+			writeLine(r.stdout, "No unimported discovered agents found.")
+			return nil
+		}
+		for _, it := range items {
+			m, okM := it.(map[string]any)
+			if !okM {
+				continue
+			}
+			slug := fmt.Sprintf("%v", m["suggested_slug"])
+			prov := fmt.Sprintf("%v", m["provider"])
+			machine := fmt.Sprintf("%v", m["machine"])
+			name := fmt.Sprintf("%v", m["display_name"])
+			writeFmt(r.stdout, "%s  (%s on %s — %s)\n", slug, prov, machine, name)
+		}
+		return nil
+
+	case "import-discovered":
+		reqPath := "/api/admin/agents/discovered"
+		q := url.Values{}
+		if prov := strings.TrimSpace(a.values["--provider"]); prov != "" {
+			s, err := safeSeg(prov, "provider")
+			if err != nil {
+				return err
+			}
+			q.Set("provider", s)
+		}
+		if m := strings.TrimSpace(a.values["--machine"]); m != "" {
+			q.Set("machine", m)
+		}
+		if encoded := q.Encode(); encoded != "" {
+			reqPath += "?" + encoded
+		}
+		disc, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", reqPath, nil)
+		if err != nil {
+			return err
+		}
+		items, okItems := disc["discovered"].([]any)
+		if !okItems || len(items) == 0 {
+			writeLine(r.stdout, "No unimported discovered agents to import.")
+			return nil
+		}
+
+		wantSlugs := make(map[string]struct{})
+		if s := strings.TrimSpace(a.values["--slug"]); s != "" {
+			wantSlugs[s] = struct{}{}
+		}
+		for i := 1; i < len(a.words); i++ {
+			if w := strings.TrimSpace(a.words[i]); w != "" {
+				wantSlugs[w] = struct{}{}
+			}
+		}
+		if !a.flags["--all"] && len(wantSlugs) == 0 {
+			return errors.New("usage: mxtp agents import-discovered [--all | <slug>...] [--provider P] [--machine M] [--sync-now] [--json]")
+		}
+
+		var toConnect []map[string]any
+		for _, it := range items {
+			m, okM := it.(map[string]any)
+			if !okM {
+				continue
+			}
+			sug, okSug := m["suggested_slug"].(string)
+			if !okSug {
+				sug = ""
+			}
+			if !a.flags["--all"] {
+				if _, okWant := wantSlugs[sug]; !okWant {
+					continue
+				}
+			}
+			entry := map[string]any{
+				"slug":         sug,
+				"provider":     m["provider"],
+				"display_name": m["display_name"],
+			}
+			if machine, okStr := m["machine"].(string); okStr && machine != "" {
+				entry["machine"] = machine
+			}
+			if extID, okStr := m["external_id"].(string); okStr && extID != "" {
+				entry["external_id"] = extID
+			}
+			if ep, okStr := m["endpoint"].(string); okStr && ep != "" {
+				entry["endpoint"] = ep
+			}
+			toConnect = append(toConnect, entry)
+		}
+		if len(toConnect) == 0 {
+			return errors.New("no discovered agents matched the requested slugs/filters")
+		}
+		v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", "/api/admin/agents/batch-connect", map[string]any{
+			"agents":   toConnect,
+			"sync_now": a.flags["--sync-now"],
+		})
+		if err != nil {
+			return err
+		}
+		return r.printResp(a, v, fmt.Sprintf("Connected %d discovered agent(s).", len(toConnect)))
+
+	case "probe":
+		endpoint := strings.TrimSpace(a.word(1))
+		if endpoint == "" {
+			endpoint = strings.TrimSpace(a.values["--endpoint"])
+		}
+		if endpoint == "" {
+			return errors.New("usage: mxtp agents probe <endpoint-url> [--provider openbot|grokbot|muse] [--secret-key KEY] [--secret-stdin] [--allow-tailnet] [--json]")
+		}
+		body := map[string]any{
+			"endpoint": endpoint,
+		}
+		if prov := strings.TrimSpace(a.values["--provider"]); prov != "" {
+			body["provider"] = prov
+		}
+		if sk := strings.TrimSpace(a.values["--secret-key"]); sk != "" {
+			body["secret_key"] = sk
+		}
+		if a.flags["--allow-tailnet"] {
+			body["allow_tailnet"] = true
+		}
+		if dn := strings.TrimSpace(a.values["--display-name"]); dn != "" {
+			body["display_name"] = dn
+		}
+		if m := strings.TrimSpace(a.values["--machine"]); m != "" {
+			body["machine"] = m
+		}
+		if a.flags["--secret-stdin"] {
+			if strings.TrimSpace(a.values["--secret-key"]) == "" {
+				return errors.New("give --secret-key <name> alongside --secret-stdin")
+			}
+			rawSecret, rErr := io.ReadAll(io.LimitReader(r.stdin, 16*1024))
+			if rErr != nil {
+				return rErr
+			}
+			defer clear(rawSecret)
+			trimmed := strings.TrimSpace(string(rawSecret))
+			if trimmed == "" {
+				return errors.New("stdin did not contain a secret value")
+			}
+			body["secret_value"] = trimmed
+		}
+		v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", "/api/admin/agents/probe", body)
+		if err != nil {
+			return err
+		}
+		if a.isJSON() {
+			return r.printResp(a, v, "")
+		}
+		items, okItems := v["discovered"].([]any)
+		if !okItems {
+			items = nil
+		}
+		writeFmt(r.stdout, "Probed %s: found %d agent(s).\n", endpoint, len(items))
+		for _, it := range items {
+			if m, okM := it.(map[string]any); okM {
+				writeFmt(r.stdout, "  %v  (%v — %v)\n", m["suggested_slug"], m["provider"], m["display_name"])
+			}
+		}
+		return nil
+
+	case "migrate":
+		slugRaw := a.word(1)
+		if slugRaw == "" {
+			slugRaw = a.values["--slug"]
+		}
+		slug, err := safeSeg(strings.TrimSpace(slugRaw), "agent workspace")
+		if err != nil {
+			return errors.New("usage: mxtp agents migrate <slug> --target <openbot|grokbot|muse|mixtape-global> [--target-slug SLUG] [--mode copy|move] [--categories instructions,skills,memory,routines,mcp] [--apply] [--plan-hash SHA] [--json]")
+		}
+		targetKind := strings.TrimSpace(a.values["--target"])
+		if targetKind == "" {
+			return errors.New("give --target <openbot|grokbot|muse|mixtape-global>")
+		}
+		targetObj := map[string]any{
+			"kind": targetKind,
+		}
+		if ts := strings.TrimSpace(a.values["--target-slug"]); ts != "" {
+			targetObj["slug"] = ts
+		}
+		if dn := strings.TrimSpace(a.values["--display-name"]); dn != "" {
+			targetObj["display_name"] = dn
+		}
+		if m := strings.TrimSpace(a.values["--machine"]); m != "" {
+			targetObj["machine"] = m
+		}
+		reqBody := map[string]any{
+			"target": targetObj,
+			"mode":   defaultOrValue(a.values["--mode"], string(coreagents.MigrationCopy)),
+		}
+		if rawCats := strings.TrimSpace(a.values["--categories"]); rawCats != "" {
+			cats, cErr := parseCLIMigrationCategories(rawCats)
+			if cErr != nil {
+				return cErr
+			}
+			reqBody["categories"] = cats
+		}
+
+		if !a.flags["--apply"] {
+			v, pErr := r.http.AdminCall(ctx, r.hub, r.token, "POST", "/api/admin/agents/"+slug+"/migrate/preview", reqBody)
+			if pErr != nil {
+				return pErr
+			}
+			if a.isJSON() {
+				return r.printResp(a, v, "")
+			}
+			writeFmt(r.stdout, "Migration preview for %s -> %s (%s): %v files (exact=%v adapted=%v relink=%v)\n",
+				slug, targetKind, reqBody["mode"], v["file_count"], v["exact_count"], v["adapted_count"], v["relink_count"])
+			if ph, ok := v["plan_hash"].(string); ok && ph != "" {
+				writeFmt(r.stdout, "  plan_hash: %s\n", ph)
+			}
+			writeLine(r.stdout, "Pass --apply to commit this migration.")
+			return nil
+		}
+
+		if ph := strings.TrimSpace(a.values["--plan-hash"]); ph != "" {
+			reqBody["plan_hash"] = ph
+		}
+		v, mErr := r.http.AdminCall(ctx, r.hub, r.token, "POST", "/api/admin/agents/"+slug+"/migrate", reqBody)
+		if mErr != nil {
+			return mErr
+		}
+		return r.printResp(a, v, "Migrated agent workspace "+slug+".")
+
+	case "migrate-undo":
+		slugRaw := a.word(1)
+		if slugRaw == "" {
+			slugRaw = a.values["--slug"]
+		}
+		slug, err := safeSeg(strings.TrimSpace(slugRaw), "agent workspace")
+		if err != nil {
+			return errors.New("usage: mxtp agents migrate-undo <slug> [--json]")
+		}
+		v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", "/api/admin/agents/"+slug+"/migrate/undo", map[string]any{})
+		if err != nil {
+			return err
+		}
+		return r.printResp(a, v, "Undid last migration for "+slug+".")
+
+	case "export":
+		slugRaw := a.word(1)
+		if slugRaw == "" {
+			slugRaw = a.values["--slug"]
+		}
+		slug, err := safeSeg(strings.TrimSpace(slugRaw), "agent workspace")
+		if err != nil {
+			return errors.New("usage: mxtp agents export <slug> [--out <file.zip>] [--categories instructions,skills,memory,routines,mcp]")
+		}
+		reqPath := "/api/admin/agents/" + slug + "/bundle.zip"
+		if rawCats := strings.TrimSpace(a.values["--categories"]); rawCats != "" {
+			reqPath += "?categories=" + url.QueryEscape(rawCats)
+		}
+		outPath := strings.TrimSpace(a.values["--out"])
+		if outPath == "" {
+			outPath = slug + "-bundle.zip"
+		}
+		zipBytes, err := r.http.BytesCall(ctx, r.hub, r.token, http.MethodGet, reqPath, "", nil, coreagents.MaxBundleBytes+1024*1024)
+		if err != nil {
+			return err
+		}
+		if wErr := safefs.WriteAtomicPath(outPath, zipBytes, 0o644); wErr != nil {
+			return wErr
+		}
+		if a.isJSON() {
+			return writePrettyJSON(r.stdout, map[string]any{
+				"ok":    true,
+				"slug":  slug,
+				"out":   outPath,
+				"bytes": len(zipBytes),
+			})
+		}
+		writeFmt(r.stdout, "Exported %s bundle (%d bytes) to %s.\n", slug, len(zipBytes), outPath)
+		return nil
+
+	case "push":
+		slugRaw := a.word(1)
+		if slugRaw == "" {
+			slugRaw = a.values["--slug"]
+		}
+		slug, err := safeSeg(strings.TrimSpace(slugRaw), "agent workspace")
+		if err != nil {
+			return errors.New("usage: mxtp agents push <slug> [--apply] [--plan-hash SHA] [--json]")
+		}
+		if !a.flags["--apply"] {
+			v, pErr := r.http.AdminCall(ctx, r.hub, r.token, "POST", "/api/admin/agents/"+slug+"/push/preview", map[string]any{})
+			if pErr != nil {
+				return pErr
+			}
+			if a.isJSON() {
+				return r.printResp(a, v, "")
+			}
+			items, okItems := v["items"].([]any)
+			if !okItems {
+				items = nil
+			}
+			writeFmt(r.stdout, "Push preview for %s (%v, mode=%v): %d file(s)\n", slug, v["transport"], v["mode"], len(items))
+			if ph, ok := v["plan_hash"].(string); ok && ph != "" {
+				writeFmt(r.stdout, "  plan_hash: %s\n", ph)
+			}
+			if reason, ok := v["reason"].(string); ok && reason != "" {
+				writeFmt(r.stderr, "  blocked: %s\n", reason)
+			} else {
+				writeLine(r.stdout, "Pass --apply --plan-hash <hash> to execute.")
+			}
+			return nil
+		}
+
+		planHash := strings.TrimSpace(a.values["--plan-hash"])
+		if planHash == "" {
+			prev, pErr := r.http.AdminCall(ctx, r.hub, r.token, "POST", "/api/admin/agents/"+slug+"/push/preview", map[string]any{})
+			if pErr != nil {
+				return pErr
+			}
+			if canExec, okExec := prev["can_execute"].(bool); !okExec || !canExec {
+				reason, okReason := prev["reason"].(string)
+				if !okReason || reason == "" {
+					reason = "workspace is not ready to push"
+				}
+				return errors.New(reason)
+			}
+			if ph, okPH := prev["plan_hash"].(string); okPH {
+				planHash = ph
+			}
+		}
+		if planHash == "" {
+			return errors.New("missing plan_hash for push")
+		}
+		v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", "/api/admin/agents/"+slug+"/push", map[string]any{
+			"plan_hash": planHash,
+		})
+		if err != nil {
+			return err
+		}
+		return r.printResp(a, v, "Executed push for "+slug+".")
+
 	default:
 		return fmt.Errorf("unknown command: mxtp agents %s", verb)
 	}
+}
+
+func isAgentsHelpRequest(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	if args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		return true
+	}
+	for _, arg := range args[1:] {
+		if arg == "-h" || arg == "--help" {
+			return true
+		}
+	}
+	return false
+}
+
+func printAgentsHelp(w io.Writer, args []string) {
+	verb := ""
+	if len(args) > 0 && args[0] != "-h" && args[0] != "--help" && args[0] != "help" {
+		verb = args[0]
+	} else if len(args) > 1 && args[0] == "help" {
+		verb = args[1]
+	}
+	switch verb {
+	case "discovered":
+		writeLine(w, "usage: mxtp agents discovered [--provider <openbot|grokbot|muse>] [--machine <name>] [--json]")
+	case "import-discovered":
+		writeLine(w, "usage: mxtp agents import-discovered [--all | <slug>...] [--provider <kind>] [--machine <name>] [--sync-now] [--json]")
+	case "probe":
+		writeLine(w, "usage: mxtp agents probe <endpoint-url> [--provider <kind>] [--secret-key <key>] [--secret-stdin] [--allow-tailnet] [--json]")
+	case "migrate":
+		writeLine(w, "usage: mxtp agents migrate <slug> --target <openbot|grokbot|muse|mixtape-global> [--target-slug <slug>] [--mode copy|move] [--categories <csv>] [--apply] [--plan-hash <sha>] [--json]")
+	case "migrate-undo":
+		writeLine(w, "usage: mxtp agents migrate-undo <slug> [--json]")
+	case "export":
+		writeLine(w, "usage: mxtp agents export <slug> [--out <file.zip>] [--categories <csv>] [--json]")
+	case "push":
+		writeLine(w, "usage: mxtp agents push <slug> [--apply] [--plan-hash <sha>] [--json]")
+	case "sync":
+		writeLine(w, "usage: mxtp agents sync [--slug <slug> --data-dir <dir>] [--provider <openbot|grokbot|muse>] [--workspace-dir <dir>] [--external-id <id>] [--json]")
+	default:
+		writeLine(w, `usage: mxtp agents <command> [flags]
+
+Commands:
+  list               List connected external agent workspaces
+  show <slug>        Inspect workspace config, sync state, or one backed-up file
+  connect <slug>     Connect a persistent external agent workspace
+  discovered         List unimported agents auto-discovered on paired machines
+  import-discovered  Connect discovered agents in one atomic commit
+  probe <url>        Probe a remote agent endpoint (SSRF/Tailnet guarded)
+  sync               Run local read-only backup sync on a paired machine
+  migrate <slug>     Preview or apply cross-platform workspace migration
+  migrate-undo <slug> Undo the last migration via a compensating git commit
+  export <slug>      Export a deterministic secret-free portable .zip bundle
+  push <slug>        Preview or execute opt-in two-way push
+  remove <slug>      Disconnect an agent workspace from the hub`)
+	}
+}
+
+func parseCLIMigrationCategories(csv string) (coreagents.MigrationCategories, error) {
+	var cats coreagents.MigrationCategories
+	for _, part := range strings.Split(csv, ",") {
+		switch strings.ToLower(strings.TrimSpace(part)) {
+		case "":
+			continue
+		case "all":
+			return coreagents.AllMigrationCategories(), nil
+		case "instructions":
+			cats.Instructions = true
+		case "skills":
+			cats.Skills = true
+		case "memory":
+			cats.Memory = true
+		case "routines":
+			cats.Routines = true
+		case "mcp":
+			cats.MCP = true
+		default:
+			return coreagents.MigrationCategories{}, fmt.Errorf("unknown category %q (use instructions, skills, memory, routines, mcp, or all)", part)
+		}
+	}
+	if !cats.Any() {
+		return coreagents.MigrationCategories{}, errors.New("select at least one category")
+	}
+	return cats, nil
 }

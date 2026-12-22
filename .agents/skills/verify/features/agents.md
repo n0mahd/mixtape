@@ -9,13 +9,27 @@ External agent workspace backup & inspection for Mixtape (`<knowledge>/workspace
 - `POST /agents/{slug}/remove` (Hub Web UI, CSRF-protected)
 - `GET /instructions?scope=agent:<slug>` & `GET /memory?scope=agent:<slug>` (Hub Web UI & offline Desktop `localui`, read-only; mutating POSTs targeting `agent:` scopes return `405 Method Not Allowed`)
 - `POST /api/agents/sync`
+- `GET /api/agents/pending-pushes`
+- `POST /api/agents/push-ack`
 - `GET /api/admin/agents`
 - `POST /api/admin/agents`
+- `GET /api/admin/agents/discovered`
+- `POST /api/admin/agents/probe`
+- `POST /api/admin/agents/batch-connect`
 - `GET /api/admin/agents/{slug}`
 - `DELETE /api/admin/agents/{slug}`
+- `POST /api/admin/agents/{slug}/sync-remote`
+- `POST /api/admin/agents/{slug}/migrate/preview`
+- `POST /api/admin/agents/{slug}/migrate`
+- `POST /api/admin/agents/{slug}/migrate/undo`
+- `GET /api/admin/agents/{slug}/bundle.zip`
+- `POST /api/admin/agents/{slug}/mode`
+- `POST /api/admin/agents/{slug}/conflicts/resolve`
+- `POST /api/admin/agents/{slug}/push/preview`
+- `POST /api/admin/agents/{slug}/push`
 
 ## Sub-features
-- **Workspace config & git layout**: `<knowledge>/workspaces/<slug>/workspace.toml` (provider `openbot|grokbot|muse`, `mode = "backup"` enforced in Phase 1, optional `display_name`, `machine`, `endpoint`, `secret_key` keystore key name, `external_id`, `model`, `provider_name`, `poll_interval_secs`, `allow_tailnet`). Indexed Markdown files are strictly top-level `*.md`, `memory/**/*.md`, `channels/**/*.md`, and `routines/**/*.md` within subdirectory depth `<= 4` (case-insensitive `.md`, zero dot-prefixed segments).
+- **Workspace config & git layout**: `<knowledge>/workspaces/<slug>/workspace.toml` (provider `openbot|grokbot|muse`, defaults to `mode = "backup"` with opt-in `two-way` via `POST /api/admin/agents/{slug}/mode` requiring owner passkey confirmation, optional `display_name`, `machine`, `endpoint`, `secret_key` keystore key name, `external_id`, `model`, `provider_name`, `poll_interval_secs`, `allow_tailnet`). Indexed Markdown files are strictly top-level `*.md`, `memory/**/*.md`, `channels/**/*.md`, and `routines/**/*.md` within subdirectory depth `<= 4` (case-insensitive `.md`, zero dot-prefixed segments).
 - **Backup-only paired machine sync (`POST /api/agents/sync`)**: Authenticated via paired machine bearer token, serialized per workspace slug, bounded at 4 MiB JSON body and 500 Markdown files, rejecting non-Markdown or out-of-layout paths with `400 Bad Request`. Runs deterministic three-way reconciliation (`internal/core/agents/reconcile.go`) in `backup` mode: never overwrites local hand-edits (records conflicts instead), never deletes local backups (marks `RemoteRemoved` only on complete inventories), refuses secret-bearing files via `secret.FirstLine`, commits atomically with `Mixtape-Change: agent-sync` and `Mixtape-Agent: <slug>` trailers, and persists `<stateDir>/agents/<slug>.json` (`0600`) without ever resurrecting deleted workspace state.
 - **OpenBot read-only collector (`internal/agents/openbot.go`)**: Opens `openbot.db` read-only via `sqlite3 -init /dev/null -bail -readonly -json` with strict symlink/non-regular refusal on `openbot.db` and its `-wal`, `-shm`, and `-journal` sidecars (never falling back to `immutable=1` while any sidecar exists). Collects agent/channel routines and triggers (`projection_agent_routines`, `projection_channel_routines`, `projection_routine_triggers`, `projection_channel_routine_triggers`) into `routines/*.md` using strict non-secret column allowlists (with a narrower trigger allowlist); explicitly excludes all webhook tables (`projection_routine_webhooks`, `projection_channel_routine_webhooks`, `projection_webhook_*`) and never queries `headers_json`, `env_json`, `webhook_token`, `webhook_secret`, or auth/secret columns; redacts multiline PEM private keys (including `#`, `//`, and `>` prefixed blocks) and multiline logical/backslash/single- & double-quoted/triple-quoted/heredoc (including `<<\EOF` and `<<-\EOF`) secrets via shared `secret.RedactFailClosed` (`internal/core/secret/redact.go`), failing closed with `CompleteInventory = false` if redaction is ambiguous; degrades with `CompleteInventory = false` when `openbot.db` is missing or contains zero recognized `projection_*` tables.
 - **Admin JSON & CLI parity (`mxtp agents`)**:
@@ -33,7 +47,9 @@ External agent workspace backup & inspection for Mixtape (`<knowledge>/workspace
 - **Read-only Core MCP tools (`/gateway/mixtape`, `/mcp`)**:
   - `list_agent_workspaces` (`provider` optional filter) — lists connected workspaces, counts, flags, and sync summaries without ever reading or returning keystore secret values.
   - `read_agent_workspace` (`slug`, optional `file`) — returns workspace config, indexed Markdown file inventory, sync state, and optional file contents (`workspace.toml` or any indexed workspace Markdown file).
-  - Both tools are safe under OAuth 2.1 `mixtape:read` scope; Dreaming read paths observe workspaces read-only.
+  - `list_discovered_agents` (`provider`, `machine` optional filters) — lists unimported discovered external agents across paired machines (metadata + aggregate counts only).
+  - `preview_agent_migration` (`slug`, `target`, optional `mode`, `target_slug`, `categories`) — previews a read-only cross-platform migration plan with compatibility buckets, secret blocks, relink notices, and `plan_hash`.
+  - All 4 tools are safe under OAuth 2.1 `mixtape:read` scope; mutating agent operations stay owner-only and are never exposed on Core MCP. Dreaming read paths observe workspaces read-only.
 
 ## How to get to it (user POV)
 - Hub Web UI & Mixtape Desktop (offline `localui`): Left rail → **Agents** (`/agents`, `/agents/{slug}`), or **Showing** scope picker → **Agents** group on `/instructions` and `/memory` (`?scope=agent:<slug>`).
@@ -67,7 +83,7 @@ Preconditions:
 - `e2e/journeys/agents.spec.mjs` — Real Playwright E2E journey across Desktop (`1440×900`) and Phone (`390×844`) in Light & Dark themes: empty `/agents`, guided Connect Agent form, live paired-machine `POST /api/agents/sync` + XSS sanitization, populated `/agents`, `/agents/{slug}` file browsing, grouped `<optgroup>` scope picker on `/instructions` & `/memory`, Disconnect confirmation, zero console/page/CSP errors, and zero horizontal overflow.
 
 ## Gaps
-- Two-way push synchronization & in-Hub file editing for external agent workspaces (Phase 2; Phase 1 is strictly backup-only).
+- Hub Web UI / Desktop UI controls for discovery, cross-platform migration, and opt-in two-way push (Phase 2 Slice 3) plus the paired-machine local push worker (Phase 2 Slice 4); `/api/admin/agents/{slug}/mode`, `/push/preview`, `/push`, `/pending-pushes`, and `/push-ack` are live in Slice 2.
 
 ## Gotchas
 - `POST /api/agents/sync` accepts only Markdown files matching `store.LoadWorkspaces` (`*.md`, `memory/**/*.md`, `channels/**/*.md`, `routines/**/*.md` within depth 4) and returns `400 Bad Request` for any non-Markdown, hidden dot-prefixed, or out-of-layout path.

@@ -257,17 +257,24 @@ mxtp board sync [--json]
 
 ### External agent workspaces (`mxtp agents`)
 
-Connect, inspect, and back up external agent workspaces (such as OpenBot) into `<knowledge>/workspaces/<slug>/` (backup-only; secrets are never read or committed):
+Discover, probe, connect, back up, migrate, export, and opt-in two-way push external agent workspaces (OpenBot, GrokBot, Muse) under `<knowledge>/workspaces/<slug>/` (secrets are never read into git or echoed):
 
 ```sh
 mxtp agents list [--provider P] [--json]
 mxtp agents show <slug> [--file <rel-path>] [--json]
 mxtp agents connect <slug> --provider <openbot|grokbot|muse> [--display-name NAME] [--machine M] [--endpoint URL] [--secret-key KEY] [--external-id ID] [--model M] [--provider-name P] [--poll-interval N] [--allow-tailnet] [--json]
-mxtp agents sync [--slug <slug> --data-dir <dir>] [--workspace-dir <dir>] [--external-id <id>] [--json]
+mxtp agents discovered [--provider P] [--machine M] [--json]
+mxtp agents import-discovered [--all | <slug>...] [--provider P] [--machine M] [--sync-now] [--json]
+mxtp agents probe <endpoint-url> [--provider P] [--secret-key KEY] [--secret-stdin] [--allow-tailnet] [--json]
+mxtp agents sync [--slug <slug> --data-dir <dir>] [--provider <openbot|grokbot|muse>] [--workspace-dir <dir>] [--external-id <id>] [--json]
+mxtp agents migrate <slug> --target <openbot|grokbot|muse|mixtape-global> [--target-slug SLUG] [--mode copy|move] [--categories <csv>] [--apply] [--plan-hash SHA] [--json]
+mxtp agents migrate-undo <slug> [--json]
+mxtp agents export <slug> [--out <file.zip>] [--categories <csv>] [--json]
+mxtp agents push <slug> [--apply] [--plan-hash SHA] [--json]
 mxtp agents remove <slug> [--json]
 ```
 
-`list`, `show`, `connect`, and `remove` use your saved CLI token (`/api/admin/agents*`). `sync` runs locally on a paired machine using `client.toml` (`POST /api/agents/sync`) to read an OpenBot install read-only and push a secret-scrubbed backup snapshot to the hub. When an OpenBot workspace is connected on `/agents` with this machine selected, both `mxtp daemon` and `mxtp agents sync` automatically discover standard local OpenBot directories (`$XDG_CONFIG_HOME/OpenBot`, `~/.config/OpenBot`, `~/Library/Application Support/OpenBot`, or `~/.openbot`, symlink-safe) with zero `client.toml` edits and zero overhead when unused. Add optional `[[agents]]` entries (`slug`, `provider`, `data_dir`, optional `workspace_dir`, `external_id`, `interval_secs`) to `~/.config/mixtape/client.toml` only when overriding custom paths or poll intervals.
+`list`, `show`, `connect`, `discovered`, `import-discovered`, `probe`, `migrate`, `migrate-undo`, `export`, `push`, and `remove` use your saved CLI token (`/api/admin/agents*`; `--help` works offline without a configured token). `probe --secret-stdin` reads a write-only credential from stdin into a wiped buffer so it never enters shell history or argv. `migrate` and `push` default to read-only dry-run previews returning a `plan_hash` unless `--apply` is passed. `sync` runs locally on a paired machine using `client.toml` (`POST /api/agents/sync`) to read local OpenBot, Grok Build, or Muse installs read-only and push a secret-scrubbed backup snapshot to the hub. When an agent workspace is connected on `/agents` with this machine selected, both `mxtp daemon` and `mxtp agents sync` automatically discover standard local directories (`$XDG_CONFIG_HOME/OpenBot`, `~/.config/OpenBot`, `~/Library/Application Support/OpenBot`, `~/.openbot`, `~/.grok`, `~/.config/muse`, symlink-safe) with zero `client.toml` edits and zero overhead when unused. Add optional `[[agents]]` entries (`slug`, `provider`, `data_dir`, optional `workspace_dir`, `external_id`, `interval_secs`) to `~/.config/mixtape/client.toml` only when overriding custom paths or poll intervals.
 
 ### Routines & scheduled tasks (`mxtp routines`)
 

@@ -64,10 +64,24 @@ func RegisterRoutes(mux *http.ServeMux, s *State) {
 
 	// External Agent Workspace Sync & Admin APIs
 	mux.HandleFunc("POST /api/agents/sync", s.HandleAPIAgentsSync)
+	mux.HandleFunc("GET /api/agents/pending-pushes", s.HandleAPIAgentsPendingPushes)
+	mux.HandleFunc("POST /api/agents/push-ack", s.HandleAPIAgentsPushAck)
 	mux.HandleFunc("GET /api/admin/agents", s.HandleAdminAgentsList)
 	mux.HandleFunc("POST /api/admin/agents", s.HandleAdminAgentCreate)
+	mux.HandleFunc("GET /api/admin/agents/discovered", s.HandleAdminAgentsDiscovered)
+	mux.HandleFunc("POST /api/admin/agents/probe", s.HandleAdminAgentsProbe)
+	mux.HandleFunc("POST /api/admin/agents/batch-connect", s.HandleAdminAgentsBatchConnect)
 	mux.HandleFunc("GET /api/admin/agents/{slug}", s.HandleAdminAgentGet)
 	mux.HandleFunc("DELETE /api/admin/agents/{slug}", s.HandleAdminAgentDelete)
+	mux.HandleFunc("POST /api/admin/agents/{slug}/sync-remote", s.HandleAdminAgentSyncRemote)
+	mux.HandleFunc("POST /api/admin/agents/{slug}/migrate/preview", s.HandleAdminAgentMigratePreview)
+	mux.HandleFunc("POST /api/admin/agents/{slug}/migrate", s.HandleAdminAgentMigrate)
+	mux.HandleFunc("POST /api/admin/agents/{slug}/migrate/undo", s.HandleAdminAgentMigrateUndo)
+	mux.HandleFunc("GET /api/admin/agents/{slug}/bundle.zip", s.HandleAdminAgentBundleZip)
+	mux.HandleFunc("POST /api/admin/agents/{slug}/mode", s.HandleAdminAgentMode)
+	mux.HandleFunc("POST /api/admin/agents/{slug}/conflicts/resolve", s.HandleAdminAgentResolveConflict)
+	mux.HandleFunc("POST /api/admin/agents/{slug}/push/preview", s.HandleAdminAgentPushPreview)
+	mux.HandleFunc("POST /api/admin/agents/{slug}/push", s.HandleAdminAgentPush)
 
 	// Routines (Scheduled Tasks Backup) Sync & Admin APIs
 	mux.HandleFunc("POST /api/routines/sync", s.HandleAPIRoutinesSync)

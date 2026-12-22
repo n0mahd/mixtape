@@ -137,6 +137,7 @@ func cloneSyncState(st SyncState) SyncState {
 		out.Files = make(map[string]FileSyncEntry)
 	}
 	out.Conflicts = slices.Clone(st.Conflicts)
+	out.LastMigrationPaths = slices.Clone(st.LastMigrationPaths)
 	return out
 }
 

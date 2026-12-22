@@ -41,7 +41,7 @@ const (
 	maxMCPArtifactReadBytes = 1 << 20
 )
 
-// DispatchCoreMCPTool dispatches any of the 44 built-in Core MCP tools.
+// DispatchCoreMCPTool dispatches any of the 46 built-in Core MCP tools.
 func (s *State) DispatchCoreMCPTool(ctx context.Context, machine, name string, args map[string]any) ToolOutcome {
 	agent := AgentActor(machine)
 	switch name {
@@ -71,6 +71,10 @@ func (s *State) DispatchCoreMCPTool(ctx context.Context, machine, name string, a
 		return s.toolListAgentWorkspaces(args)
 	case "read_agent_workspace":
 		return s.toolReadAgentWorkspace(args)
+	case "list_discovered_agents":
+		return s.toolListDiscoveredAgents(args)
+	case "preview_agent_migration":
+		return s.toolPreviewAgentMigration(args)
 	case "list_routines":
 		return s.toolListRoutines(args)
 	case "read_routine":

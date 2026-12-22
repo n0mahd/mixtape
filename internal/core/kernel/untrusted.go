@@ -111,6 +111,14 @@ func NewSecretString(v string) *SecretString {
 	return &SecretString{buf: []byte(v)}
 }
 
+// NewSecretStringBytes wraps a defensive copy of b in a SecretString backed by a
+// zeroizable byte slice without allocating an immutable Go string.
+func NewSecretStringBytes(b []byte) *SecretString {
+	cp := make([]byte, len(b))
+	copy(cp, b)
+	return &SecretString{buf: cp}
+}
+
 // Expose returns the secret string. Call only at the explicit boundary where the
 // secret is handed to its intended sink.
 func (s *SecretString) Expose() string {

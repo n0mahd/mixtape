@@ -18,11 +18,11 @@ import (
 	"github.com/n0mahd/mixtape/internal/store"
 )
 
-func TestCoreMCPAll44ToolsRegisteredAndScoped(t *testing.T) {
+func TestCoreMCPAll46ToolsRegisteredAndScoped(t *testing.T) {
 	th := newTestHub(t, PasskeyOnlyAccess())
 
 	// Enable Artifacts (via mixtape/artifacts.toml) and Subagents (via settings)
-	// so tools/list exposes the full 44-tool surface.
+	// so tools/list exposes the full 46-tool surface.
 	artFile := filepath.Join(th.knowledge, artifacts.ArtifactsFile)
 	if err := os.MkdirAll(filepath.Dir(artFile), 0o750); err != nil {
 		t.Fatalf("mkdir mixtape: %v", err)
@@ -36,10 +36,10 @@ func TestCoreMCPAll44ToolsRegisteredAndScoped(t *testing.T) {
 		t.Fatalf("save settings: %v", err)
 	}
 
-	// Verify static catalog has exactly 44 unique tools (26 read + 18 write).
+	// Verify static catalog has exactly 46 unique tools (28 read + 18 write).
 	all := AllCoreMCPTools()
-	if len(all) != 44 {
-		t.Fatalf("expected exactly 44 Core MCP tools, got %d", len(all))
+	if len(all) != 46 {
+		t.Fatalf("expected exactly 46 Core MCP tools, got %d", len(all))
 	}
 	readCount, writeCount := 0, 0
 	seen := map[string]struct{}{}
@@ -57,10 +57,13 @@ func TestCoreMCPAll44ToolsRegisteredAndScoped(t *testing.T) {
 			t.Fatalf("tool %q is neither read-only nor write", td.Name)
 		}
 	}
-	if readCount != 26 || writeCount != 18 {
-		t.Fatalf("expected 26 read + 18 write tools, got %d read + %d write", readCount, writeCount)
+	if readCount != 28 || writeCount != 18 {
+		t.Fatalf("expected 28 read + 18 write tools, got %d read + %d write", readCount, writeCount)
 	}
-	for _, forbidden := range []string{"upsert_hook", "approve_proposal", "dismiss_flag"} {
+	for _, forbidden := range []string{
+		"upsert_hook", "approve_proposal", "dismiss_flag",
+		"migrate_agent", "push_agent", "set_agent_mode", "probe_agent",
+	} {
 		if _, exists := seen[forbidden]; exists {
 			t.Fatalf("forbidden tool %q must never be exposed to agents", forbidden)
 		}
@@ -93,8 +96,8 @@ func TestCoreMCPAll44ToolsRegisteredAndScoped(t *testing.T) {
 	}
 	resMap := mustMap(t, listResp["result"], "tools/list result")
 	toolsSlice := mustSlice(t, resMap["tools"], "tools")
-	if len(toolsSlice) != 44 {
-		t.Fatalf("expected 44 tools over /gateway/mixtape tools/list, got %d", len(toolsSlice))
+	if len(toolsSlice) != 46 {
+		t.Fatalf("expected 46 tools over /gateway/mixtape tools/list, got %d", len(toolsSlice))
 	}
 }
 

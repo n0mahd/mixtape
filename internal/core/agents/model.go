@@ -376,6 +376,8 @@ type WorkspaceConfig struct {
 	PollIntervalSecs uint32        `json:"poll_interval_secs,omitempty"`
 	Skills           []kernel.Slug `json:"skills,omitempty"`
 	AllowTailnet     bool          `json:"allow_tailnet,omitempty"`
+	Paused           bool          `json:"paused,omitempty"`
+	MigratedTo       string        `json:"migrated_to,omitempty"`
 }
 
 // EffectivePollIntervalSecs returns PollIntervalSecs when set, or DefaultPollIntervalSecs.
@@ -442,6 +444,11 @@ func (c WorkspaceConfig) Validate() error {
 	}
 	if c.ProviderName != "" {
 		if err := validatePlainLabel("provider_name", c.ProviderName, MaxProviderNameLen); err != nil {
+			return err
+		}
+	}
+	if c.MigratedTo != "" {
+		if err := validatePlainLabel("migrated_to", c.MigratedTo, MaxDisplayNameLen); err != nil {
 			return err
 		}
 	}
@@ -1187,13 +1194,16 @@ type Conflict struct {
 
 // SyncState holds the persisted synchronization baseline and open conflicts for one workspace.
 type SyncState struct {
-	Slug       kernel.Slug              `json:"slug"`
-	Provider   ProviderKind             `json:"provider"`
-	ExternalID string                   `json:"external_id,omitempty"`
-	LastSyncAt int64                    `json:"last_sync_at,omitempty"`
-	LastError  string                   `json:"last_error,omitempty"`
-	Files      map[string]FileSyncEntry `json:"files"`
-	Conflicts  []Conflict               `json:"conflicts,omitempty"`
+	Slug                   kernel.Slug              `json:"slug"`
+	Provider               ProviderKind             `json:"provider"`
+	ExternalID             string                   `json:"external_id,omitempty"`
+	LastSyncAt             int64                    `json:"last_sync_at,omitempty"`
+	LastError              string                   `json:"last_error,omitempty"`
+	LastMigrationUndoSHA   string                   `json:"last_migration_undo_sha,omitempty"`
+	LastMigrationCommitSHA string                   `json:"last_migration_commit_sha,omitempty"`
+	LastMigrationPaths     []string                 `json:"last_migration_paths,omitempty"`
+	Files                  map[string]FileSyncEntry `json:"files"`
+	Conflicts              []Conflict               `json:"conflicts,omitempty"`
 }
 
 // WorkspaceFile is one Markdown or metadata file read from <knowledge>/workspaces/<slug>/.

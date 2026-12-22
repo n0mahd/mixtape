@@ -498,3 +498,39 @@ func TestSecretValueAndPointerRedactionAndMarshalRefusal(t *testing.T) {
 	nilSB.Clear()
 	nilSS.Clear()
 }
+
+func TestNewSecretStringBytesDefensiveCopyAndWipe(t *testing.T) {
+	src := []byte("byte-only-secret-0123456789")
+	ss := NewSecretStringBytes(src)
+
+	// Mutating the caller slice must not affect SecretString.
+	for i := range src {
+		src[i] = 'X'
+	}
+	if got := ss.Expose(); got != "byte-only-secret-0123456789" {
+		t.Fatalf("NewSecretStringBytes did not defensively copy: got %q", got)
+	}
+	if ss.Len() != len("byte-only-secret-0123456789") {
+		t.Fatalf("Len() = %d, want %d", ss.Len(), len("byte-only-secret-0123456789"))
+	}
+	if fmt.Sprint(ss) != "[REDACTED]" || fmt.Sprintf("%#v", ss) != "SecretString([REDACTED])" {
+		t.Fatalf("unexpected fmt output: %v / %#v", ss, ss)
+	}
+	if _, err := json.Marshal(ss); !errors.Is(err, ErrSecretMarshal) {
+		t.Fatalf("MarshalJSON err = %v, want ErrSecretMarshal", err)
+	}
+	if _, err := ss.MarshalText(); !errors.Is(err, ErrSecretMarshal) {
+		t.Fatalf("MarshalText err = %v, want ErrSecretMarshal", err)
+	}
+
+	backing := ss.buf
+	ss.Clear()
+	if ss.Len() != 0 || ss.Expose() != "" {
+		t.Fatalf("Clear did not reset SecretString")
+	}
+	for i, b := range backing {
+		if b != 0 {
+			t.Fatalf("Clear did not zero backing byte at index %d: got %d", i, b)
+		}
+	}
+}

@@ -392,16 +392,24 @@ machine = "workstation-1"
 mode = "two-way"
 machine = "workstation-1"
 `)
+	writeTestWorkspaceTOML(t, paths, "paused-bot", `provider = "openbot"
+mode = "backup"
+machine = "workstation-1"
+paused = true
+`)
 
 	discovered := discoverSyncedAgentEntries(paths, cfg)
-	if len(discovered) != 2 {
-		t.Fatalf("expected 2 discovered entries, got %d: %+v", len(discovered), discovered)
+	if len(discovered) != 3 {
+		t.Fatalf("expected 3 discovered entries (alpha-bot, twoway-bot, zeta-bot), got %d: %+v", len(discovered), discovered)
 	}
 	if discovered[0].Slug != "alpha-bot" || discovered[0].DataDir != homeOpenBot || discovered[0].IntervalSecs != 300 {
 		t.Fatalf("unexpected first discovered entry: %+v", discovered[0])
 	}
-	if discovered[1].Slug != "zeta-bot" || discovered[1].DataDir != homeOpenBot || discovered[1].ExternalID != "ext-zeta" || discovered[1].IntervalSecs != 300 {
+	if discovered[1].Slug != "twoway-bot" || discovered[1].DataDir != homeOpenBot || discovered[1].IntervalSecs != 300 {
 		t.Fatalf("unexpected second discovered entry: %+v", discovered[1])
+	}
+	if discovered[2].Slug != "zeta-bot" || discovered[2].DataDir != homeOpenBot || discovered[2].ExternalID != "ext-zeta" || discovered[2].IntervalSecs != 300 {
+		t.Fatalf("unexpected third discovered entry: %+v", discovered[2])
 	}
 
 	// Explicit [[agents]] overrides auto-discovery for the same slug and preserves explicit order first.
@@ -411,8 +419,8 @@ machine = "workstation-1"
 		{Slug: "manual-only", Provider: "openbot", DataDir: "/custom/manual", IntervalSecs: 120},
 	}
 	merged := mergeAgentSyncEntries(cfgWithExplicit.Agents, discoverSyncedAgentEntries(paths, cfgWithExplicit))
-	if len(merged) != 3 {
-		t.Fatalf("expected 3 merged entries, got %d: %+v", len(merged), merged)
+	if len(merged) != 4 {
+		t.Fatalf("expected 4 merged entries, got %d: %+v", len(merged), merged)
 	}
 	if merged[0].Slug != "zeta-bot" || merged[0].DataDir != "/custom/zeta" || merged[0].IntervalSecs != 60 {
 		t.Fatalf("expected explicit zeta-bot first with custom dir, got %+v", merged[0])
@@ -422,6 +430,9 @@ machine = "workstation-1"
 	}
 	if merged[2].Slug != "alpha-bot" || merged[2].DataDir != homeOpenBot {
 		t.Fatalf("expected discovered alpha-bot third, got %+v", merged[2])
+	}
+	if merged[3].Slug != "twoway-bot" || merged[3].DataDir != homeOpenBot {
+		t.Fatalf("expected discovered twoway-bot fourth, got %+v", merged[3])
 	}
 
 	// XDG_CONFIG_HOME takes priority over $HOME/.config/OpenBot.
@@ -435,7 +446,7 @@ machine = "workstation-1"
 	}
 	t.Setenv("XDG_CONFIG_HOME", xdgDir)
 	discoveredXDG := discoverSyncedAgentEntries(paths, cfg)
-	if len(discoveredXDG) != 2 || discoveredXDG[0].DataDir != xdgOpenBot {
+	if len(discoveredXDG) != 3 || discoveredXDG[0].DataDir != xdgOpenBot {
 		t.Fatalf("expected XDG OpenBot dir %q, got %+v", xdgOpenBot, discoveredXDG)
 	}
 }
@@ -732,7 +743,7 @@ func TestBuildDiscoveredAgentsAndMultiProviderSyncDispatch(t *testing.T) {
 		t.Fatalf("expected AgentsDiscovered populated in RunPass report, got %+v", passRes.Report.AgentsDiscovered)
 	}
 
-	// Multi-provider discoverSyncedAgentEntries supports grokbot & muse (backup-only; skips two-way).
+	// Multi-provider discoverSyncedAgentEntries supports grokbot & muse for both backup and two-way pull.
 	writeTestWorkspaceTOML(t, paths, "grok-backup", `provider = "grokbot"
 mode = "backup"
 machine = "multi-box"
@@ -747,8 +758,8 @@ machine = "multi-box"
 `)
 
 	entries := discoverSyncedAgentEntries(paths, cfg)
-	if len(entries) != 2 {
-		t.Fatalf("expected 2 discovered backup entries (grok-backup, muse-backup), got %+v", entries)
+	if len(entries) != 3 {
+		t.Fatalf("expected 3 discovered entries (grok-backup, grok-twoway, muse-backup), got %+v", entries)
 	}
 
 	// Verify syncOneAgentEntry dispatches grokbot and muse snapshots to the hub.
@@ -845,5 +856,132 @@ func TestBuildDiscoveredAgentsHeartbeatDedupAndSnapshotReport(t *testing.T) {
 	snapRep := snapshotReport(paths, cfg, State{}, 1700000123)
 	if !reflect.DeepEqual(snapRep.AgentsDiscovered, first) {
 		t.Fatalf("snapshotReport.AgentsDiscovered mismatch:\ngot=%+v\nwant=%+v", snapRep.AgentsDiscovered, first)
+	}
+}
+
+func TestAgentsCLIGracefulHelpWhenUnconfigured(t *testing.T) {
+	paths := NewPaths(t.TempDir())
+	for _, argv := range [][]string{
+		{"agents", "--help"},
+		{"agents", "discovered", "--help"},
+		{"agents", "import-discovered", "--help"},
+		{"agents", "probe", "--help"},
+		{"agents", "migrate", "--help"},
+		{"agents", "migrate-undo", "--help"},
+		{"agents", "export", "--help"},
+		{"agents", "push", "--help"},
+	} {
+		var out, errBuf bytes.Buffer
+		code, err := dispatchClient(context.Background(), paths, argv, strings.NewReader(""), &out, &errBuf)
+		if code != 0 || err != nil {
+			t.Fatalf("Run(%v) unconfigured failed: code=%d err=%v stderr=%s", argv, code, err, errBuf.String())
+		}
+		if !strings.Contains(out.String(), "usage: mxtp agents") {
+			t.Fatalf("Run(%v) missing usage text: %q", argv, out.String())
+		}
+	}
+}
+
+func TestAgentsPhase2CLIParityVerbs(t *testing.T) {
+	var sawProbeSecret string
+	var sawBatchCount int
+	var sawPushPlanHash string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeOK := func(ct string, data []byte) {
+			w.Header().Set("Content-Type", ct)
+			if _, wErr := w.Write(data); wErr != nil {
+				t.Errorf("write %s %s: %v", r.Method, r.URL.Path, wErr)
+			}
+		}
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/admin/agents/discovered":
+			writeOK("application/json", []byte(`{"count":1,"discovered":[{"provider":"grokbot","external_id":"default","display_name":"Grok Local","suggested_slug":"grok-local","machine":"box-1"}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/admin/agents/batch-connect":
+			var body map[string]any
+			if dErr := json.NewDecoder(r.Body).Decode(&body); dErr != nil {
+				t.Errorf("decode batch-connect: %v", dErr)
+			}
+			if arr, ok := body["agents"].([]any); ok {
+				sawBatchCount = len(arr)
+			}
+			writeOK("application/json", []byte(`{"committed":true,"count":1,"message":"Connected 1 agent."}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/admin/agents/probe":
+			var body map[string]any
+			if dErr := json.NewDecoder(r.Body).Decode(&body); dErr != nil {
+				t.Errorf("decode probe: %v", dErr)
+			}
+			if sv, okSV := body["secret_value"].(string); okSV {
+				sawProbeSecret = sv
+			}
+			writeOK("application/json", []byte(`{"ok":true,"count":1,"discovered":[{"provider":"openbot","suggested_slug":"rem-1","display_name":"Remote 1"}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/admin/agents/bot-1/migrate/preview":
+			writeOK("application/json", []byte(`{"file_count":2,"exact_count":1,"adapted_count":1,"relink_count":0,"plan_hash":"abc123"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/admin/agents/bot-1/migrate":
+			writeOK("application/json", []byte(`{"committed":true,"plan_hash":"abc123","message":"Migrated."}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/admin/agents/bot-1/migrate/undo":
+			writeOK("application/json", []byte(`{"committed":true,"message":"Undone."}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/admin/agents/bot-1/bundle.zip":
+			writeOK("application/zip", []byte("PK\x03\x04fake-zip-bytes"))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/admin/agents/bot-1/push/preview":
+			writeOK("application/json", []byte(`{"mode":"two-way","transport":"push-queue","can_execute":true,"plan_hash":"pushhash999","items":[{"rel_path":"INSTRUCTIONS.md"}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/admin/agents/bot-1/push":
+			var body map[string]any
+			if dErr := json.NewDecoder(r.Body).Decode(&body); dErr != nil {
+				t.Errorf("decode push: %v", dErr)
+			}
+			if ph, okPH := body["plan_hash"].(string); okPH {
+				sawPushPlanHash = ph
+			}
+			writeOK("application/json", []byte(`{"ok":true,"queued":true,"pushed":1,"message":"Queued push."}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	hc := NewHubHTTPClientWith(srv.Client())
+	tok := NewSecretString("cli-tok")
+
+	run := func(stdin string, args ...string) string {
+		t.Helper()
+		var out, errBuf bytes.Buffer
+		if err := RunAdminNoun(context.Background(), hc, srv.URL, tok, "agents", args, strings.NewReader(stdin), &out, &errBuf); err != nil {
+			t.Fatalf("agents %v failed: %v (stderr=%s)", args, err, errBuf.String())
+		}
+		return out.String()
+	}
+
+	if got := run("", "discovered"); !strings.Contains(got, "grok-local") {
+		t.Fatalf("discovered output: %q", got)
+	}
+	run("", "import-discovered", "--all")
+	if sawBatchCount != 1 {
+		t.Fatalf("expected batch-connect count=1, got %d", sawBatchCount)
+	}
+	wantProbeVal := "stdin-probe-val"
+	run(wantProbeVal+"\n", "probe", "https://agent.example.test", "--secret-key", "rem-key", "--secret-stdin")
+	if sawProbeSecret != wantProbeVal {
+		t.Fatalf("expected probe secret from stdin, got %q", sawProbeSecret)
+	}
+	if got := run("", "migrate", "bot-1", "--target", "muse"); !strings.Contains(got, "abc123") {
+		t.Fatalf("migrate preview output: %q", got)
+	}
+	run("", "migrate", "bot-1", "--target", "muse", "--apply", "--plan-hash", "abc123")
+	run("", "migrate-undo", "bot-1")
+
+	outZip := filepath.Join(t.TempDir(), "out.zip")
+	run("", "export", "bot-1", "--out", outZip)
+	rawZip, err := os.ReadFile(outZip) //nolint:gosec // test reads temp zip file
+	if err != nil || !bytes.HasPrefix(rawZip, []byte("PK\x03\x04")) {
+		t.Fatalf("export zip mismatch: err=%v bytes=%q", err, string(rawZip))
+	}
+
+	if got := run("", "push", "bot-1"); !strings.Contains(got, "pushhash999") {
+		t.Fatalf("push preview output: %q", got)
+	}
+	run("", "push", "bot-1", "--apply")
+	if sawPushPlanHash != "pushhash999" {
+		t.Fatalf("expected push plan_hash=pushhash999, got %q", sawPushPlanHash)
 	}
 }

@@ -1,7 +1,10 @@
 package hubapi
 
 import (
+	"bytes"
 	"cmp"
+	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -10,18 +13,27 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 
+	"github.com/n0mahd/mixtape/internal/agents"
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
+	"github.com/n0mahd/mixtape/internal/core/secret"
+	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
+	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/git"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
+	"github.com/n0mahd/mixtape/internal/webauth"
 )
 
 const (
 	// maxAgentSyncBodyBytes caps POST /api/agents/sync request bodies at 4 MiB.
 	maxAgentSyncBodyBytes int64 = 4 << 20
+	// maxBatchConnectAgents caps POST /api/admin/agents/batch-connect batch size.
+	maxBatchConnectAgents = 32
 )
 
 // AgentSyncRequest is the JSON payload accepted by `POST /api/agents/sync`.
@@ -68,6 +80,34 @@ type AgentConnectRequest struct {
 // between git commits and <stateDir>/agents/<slug>.json state updates.
 func (s *State) LockAgentWorkspace(slug kernel.Slug) func() {
 	return s.lockAgentWorkspace(slug)
+}
+
+// lockAgentWorkspaces acquires per-slug locks in deterministic lexicographical
+// order (deduplicated) and unlocks them in reverse order so multi-slug
+// operations (batch-connect, migrate, migrate-undo) can never AB-BA deadlock.
+func (s *State) lockAgentWorkspaces(slugs ...kernel.Slug) func() {
+	if len(slugs) == 0 {
+		return func() {}
+	}
+	sorted := make([]kernel.Slug, 0, len(slugs))
+	for _, sl := range slugs {
+		if sl != "" {
+			sorted = append(sorted, sl)
+		}
+	}
+	slices.SortFunc(sorted, func(a, b kernel.Slug) int {
+		return cmp.Compare(string(a), string(b))
+	})
+	sorted = slices.Compact(sorted)
+	unlocks := make([]func(), 0, len(sorted))
+	for _, sl := range sorted {
+		unlocks = append(unlocks, s.lockAgentWorkspace(sl))
+	}
+	return func() {
+		for i := len(unlocks) - 1; i >= 0; i-- {
+			unlocks[i]()
+		}
+	}
 }
 
 // lockAgentWorkspace acquires a per-workspace mutex on State so sync, create,
@@ -159,21 +199,34 @@ func (s *State) HandleAPIAgentsSync(w http.ResponseWriter, r *http.Request) {
 	unlock := s.lockAgentWorkspace(slug)
 	defer unlock()
 
-	view, found := loadWorkspaceViewBySlug(s.Sources.Knowledge, slug)
-	if !found {
-		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("Agent workspace %q is not configured on this hub.", slug))
+	resp, statusCode, errMsg := s.applyAgentPullSnapshotLocked(slug, req.Snapshot)
+	if errMsg != "" {
+		writeJSONError(w, statusCode, errMsg)
 		return
 	}
+	writeJSON(w, http.StatusOK, resp)
+}
 
-	snap := req.Snapshot
+// applyAgentPullSnapshotLocked runs backup-direction 3-way reconciliation,
+// commits changed Markdown files atomically with agent-sync trailers, persists
+// <stateDir>/agents/<slug>.json, and notifies UI streams. Caller MUST hold
+// s.lockAgentWorkspace(slug).
+func (s *State) applyAgentPullSnapshotLocked(
+	slug kernel.Slug,
+	snap coreagents.RemoteSnapshot,
+) (AgentSyncResponse, int, string) {
+	view, found := loadWorkspaceViewBySlug(s.Sources.Knowledge, slug)
+	if !found {
+		return AgentSyncResponse{}, http.StatusNotFound, fmt.Sprintf("Agent workspace %q is not configured on this hub.", slug)
+	}
+
 	if snap.Provider == "" {
 		snap.Provider = view.Config.Provider
 	} else if snap.Provider != view.Config.Provider {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf(
+		return AgentSyncResponse{}, http.StatusBadRequest, fmt.Sprintf(
 			"Snapshot provider %q does not match workspace %q provider %q.",
 			snap.Provider, slug, view.Config.Provider,
-		))
-		return
+		)
 	}
 	now := int64(nowUnix()) //nolint:gosec // current Unix timestamp fits int64
 	if snap.FetchedAt <= 0 {
@@ -182,8 +235,7 @@ func (s *State) HandleAPIAgentsSync(w http.ResponseWriter, r *http.Request) {
 
 	base, hasBase, loadErr := s.AgentStates.Load(slug)
 	if loadErr != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to load workspace sync state.")
-		return
+		return AgentSyncResponse{}, http.StatusInternalServerError, "Failed to load workspace sync state."
 	}
 	if !hasBase {
 		base = coreagents.SyncState{
@@ -195,7 +247,8 @@ func (s *State) HandleAPIAgentsSync(w http.ResponseWriter, r *http.Request) {
 
 	localFiles := workspaceViewToLocalMap(&view)
 
-	// Phase 1 invariant: strictly backup-only reconciliation.
+	// Pull path always runs backup-direction reconciliation (never silently
+	// overwrites local hand-edits or pushes upstream during a pull).
 	plan := coreagents.Reconcile(base, localFiles, snap, coreagents.SyncModeBackup)
 
 	var (
@@ -210,7 +263,6 @@ func (s *State) HandleAPIAgentsSync(w http.ResponseWriter, r *http.Request) {
 		case coreagents.ActionWriteLocal:
 			writes = append(writes, act)
 		case coreagents.ActionPushRemote:
-			// Backup mode never pushes; treat defensively as skipped.
 			skippedCount++
 		case coreagents.ActionRecordConflict:
 			conflictCount++
@@ -264,24 +316,20 @@ func (s *State) HandleAPIAgentsSync(w http.ResponseWriter, r *http.Request) {
 		}, s.Writer.Repo)
 		if changeErr != nil {
 			if !workspaceDirExists(s.Sources.Knowledge, slug) {
-				writeJSONError(w, http.StatusNotFound, fmt.Sprintf("Agent workspace %q is not configured on this hub.", slug))
-				return
+				return AgentSyncResponse{}, http.StatusNotFound, fmt.Sprintf("Agent workspace %q is not configured on this hub.", slug)
 			}
 			base.LastError = "Failed to commit synced workspace files."
 			ignoreErr(s.AgentStates.Save(base))
-			writeJSONError(w, http.StatusConflict, "Failed to commit synced workspace files.")
-			return
+			return AgentSyncResponse{}, http.StatusConflict, "Failed to commit synced workspace files."
 		}
 	}
 
 	if !workspaceDirExists(s.Sources.Knowledge, slug) {
-		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("Agent workspace %q is not configured on this hub.", slug))
-		return
+		return AgentSyncResponse{}, http.StatusNotFound, fmt.Sprintf("Agent workspace %q is not configured on this hub.", slug)
 	}
 	nextState := buildNextSyncState(base, view.Config, snap, plan, now)
 	if saveErr := s.AgentStates.Save(nextState); saveErr != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Failed to save workspace sync state.")
-		return
+		return AgentSyncResponse{}, http.StatusInternalServerError, "Failed to save workspace sync state."
 	}
 
 	if outcome.Committed {
@@ -293,7 +341,7 @@ func (s *State) HandleAPIAgentsSync(w http.ResponseWriter, r *http.Request) {
 		s.UIEvents.Bump()
 	}
 
-	writeJSON(w, http.StatusOK, AgentSyncResponse{
+	return AgentSyncResponse{
 		OK:            true,
 		Slug:          string(slug),
 		Committed:     outcome.Committed,
@@ -306,7 +354,7 @@ func (s *State) HandleAPIAgentsSync(w http.ResponseWriter, r *http.Request) {
 		LocalDrift:    len(plan.LocalDrift),
 		Warnings:      plan.Warnings,
 		Conflicts:     conflicts,
-	})
+	}, http.StatusOK, ""
 }
 
 func buildNextSyncState(
@@ -376,13 +424,16 @@ func buildNextSyncState(
 	}
 
 	return coreagents.SyncState{
-		Slug:       cfg.Slug,
-		Provider:   cfg.Provider,
-		ExternalID: extID,
-		LastSyncAt: now,
-		LastError:  "",
-		Files:      nextFiles,
-		Conflicts:  conflicts,
+		Slug:                   cfg.Slug,
+		Provider:               cfg.Provider,
+		ExternalID:             extID,
+		LastSyncAt:             now,
+		LastError:              "",
+		LastMigrationUndoSHA:   base.LastMigrationUndoSHA,
+		LastMigrationCommitSHA: base.LastMigrationCommitSHA,
+		LastMigrationPaths:     slices.Clone(base.LastMigrationPaths),
+		Files:                  nextFiles,
+		Conflicts:              conflicts,
 	}
 }
 
@@ -876,4 +927,700 @@ func (s *State) readOnlyDreamWorkspaces() []DreamWorkspaceSummary {
 		})
 	}
 	return out
+}
+
+// ---------------------------------------------------------------- Phase 2 Discovery, Probe, Batch Connect & Hub-Initiated Remote Sync
+
+// wipeableJSONSecret decodes a write-only JSON string into a zeroizable []byte
+// buffer so credential values are never held in immutable Go strings.
+type wipeableJSONSecret struct {
+	buf []byte
+}
+
+func (s *wipeableJSONSecret) UnmarshalJSON(data []byte) error {
+	s.Clear()
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	if len(trimmed) < 2 || trimmed[0] != '"' || trimmed[len(trimmed)-1] != '"' {
+		return errors.New("expected JSON string for secret value")
+	}
+	inner := trimmed[1 : len(trimmed)-1]
+	out := make([]byte, 0, len(inner))
+	for i := 0; i < len(inner); {
+		b := inner[i]
+		if b < 0x20 {
+			clear(out)
+			return errors.New("unescaped control character in JSON string")
+		}
+		if b == '"' {
+			clear(out)
+			return errors.New("unexpected unescaped quote in JSON string")
+		}
+		if b != '\\' {
+			if b < 0x80 {
+				out = append(out, b)
+				i++
+				continue
+			}
+			r, size := utf8.DecodeRune(inner[i:])
+			if r == utf8.RuneError && size == 1 {
+				clear(out)
+				return errors.New("invalid UTF-8 in JSON string")
+			}
+			out = append(out, inner[i:i+size]...)
+			i += size
+			continue
+		}
+		i++
+		if i >= len(inner) {
+			clear(out)
+			return errors.New("unterminated escape sequence in JSON string")
+		}
+		switch inner[i] {
+		case '"':
+			out = append(out, '"')
+			i++
+		case '\\':
+			out = append(out, '\\')
+			i++
+		case '/':
+			out = append(out, '/')
+			i++
+		case 'b':
+			out = append(out, '\b')
+			i++
+		case 'f':
+			out = append(out, '\f')
+			i++
+		case 'n':
+			out = append(out, '\n')
+			i++
+		case 'r':
+			out = append(out, '\r')
+			i++
+		case 't':
+			out = append(out, '\t')
+			i++
+		case 'u':
+			if i+5 > len(inner) {
+				clear(out)
+				return errors.New("truncated unicode escape in JSON string")
+			}
+			r1, ok := parseJSONHex4(inner[i+1 : i+5])
+			if !ok {
+				clear(out)
+				return errors.New("invalid unicode escape in JSON string")
+			}
+			i += 5
+			if utf16.IsSurrogate(r1) {
+				if r1 >= 0xD800 && r1 <= 0xDBFF && i+6 <= len(inner) && inner[i] == '\\' && inner[i+1] == 'u' {
+					if r2, ok2 := parseJSONHex4(inner[i+2 : i+6]); ok2 && r2 >= 0xDC00 && r2 <= 0xDFFF {
+						out = utf8.AppendRune(out, utf16.DecodeRune(r1, r2))
+						i += 6
+						continue
+					}
+				}
+				out = utf8.AppendRune(out, utf8.RuneError)
+				continue
+			}
+			out = utf8.AppendRune(out, r1)
+		default:
+			clear(out)
+			return errors.New("invalid escape sequence in JSON string")
+		}
+	}
+	s.buf = out
+	return nil
+}
+
+func parseJSONHex4(b []byte) (rune, bool) {
+	if len(b) != 4 {
+		return 0, false
+	}
+	var v rune
+	for _, c := range b {
+		v <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			v |= rune(c - '0')
+		case c >= 'a' && c <= 'f':
+			v |= rune(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			v |= rune(c-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return v, true
+}
+
+func (s *wipeableJSONSecret) Bytes() []byte {
+	if s == nil {
+		return nil
+	}
+	return s.buf
+}
+
+func (s *wipeableJSONSecret) Len() int {
+	if s == nil {
+		return 0
+	}
+	return len(s.buf)
+}
+
+func (s *wipeableJSONSecret) Clear() {
+	if s == nil {
+		return
+	}
+	clear(s.buf)
+	s.buf = nil
+}
+
+func (s wipeableJSONSecret) String() string   { return "[REDACTED]" }
+func (s wipeableJSONSecret) GoString() string { return "wipeableJSONSecret([REDACTED])" }
+
+// AgentProbeRequest is the JSON payload accepted by `POST /api/admin/agents/probe`.
+type AgentProbeRequest struct {
+	Provider     string             `json:"provider,omitempty"`
+	Endpoint     string             `json:"endpoint"`
+	AllowTailnet bool               `json:"allow_tailnet,omitempty"`
+	SecretKey    string             `json:"secret_key,omitempty"`
+	SecretValue  wipeableJSONSecret `json:"secret_value,omitempty"`
+	DisplayName  string             `json:"display_name,omitempty"`
+	Machine      string             `json:"machine,omitempty"`
+}
+
+// AgentBatchConnectRequest is the JSON payload accepted by `POST /api/admin/agents/batch-connect`.
+type AgentBatchConnectRequest struct {
+	Agents  []AgentConnectRequest `json:"agents"`
+	SyncNow bool                  `json:"sync_now,omitempty"`
+}
+
+func (s *State) loadAgentKeystoreSecret(keyName string) (*kernel.SecretString, error) {
+	keyName = strings.TrimSpace(keyName)
+	if keyName == "" {
+		return nil, errors.New("secret_key is empty")
+	}
+	if !coreagents.ValidSecretKeyName(keyName) || !gateway.ValidKeyName(keyName) {
+		return nil, errors.New("invalid keystore secret_key name")
+	}
+	if s.Gateway == nil || s.Gateway.Keystore() == nil {
+		return nil, errors.New("hub keystore is unavailable")
+	}
+	sb, found, err := s.Gateway.Keystore().Get(keyName)
+	if err != nil {
+		return nil, errors.New("failed to read secret from hub keystore")
+	}
+	if !found || sb == nil {
+		return nil, fmt.Errorf("keystore key %q was not found", keyName)
+	}
+	defer sb.Zero()
+	return kernel.NewSecretStringBytes(sb.Bytes()), nil
+}
+
+// HandleAdminAgentsDiscovered serves `GET /api/admin/agents/discovered`.
+func (s *State) HandleAdminAgentsDiscovered(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireCLI(w, r); !ok {
+		return
+	}
+	args := map[string]any{}
+	if p := strings.TrimSpace(r.URL.Query().Get("provider")); p != "" {
+		args["provider"] = p
+	}
+	if m := strings.TrimSpace(r.URL.Query().Get("machine")); m != "" {
+		args["machine"] = m
+	}
+	writeToolOutcomeAsAdmin(w, s.toolListDiscoveredAgents(args))
+}
+
+// HandleAdminAgentsProbe serves `POST /api/admin/agents/probe`.
+// Validates endpoint SSRF/Tailnet rules, optionally persists a write-only
+// secret_value under a validated keystore secret_key (wiped immediately), and
+// probes remote agent discovery via RemoteProvider.Discover without ever
+// echoing credential values in responses, errors, or logs.
+func (s *State) HandleAdminAgentsProbe(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireCLI(w, r); !ok {
+		return
+	}
+	rawBody, readErr := readBoundedBody(r, DefaultMaxSmallJSONBody)
+	defer clear(rawBody)
+	if readErr != nil {
+		if errors.Is(readErr, ErrBodyTooLarge) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "Probe request body exceeds size limit.")
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, "Invalid probe request JSON.")
+		return
+	}
+	if len(bytes.TrimSpace(rawBody)) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "Invalid probe request JSON.")
+		return
+	}
+	var req AgentProbeRequest
+	defer req.SecretValue.Clear()
+	if err := json.Unmarshal(rawBody, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid probe request JSON.")
+		return
+	}
+
+	prov := coreagents.ProviderOpenBot
+	if strings.TrimSpace(req.Provider) != "" {
+		parsed, err := coreagents.ParseProviderKind(req.Provider)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		prov = parsed
+	}
+	endpoint := strings.TrimSpace(req.Endpoint)
+	if err := coreagents.ValidateEndpointWithOptions(endpoint, req.AllowTailnet); err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	secretKey := strings.TrimSpace(req.SecretKey)
+	var trimmedSecret []byte
+	defer func() { clear(trimmedSecret) }()
+
+	var auth *kernel.SecretString
+	defer func() {
+		if auth != nil {
+			auth.Clear()
+		}
+	}()
+
+	if req.SecretValue.Len() > 0 {
+		trimmedSecret = append([]byte(nil), bytes.TrimSpace(req.SecretValue.Bytes())...)
+		if len(trimmedSecret) == 0 {
+			writeJSONError(w, http.StatusBadRequest, "secret_value cannot be blank or whitespace-only.")
+			return
+		}
+		if secretKey == "" {
+			writeJSONError(w, http.StatusBadRequest, "secret_key is required when saving secret_value to the hub keystore.")
+			return
+		}
+		if !coreagents.ValidSecretKeyName(secretKey) || !gateway.ValidKeyName(secretKey) || secret.LooksLikeSecret(secretKey) {
+			writeJSONError(w, http.StatusBadRequest, "secret_key must be 1..64 chars of [a-z0-9._-], starting with a-z or 0-9, and cannot look like a raw secret.")
+			return
+		}
+		if s.Gateway == nil || s.Gateway.Keystore() == nil {
+			writeJSONError(w, http.StatusNotFound, "Hub keystore is unavailable.")
+			return
+		}
+		// Construct ephemeral auth directly from trimmedSecret without mutating
+		// the keystore until remote discovery succeeds.
+		auth = kernel.NewSecretStringBytes(trimmedSecret)
+	} else if secretKey != "" {
+		loaded, loadErr := s.loadAgentKeystoreSecret(secretKey)
+		if loadErr != nil {
+			writeJSONError(w, http.StatusBadRequest, loadErr.Error())
+			return
+		}
+		auth = loaded
+	}
+
+	probeCfg := coreagents.WorkspaceConfig{
+		Slug:         kernel.Slug("probe"),
+		Provider:     prov,
+		DisplayName:  strings.TrimSpace(req.DisplayName),
+		Mode:         coreagents.SyncModeBackup,
+		Machine:      strings.TrimSpace(req.Machine),
+		Endpoint:     endpoint,
+		SecretKey:    secretKey,
+		AllowTailnet: req.AllowTailnet,
+	}
+	discovered, err := agents.NewRemoteProvider(prov).Discover(r.Context(), probeCfg, auth)
+	if err != nil {
+		msg := sanitizeRemoteErrMessage(err)
+		status := http.StatusBadGateway
+		if errors.Is(err, agents.ErrRemoteBlockedIP) || errors.Is(err, agents.ErrRemoteRedirectRefused) {
+			status = http.StatusBadRequest
+		}
+		writeJSONError(w, status, msg)
+		return
+	}
+
+	secretSaved := false
+	if len(trimmedSecret) > 0 {
+		sb := mcrypto.NewSecretBytes(trimmedSecret)
+		setErr := s.Gateway.Keystore().Set(secretKey, sb)
+		sb.Zero()
+		if setErr != nil {
+			writeJSONError(w, http.StatusBadRequest, "Failed to save secret to hub keystore.")
+			return
+		}
+		s.Gateway.KeyChanged(secretKey)
+		s.UIEvents.Bump()
+		secretSaved = true
+	}
+	if discovered == nil {
+		discovered = []coreagents.DiscoveredAgent{}
+	}
+	webauth.MarkNoCompress(w)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":           true,
+		"provider":     prov.ID(),
+		"endpoint":     endpoint,
+		"secret_key":   secretKey,
+		"secret_saved": secretSaved,
+		"count":        len(discovered),
+		"discovered":   discovered,
+	})
+}
+
+func sanitizeRemoteErrMessage(err error) string {
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errors.Is(err, agents.ErrRemoteBlockedIP):
+		return "Remote endpoint targets a blocked or private IP address."
+	case errors.Is(err, agents.ErrRemoteRedirectRefused):
+		return "Remote endpoint attempted an HTTP redirect, which is refused for credential safety."
+	case errors.Is(err, agents.ErrRemoteResponseTooLarge):
+		return "Remote endpoint response exceeded the 4 MiB safety limit."
+	case errors.Is(err, agents.ErrPushUnsupported):
+		return "Remote endpoint does not support push (HTTP 404/405)."
+	case errors.Is(err, agents.ErrPushConflict):
+		return "Remote agent files changed concurrently (revision mismatch); pull and retry."
+	}
+	msg := err.Error()
+	if _, hasSecret := secret.FirstLine(msg); hasSecret || secret.LooksLikeSecret(msg) {
+		return "Remote agent request failed."
+	}
+	if len(msg) > 200 {
+		msg = msg[:200]
+	}
+	return msg
+}
+
+// HandleAdminAgentsBatchConnect serves `POST /api/admin/agents/batch-connect`,
+// atomically creating 1..32 workspace.toml files in ONE git commit using
+// DeriveWorkspaceSlug for any omitted slugs, and optionally triggering
+// immediate remote sync for endpoint-backed entries.
+func (s *State) HandleAdminAgentsBatchConnect(w http.ResponseWriter, r *http.Request) {
+	auth, ok := s.requireCLI(w, r)
+	if !ok {
+		return
+	}
+	var req AgentBatchConnectRequest
+	if err := decodeBoundedJSON(r, DefaultMaxSmallJSONBody, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid batch-connect request JSON.")
+		return
+	}
+	if len(req.Agents) == 0 || len(req.Agents) > maxBatchConnectAgents {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Give between 1 and %d agents to connect.", maxBatchConnectAgents))
+		return
+	}
+
+	existingViews, _ := store.LoadWorkspaces(s.Sources.Knowledge)
+	taken := make(map[kernel.Slug]struct{}, len(existingViews)+len(req.Agents))
+	for i := range existingViews {
+		taken[existingViews[i].Config.Slug] = struct{}{}
+	}
+
+	type preparedConnect struct {
+		cfg       coreagents.WorkspaceConfig
+		formatted string
+		relConfig string
+	}
+	prepared := make([]preparedConnect, 0, len(req.Agents))
+	slugs := make([]kernel.Slug, 0, len(req.Agents))
+	paths := make([]string, 0, len(req.Agents))
+
+	for i, item := range req.Agents {
+		prov, pErr := coreagents.ParseProviderKind(item.Provider)
+		if pErr != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("agents[%d]: %s", i, pErr.Error()))
+			return
+		}
+		mode := coreagents.SyncModeBackup
+		if strings.TrimSpace(item.Mode) != "" {
+			parsedMode, mErr := coreagents.ParseSyncMode(item.Mode)
+			if mErr != nil {
+				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("agents[%d]: %s", i, mErr.Error()))
+				return
+			}
+			if parsedMode != coreagents.SyncModeBackup {
+				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("agents[%d]: newly connected workspaces start in backup mode", i))
+				return
+			}
+		}
+
+		var slug kernel.Slug
+		if rawSlug := strings.TrimSpace(item.Slug); rawSlug != "" {
+			parsed, sErr := kernel.NewSlug(rawSlug)
+			if sErr != nil {
+				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("agents[%d]: invalid slug %q", i, rawSlug))
+				return
+			}
+			if _, exists := taken[parsed]; exists {
+				writeJSONError(w, http.StatusConflict, fmt.Sprintf("agents[%d]: workspace %q already exists", i, parsed))
+				return
+			}
+			slug = parsed
+		} else {
+			slug = coreagents.DeriveWorkspaceSlug(strings.TrimSpace(item.DisplayName), strings.TrimSpace(item.ExternalID), taken)
+		}
+		taken[slug] = struct{}{}
+
+		var skillSlugs []kernel.Slug
+		for _, rawSkill := range item.Skills {
+			sk, skErr := kernel.NewSlug(strings.TrimSpace(rawSkill))
+			if skErr != nil {
+				writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("agents[%d]: invalid skill slug %q", i, rawSkill))
+				return
+			}
+			skillSlugs = append(skillSlugs, sk)
+		}
+
+		cfg := coreagents.WorkspaceConfig{
+			Slug:             slug,
+			Provider:         prov,
+			DisplayName:      strings.TrimSpace(item.DisplayName),
+			Mode:             mode,
+			Machine:          strings.TrimSpace(item.Machine),
+			Endpoint:         strings.TrimSpace(item.Endpoint),
+			SecretKey:        strings.TrimSpace(item.SecretKey),
+			ExternalID:       strings.TrimSpace(item.ExternalID),
+			Model:            strings.TrimSpace(item.Model),
+			ProviderName:     strings.TrimSpace(item.ProviderName),
+			PollIntervalSecs: item.PollIntervalSecs,
+			AllowTailnet:     item.AllowTailnet,
+			Skills:           skillSlugs,
+		}
+		if valErr := cfg.Validate(); valErr != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("agents[%d]: %s", i, valErr.Error()))
+			return
+		}
+		formatted, fmtErr := coreagents.FormatWorkspaceConfig(cfg)
+		if fmtErr != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("agents[%d]: %s", i, fmtErr.Error()))
+			return
+		}
+		relConfig := path.Join(coreagents.WorkspacesDir, string(slug), coreagents.WorkspaceConfigFile)
+		prepared = append(prepared, preparedConnect{cfg: cfg, formatted: formatted, relConfig: relConfig})
+		slugs = append(slugs, slug)
+		paths = append(paths, relConfig)
+	}
+
+	commitMsg := fmt.Sprintf("Connect %d agent workspaces", len(prepared))
+	if len(prepared) == 1 {
+		commitMsg = fmt.Sprintf("Connect %s agent workspace (%s)", prepared[0].cfg.Slug, prepared[0].cfg.Provider.ID())
+	}
+	repos := []store.RepoChange{{
+		Kind:    catalog.RepoKnowledge{},
+		Root:    s.Sources.Knowledge,
+		Paths:   paths,
+		Message: commitMsg,
+	}}
+
+	unlock := s.lockAgentWorkspaces(slugs...)
+	for _, item := range prepared {
+		if workspaceDirExists(s.Sources.Knowledge, item.cfg.Slug) {
+			unlock()
+			writeJSONError(w, http.StatusConflict, fmt.Sprintf("workspace %q already exists", item.cfg.Slug))
+			return
+		}
+	}
+	outcome, changeErr := CommitAs(s, CLIActor(auth), repos, func() error {
+		kRoot, openErr := safefs.OpenRootNoSymlinkAncestors(s.Sources.Knowledge)
+		if openErr != nil {
+			return openErr
+		}
+		defer func() { ignoreErr(kRoot.Close()) }()
+
+		for _, item := range prepared {
+			wsRelDir := path.Join(coreagents.WorkspacesDir, string(item.cfg.Slug))
+			if mkErr := ensureSubdirsNoSymlink(kRoot, wsRelDir); mkErr != nil {
+				return mkErr
+			}
+			if wErr := safefs.WriteAtomic(kRoot.Raw(), item.relConfig, []byte(item.formatted), 0o644); wErr != nil {
+				return wErr
+			}
+		}
+		return nil
+	})
+	unlock()
+	if changeErr != nil {
+		WriteChangeError(w, r, changeErr)
+		return
+	}
+
+	connected := make([]map[string]any, 0, len(prepared))
+	for _, item := range prepared {
+		row := map[string]any{
+			"slug":         string(item.cfg.Slug),
+			"provider":     item.cfg.Provider.ID(),
+			"display_name": item.cfg.EffectiveDisplayName(),
+			"machine":      item.cfg.Machine,
+			"endpoint":     item.cfg.Endpoint,
+		}
+		if req.SyncNow && item.cfg.Endpoint != "" {
+			syncResp, _, syncErr := s.SyncRemoteAgentWorkspace(r.Context(), item.cfg.Slug)
+			if syncErr != "" {
+				row["synced"] = false
+				row["sync_error"] = syncErr
+			} else {
+				row["synced"] = true
+				row["written"] = syncResp.Written
+			}
+		}
+		connected = append(connected, row)
+	}
+
+	resp := s.savedResponseMap(r.Context(), outcome, paths)
+	resp["count"] = len(connected)
+	resp["connected"] = connected
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// SyncRemoteAgentWorkspace performs a Hub-initiated remote pull for an
+// endpoint-backed workspace, reading any keystore secret into a wiped buffer,
+// fetching via RemoteProvider.Fetch, and applying backup-direction 3-way
+// reconciliation under per-slug LockAgentWorkspace.
+func (s *State) SyncRemoteAgentWorkspace(ctx context.Context, slug kernel.Slug) (AgentSyncResponse, int, string) {
+	if s.Writer == nil || s.AgentStates == nil {
+		return AgentSyncResponse{}, http.StatusNotFound, "Not in the mixtape."
+	}
+	unlock := s.lockAgentWorkspace(slug)
+	defer unlock()
+
+	view, found := loadWorkspaceViewBySlug(s.Sources.Knowledge, slug)
+	if !found {
+		return AgentSyncResponse{}, http.StatusNotFound, fmt.Sprintf("Agent workspace %q is not configured on this hub.", slug)
+	}
+	if strings.TrimSpace(view.Config.Endpoint) == "" {
+		return AgentSyncResponse{}, http.StatusBadRequest, fmt.Sprintf("Agent workspace %q has no remote endpoint configured.", slug)
+	}
+
+	var auth *kernel.SecretString
+	if view.Config.SecretKey != "" {
+		loaded, loadErr := s.loadAgentKeystoreSecret(view.Config.SecretKey)
+		if loadErr != nil {
+			return AgentSyncResponse{}, http.StatusBadRequest, loadErr.Error()
+		}
+		auth = loaded
+		defer auth.Clear()
+	}
+
+	snap, fetchErr := agents.NewRemoteProvider(view.Config.Provider).Fetch(ctx, view.Config, auth)
+	if fetchErr != nil {
+		errMsg := sanitizeRemoteErrMessage(fetchErr)
+		if st, has, lErr := s.AgentStates.Load(slug); lErr == nil {
+			if !has {
+				st = coreagents.SyncState{
+					Slug:     slug,
+					Provider: view.Config.Provider,
+					Files:    make(map[string]coreagents.FileSyncEntry),
+				}
+			}
+			st.LastError = errMsg
+			ignoreErr(s.AgentStates.Save(st))
+		}
+		status := http.StatusBadGateway
+		if errors.Is(fetchErr, agents.ErrRemoteBlockedIP) || errors.Is(fetchErr, agents.ErrRemoteRedirectRefused) {
+			status = http.StatusBadRequest
+		}
+		return AgentSyncResponse{}, status, errMsg
+	}
+
+	return s.applyAgentPullSnapshotLocked(slug, snap)
+}
+
+// HandleAdminAgentSyncRemote serves `POST /api/admin/agents/{slug}/sync-remote`.
+func (s *State) HandleAdminAgentSyncRemote(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireCLI(w, r); !ok {
+		return
+	}
+	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid workspace slug.")
+		return
+	}
+	resp, statusCode, errMsg := s.SyncRemoteAgentWorkspace(r.Context(), slug)
+	if errMsg != "" {
+		writeJSONError(w, statusCode, errMsg)
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *State) toolListDiscoveredAgents(args map[string]any) ToolOutcome {
+	providerFilter := strings.ToLower(strings.TrimSpace(strArg(args, "provider")))
+	if providerFilter != "" && providerFilter != "all" {
+		if _, pErr := coreagents.ParseProviderKind(providerFilter); pErr != nil {
+			return toolErr("invalid input", pErr.Error())
+		}
+	}
+	machineFilter := strings.TrimSpace(strArg(args, "machine"))
+
+	all := s.DiscoveredAgents()
+	out := make([]coreagents.DiscoveredAgent, 0, len(all))
+	for _, item := range all {
+		if providerFilter != "" && providerFilter != "all" && item.Provider.ID() != providerFilter {
+			continue
+		}
+		if machineFilter != "" && !strings.EqualFold(item.Machine, machineFilter) {
+			continue
+		}
+		out = append(out, item)
+	}
+	return toolOK(map[string]any{
+		"count":      len(out),
+		"discovered": out,
+	})
+}
+
+func (s *State) toolPreviewAgentMigration(args map[string]any) ToolOutcome {
+	slug, err := kernel.NewSlug(strings.TrimSpace(strArg(args, "slug")))
+	if err != nil {
+		return toolErr("invalid input", "Agent workspace slug must be lowercase a-z, 0-9, and single hyphens.")
+	}
+	targetKind, err := coreagents.ParseMigrationTargetKind(strArg(args, "target"))
+	if err != nil {
+		return toolErr("invalid input", err.Error())
+	}
+	mode := coreagents.MigrationCopy
+	if rawMode := strings.TrimSpace(strArg(args, "mode")); rawMode != "" {
+		parsedMode, mErr := coreagents.ParseMigrationMode(rawMode)
+		if mErr != nil {
+			return toolErr("invalid input", mErr.Error())
+		}
+		mode = parsedMode
+	}
+	var targetSlug kernel.Slug
+	if rawTargetSlug := strings.TrimSpace(strArg(args, "target_slug")); rawTargetSlug != "" {
+		ts, tsErr := kernel.NewSlug(rawTargetSlug)
+		if tsErr != nil {
+			return toolErr("invalid input", "target_slug must be lowercase a-z, 0-9, and single hyphens.")
+		}
+		targetSlug = ts
+	}
+
+	cats := coreagents.AllMigrationCategories()
+	if rawCats, hasCats := strSliceArg(args, "categories"); hasCats {
+		parsedCats, cErr := parseMigrationCategoriesSlice(rawCats)
+		if cErr != nil {
+			return toolErr("invalid input", cErr.Error())
+		}
+		cats = parsedCats
+	}
+
+	view, found := loadWorkspaceViewBySlug(s.Sources.Knowledge, slug)
+	if !found {
+		return toolErr("not found", fmt.Sprintf("Agent workspace %q was not found.", slug))
+	}
+	plan, pErr := coreagents.PlanMigration(view, coreagents.MigrationTarget{
+		Kind:        targetKind,
+		Slug:        targetSlug,
+		DisplayName: strings.TrimSpace(strArg(args, "display_name")),
+		Machine:     strings.TrimSpace(strArg(args, "machine")),
+	}, mode, cats)
+	if pErr != nil {
+		return toolErr("invalid input", pErr.Error())
+	}
+	return toolOK(migrationPlanSummaryMap(plan))
 }

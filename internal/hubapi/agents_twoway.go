@@ -1,0 +1,1112 @@
+package hubapi
+
+import (
+	"cmp"
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/n0mahd/mixtape/internal/agents"
+	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
+	"github.com/n0mahd/mixtape/internal/core/catalog"
+	"github.com/n0mahd/mixtape/internal/core/kernel"
+	"github.com/n0mahd/mixtape/internal/core/scan"
+	"github.com/n0mahd/mixtape/internal/core/secret"
+	"github.com/n0mahd/mixtape/internal/safefs"
+	"github.com/n0mahd/mixtape/internal/store"
+	"github.com/n0mahd/mixtape/internal/webauth"
+)
+
+const (
+	agentPushQueueSubdir    = "push-queue"
+	agentPushQueueTTLSecs   = 15 * 60 // 15-minute TTL for owner-confirmed local push payloads
+	maxQueuedPushPayloads   = 64
+	maxPushPayloadFileBytes = 4 << 20
+)
+
+// ConfirmAgentTwoWay returns the passkey confirmation action name for upgrading
+// workspace slug to two-way sync mode.
+func ConfirmAgentTwoWay(slug kernel.Slug) string {
+	return "agent_two_way:" + string(slug)
+}
+
+// AgentModeRequest is the JSON payload accepted by `POST /api/admin/agents/{slug}/mode`.
+type AgentModeRequest struct {
+	Mode         string `json:"mode"`
+	Confirm      bool   `json:"confirm,omitempty"`
+	CSRF         string `json:"csrf,omitempty"`
+	PasskeyGrant string `json:"passkey_grant,omitempty"`
+}
+
+// AgentModeUpdateOptions controls trust-asymmetry checks for SetAgentSyncMode.
+type AgentModeUpdateOptions struct {
+	Confirm         bool
+	PasskeyVerified bool
+}
+
+// ErrAgentModeNeedsPasskey indicates upgrading a workspace to two-way sync
+// requires owner passkey confirmation (trust asymmetry: CLI tokens can always
+// downgrade to backup, never silently upgrade to two-way).
+var ErrAgentModeNeedsPasskey = errors.New("enabling two-way sync requires owner passkey confirmation on the hub")
+
+// SetAgentSyncMode switches slug between SyncModeBackup and SyncModeTwoWay
+// with strict trust asymmetry (shared by Slice 2 Admin API and Slice 3 Web UI):
+//   - Downgrading (two-way -> backup) is allowed immediately on owner CLI or
+//     owner browser session without extra confirmation.
+//   - Upgrading (backup -> two-way) requires explicit owner confirmation
+//     (opts.Confirm == true) AND a verified owner passkey check
+//     (opts.PasskeyVerified == true).
+func (s *State) SetAgentSyncMode(
+	ctx context.Context,
+	actor Actor,
+	slug kernel.Slug,
+	targetMode coreagents.SyncMode,
+	opts AgentModeUpdateOptions,
+) (store.ChangeOutcome, coreagents.WorkspaceConfig, int, error) {
+	_ = ctx
+	if s.Writer == nil {
+		return store.ChangeOutcome{}, coreagents.WorkspaceConfig{}, http.StatusForbidden, errors.New("this hub is read-only")
+	}
+	if !targetMode.Valid() {
+		return store.ChangeOutcome{}, coreagents.WorkspaceConfig{}, http.StatusBadRequest, fmt.Errorf("invalid sync mode %q", targetMode)
+	}
+
+	unlock := s.lockAgentWorkspace(slug)
+	defer unlock()
+
+	view, found := loadWorkspaceViewBySlug(s.Sources.Knowledge, slug)
+	if !found {
+		return store.ChangeOutcome{}, coreagents.WorkspaceConfig{}, http.StatusNotFound, fmt.Errorf("agent workspace %q was not found", slug)
+	}
+
+	if targetMode == coreagents.SyncModeTwoWay && view.Config.Mode != coreagents.SyncModeTwoWay {
+		if !opts.Confirm {
+			return store.ChangeOutcome{}, coreagents.WorkspaceConfig{}, http.StatusBadRequest, errors.New("enabling two-way sync requires explicit confirmation (confirm=true)")
+		}
+		if !opts.PasskeyVerified {
+			return store.ChangeOutcome{}, coreagents.WorkspaceConfig{}, http.StatusForbidden, ErrAgentModeNeedsPasskey
+		}
+	}
+
+	if view.Config.Mode == targetMode {
+		return store.ChangeOutcome{}, view.Config, http.StatusOK, nil
+	}
+
+	nextCfg := view.Config
+	nextCfg.Mode = targetMode
+	formatted, fmtErr := coreagents.FormatWorkspaceConfig(nextCfg)
+	if fmtErr != nil {
+		return store.ChangeOutcome{}, coreagents.WorkspaceConfig{}, http.StatusBadRequest, fmtErr
+	}
+
+	relConfig := path.Join(coreagents.WorkspacesDir, string(slug), coreagents.WorkspaceConfigFile)
+	repos := []store.RepoChange{{
+		Kind:    catalog.RepoKnowledge{},
+		Root:    s.Sources.Knowledge,
+		Paths:   []string{relConfig},
+		Message: fmt.Sprintf("Set %s agent workspace sync mode to %s", slug, targetMode.ID()),
+	}}
+
+	outcome, changeErr := CommitAs(s, actor, repos, func() error {
+		kRoot, openErr := safefs.OpenRootNoSymlinkAncestors(s.Sources.Knowledge)
+		if openErr != nil {
+			return openErr
+		}
+		defer func() { ignoreErr(kRoot.Close()) }()
+		wsRelDir := path.Join(coreagents.WorkspacesDir, string(slug))
+		if mkErr := ensureSubdirsNoSymlink(kRoot, wsRelDir); mkErr != nil {
+			return mkErr
+		}
+		return safefs.WriteAtomic(kRoot.Raw(), relConfig, []byte(formatted), 0o644)
+	})
+	if changeErr != nil {
+		return store.ChangeOutcome{}, coreagents.WorkspaceConfig{}, http.StatusConflict, changeErr
+	}
+	return outcome, nextCfg, http.StatusOK, nil
+}
+
+// HandleAdminAgentMode serves `POST /api/admin/agents/{slug}/mode`.
+// Accepts either an owner passkey browser session (+ CSRF, required for
+// upgrading backup -> two-way) or a CLI admin token (permitted for downgrading
+// two-way -> backup; upgrading via CLI token alone returns 403 needs_passkey).
+func (s *State) HandleAdminAgentMode(w http.ResponseWriter, r *http.Request) {
+	// Authenticate BEFORE reading/decoding the request body so unauthenticated
+	// malformed requests always return 401/403 rather than 400.
+	var (
+		hasOwnerSession bool
+		cliAuth         webauth.CLIAuth
+	)
+	if s.Writer != nil && s.Writer.Auth != nil {
+		_, _, hasOwnerSession = s.Writer.Auth.SessionWithKey(r.Header)
+	}
+	if !hasOwnerSession {
+		var okCLI bool
+		cliAuth, okCLI = s.requireCLI(w, r)
+		if !okCLI {
+			return
+		}
+	}
+
+	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid workspace slug.")
+		return
+	}
+	var req AgentModeRequest
+	if err := decodeBoundedJSON(r, DefaultMaxSmallJSONBody, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid mode change request JSON.")
+		return
+	}
+	targetMode, mErr := coreagents.ParseSyncMode(req.Mode)
+	if mErr != nil {
+		writeJSONError(w, http.StatusBadRequest, mErr.Error())
+		return
+	}
+
+	var (
+		actor           Actor
+		passkeyVerified bool
+	)
+	if hasOwnerSession {
+		csrf := strings.TrimSpace(r.Header.Get("X-Mixtape-CSRF"))
+		if csrf == "" {
+			csrf = strings.TrimSpace(req.CSRF)
+		}
+		if csrf != "" {
+			if sessKey, _, okSess := s.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.Writer.Origin, csrf); okSess {
+				actor = OwnerActor(r.Header, csrf)
+				if req.PasskeyGrant != "" {
+					passkeyVerified = s.Writer.Auth.UseGrant(req.PasskeyGrant, sessKey, ConfirmAgentTwoWay(slug))
+				}
+				if !passkeyVerified {
+					passkeyVerified = s.Writer.Auth.IsVerified(sessKey)
+				}
+			}
+		}
+		if actor.Kind == 0 {
+			if tok, okTok := bearerFromHeader(r.Header); okTok && tok != "" {
+				var okCLI bool
+				cliAuth, okCLI = s.requireCLI(w, r)
+				if !okCLI {
+					return
+				}
+				actor = CLIActor(cliAuth)
+			} else {
+				writeJSONError(w, http.StatusForbidden, "Valid CSRF token and same-origin request required.")
+				return
+			}
+		}
+	} else {
+		actor = CLIActor(cliAuth)
+	}
+
+	outcome, nextCfg, statusCode, modeErr := s.SetAgentSyncMode(r.Context(), actor, slug, targetMode, AgentModeUpdateOptions{
+		Confirm:         req.Confirm,
+		PasskeyVerified: passkeyVerified,
+	})
+	if modeErr != nil {
+		if errors.Is(modeErr, ErrAgentModeNeedsPasskey) {
+			writeJSON(w, http.StatusForbidden, map[string]any{
+				"error":         modeErr.Error(),
+				"needs_passkey": true,
+			})
+			return
+		}
+		var ce *ChangeError
+		if errors.As(modeErr, &ce) {
+			WriteChangeError(w, r, ce)
+			return
+		}
+		writeJSONError(w, statusCode, modeErr.Error())
+		return
+	}
+
+	relConfig := path.Join(coreagents.WorkspacesDir, string(slug), coreagents.WorkspaceConfigFile)
+	resp := s.savedResponseMap(r.Context(), outcome, []string{relConfig})
+	resp["slug"] = string(slug)
+	resp["mode"] = nextCfg.Mode.ID()
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// ---------------------------------------------------------------- Conflict Resolution
+
+// AgentResolveConflictRequest is the JSON payload accepted by
+// `POST /api/admin/agents/{slug}/conflicts/resolve`.
+type AgentResolveConflictRequest struct {
+	RelPath string `json:"rel_path"`
+	Choice  string `json:"choice"`
+}
+
+// ResolveAgentConflict applies coreagents.ApplyConflictResolution under per-slug
+// lock and persists updated SyncState.
+func (s *State) ResolveAgentConflict(slug kernel.Slug, relPath string, choice coreagents.ConflictChoice) (coreagents.SyncState, int, error) {
+	if s.Writer == nil || s.AgentStates == nil {
+		return coreagents.SyncState{}, http.StatusForbidden, errors.New("this hub is read-only")
+	}
+	unlock := s.lockAgentWorkspace(slug)
+	defer unlock()
+
+	if !workspaceDirExists(s.Sources.Knowledge, slug) {
+		return coreagents.SyncState{}, http.StatusNotFound, fmt.Errorf("agent workspace %q was not found", slug)
+	}
+	st, has, loadErr := s.AgentStates.Load(slug)
+	if loadErr != nil {
+		return coreagents.SyncState{}, http.StatusInternalServerError, errors.New("failed to load workspace sync state")
+	}
+	if !has {
+		return coreagents.SyncState{}, http.StatusNotFound, fmt.Errorf("no sync state found for workspace %q", slug)
+	}
+	next, err := coreagents.ApplyConflictResolution(st, relPath, choice)
+	if err != nil {
+		return coreagents.SyncState{}, http.StatusBadRequest, err
+	}
+	if saveErr := s.AgentStates.Save(next); saveErr != nil {
+		return coreagents.SyncState{}, http.StatusInternalServerError, errors.New("failed to save updated sync state")
+	}
+	s.UIEvents.Bump()
+	return next, http.StatusOK, nil
+}
+
+// HandleAdminAgentResolveConflict serves `POST /api/admin/agents/{slug}/conflicts/resolve`.
+func (s *State) HandleAdminAgentResolveConflict(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireCLI(w, r); !ok {
+		return
+	}
+	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid workspace slug.")
+		return
+	}
+	var req AgentResolveConflictRequest
+	if err := decodeBoundedJSON(r, DefaultMaxSmallJSONBody, &req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid conflict resolution JSON.")
+		return
+	}
+	choice, cErr := coreagents.ParseConflictChoice(req.Choice)
+	if cErr != nil {
+		writeJSONError(w, http.StatusBadRequest, cErr.Error())
+		return
+	}
+	next, statusCode, rErr := s.ResolveAgentConflict(slug, strings.TrimSpace(req.RelPath), choice)
+	if rErr != nil {
+		writeJSONError(w, statusCode, rErr.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                  true,
+		"slug":                string(slug),
+		"rel_path":            strings.TrimSpace(req.RelPath),
+		"choice":              choice.String(),
+		"remaining_conflicts": len(next.Conflicts),
+		"sync_state":          next,
+	})
+}
+
+// ---------------------------------------------------------------- Two-Way Push Preview, Execute & Paired Machine Push Queue
+
+// AgentPushExecuteRequest is the JSON payload accepted by `POST /api/admin/agents/{slug}/push`.
+type AgentPushExecuteRequest struct {
+	PlanHash string `json:"plan_hash"`
+}
+
+// QueuedAgentPush is one bounded, secret-free, owner-confirmed push payload
+// stored under <stateDir>/agents/push-queue/<id>.json (mode 0600, TTL 15 min)
+// for a paired machine's local collector daemon (grokbot, muse, or local openbot).
+type QueuedAgentPush struct {
+	ID         string                  `json:"push_id"`
+	Slug       kernel.Slug             `json:"slug"`
+	Provider   coreagents.ProviderKind `json:"provider"`
+	Machine    string                  `json:"machine"`
+	ExternalID string                  `json:"external_id,omitempty"`
+	PlanHash   string                  `json:"plan_hash"`
+	CreatedAt  int64                   `json:"created_at"`
+	ExpiresAt  int64                   `json:"expires_at"`
+	Files      []coreagents.RemoteFile `json:"files"`
+}
+
+// AgentPushAckRequest is the JSON payload accepted by `POST /api/agents/push-ack`.
+type AgentPushAckRequest struct {
+	PushID       string              `json:"push_id"`
+	OK           bool                `json:"ok"`
+	Error        string              `json:"error,omitempty"`
+	AppliedFiles []AgentPushAckEntry `json:"applied_files,omitempty"`
+}
+
+// AgentPushAckEntry records one file successfully applied by the paired machine.
+type AgentPushAckEntry struct {
+	RelPath   string `json:"rel_path"`
+	SHA256    string `json:"sha256,omitempty"`
+	RemoteRev string `json:"remote_rev,omitempty"`
+}
+
+type computedPushPlan struct {
+	view      coreagents.WorkspaceView
+	base      coreagents.SyncState
+	plan      coreagents.ReconcilePlan
+	confirm   coreagents.PushConfirmation
+	pushFiles []coreagents.RemoteFile
+	transport string
+}
+
+func (s *State) computeAgentPushPlanLocked(ctx context.Context, slug kernel.Slug) (computedPushPlan, int, error) {
+	view, found := loadWorkspaceViewBySlug(s.Sources.Knowledge, slug)
+	if !found {
+		return computedPushPlan{}, http.StatusNotFound, fmt.Errorf("agent workspace %q was not found", slug)
+	}
+	base, hasBase, loadErr := s.AgentStates.Load(slug)
+	if loadErr != nil {
+		return computedPushPlan{}, http.StatusInternalServerError, errors.New("failed to load workspace sync state")
+	}
+	if !hasBase {
+		base = coreagents.SyncState{
+			Slug:     slug,
+			Provider: view.Config.Provider,
+			Files:    make(map[string]coreagents.FileSyncEntry),
+		}
+	}
+
+	localFiles := workspaceViewToLocalMap(&view)
+
+	var (
+		plan      coreagents.ReconcilePlan
+		transport string
+	)
+	if strings.TrimSpace(view.Config.Endpoint) != "" {
+		transport = "remote"
+		var auth *kernel.SecretString
+		if view.Config.SecretKey != "" {
+			loaded, loadKeyErr := s.loadAgentKeystoreSecret(view.Config.SecretKey)
+			if loadKeyErr != nil {
+				return computedPushPlan{}, http.StatusBadRequest, loadKeyErr
+			}
+			auth = loaded
+			defer auth.Clear()
+		}
+		snap, fetchErr := agents.NewRemoteProvider(view.Config.Provider).Fetch(ctx, view.Config, auth)
+		if fetchErr != nil {
+			status := http.StatusBadGateway
+			if errors.Is(fetchErr, agents.ErrRemoteBlockedIP) || errors.Is(fetchErr, agents.ErrRemoteRedirectRefused) {
+				status = http.StatusBadRequest
+			}
+			return computedPushPlan{}, status, errors.New(sanitizeRemoteErrMessage(fetchErr))
+		}
+		plan = coreagents.Reconcile(base, localFiles, snap, coreagents.SyncModeTwoWay)
+		// Preserve any still-open recorded conflicts in base as blocking conflicts.
+		if len(base.Conflicts) > 0 && !plan.HasConflicts() {
+			for i := range base.Conflicts {
+				c := base.Conflicts[i]
+				plan.Actions = append(plan.Actions, coreagents.ReconcileAction{
+					Kind:     coreagents.ActionRecordConflict,
+					RelPath:  c.RelPath,
+					Conflict: &c,
+				})
+			}
+		}
+	} else {
+		transport = "push-queue"
+		plan = buildLocalCollectorPushPlan(base, localFiles)
+	}
+
+	confirm := coreagents.BuildPushConfirmation(slug, plan)
+	pushFiles := make([]coreagents.RemoteFile, 0, len(confirm.Items))
+	for _, act := range plan.Actions {
+		if act.Kind != coreagents.ActionPushRemote {
+			continue
+		}
+		remoteRev := act.RemoteRev
+		if remoteRev == "" {
+			if entry, ok := base.Files[act.RelPath]; ok {
+				remoteRev = entry.RemoteRev
+			}
+		}
+		pushFiles = append(pushFiles, coreagents.RemoteFile{
+			RelPath:   act.RelPath,
+			Kind:      act.FileKind,
+			Content:   act.Content,
+			SHA256:    act.SHA256,
+			RemoteRev: remoteRev,
+		})
+	}
+	slices.SortFunc(pushFiles, func(a, b coreagents.RemoteFile) int {
+		return cmp.Compare(a.RelPath, b.RelPath)
+	})
+
+	return computedPushPlan{
+		view:      view,
+		base:      base,
+		plan:      plan,
+		confirm:   confirm,
+		pushFiles: pushFiles,
+		transport: transport,
+	}, http.StatusOK, nil
+}
+
+func buildLocalCollectorPushPlan(base coreagents.SyncState, local map[string]coreagents.LocalFileState) coreagents.ReconcilePlan {
+	plan := coreagents.ReconcilePlan{Mode: coreagents.SyncModeTwoWay}
+	conflictPaths := make(map[string]coreagents.Conflict, len(base.Conflicts))
+	for _, c := range base.Conflicts {
+		conflictPaths[c.RelPath] = c
+	}
+
+	paths := make([]string, 0, len(local))
+	for p := range local {
+		paths = append(paths, p)
+	}
+	slices.Sort(paths)
+
+	for _, relPath := range paths {
+		if err := coreagents.ValidateIndexedMarkdownPath(relPath); err != nil {
+			continue
+		}
+		if c, hasC := conflictPaths[relPath]; hasC {
+			cp := c
+			plan.Actions = append(plan.Actions, coreagents.ReconcileAction{
+				Kind:     coreagents.ActionRecordConflict,
+				RelPath:  relPath,
+				Conflict: &cp,
+			})
+			continue
+		}
+		l := local[relPath]
+		localHash := l.EffectiveSHA256()
+		if b, hasBase := base.Files[relPath]; hasBase && b.BaseSHA256 == localHash && !b.RemoteRemoved {
+			plan.Actions = append(plan.Actions, coreagents.ReconcileAction{
+				Kind:       coreagents.ActionSkipNoop,
+				RelPath:    relPath,
+				FileKind:   l.Kind,
+				SHA256:     localHash,
+				SkipReason: coreagents.SkipUnchanged,
+			})
+			continue
+		}
+		if len(l.Content) > coreagents.MaxFileBytes || !utf8.ValidString(l.Content) || strings.ContainsRune(l.Content, 0) {
+			plan.RefusedFiles = append(plan.RefusedFiles, relPath)
+			plan.Actions = append(plan.Actions, coreagents.ReconcileAction{
+				Kind:       coreagents.ActionSkipNoop,
+				RelPath:    relPath,
+				FileKind:   l.Kind,
+				SkipReason: coreagents.SkipInvalidFile,
+			})
+			continue
+		}
+		if line, hasSecret := secret.FirstLine(l.Content); hasSecret {
+			msg := fmt.Sprintf("%s: refused remote push because line %d looks like a secret", relPath, line)
+			plan.SecretBlocks = append(plan.SecretBlocks, relPath)
+			plan.Warnings = append(plan.Warnings, msg)
+			plan.Actions = append(plan.Actions, coreagents.ReconcileAction{
+				Kind:       coreagents.ActionSkipNoop,
+				RelPath:    relPath,
+				FileKind:   l.Kind,
+				SkipReason: coreagents.SkipSecretRefused,
+				Warning:    msg,
+			})
+			continue
+		}
+		rawFlags := scan.Scan(l.Content, scan.FormatOf(relPath))
+		var flags []scan.Flag
+		if len(rawFlags) > 0 {
+			flags = make([]scan.Flag, len(rawFlags))
+			for i, fl := range rawFlags {
+				flags[i] = fl.InFile(relPath)
+			}
+		}
+		remoteRev := ""
+		if b, hasBase := base.Files[relPath]; hasBase {
+			remoteRev = b.RemoteRev
+		}
+		plan.Actions = append(plan.Actions, coreagents.ReconcileAction{
+			Kind:      coreagents.ActionPushRemote,
+			RelPath:   relPath,
+			FileKind:  l.Kind,
+			Content:   l.Content,
+			SHA256:    localHash,
+			RemoteRev: remoteRev,
+			Flags:     flags,
+		})
+	}
+
+	// Include any open conflicts on paths no longer present locally.
+	for _, c := range base.Conflicts {
+		if _, exists := local[c.RelPath]; !exists {
+			cp := c
+			plan.Actions = append(plan.Actions, coreagents.ReconcileAction{
+				Kind:     coreagents.ActionRecordConflict,
+				RelPath:  c.RelPath,
+				Conflict: &cp,
+			})
+		}
+	}
+	return plan
+}
+
+// HandleAdminAgentPushPreview serves `POST /api/admin/agents/{slug}/push/preview`.
+func (s *State) HandleAdminAgentPushPreview(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireCLI(w, r); !ok {
+		return
+	}
+	if s.Writer == nil || s.AgentStates == nil {
+		writeJSONError(w, http.StatusNotFound, "Not in the mixtape.")
+		return
+	}
+	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid workspace slug.")
+		return
+	}
+
+	unlock := s.lockAgentWorkspace(slug)
+	defer unlock()
+
+	computed, statusCode, cErr := s.computeAgentPushPlanLocked(r.Context(), slug)
+	if cErr != nil {
+		writeJSONError(w, statusCode, cErr.Error())
+		return
+	}
+	canExecute := computed.view.Config.Mode == coreagents.SyncModeTwoWay &&
+		!computed.confirm.HasConflicts &&
+		len(computed.base.Conflicts) == 0 &&
+		len(computed.confirm.SecretBlocks) == 0
+
+	reason := ""
+	switch {
+	case computed.view.Config.Mode != coreagents.SyncModeTwoWay:
+		reason = "Workspace is in backup mode; enable two-way sync before pushing."
+	case computed.confirm.HasConflicts || len(computed.base.Conflicts) > 0:
+		reason = "Resolve all open sync conflicts before pushing."
+	case len(computed.confirm.SecretBlocks) > 0:
+		reason = "Remove secret-shaped lines before pushing."
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"slug":          string(slug),
+		"mode":          computed.view.Config.Mode.ID(),
+		"transport":     computed.transport,
+		"can_execute":   canExecute,
+		"reason":        reason,
+		"items":         computed.confirm.Items,
+		"secret_blocks": computed.confirm.SecretBlocks,
+		"has_conflicts": computed.confirm.HasConflicts || len(computed.base.Conflicts) > 0,
+		"plan_hash":     computed.confirm.PlanHash,
+		"warnings":      computed.plan.Warnings,
+	})
+}
+
+// HandleAdminAgentPush serves `POST /api/admin/agents/{slug}/push`.
+// Enforces TOCTOU-safe PlanHash equality, mode == "two-way", zero open
+// conflicts, and clean secret.FirstLine checks on every pushed file.
+func (s *State) HandleAdminAgentPush(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.requireCLI(w, r); !ok {
+		return
+	}
+	if s.Writer == nil || s.AgentStates == nil {
+		writeJSONError(w, http.StatusNotFound, "Not in the mixtape.")
+		return
+	}
+	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid workspace slug.")
+		return
+	}
+	var req AgentPushExecuteRequest
+	if decErr := decodeBoundedJSON(r, DefaultMaxSmallJSONBody, &req); decErr != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid push execute request JSON.")
+		return
+	}
+	reqHash := strings.TrimSpace(req.PlanHash)
+	if reqHash == "" {
+		writeJSONError(w, http.StatusBadRequest, "plan_hash from push/preview is required.")
+		return
+	}
+
+	unlock := s.lockAgentWorkspace(slug)
+	defer unlock()
+
+	computed, statusCode, cErr := s.computeAgentPushPlanLocked(r.Context(), slug)
+	if cErr != nil {
+		writeJSONError(w, statusCode, cErr.Error())
+		return
+	}
+	if computed.view.Config.Mode != coreagents.SyncModeTwoWay {
+		writeJSONError(w, http.StatusConflict, "Workspace must be in two-way sync mode before pushing.")
+		return
+	}
+	if computed.confirm.HasConflicts || len(computed.base.Conflicts) > 0 {
+		writeJSONError(w, http.StatusConflict, "Resolve all open sync conflicts before pushing.")
+		return
+	}
+	if len(computed.confirm.SecretBlocks) > 0 {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Push refused because secret-shaped content was detected in: %s", strings.Join(computed.confirm.SecretBlocks, ", ")))
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(reqHash), []byte(computed.confirm.PlanHash)) != 1 {
+		writeJSONError(w, http.StatusConflict, "Push plan_hash does not match current workspace state; run push/preview again.")
+		return
+	}
+
+	// Independent secret.FirstLine check across every outgoing file before transmitting or enqueueing.
+	for _, f := range computed.pushFiles {
+		if line, hasSecret := secret.FirstLine(f.Content); hasSecret {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Push refused: %s line %d looks like a secret.", f.RelPath, line))
+			return
+		}
+	}
+
+	if len(computed.pushFiles) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"slug":      string(slug),
+			"transport": computed.transport,
+			"pushed":    0,
+			"plan_hash": computed.confirm.PlanHash,
+			"message":   "Nothing changed to push.",
+		})
+		return
+	}
+
+	now := int64(nowUnix()) //nolint:gosec // current Unix timestamp fits int64
+	if computed.transport == "remote" {
+		var auth *kernel.SecretString
+		if computed.view.Config.SecretKey != "" {
+			loaded, loadErr := s.loadAgentKeystoreSecret(computed.view.Config.SecretKey)
+			if loadErr != nil {
+				writeJSONError(w, http.StatusBadRequest, loadErr.Error())
+				return
+			}
+			auth = loaded
+			defer auth.Clear()
+		}
+		pushErr := agents.NewRemoteProvider(computed.view.Config.Provider).Push(r.Context(), computed.view.Config, auth, computed.pushFiles)
+		if pushErr != nil {
+			status := http.StatusBadGateway
+			switch {
+			case errors.Is(pushErr, agents.ErrPushUnsupported):
+				status = http.StatusNotImplemented
+			case errors.Is(pushErr, agents.ErrPushConflict):
+				status = http.StatusConflict
+			case errors.Is(pushErr, agents.ErrRemoteBlockedIP), errors.Is(pushErr, agents.ErrRemoteRedirectRefused):
+				status = http.StatusBadRequest
+			}
+			writeJSONError(w, status, sanitizeRemoteErrMessage(pushErr))
+			return
+		}
+
+		nextState := computed.base
+		if nextState.Files == nil {
+			nextState.Files = make(map[string]coreagents.FileSyncEntry)
+		}
+		for _, f := range computed.pushFiles {
+			entry := nextState.Files[f.RelPath]
+			entry.RelPath = f.RelPath
+			entry.Kind = f.Kind
+			entry.BaseSHA256 = f.EffectiveSHA256()
+			entry.LastSyncedAt = now
+			entry.RemoteRemoved = false
+			nextState.Files[f.RelPath] = entry
+		}
+		nextState.LastSyncAt = now
+		nextState.LastError = ""
+		if saveErr := s.AgentStates.Save(nextState); saveErr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "Remote push succeeded, but failed to update sync state.")
+			return
+		}
+		s.UIEvents.Bump()
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":        true,
+			"slug":      string(slug),
+			"transport": "remote",
+			"pushed":    len(computed.pushFiles),
+			"plan_hash": computed.confirm.PlanHash,
+			"message":   fmt.Sprintf("Pushed %d file(s) to %s.", len(computed.pushFiles), slug),
+		})
+		return
+	}
+
+	// Local-collector agent (grokbot, muse, or local openbot): persist bounded
+	// secret-free owner-confirmed push payload under <stateDir>/agents/push-queue/
+	// with mode 0600 and 15-minute TTL for the paired machine daemon.
+	machine := strings.TrimSpace(computed.view.Config.Machine)
+	if machine == "" {
+		writeJSONError(w, http.StatusBadRequest, "Workspace has no remote endpoint or assigned machine.")
+		return
+	}
+	pushID, err := randomHex(16)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "Failed to generate push ID.")
+		return
+	}
+	queued := QueuedAgentPush{
+		ID:         pushID,
+		Slug:       slug,
+		Provider:   computed.view.Config.Provider,
+		Machine:    machine,
+		ExternalID: computed.view.Config.ExternalID,
+		PlanHash:   computed.confirm.PlanHash,
+		CreatedAt:  now,
+		ExpiresAt:  now + agentPushQueueTTLSecs,
+		Files:      computed.pushFiles,
+	}
+	if qErr := s.saveQueuedAgentPush(queued, now); qErr != nil {
+		writeJSONError(w, http.StatusConflict, qErr.Error())
+		return
+	}
+	s.UIEvents.Bump()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"slug":       string(slug),
+		"transport":  "push-queue",
+		"queued":     true,
+		"push_id":    queued.ID,
+		"machine":    queued.Machine,
+		"expires_at": queued.ExpiresAt,
+		"pushed":     len(queued.Files),
+		"plan_hash":  queued.PlanHash,
+		"message":    fmt.Sprintf("Queued %d file(s) to push to %s on %s (expires in 15 min).", len(queued.Files), slug, queued.Machine),
+	})
+}
+
+// ---------------------------------------------------------------- Paired Machine Push Queue APIs
+
+func (s *State) agentPushQueueDir() string {
+	if s.AgentStates != nil && s.AgentStates.Dir() != "" {
+		return filepath.Join(s.AgentStates.Dir(), agentPushQueueSubdir)
+	}
+	if s.Writer != nil && s.Writer.StateDir != "" {
+		return filepath.Join(s.Writer.StateDir, "agents", agentPushQueueSubdir)
+	}
+	return ""
+}
+
+func isValidPushID(id string) bool {
+	if len(id) != 32 {
+		return false
+	}
+	for i := range len(id) {
+		c := id[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func ensurePushQueueDir(dir string) (*safefs.Root, error) {
+	if strings.TrimSpace(dir) == "" {
+		return nil, errors.New("agent push queue directory is unavailable")
+	}
+	if err := safefs.CheckNoSymlinksAlong(dir); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := safefs.CheckNoSymlinksAlong(dir); err != nil {
+		return nil, err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, errors.New("agent push queue path is not a real directory")
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		if chErr := os.Chmod(dir, 0o700); chErr != nil { //nolint:gosec // private 0700 push queue dir
+			return nil, chErr
+		}
+	}
+	return safefs.OpenRootNoSymlinkAncestors(dir)
+}
+
+func (s *State) saveQueuedAgentPush(item QueuedAgentPush, now int64) error {
+	for _, f := range item.Files {
+		if err := coreagents.ValidateIndexedMarkdownPath(f.RelPath); err != nil {
+			return fmt.Errorf("invalid queued file path %q: %w", f.RelPath, err)
+		}
+		if line, hasSecret := secret.FirstLine(f.Content); hasSecret {
+			return fmt.Errorf("refused queued push file %q: line %d looks like a secret", f.RelPath, line)
+		}
+	}
+	data, err := json.MarshalIndent(item, "", "  ")
+	if err != nil {
+		return errors.New("failed to encode push queue payload")
+	}
+	data = append(data, '\n')
+	if len(data) > maxPushPayloadFileBytes {
+		return errors.New("push payload exceeds 4 MiB limit")
+	}
+
+	root, err := ensurePushQueueDir(s.agentPushQueueDir())
+	if err != nil {
+		return err
+	}
+	defer func() { ignoreErr(root.Close()) }()
+
+	activeCount := pruneAndCountQueuedPushes(root, now)
+	if activeCount >= maxQueuedPushPayloads {
+		return fmt.Errorf("push queue is full (%d pending payloads); wait for paired machines to apply or expire", maxQueuedPushPayloads)
+	}
+	return safefs.WriteAtomic(root.Raw(), item.ID+".json", data, 0o600)
+}
+
+func pruneAndCountQueuedPushes(root *safefs.Root, now int64) int {
+	f, err := root.OpenFile(".", os.O_RDONLY, 0)
+	if err != nil {
+		return 0
+	}
+	entries, readErr := f.ReadDir(-1)
+	ignoreErr(f.Close())
+	if readErr != nil {
+		return 0
+	}
+	active := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		stem, ok := strings.CutSuffix(name, ".json")
+		if !ok || !isValidPushID(stem) {
+			continue
+		}
+		raw, rErr := root.ReadFileCapped(name, maxPushPayloadFileBytes)
+		if rErr != nil {
+			continue
+		}
+		var item QueuedAgentPush
+		if json.Unmarshal(raw, &item) != nil || item.ExpiresAt <= now {
+			ignoreErr(root.Remove(name))
+			continue
+		}
+		active++
+	}
+	return active
+}
+
+// HandleAPIAgentsPendingPushes serves `GET /api/agents/pending-pushes` for
+// paired machines, strictly scoped to client.Machine so machine A can never
+// read machine B's queued pushes.
+func (s *State) HandleAPIAgentsPendingPushes(w http.ResponseWriter, r *http.Request) {
+	if s.Writer == nil || s.AgentStates == nil {
+		writeJSONError(w, http.StatusNotFound, "Not in the mixtape.")
+		return
+	}
+	client, ok := s.Writer.Clients.Authenticate(r.Header)
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "Unknown client token.")
+		return
+	}
+	_, recErr := s.Writer.Clients.Record(client.ID, nil, ClientBuildOf(r.Header))
+	ignoreErr(recErr)
+
+	webauth.MarkNoCompress(w)
+	now := int64(nowUnix()) //nolint:gosec // current Unix timestamp fits int64
+
+	queueDir := s.agentPushQueueDir()
+	root, openErr := safefs.OpenRootNoSymlinkAncestors(queueDir)
+	if openErr != nil {
+		if errors.Is(openErr, os.ErrNotExist) {
+			writeJSONNoCompress(w, http.StatusOK, map[string]any{
+				"machine": client.Machine,
+				"pushes":  []QueuedAgentPush{},
+			})
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "Failed to inspect push queue.")
+		return
+	}
+	defer func() { ignoreErr(root.Close()) }()
+
+	f, fErr := root.OpenFile(".", os.O_RDONLY, 0)
+	if fErr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "Failed to list push queue.")
+		return
+	}
+	entries, readErr := f.ReadDir(-1)
+	ignoreErr(f.Close())
+	if readErr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "Failed to list push queue.")
+		return
+	}
+
+	out := make([]QueuedAgentPush, 0)
+	for _, entry := range entries {
+		name := entry.Name()
+		stem, okSuffix := strings.CutSuffix(name, ".json")
+		if !okSuffix || !isValidPushID(stem) {
+			continue
+		}
+		raw, rErr := root.ReadFileCapped(name, maxPushPayloadFileBytes)
+		if rErr != nil {
+			continue
+		}
+		var item QueuedAgentPush
+		if json.Unmarshal(raw, &item) != nil {
+			continue
+		}
+		if item.ExpiresAt <= now {
+			ignoreErr(root.Remove(name))
+			continue
+		}
+		// Strict machine isolation: machine A never sees machine B's pushes.
+		if !strings.EqualFold(item.Machine, client.Machine) {
+			continue
+		}
+		// Defense-in-depth secret check before emitting queued payload.
+		clean := true
+		for _, pf := range item.Files {
+			if _, hasSecret := secret.FirstLine(pf.Content); hasSecret {
+				clean = false
+				break
+			}
+		}
+		if !clean {
+			ignoreErr(root.Remove(name))
+			continue
+		}
+		out = append(out, item)
+	}
+	slices.SortFunc(out, func(a, b QueuedAgentPush) int {
+		if c := cmp.Compare(a.CreatedAt, b.CreatedAt); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ID, b.ID)
+	})
+	writeJSONNoCompress(w, http.StatusOK, map[string]any{
+		"machine": client.Machine,
+		"pushes":  out,
+	})
+}
+
+// HandleAPIAgentsPushAck serves `POST /api/agents/push-ack` for paired
+// machines, strictly scoped to client.Machine so machine A can never ACK or
+// consume machine B's queued push.
+func (s *State) HandleAPIAgentsPushAck(w http.ResponseWriter, r *http.Request) {
+	if s.Writer == nil || s.AgentStates == nil {
+		writeJSONError(w, http.StatusNotFound, "Not in the mixtape.")
+		return
+	}
+	client, ok := s.Writer.Clients.Authenticate(r.Header)
+	if !ok {
+		writeJSONError(w, http.StatusUnauthorized, "Unknown client token.")
+		return
+	}
+	var req AgentPushAckRequest
+	if decErr := decodeBoundedJSON(r, DefaultMaxSmallJSONBody, &req); decErr != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid push-ack JSON.")
+		return
+	}
+	pushID := strings.TrimSpace(req.PushID)
+	if !isValidPushID(pushID) {
+		writeJSONError(w, http.StatusBadRequest, "Invalid push_id.")
+		return
+	}
+
+	root, openErr := safefs.OpenRootNoSymlinkAncestors(s.agentPushQueueDir())
+	if openErr != nil {
+		if errors.Is(openErr, os.ErrNotExist) {
+			writeJSONError(w, http.StatusNotFound, "Pending push not found.")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "Failed to open push queue.")
+		return
+	}
+	defer func() { ignoreErr(root.Close()) }()
+
+	filename := pushID + ".json"
+	raw, rErr := root.ReadFileCapped(filename, maxPushPayloadFileBytes)
+	if rErr != nil {
+		if errors.Is(rErr, os.ErrNotExist) {
+			writeJSONError(w, http.StatusNotFound, "Pending push not found.")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "Failed to read pending push.")
+		return
+	}
+	var item QueuedAgentPush
+	if json.Unmarshal(raw, &item) != nil {
+		writeJSONError(w, http.StatusInternalServerError, "Corrupted push queue entry.")
+		return
+	}
+	// Strict machine isolation: refuse cross-machine ACKs as 404 (no existence oracle).
+	if !strings.EqualFold(item.Machine, client.Machine) {
+		writeJSONError(w, http.StatusNotFound, "Pending push not found.")
+		return
+	}
+
+	if rmErr := root.Remove(filename); rmErr != nil {
+		if errors.Is(rmErr, os.ErrNotExist) {
+			writeJSONError(w, http.StatusNotFound, "Pending push not found.")
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "Failed to remove acknowledged push.")
+		return
+	}
+
+	now := int64(nowUnix()) //nolint:gosec // current Unix timestamp fits int64
+	unlock := s.lockAgentWorkspace(item.Slug)
+	defer unlock()
+
+	if workspaceDirExists(s.Sources.Knowledge, item.Slug) {
+		st, has, lErr := s.AgentStates.Load(item.Slug)
+		if lErr == nil {
+			if !has {
+				st = coreagents.SyncState{
+					Slug:     item.Slug,
+					Provider: item.Provider,
+					Files:    make(map[string]coreagents.FileSyncEntry),
+				}
+			}
+			if st.Files == nil {
+				st.Files = make(map[string]coreagents.FileSyncEntry)
+			}
+			if req.OK {
+				appliedByPath := make(map[string]AgentPushAckEntry, len(req.AppliedFiles))
+				for _, af := range req.AppliedFiles {
+					appliedByPath[af.RelPath] = af
+				}
+				for _, f := range item.Files {
+					entry := st.Files[f.RelPath]
+					entry.RelPath = f.RelPath
+					entry.Kind = f.Kind
+					entry.BaseSHA256 = f.EffectiveSHA256()
+					if af, hasAF := appliedByPath[f.RelPath]; hasAF && af.RemoteRev != "" {
+						entry.RemoteRev = af.RemoteRev
+					}
+					entry.LastSyncedAt = now
+					entry.RemoteRemoved = false
+					st.Files[f.RelPath] = entry
+				}
+				st.LastSyncAt = now
+				st.LastError = ""
+			} else {
+				errText := strings.TrimSpace(req.Error)
+				if errText == "" {
+					errText = "Paired machine reported push failure."
+				}
+				if _, hasSecret := secret.FirstLine(errText); hasSecret || secret.LooksLikeSecret(errText) {
+					errText = "Paired machine reported push failure."
+				}
+				if len(errText) > 200 {
+					errText = errText[:200]
+				}
+				st.LastError = errText
+			}
+			ignoreErr(s.AgentStates.Save(st))
+		}
+	}
+	s.UIEvents.Bump()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"push_id": pushID,
+		"slug":    string(item.Slug),
+	})
+}

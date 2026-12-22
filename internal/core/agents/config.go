@@ -128,6 +128,18 @@ func ParseWorkspaceConfig(slug kernel.Slug, raw string) (WorkspaceConfig, error)
 				return WorkspaceConfig{}, errors.New("`allow_tailnet` must be a boolean")
 			}
 			cfg.AllowTailnet = b
+		case "paused":
+			b, ok := entry.val.asBool()
+			if !ok {
+				return WorkspaceConfig{}, errors.New("`paused` must be a boolean")
+			}
+			cfg.Paused = b
+		case "migrated_to":
+			s, ok := entry.val.asString()
+			if !ok {
+				return WorkspaceConfig{}, errors.New("`migrated_to` must be a string")
+			}
+			cfg.MigratedTo = s
 		case "skills":
 			arr, ok := entry.val.asStringSlice()
 			if !ok {
@@ -204,6 +216,12 @@ func FormatWorkspaceConfig(cfg WorkspaceConfig) (string, error) {
 	}
 	if cfg.AllowTailnet {
 		writeKV("allow_tailnet", "true")
+	}
+	if cfg.Paused {
+		writeKV("paused", "true")
+	}
+	if cfg.MigratedTo != "" {
+		writeKV("migrated_to", formatTOMLString(cfg.MigratedTo))
 	}
 	if len(cfg.Skills) > 0 {
 		sorted := slices.Clone(cfg.Skills)
