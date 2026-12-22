@@ -2,8 +2,6 @@ package hubapi
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/http"
@@ -12,13 +10,12 @@ import (
 	"slices"
 	"strings"
 
-	"crypto/sha256"
-
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/harness"
+	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/webauth"
 )
@@ -564,7 +561,7 @@ func scanProjectPresentFiles(root string) (harness.PresentFiles, map[string]stru
 				facts.LinksTo = filepath.Base(target)
 			}
 		} else if fi.Mode().IsRegular() {
-			if raw, rErr := os.ReadFile(full); rErr == nil { // #nosec G304 -- root is registered project repo, name is allowlisted harness filename
+			if raw, rErr := safefs.ReadBoundedRegular(full, catalog.MaxEditBytes); rErr == nil {
 				if target, ok := store.IsMixtapeInstructionBridgeContent(string(raw)); ok {
 					facts.Imports = map[string]struct{}{target: {}}
 					bridges[name] = struct{}{}
@@ -1352,9 +1349,11 @@ func (s *State) HandleAdminSettingsGet(w http.ResponseWriter, r *http.Request) {
 }
 
 type adminSettingsPatchReq struct {
-	PushAfterSave *bool   `json:"push_after_save,omitempty"`
-	Subagents     *bool   `json:"subagents,omitempty"`
-	AutoUpdateAll *bool   `json:"auto_update_all,omitempty"`
+	PushAfterSave *bool `json:"push_after_save,omitempty"`
+	Subagents     *bool `json:"subagents,omitempty"`
+	AutoUpdateAll *bool `json:"auto_update_all,omitempty"`
+	// Accepted as intentional no-ops for wire compatibility with older CLI clients;
+	// background sync is managed via passkey-signed delegation in hub Settings.
 	SendOnSave    *bool   `json:"send_on_save,omitempty"`
 	DelegationTTL *string `json:"delegation_ttl,omitempty"`
 }
@@ -1769,7 +1768,3 @@ func (s *State) HandleAdminProjectsList(w http.ResponseWriter, r *http.Request) 
 		"projects": projects,
 	})
 }
-
-var _ = base64.StdEncoding
-var _ = hex.EncodeToString
-var _ = sha256.Sum256

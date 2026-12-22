@@ -407,7 +407,7 @@ type State struct {
 	agentLocksMu sync.Mutex
 	agentLocks   map[kernel.Slug]*agentSlugLock
 
-	skillUpdates *adminSkillUpdatesCache
+	skillUpdates adminSkillUpdatesCache
 }
 
 // Hub is an alias for State so callers can refer to either Hub or State cleanly.

@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -353,4 +354,210 @@ func TestArtifactsSharesAndDomainsAdminRoutes(t *testing.T) {
 		t.Fatalf("expected empty domain list after remove, got %s", listDom.Body.String())
 	}
 	_ = artifacts.DefaultSiteConfig()
+}
+
+type customZipEntry struct {
+	name      string
+	body      []byte
+	creatorOS uint16 // 3 = Unix, 19 = macOS (OS X)
+	posixMode uint16 // high 16 bits of ExternalAttrs (e.g. 0o120777 for symlink)
+}
+
+func makeCustomPOSIXZipBytes(t *testing.T, entries []customZipEntry) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, e := range entries {
+		h := &zip.FileHeader{
+			Name:           e.name,
+			Method:         zip.Deflate,
+			CreatorVersion: (e.creatorOS << 8) | 20,
+			ExternalAttrs:  uint32(e.posixMode) << 16,
+		}
+		fw, err := zw.CreateHeader(h)
+		if err != nil {
+			t.Fatalf("create custom zip entry %s: %v", e.name, err)
+		}
+		if _, err := fw.Write(e.body); err != nil {
+			t.Fatalf("write custom zip entry %s: %v", e.name, err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("close custom zip: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func listArtifactBlobFiles(t *testing.T, stateDir string) []string {
+	t.Helper()
+	blobsRoot := filepath.Join(stateDir, "artifacts", ".blobs")
+	var files []string
+	err := filepath.WalkDir(blobsRoot, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if os.IsNotExist(walkErr) {
+				return nil
+			}
+			return walkErr
+		}
+		if !d.IsDir() {
+			files = append(files, path)
+		}
+		return nil
+	})
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("walk blobs dir: %v", err)
+	}
+	return files
+}
+
+func TestArtifactsZipRejectsMacOSSymlinksAndNonRegularPOSIXModes(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+	enableArtifactsOnHub(t, th)
+
+	rejectCases := []struct {
+		name    string
+		entry   customZipEntry
+		wantSub string
+	}{
+		{
+			name:    "macos-symlink",
+			entry:   customZipEntry{name: "link.html", body: []byte("/etc/passwd"), creatorOS: 19, posixMode: 0o120777},
+			wantSub: "symlink",
+		},
+		{
+			name:    "macos-symlink-trailing-slash",
+			entry:   customZipEntry{name: "linkdir/", body: nil, creatorOS: 19, posixMode: 0o120777},
+			wantSub: "symlink",
+		},
+		{
+			name:    "unix-fifo",
+			entry:   customZipEntry{name: "pipe.dat", body: []byte("x"), creatorOS: 3, posixMode: 0o010644},
+			wantSub: "regular file",
+		},
+		{
+			name:    "macos-fifo",
+			entry:   customZipEntry{name: "pipe.dat", body: []byte("x"), creatorOS: 19, posixMode: 0o010644},
+			wantSub: "regular file",
+		},
+		{
+			name:    "unix-char-device",
+			entry:   customZipEntry{name: "null.dev", body: []byte(""), creatorOS: 3, posixMode: 0o020600},
+			wantSub: "regular file",
+		},
+		{
+			name:    "macos-block-device",
+			entry:   customZipEntry{name: "disk.dev", body: []byte(""), creatorOS: 19, posixMode: 0o060600},
+			wantSub: "regular file",
+		},
+		{
+			name:    "dir-mode-on-file-entry",
+			entry:   customZipEntry{name: "notadir", body: []byte("oops"), creatorOS: 19, posixMode: 0o040755},
+			wantSub: "regular file",
+		},
+		{
+			name:    "unix-dir-mode-on-file-entry",
+			entry:   customZipEntry{name: "notadir", body: []byte("oops"), creatorOS: 3, posixMode: 0o040755},
+			wantSub: "regular file",
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			z := makeCustomPOSIXZipBytes(t, []customZipEntry{tc.entry})
+			// Sanity-check that archive/zip preserved CreatorVersion high byte as expected.
+			if idx := bytes.Index(z, []byte{0x50, 0x4b, 0x01, 0x02}); idx < 0 || uint16(z[idx+5]) != tc.entry.creatorOS {
+				t.Fatalf("test zip did not preserve creatorOS=%d in central directory header", tc.entry.creatorOS)
+			}
+			req := newReq(http.MethodPost, "/api/artifacts/posix-site/zip", bytes.NewReader(z))
+			req.Header.Set("Authorization", "Bearer "+th.cliToken)
+			rec := th.do(req)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("%s: expected 400, got %d body=%s", tc.name, rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(strings.ToLower(rec.Body.String()), tc.wantSub) {
+				t.Fatalf("%s: expected %q in body, got %s", tc.name, tc.wantSub, rec.Body.String())
+			}
+		})
+	}
+
+	// Valid macOS zip with trailing-slash directory (0o040755) and regular file (0o100644) succeeds.
+	okZip := makeCustomPOSIXZipBytes(t, []customZipEntry{
+		{name: "subdir/", body: nil, creatorOS: 19, posixMode: 0o040755},
+		{name: "subdir/index.html", body: []byte("<h1>macOS ok</h1>"), creatorOS: 19, posixMode: 0o100644},
+	})
+	okReq := newReq(http.MethodPost, "/api/artifacts/posix-site/zip", bytes.NewReader(okZip))
+	okReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	if okRec := th.do(okReq); okRec.Code != http.StatusOK {
+		t.Fatalf("expected valid macOS zip to succeed, got %d body=%s", okRec.Code, okRec.Body.String())
+	}
+}
+
+func TestArtifactsZipSecretScanBeforePutBlobLeavesZeroBlobs(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+	enableArtifactsOnHub(t, th)
+
+	canary := "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
+	cases := []struct {
+		name    string
+		entries []struct {
+			name string
+			body []byte
+			mode os.FileMode
+		}
+	}{
+		{
+			name: "secret-in-dotenv-and-shell",
+			entries: []struct {
+				name string
+				body []byte
+				mode os.FileMode
+			}{
+				{"index.html", []byte("<h1>Clean sibling</h1>"), 0o644},
+				{".env", []byte("GITHUB_TOKEN=" + canary + "\n"), 0o644},
+				{"deploy.sh", []byte("#!/bin/sh\nexport TOKEN=" + canary + "\n"), 0o644},
+			},
+		},
+		{
+			name: "secret-in-shell-only",
+			entries: []struct {
+				name string
+				body []byte
+				mode os.FileMode
+			}{
+				{"index.html", []byte("<h1>Clean</h1>"), 0o644},
+				{"scripts/run.sh", []byte("API_KEY=" + canary + "\n"), 0o644},
+			},
+		},
+		{
+			name: "secret-in-binary-printable-run",
+			entries: []struct {
+				name string
+				body []byte
+				mode os.FileMode
+			}{
+				{"index.html", []byte("<h1>Clean</h1>"), 0o644},
+				{"payload.bin", append([]byte{0xff, 0xfe, 0x00, 0x01}, []byte("TOKEN="+canary+"\x00")...), 0o644},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			beforeBlobs := listArtifactBlobFiles(t, th.stateDir)
+			z := makeZipBytes(t, tc.entries)
+			req := newReq(http.MethodPost, "/api/artifacts/secret-site/zip", bytes.NewReader(z))
+			req.Header.Set("Authorization", "Bearer "+th.cliToken)
+			rec := th.do(req)
+			if rec.Code < 400 || rec.Code >= 500 {
+				t.Fatalf("%s: expected 4xx refusal, got %d body=%s", tc.name, rec.Code, rec.Body.String())
+			}
+			if strings.Contains(rec.Body.String(), canary) {
+				t.Fatalf("%s: response leaked secret canary!", tc.name)
+			}
+			afterBlobs := listArtifactBlobFiles(t, th.stateDir)
+			if len(afterBlobs) != len(beforeBlobs) {
+				t.Fatalf("%s: secret zip left orphaned blobs on disk! before=%v after=%v", tc.name, beforeBlobs, afterBlobs)
+			}
+		})
+	}
 }

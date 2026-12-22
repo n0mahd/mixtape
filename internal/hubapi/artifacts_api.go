@@ -26,6 +26,7 @@ import (
 
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
+	"github.com/n0mahd/mixtape/internal/core/secret"
 	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/safefs"
@@ -778,9 +779,19 @@ func parseStrictZipEntries(b []byte) ([]parsedZipEntry, error) {
 		if flags&0x0001 != 0 || flags&0x0040 != 0 {
 			return nil, fmt.Errorf("%s is encrypted; zip it without a password", name)
 		}
-		// Unix symlink mode bit (0120000) in external file attributes when created on Unix (made_by >> 8 == 3).
-		if madeBy>>8 == 3 && ((attrs>>16)&0o170000) == 0o120000 {
-			return nil, fmt.Errorf("%s is a symlink; zips may hold only files", name)
+		// POSIX external file attributes apply to Unix (3) and macOS (19).
+		if hostOS := madeBy >> 8; hostOS == 3 || hostOS == 19 {
+			ft := (attrs >> 16) & 0o170000
+			if ft == 0o120000 {
+				return nil, fmt.Errorf("%s is a symlink; zips may hold only files", name)
+			}
+			if strings.HasSuffix(name, "/") {
+				if ft != 0 && ft != 0o040000 {
+					return nil, fmt.Errorf("%s has an unsupported file type; zips may hold only regular files and directories", name)
+				}
+			} else if ft != 0 && ft != 0o100000 {
+				return nil, fmt.Errorf("%s is not a regular file; zips may hold only regular files", name)
+			}
 		}
 		if _, dup := seenExact[name]; dup {
 			return nil, fmt.Errorf("%s is in the zip twice", name)
@@ -913,6 +924,45 @@ func inflateCheckedZipEntry(b []byte, e parsedZipEntry) ([]byte, error) {
 	return data, nil
 }
 
+const artifactZipBinaryPrintableRunMinBytes = 16
+
+// scanZipEntryForSecret scans both valid UTF-8 text and printable ASCII runs
+// inside binary payloads so secrets cannot bypass the pre-PutBlob gate
+// (matching internal/store/artifacts_store.go).
+func scanZipEntryForSecret(data []byte) (line int, found bool) {
+	if utf8.Valid(data) {
+		if ln, ok := secret.FirstLine(string(data)); ok {
+			return ln, true
+		}
+		return 0, false
+	}
+	var runs []string
+	start := -1
+	for i, b := range data {
+		isPrintable := (b >= 0x20 && b <= 0x7e) || b == '\t'
+		if isPrintable {
+			if start < 0 {
+				start = i
+			}
+		} else if start >= 0 {
+			if i-start >= artifactZipBinaryPrintableRunMinBytes {
+				runs = append(runs, string(data[start:i]))
+			}
+			start = -1
+		}
+	}
+	if start >= 0 && len(data)-start >= artifactZipBinaryPrintableRunMinBytes {
+		runs = append(runs, string(data[start:]))
+	}
+	if len(runs) == 0 {
+		return 0, false
+	}
+	if ln, ok := secret.FirstLine(strings.Join(runs, "\n")); ok {
+		return ln, true
+	}
+	return 0, false
+}
+
 // HandleAPIArtifactZip serves `POST /api/artifacts/{slug}/zip`.
 func (s *State) HandleAPIArtifactZip(w http.ResponseWriter, r *http.Request) {
 	by, ok := s.artifactCaller(w, r)
@@ -1001,11 +1051,16 @@ func (s *State) HandleAPIArtifactZip(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	type stagedZipFile struct {
+		path artifacts.FilePath
+		data []byte
+	}
 	var (
-		wireFiles []artifacts.WireFile
+		staged    []stagedZipFile
 		configPtr *string
 		seenLower = map[string]struct{}{}
 	)
+	// Pass 1: inflate, validate, and secret-scan ALL entries before writing any blob.
 	for _, e := range kept {
 		rel := strings.TrimPrefix(e.name, prefix)
 		low := strings.ToLower(rel)
@@ -1045,26 +1100,34 @@ func (s *State) HandleAPIArtifactZip(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, fpErr.Error())
 			return
 		}
-		if artifacts.IsTextMIME(artifacts.MIMEForPath(fp.String())) && utf8.Valid(data) {
-			if serr := NoSecret(fp.String(), string(data)); serr != nil {
-				writeJSONError(w, http.StatusBadRequest, serr.Error())
-				return
-			}
+		if line, bad := scanZipEntryForSecret(data); bad {
+			writeArtifactStoreErr(w, artifacts.StoreError{
+				Kind: artifacts.StoreErrSecret,
+				Path: fp.String(),
+				Line: line,
+			})
+			return
 		}
-		blobID, putErr := st.PutBlob(by, nil, uint64(len(data)), bytes.NewReader(data))
+		staged = append(staged, stagedZipFile{path: fp, data: data})
+	}
+	if len(staged) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "The zip holds no files to serve.")
+		return
+	}
+
+	// Pass 2: persist blobs only after every zip entry has passed validation and secret scanning.
+	wireFiles := make([]artifacts.WireFile, 0, len(staged))
+	for _, sf := range staged {
+		blobID, putErr := st.PutBlob(by, nil, uint64(len(sf.data)), bytes.NewReader(sf.data))
 		if putErr != nil {
 			writeArtifactStoreErr(w, putErr)
 			return
 		}
 		wireFiles = append(wireFiles, artifacts.WireFile{
-			Path:   fp.String(),
+			Path:   sf.path.String(),
 			SHA256: blobID,
-			Size:   uint64(len(data)),
+			Size:   uint64(len(sf.data)),
 		})
-	}
-	if len(wireFiles) == 0 {
-		writeJSONError(w, http.StatusBadRequest, "The zip holds no files to serve.")
-		return
 	}
 
 	started, err := st.Start(by, artifacts.PublishStart{
@@ -1919,6 +1982,3 @@ func (s *State) HandleAdminSettingsArtifacts(w http.ResponseWriter, r *http.Requ
 	}
 	s.writeSavedResponse(r.Context(), w, outcome, []string{artifacts.ArtifactsFile})
 }
-
-var _ = artifactZipBodyCap
-var _ = json.Marshal

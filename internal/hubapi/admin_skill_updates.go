@@ -26,7 +26,7 @@ import (
 
 const (
 	adminSkillUpdateMaxFiles      = store.MaxTreeFiles
-	adminSkillUpdateMaxTotalBytes = int64(16 << 20)
+	adminSkillUpdateMaxTotalBytes = int64(32 << 20)
 )
 
 type adminGHTreeEntry struct {
@@ -83,10 +83,7 @@ type adminSkillUpdatesCache struct {
 }
 
 func (s *State) getSkillUpdatesCache() *adminSkillUpdatesCache {
-	if s.skillUpdates == nil {
-		s.skillUpdates = &adminSkillUpdatesCache{}
-	}
-	return s.skillUpdates
+	return &s.skillUpdates
 }
 
 func (s *State) adminGlobalLock() (*store.LockFile, string) {
@@ -207,11 +204,18 @@ func (s *State) adminFetchGHTree(ctx context.Context, owner, repo, gitRef string
 	if gitRef == "" {
 		gitRef = "HEAD"
 	}
+	if verr := validateGitHubRef(gitRef); verr != nil {
+		return nil, errors.New("git_ref contains invalid characters or path segments")
+	}
 	base := strings.TrimRight(strings.TrimSpace(s.GitHubAPIBase), "/")
 	if base == "" {
 		base = "https://api.github.com"
 	}
-	endpoint := fmt.Sprintf("%s/repos/%s/%s/git/trees/%s?recursive=1", base, url.PathEscape(owner), url.PathEscape(repo), url.PathEscape(gitRef))
+	refSegs := strings.Split(gitRef, "/")
+	for i, seg := range refSegs {
+		refSegs[i] = url.PathEscape(seg)
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/git/trees/%s?recursive=1", base, url.PathEscape(owner), url.PathEscape(repo), strings.Join(refSegs, "/"))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil) // #nosec G704 -- GitHubFetchClient enforces allowlisted host/redirects
 	if err != nil {
 		return nil, err
@@ -233,6 +237,9 @@ func (s *State) adminFetchGHTree(ctx context.Context, owner, repo, gitRef string
 	var out adminGHTreeResp
 	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, errors.New("invalid GitHub tree response")
+	}
+	if out.Truncated {
+		return nil, fmt.Errorf("GitHub truncated the file tree for %s/%s; refusing incomplete skill update", owner, repo)
 	}
 	return &out, nil
 }
@@ -272,13 +279,19 @@ func (s *State) adminFetchGHBlob(ctx context.Context, owner, repo, sha string, t
 		return nil, errors.New("invalid GitHub blob response")
 	}
 	var raw []byte
-	if blob.Encoding == "base64" {
+	switch strings.ToLower(strings.TrimSpace(blob.Encoding)) {
+	case "base64":
 		raw, err = base64.StdEncoding.DecodeString(strings.ReplaceAll(blob.Content, "\n", ""))
 		if err != nil {
 			return nil, errors.New("invalid base64 blob from GitHub")
 		}
-	} else {
+	case "utf-8", "utf8":
 		raw = []byte(blob.Content)
+	default:
+		return nil, fmt.Errorf("unsupported GitHub blob encoding %q", blob.Encoding)
+	}
+	if !strings.EqualFold(store.GitBlobSHA(raw), sha) {
+		return nil, errors.New("blob integrity check failed: GitHub blob SHA mismatch")
 	}
 	if totalBytes != nil {
 		*totalBytes += int64(len(raw))
@@ -289,25 +302,58 @@ func (s *State) adminFetchGHBlob(ctx context.Context, owner, repo, sha string, t
 	return raw, nil
 }
 
-func adminFolderTreeEntries(tree *adminGHTreeResp, folder string) (string, []adminGHTreeEntry) {
+func adminValidateTreeEntry(rel string, e adminGHTreeEntry) error {
+	if e.Type != "blob" || (e.Mode != "100644" && e.Mode != "100755") {
+		switch {
+		case e.Mode == "120000":
+			return fmt.Errorf("refusing symlink %s; only regular files are allowed", rel)
+		case e.Mode == "160000" || e.Type == "commit":
+			return fmt.Errorf("refusing submodule %s; only regular files are allowed", rel)
+		default:
+			return fmt.Errorf("refusing unsupported git entry %s (type %q, mode %q)", rel, e.Type, e.Mode)
+		}
+	}
+	return nil
+}
+
+func adminFolderTreeEntries(tree *adminGHTreeResp, folder string) (string, []adminGHTreeEntry, error) {
+	cleanFolder := strings.TrimSuffix(folder, "/")
 	prefix := ""
-	if folder != "" {
-		prefix = strings.TrimSuffix(folder, "/") + "/"
+	if cleanFolder != "" {
+		prefix = cleanFolder + "/"
 	}
 	var treeSHA string
 	var blobs []adminGHTreeEntry
 	for _, e := range tree.Tree {
-		if folder != "" && e.Type == "tree" && e.Path == strings.TrimSuffix(folder, "/") {
-			treeSHA = e.SHA
-		}
-		if e.Type != "blob" {
-			continue
+		if cleanFolder != "" && e.Path == cleanFolder {
+			if e.Type == "tree" && e.Mode == "040000" {
+				treeSHA = e.SHA
+				continue
+			}
+			return "", nil, adminValidateTreeEntry(cleanFolder, e)
 		}
 		if prefix == "" {
-			if !strings.Contains(e.Path, "/") {
-				blobs = append(blobs, e)
+			if strings.Contains(e.Path, "/") {
+				continue
 			}
+			if e.Type == "tree" && e.Mode == "040000" {
+				continue
+			}
+			if err := adminValidateTreeEntry(e.Path, e); err != nil {
+				return "", nil, err
+			}
+			blobs = append(blobs, e)
 		} else if strings.HasPrefix(e.Path, prefix) {
+			rel := strings.TrimPrefix(e.Path, prefix)
+			if rel == "" {
+				continue
+			}
+			if e.Type == "tree" && e.Mode == "040000" {
+				continue
+			}
+			if err := adminValidateTreeEntry(rel, e); err != nil {
+				return "", nil, err
+			}
 			blobs = append(blobs, e)
 		}
 	}
@@ -322,7 +368,7 @@ func adminFolderTreeEntries(tree *adminGHTreeResp, folder string) (string, []adm
 		}
 		treeSHA = store.GitTreeSHA(items)
 	}
-	return treeSHA, blobs
+	return treeSHA, blobs, nil
 }
 
 func adminSkillFolderFromLock(rec store.LockRecord, name string) string {
@@ -405,6 +451,15 @@ func (s *State) runAdminSkillUpdatesCheck(ctx context.Context) (bool, []adminSki
 			ref = rec.GitRef
 		}
 		homeKey := sk.Home.Key()
+		if ref != "" {
+			if verr := validateGitHubRef(ref); verr != nil {
+				items = append(items, adminSkillUpdateItem{
+					Home: sk.Home, HomeKey: homeKey, Name: sk.Name, Source: owner + "/" + repo,
+					Status: "error", StateLabel: "Error", ClassShort: "error", Detail: "Invalid git ref in lockfile.",
+				})
+				continue
+			}
+		}
 		rk := repoKey{owner, repo, ref}
 		tree, seen := trees[rk]
 		tErr := treeErrs[rk]
@@ -425,7 +480,15 @@ func (s *State) runAdminSkillUpdatesCheck(ctx context.Context) (bool, []adminSki
 			continue
 		}
 		folder := adminSkillFolderFromLock(rec, sk.Name.String())
-		upSHA, blobs := adminFolderTreeEntries(tree, folder)
+		upSHA, blobs, folderErr := adminFolderTreeEntries(tree, folder)
+		if folderErr != nil {
+			items = append(items, adminSkillUpdateItem{
+				Home: sk.Home, HomeKey: homeKey, Name: sk.Name, Source: owner + "/" + repo,
+				Status: "flagged", StateLabel: "Flagged", ClassShort: "flagged",
+				Detail: folderErr.Error(), Flags: []string{folderErr.Error()},
+			})
+			continue
+		}
 		if upSHA == "" || len(blobs) == 0 {
 			items = append(items, adminSkillUpdateItem{
 				Home: sk.Home, HomeKey: homeKey, Name: sk.Name, Source: owner + "/" + repo,
@@ -460,14 +523,20 @@ func (s *State) runAdminSkillUpdatesCheck(ctx context.Context) (bool, []adminSki
 			continue
 		}
 
-		// Inspect upstream files for executable scripts, auto-starting files, secrets, and scanner flags.
+		// Inspect upstream files for non-regular modes, executable scripts, auto-starting files, secrets, and scanner flags.
 		prefix := strings.TrimSuffix(folder, "/") + "/"
 		var flags []string
 		hasSecret := false
+		hasSkillMD := false
+		var skillBytes int64
 		var fetchErr error
 		for _, b := range blobs {
 			rel := strings.TrimPrefix(b.Path, prefix)
-			if !store.IsSafeLockRel(rel) {
+			if err := adminValidateTreeEntry(rel, b); err != nil {
+				flags = append(flags, err.Error())
+				continue
+			}
+			if err := store.CheckSkillFilePath(rel); err != nil || !store.IsSafeLockRel(rel) {
 				flags = append(flags, "unsafe path: "+rel)
 				continue
 			}
@@ -481,6 +550,19 @@ func (s *State) runAdminSkillUpdatesCheck(ctx context.Context) (bool, []adminSki
 			if bErr != nil {
 				fetchErr = bErr
 				break
+			}
+			skillBytes += int64(len(raw))
+			if skillBytes > store.MaxTreeBytes {
+				fetchErr = fmt.Errorf("skill exceeds maximum size (%d bytes)", store.MaxTreeBytes)
+				break
+			}
+			if rel == "SKILL.md" {
+				hasSkillMD = true
+				if !utf8.Valid(raw) {
+					flags = append(flags, "SKILL.md is not valid UTF-8")
+				} else if tErr := store.CheckSkillFileText(rel, string(raw)); tErr != nil {
+					flags = append(flags, tErr.Error())
+				}
 			}
 			if utf8.Valid(raw) {
 				txt := string(raw)
@@ -499,6 +581,9 @@ func (s *State) runAdminSkillUpdatesCheck(ctx context.Context) (bool, []adminSki
 				Status: "error", StateLabel: "Error", ClassShort: "error", Detail: fetchErr.Error(),
 			})
 			continue
+		}
+		if !hasSkillMD {
+			flags = append(flags, "missing SKILL.md")
 		}
 		if len(flags) > 0 || hasSecret {
 			items = append(items, adminSkillUpdateItem{
@@ -599,7 +684,12 @@ func (s *State) HandleAdminSkillsUpdatesApply(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	type selectedSkillKey struct {
+		home string
+		name string
+	}
 	var selected []adminSkillUpdateItem
+	selectedKeys := map[selectedSkillKey]struct{}{}
 	selectedNames := map[string]struct{}{}
 	for _, it := range cached {
 		allowed := it.canApply() || (req.OverwriteConflicts && it.canOverwrite())
@@ -610,6 +700,7 @@ func (s *State) HandleAdminSkillsUpdatesApply(w http.ResponseWriter, r *http.Req
 			continue
 		}
 		selected = append(selected, it)
+		selectedKeys[selectedSkillKey{home: it.HomeKey, name: it.Name.String()}] = struct{}{}
 		selectedNames[it.Name.String()] = struct{}{}
 	}
 	for _, wName := range wanted {
@@ -664,11 +755,21 @@ func (s *State) HandleAdminSkillsUpdatesApply(w http.ResponseWriter, r *http.Req
 			return
 		}
 		prefix := strings.TrimSuffix(it.Folder, "/") + "/"
+		if len(it.Blobs) > adminSkillUpdateMaxFiles {
+			writeJSONError(w, http.StatusConflict, fmt.Sprintf("%s exceeds maximum file count (%d).", it.Name, adminSkillUpdateMaxFiles))
+			return
+		}
 		tree := store.Tree{}
 		var lockInputs []store.LockFileInput
+		var skillBytes int64
+		hasSkillMD := false
 		for _, b := range it.Blobs {
 			fileRel := strings.TrimPrefix(b.Path, prefix)
-			if !store.IsSafeLockRel(fileRel) {
+			if err := adminValidateTreeEntry(fileRel, b); err != nil {
+				writeJSONError(w, http.StatusConflict, fmt.Sprintf("%s: %v", it.Name, err))
+				return
+			}
+			if err := store.CheckSkillFilePath(fileRel); err != nil || !store.IsSafeLockRel(fileRel) {
 				writeJSONError(w, http.StatusConflict, fmt.Sprintf("%s contains unsafe path %q.", it.Name, fileRel))
 				return
 			}
@@ -680,6 +781,22 @@ func (s *State) HandleAdminSkillsUpdatesApply(w http.ResponseWriter, r *http.Req
 			if bErr != nil {
 				writeJSONError(w, http.StatusBadGateway, bErr.Error())
 				return
+			}
+			skillBytes += int64(len(raw))
+			if skillBytes > store.MaxTreeBytes {
+				writeJSONError(w, http.StatusConflict, fmt.Sprintf("%s exceeds the %d-byte skill size limit.", it.Name, store.MaxTreeBytes))
+				return
+			}
+			if fileRel == "SKILL.md" {
+				hasSkillMD = true
+				if !utf8.Valid(raw) {
+					writeJSONError(w, http.StatusConflict, fmt.Sprintf("%s/SKILL.md is not valid UTF-8.", it.Name))
+					return
+				}
+				if tErr := store.CheckSkillFileText("SKILL.md", string(raw)); tErr != nil {
+					writeJSONError(w, http.StatusConflict, tErr.Error())
+					return
+				}
 			}
 			if utf8.Valid(raw) {
 				txt := string(raw)
@@ -698,6 +815,10 @@ func (s *State) HandleAdminSkillsUpdatesApply(w http.ResponseWriter, r *http.Req
 				Executable: false,
 			})
 			lockInputs = append(lockInputs, store.LockFileInput{Path: fileRel, Bytes: raw})
+		}
+		if !hasSkillMD {
+			writeJSONError(w, http.StatusConflict, fmt.Sprintf("%s is missing SKILL.md.", it.Name))
+			return
 		}
 		ready = append(ready, readySkill{
 			item:     it,
@@ -775,7 +896,8 @@ func (s *State) HandleAdminSkillsUpdatesApply(w http.ResponseWriter, r *http.Req
 	// Mark updated entries as up_to_date in the cache.
 	cache.mu.Lock()
 	for idx := range cache.items {
-		if _, wasUpdated := selectedNames[cache.items[idx].Name.String()]; wasUpdated {
+		key := selectedSkillKey{home: cache.items[idx].HomeKey, name: cache.items[idx].Name.String()}
+		if _, wasUpdated := selectedKeys[key]; wasUpdated {
 			cache.items[idx].Status = "up_to_date"
 			cache.items[idx].StateLabel = "Up to date"
 			cache.items[idx].ClassShort = "up_to_date"
