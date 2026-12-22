@@ -1186,6 +1186,23 @@ func TestLocalUIAgentsReadOnlyOfflineAndGroupedScopes(t *testing.T) {
 		}
 	}
 
+	// 3b. Symlinked workspace file must be strictly refused and never leak outside file content.
+	outsideSecret := filepath.Join(t.TempDir(), "outside-agent-secret.md")
+	mustWriteFile(t, outsideSecret, []byte("OUTSIDE_AGENT_SYMLINK_SECRET"), 0o600)
+	symFile := filepath.Join(wsDir, "LEAK.md")
+	if symErr := os.Symlink(outsideSecret, symFile); symErr != nil {
+		t.Fatalf("symlink workspace file: %v", symErr)
+	}
+	srv.NotifySynced()
+	symResp := doReq(t, client, http.MethodGet, srv.LocalURL("/agents/openbot-ops?file=LEAK.md"), nil, "")
+	if symResp.StatusCode == http.StatusOK || strings.Contains(symResp.Body, "OUTSIDE_AGENT_SYMLINK_SECRET") {
+		t.Fatalf("symlinked workspace file in localui leaked: status=%d", symResp.StatusCode)
+	}
+	if rmErr := os.Remove(symFile); rmErr != nil {
+		t.Fatalf("remove symlink: %v", rmErr)
+	}
+	srv.NotifySynced()
+
 	// 4. Grouped scope picker & ?scope=agent:openbot-ops on /instructions and /memory.
 	inst := doReq(t, client, http.MethodGet, srv.LocalURL("/instructions?scope=agent:openbot-ops"), nil, "")
 	if inst.StatusCode != http.StatusOK {

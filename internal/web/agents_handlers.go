@@ -13,6 +13,7 @@ import (
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
+	"github.com/n0mahd/mixtape/internal/core/secret"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
@@ -190,10 +191,48 @@ func (s *Server) handleAgentConnect(w http.ResponseWriter, r *http.Request) {
 		AllowTailnet: allowTailnet,
 	}
 
+	looksSensitive := func(v string) bool {
+		if v == "" {
+			return false
+		}
+		if secret.LooksLikeSecret(v) {
+			return true
+		}
+		_, hasSecret := secret.FirstLine(v)
+		return hasSecret
+	}
+
 	renderValidationErr := func(msg string) {
 		if wantsJSON(r.Header) {
 			writeJSONError(w, http.StatusBadRequest, msg)
 			return
+		}
+		if connectForm.SecretKey != "" && (!coreagents.ValidSecretKeyName(connectForm.SecretKey) || looksSensitive(connectForm.SecretKey)) {
+			connectForm.SecretKey = ""
+		}
+		if connectForm.Endpoint != "" && (strings.Contains(connectForm.Endpoint, "@") || looksSensitive(connectForm.Endpoint)) {
+			connectForm.Endpoint = ""
+		}
+		if looksSensitive(connectForm.Slug) {
+			connectForm.Slug = ""
+		}
+		if looksSensitive(connectForm.Provider) {
+			connectForm.Provider = coreagents.ProviderOpenBot.ID()
+		}
+		if looksSensitive(connectForm.DisplayName) {
+			connectForm.DisplayName = ""
+		}
+		if looksSensitive(connectForm.Machine) {
+			connectForm.Machine = ""
+		}
+		if looksSensitive(connectForm.ExternalID) {
+			connectForm.ExternalID = ""
+		}
+		if looksSensitive(connectForm.Model) {
+			connectForm.Model = ""
+		}
+		if looksSensitive(connectForm.ProviderName) {
+			connectForm.ProviderName = ""
 		}
 		snap, sErr := s.state.Snapshot()
 		if sErr != nil {
@@ -263,14 +302,7 @@ func (s *Server) handleAgentConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Refuse duplicate workspace slug rather than silently overwriting an existing connection.
 	wsRelDir := path.Join(coreagents.WorkspacesDir, string(slug))
-	wsFullDir := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(wsRelDir))
-	if _, stErr := os.Lstat(wsFullDir); stErr == nil {
-		renderValidationErr(fmt.Sprintf("Agent workspace %q is already connected.", slug))
-		return
-	}
-
 	relConfig := path.Join(wsRelDir, coreagents.WorkspaceConfigFile)
 	repos := []store.RepoChange{{
 		Kind:    catalog.RepoKnowledge{},
@@ -279,6 +311,12 @@ func (s *Server) handleAgentConnect(w http.ResponseWriter, r *http.Request) {
 		Message: fmt.Sprintf("Connect %s agent workspace (%s)", slug, provider.ID()),
 	}}
 
+	unlock := s.state.LockAgentWorkspace(slug)
+	defer unlock()
+
+	// Refuse duplicate workspace slug inside the workspace lock + CommitChange
+	// callback so concurrent connect/remove/sync calls serialize cleanly.
+	alreadyExists := false
 	_, changeErr := hubapi.CommitChange(s.state, r.Header, formVals.Get("csrf"), repos, func() error {
 		kRoot, openErr := safefs.OpenRootNoSymlinkAncestors(s.state.Sources.Knowledge)
 		if openErr != nil {
@@ -286,11 +324,22 @@ func (s *Server) handleAgentConnect(w http.ResponseWriter, r *http.Request) {
 		}
 		defer func() { ignoreErr(kRoot.Close()) }()
 
+		if _, stErr := kRoot.Lstat(wsRelDir); stErr == nil {
+			alreadyExists = true
+			return fmt.Errorf("agent workspace %q is already connected", slug)
+		} else if !errors.Is(stErr, os.ErrNotExist) {
+			return stErr
+		}
+
 		if mkErr := ensureAgentSubdirsNoSymlink(kRoot, wsRelDir); mkErr != nil {
 			return mkErr
 		}
 		return safefs.WriteAtomic(kRoot.Raw(), relConfig, []byte(formatted), 0o644)
 	})
+	if alreadyExists {
+		renderValidationErr(fmt.Sprintf("Agent workspace %q is already connected.", slug))
+		return
+	}
 	if changeErr != nil {
 		hubapi.WriteChangeError(w, r, changeErr)
 		return
@@ -340,9 +389,8 @@ func (s *Server) handleAgentDetail(w http.ResponseWriter, r *http.Request) {
 			matched = &cp
 		}
 		raw := string(f.Body.Raw())
-		ackKey := fmt.Sprintf("agent:%s:%s", slug, f.RelPath)
 		href := webviews.AgentFileHref(string(slug), f.RelPath)
-		risk := webviews.RiskForItem(f.Flags, ackKey, href, snap.DismissedFlags)
+		risk := webviews.RiskOf(f.Flags)
 		fileRows = append(fileRows, webviews.AgentFileRow{
 			RelPath:   f.RelPath,
 			Name:      f.Name,
@@ -371,7 +419,6 @@ func (s *Server) handleAgentDetail(w http.ResponseWriter, r *http.Request) {
 			s.handleNotFound(w, r)
 			return
 		}
-		ackKey := fmt.Sprintf("agent:%s:%s", slug, matched.RelPath)
 		href := webviews.AgentFileHref(string(slug), matched.RelPath)
 		preview = &webviews.AgentFilePreview{
 			RelPath:   matched.RelPath,
@@ -379,7 +426,7 @@ func (s *Server) handleAgentDetail(w http.ResponseWriter, r *http.Request) {
 			KindLabel: webviews.AgentFileKindLabel(*matched),
 			SizeLabel: humanDecimalBytes(uint64(len(diskRaw))), // #nosec G115 -- non-negative string length
 			BodyHTML:  webviews.RenderMarkdown(diskRaw, nil),
-			Risk:      webviews.RiskForItem(matched.Flags, ackKey, href, snap.DismissedFlags),
+			Risk:      webviews.RiskOf(matched.Flags),
 			Href:      href,
 			Path:      s.shortenHome(matched.Path),
 		}
@@ -447,6 +494,9 @@ func (s *Server) handleAgentRemove(w http.ResponseWriter, r *http.Request) {
 		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid workspace slug.")
 		return
 	}
+
+	unlock := s.state.LockAgentWorkspace(slug)
+	defer unlock()
 
 	wsParent := filepath.Join(s.state.Sources.Knowledge, coreagents.WorkspacesDir)
 	checkRoot, openErr := safefs.OpenRootNoSymlinkAncestors(wsParent)

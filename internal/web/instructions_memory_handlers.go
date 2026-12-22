@@ -397,14 +397,13 @@ func (s *Server) handleInstructionsPageInner(w http.ResponseWriter, r *http.Requ
 					continue
 				}
 				href := webviews.AgentFileHref(string(agentSlug), f.RelPath)
-				ackKey := fmt.Sprintf("agent:%s:%s", agentSlug, f.RelPath)
 				previews = append(previews, webviews.AgentFilePreview{
 					RelPath:   f.RelPath,
 					Name:      f.Name,
 					KindLabel: webviews.AgentFileKindLabel(f),
 					SizeLabel: humanDecimalBytes(uint64(len(diskRaw))), // #nosec G115 -- non-negative string length
 					BodyHTML:  webviews.RenderMarkdown(diskRaw, nil),
-					Risk:      webviews.RiskForItem(f.Flags, ackKey, href, snap.DismissedFlags),
+					Risk:      webviews.RiskOf(f.Flags),
 					Href:      href,
 					Path:      s.shortenHome(f.Path),
 				})
@@ -1847,7 +1846,6 @@ func (s *Server) handleMemoryPageInner(w http.ResponseWriter, r *http.Request) {
 					catLabel = "Channel memory"
 				}
 				href := webviews.AgentFileHref(string(agentSlug), f.RelPath)
-				ackKey := fmt.Sprintf("agent:%s:%s", agentSlug, f.RelPath)
 				notes = append(notes, webviews.AgentScopeMemoryNote{
 					RelPath:   f.RelPath,
 					Name:      f.Name,
@@ -1855,7 +1853,7 @@ func (s *Server) handleMemoryPageInner(w http.ResponseWriter, r *http.Request) {
 					SizeLabel: humanDecimalBytes(uint64(len(diskRaw))), // #nosec G115 -- non-negative string length
 					Href:      href,
 					BodyHTML:  webviews.RenderMarkdown(diskRaw, nil),
-					Risk:      webviews.RiskForItem(f.Flags, ackKey, href, snap.DismissedFlags),
+					Risk:      webviews.RiskOf(f.Flags),
 				})
 			}
 			stPtr := s.loadAgentState(agentSlug)
@@ -2733,7 +2731,8 @@ func (s *Server) handleMemoryBulk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, rawF := range form["f"] {
-		if strings.HasPrefix(strings.TrimSpace(rawF), "workspaces/") {
+		cleaned := filepath.ToSlash(filepath.Clean(strings.TrimSpace(rawF)))
+		if strings.HasPrefix(cleaned, "workspaces/") || cleaned == "workspaces" {
 			s.refuseAgentScopeWrite(w, r)
 			return
 		}
@@ -2817,11 +2816,23 @@ func (s *Server) handleMemoryBulk(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSaveDreamMemory(w http.ResponseWriter, r *http.Request) {
-	s.saveDreamForm(w, r, "/memory")
+	form, sessKey, ok := s.requireOwnerForm(w, r)
+	if !ok {
+		return
+	}
+	if strings.HasPrefix(strings.TrimSpace(form.Get("scope")), "agent:") || strings.HasPrefix(strings.TrimSpace(r.URL.Query().Get("scope")), "agent:") {
+		s.refuseAgentScopeWrite(w, r)
+		return
+	}
+	s.saveDreamFormValues(w, r, form, sessKey, "/memory")
 }
 
 func (s *Server) handleSaveDreamSettings(w http.ResponseWriter, r *http.Request) {
-	s.saveDreamForm(w, r, "/settings#dream")
+	form, sessKey, ok := s.requireOwnerForm(w, r)
+	if !ok {
+		return
+	}
+	s.saveDreamFormValues(w, r, form, sessKey, "/settings#dream")
 }
 
 func parseDreamScopeMode(raw string, fallback dream.ScopeMode) dream.ScopeMode {
@@ -2837,11 +2848,7 @@ func parseDreamScopeMode(raw string, fallback dream.ScopeMode) dream.ScopeMode {
 	}
 }
 
-func (s *Server) saveDreamForm(w http.ResponseWriter, r *http.Request, defaultNext string) {
-	form, sessKey, ok := s.requireOwnerForm(w, r)
-	if !ok {
-		return
-	}
+func (s *Server) saveDreamFormValues(w http.ResponseWriter, r *http.Request, form url.Values, sessKey, defaultNext string) {
 	prev := hubapi.ReadDreamConfig(s.state.Sources.Knowledge)
 	next := prev
 	next.Enabled = form.Get("enabled") == "1" || form.Get("enabled") == "on" || form.Get("enabled") == "true"

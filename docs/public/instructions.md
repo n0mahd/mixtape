@@ -62,6 +62,13 @@ Available modes:
 - `alongside`: always loads `AGENTS.md` as well as `CLAUDE.md`.
 - `never`: ignores `AGENTS.md` and loads only `CLAUDE.md`.
 
+## Persistent agent workspaces (`/agents`)
+
+If you connect persistent external agents (such as OpenBot, GrokBot, or Muse) on the **Agents** page (`/agents`), their backed-up instruction and identity files (`INSTRUCTIONS.md`, `SOUL.md`, `IDENTITY.md`, `USER.md`, `AGENTS.md`, `TOOLS.md`) also appear directly in the **Instructions** scope picker under the **Agents** group (`?scope=agent:<slug>`, alongside **Global** and **Projects**).
+
+- Agent scopes are read-only synced backups in Mixtape Hub and Mixtape Desktop's offline view; click **Open workspace** to inspect all backed-up files, sync status, or disconnect the workspace on `/agents/<slug>`.
+- See [External agent workspaces (`mxtp agents`)](/cli/#external-agent-workspaces-mxtp-agents) for CLI sync and daemon options.
+
 ## Editing from the terminal or an agent
 
 ```sh

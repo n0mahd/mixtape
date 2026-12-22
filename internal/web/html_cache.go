@@ -486,8 +486,8 @@ func (s *Server) computeLiveStateFP(route string) uint64 {
 		}
 	}
 
-	if route == "/mcp" && s.state.Gateway != nil {
-		if s.state.Gateway.Approvals != nil {
+	if (route == "/mcp" || route == "/agents") && s.state.Gateway != nil {
+		if route == "/mcp" && s.state.Gateway.Approvals != nil {
 			pending := s.state.Gateway.Approvals.ListPending()
 			writeU64(uint64(len(pending)))
 			for _, pa := range pending {

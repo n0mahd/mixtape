@@ -1419,6 +1419,64 @@ func TestAgentHelpersSanitizeAndGroupedScopes(t *testing.T) {
 		t.Fatalf("SanitizeAgentError expected [path] placeholder, got %q", gotErr)
 	}
 
+	slashTok := "/K7MDENGbPxRfiCYEXAMPLEKEYwJalrXUtnFEMIab"
+	b64Short := "dXNlcjpwYXNz"
+	b64Long := "QWxhZGRpbjpvcGVuIHNlc2FtZQ=="
+	jwtTok := "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJlMDA"
+	pemSample := "-----BEGIN RSA " + "PRIVATE KEY-----\nMIIEowIBAAKCAQEAabc\n-----END RSA " + "PRIVATE KEY-----"
+	cases := []struct {
+		name      string
+		in        string
+		wantSub   []string
+		forbidSub []string
+	}{
+		{
+			name:      "Bearer with tab and short token",
+			in:        "auth failed: Bearer\tmyShortTok123",
+			wantSub:   []string{"Bearer ••••"},
+			forbidSub: []string{"myShortTok123", "\t"},
+		},
+		{
+			name:      "URL userinfo stripped",
+			in:        "dial failed for https://alice:hunter2pass@openbot.example.test/mcp",
+			wantSub:   []string{"https://••••@openbot.example.test/mcp"},
+			forbidSub: []string{"alice", "hunter2pass"},
+		},
+		{
+			name:      "Authorization Basic long and short base64",
+			in:        "rejected Authorization: Basic " + b64Long + " and Basic " + b64Short,
+			wantSub:   []string{"Basic ••••"},
+			forbidSub: []string{b64Long, b64Short},
+		},
+		{
+			name:      "tokens containing slash, JWT, and PEM",
+			in:        "bad creds " + slashTok + " " + jwtTok + " " + pemSample,
+			wantSub:   []string{"••••"},
+			forbidSub: []string{slashTok, jwtTok, "MIIEowIBAAKCAQEAabc", "PRIVATE KEY"},
+		},
+		{
+			name:      "embedded prefixed filesystem paths",
+			in:        "err open(/home/alice/.openbot/openbot.db) sqlite3:/Users/alice/.openbot/db file:///home/alice/.openbot db=/home/alice/.openbot/state.db",
+			wantSub:   []string{"open([path])", "sqlite3:[path]", "file://[path]", "db=[path]"},
+			forbidSub: []string{"/home/alice", "/Users/alice", "openbot.db"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SanitizeAgentError(tc.in)
+			for _, w := range tc.wantSub {
+				if !strings.Contains(got, w) {
+					t.Errorf("SanitizeAgentError(%q) = %q, want substring %q", tc.in, got, w)
+				}
+			}
+			for _, bad := range tc.forbidSub {
+				if strings.Contains(got, bad) {
+					t.Errorf("SanitizeAgentError(%q) = %q, must not contain %q", tc.in, got, bad)
+				}
+			}
+		})
+	}
+
 	projects := []catalog.ProjectView{{Project: kernel.Slug("shop")}}
 	workspaces := []coreagents.WorkspaceView{{
 		Config: coreagents.WorkspaceConfig{

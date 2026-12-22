@@ -486,6 +486,10 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /agents/connect", s.handleAgentConnect)
 	mux.HandleFunc("GET /agents/{slug}", s.handleAgentDetail)
 	mux.HandleFunc("POST /agents/{slug}/remove", s.handleAgentRemove)
+	mux.HandleFunc("GET /agents/{slug}/remove", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", http.MethodPost)
+		s.writeForbiddenOrJSON(w, r, http.StatusMethodNotAllowed, "Use POST to disconnect an agent workspace.")
+	})
 
 	mux.HandleFunc("GET /settings", s.handleSettingsPage)
 	mux.HandleFunc("POST /settings", s.handleSettingsSave)

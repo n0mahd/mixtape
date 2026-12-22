@@ -224,31 +224,65 @@ func AgentProvidersList(selected string) []AgentProviderOption {
 	}
 }
 
-// SanitizeAgentError scrubs secrets, control characters, and local filesystem
-// paths from untrusted sync error text before rendering in HTML.
+// SanitizeAgentError scrubs secrets, control characters, URL userinfo, and
+// local filesystem paths from untrusted sync error text before rendering in HTML.
 func SanitizeAgentError(raw string) string {
-	cleaned := strings.TrimSpace(secret.MaskSecrets(raw))
-	if cleaned == "" {
-		return ""
-	}
-	var b strings.Builder
-	b.Grow(len(cleaned))
-	for _, r := range cleaned {
+	var norm strings.Builder
+	norm.Grow(len(raw))
+	for _, r := range raw {
 		if r < 0x20 || r == 0x7f {
-			b.WriteByte(' ')
+			norm.WriteByte(' ')
 			continue
 		}
-		b.WriteRune(r)
+		norm.WriteRune(r)
 	}
-	fields := strings.Fields(b.String())
+	collapsed := strings.Join(strings.Fields(norm.String()), " ")
+	if collapsed == "" {
+		return ""
+	}
+	cleaned := secret.MaskSecrets(redactPEMBlocks(collapsed))
+	fields := strings.Fields(cleaned)
 	out := make([]string, 0, len(fields))
+	afterAuthScheme := false
 	for _, tok := range fields {
 		trimmed := strings.Trim(tok, `"'()[]{}.,;:`)
+		lowTrim := strings.ToLower(trimmed)
+		if afterAuthScheme && trimmed != "" {
+			out = append(out, secret.Hidden)
+			afterAuthScheme = false
+			continue
+		}
+		if redacted, stripped, hadUserinfo := redactURLUserinfo(tok); hadUserinfo {
+			if secret.LooksLikeSecret(strings.Trim(stripped, `"'()[]{}.,;:`)) {
+				out = append(out, secret.Hidden)
+			} else {
+				out = append(out, redacted)
+			}
+			afterAuthScheme = false
+			continue
+		}
+		if trimmed != "" && secret.LooksLikeSecret(trimmed) {
+			out = append(out, secret.Hidden)
+			afterAuthScheme = false
+			continue
+		}
 		if looksLikeFilesystemPath(trimmed) {
 			out = append(out, "[path]")
+			afterAuthScheme = false
+			continue
+		}
+		if replaced, ok := redactEmbeddedPath(tok); ok {
+			out = append(out, replaced)
+			afterAuthScheme = false
 			continue
 		}
 		out = append(out, tok)
+		afterAuthScheme = lowTrim == "bearer" ||
+			lowTrim == "basic" ||
+			lowTrim == "token" ||
+			strings.HasSuffix(lowTrim, ":bearer") ||
+			strings.HasSuffix(lowTrim, ":basic") ||
+			strings.HasSuffix(lowTrim, ":token")
 	}
 	res := strings.Join(out, " ")
 	const maxRunes = 200
@@ -266,6 +300,103 @@ func SanitizeAgentError(raw string) string {
 		return trunc.String()
 	}
 	return res
+}
+
+func redactPEMBlocks(s string) string {
+	for {
+		start := strings.Index(s, "-----BEGIN")
+		if start < 0 {
+			return s
+		}
+		rest := s[start:]
+		if !strings.Contains(rest, "PRIVATE KEY") {
+			return s
+		}
+		if endIdx := strings.Index(rest, "-----END"); endIdx >= 0 {
+			afterEnd := rest[endIdx+len("-----END"):]
+			if closeDashes := strings.Index(afterEnd, "-----"); closeDashes >= 0 {
+				stop := start + endIdx + len("-----END") + closeDashes + len("-----")
+				s = s[:start] + secret.Hidden + s[stop:]
+				continue
+			}
+		}
+		return s[:start] + secret.Hidden
+	}
+}
+
+func redactURLUserinfo(tok string) (redacted, stripped string, ok bool) {
+	idx := strings.Index(tok, "://")
+	if idx < 0 {
+		return tok, tok, false
+	}
+	afterScheme := tok[idx+3:]
+	authEnd := strings.IndexAny(afterScheme, "/?#")
+	if authEnd < 0 {
+		authEnd = len(afterScheme)
+	}
+	at := strings.LastIndexByte(afterScheme[:authEnd], '@')
+	if at <= 0 {
+		return tok, tok, false
+	}
+	return tok[:idx+3] + secret.Hidden + afterScheme[at:], tok[:idx+3] + afterScheme[at+1:], true
+}
+
+func redactEmbeddedPath(tok string) (string, bool) {
+	if idx := strings.IndexByte(tok, '('); idx >= 0 {
+		if inner, ok := redactPathSuffix(tok[idx+1:]); ok {
+			return tok[:idx+1] + inner, true
+		}
+	}
+	if idx := strings.IndexByte(tok, '='); idx >= 0 {
+		if inner, ok := redactPathSuffix(tok[idx+1:]); ok {
+			return tok[:idx+1] + inner, true
+		}
+	}
+	if len(tok) >= len("file://") {
+		if idx := strings.Index(strings.ToLower(tok), "file://"); idx >= 0 {
+			prefix := tok[:idx+len("file://")]
+			rest := tok[idx+len("file://"):]
+			trimmedRest := strings.TrimRight(rest, `"'()[]{}.,;:`)
+			if trimmedRest != "" {
+				suffix := rest[len(trimmedRest):]
+				return prefix + "[path]" + suffix, true
+			}
+		}
+	}
+	for i := 0; i < len(tok); i++ {
+		if tok[i] != ':' {
+			continue
+		}
+		if strings.HasPrefix(tok[i:], "://") {
+			i += 2
+			continue
+		}
+		if inner, ok := redactPathSuffix(tok[i+1:]); ok {
+			return tok[:i+1] + inner, true
+		}
+	}
+	return tok, false
+}
+
+func redactPathSuffix(rest string) (string, bool) {
+	if rest == "" {
+		return rest, false
+	}
+	leadQuote := ""
+	body := rest
+	if body[0] == '"' || body[0] == '\'' {
+		leadQuote = body[:1]
+		body = body[1:]
+	}
+	trimmed := strings.TrimRight(body, `"'()[]{}.,;:`)
+	suffix := body[len(trimmed):]
+	if strings.HasPrefix(strings.ToLower(trimmed), "file://") {
+		return leadQuote + "file://[path]" + suffix, true
+	}
+	if looksLikeFilesystemPath(trimmed) {
+		return leadQuote + "[path]" + suffix, true
+	}
+	return rest, false
 }
 
 func looksLikeFilesystemPath(tok string) bool {

@@ -48,6 +48,10 @@ Agents like Claude Code write per-project memory notes locally on whichever mach
 > [!NOTE]
 > If a machine has its own local checkout of your knowledge repo, you can set `memory_store = "~/Knowledge"` in `~/.config/mixtape/client.toml` (or pass `--memory-store ~/Knowledge` to `mxtp pair`) so Claude Code's per-repo memory folders link directly into that checkout.
 
+## Persistent agent workspaces (`/agents`)
+
+Connected external agent workspaces managed on the **Agents** page (`/agents`) also appear in the **Memory** scope picker under the **Agents** group (`?scope=agent:<slug>`, alongside **Global** and **Projects**). Selecting an agent scope lets you search and read its backed-up `MEMORY.md`, `memory/**/*.md`, and channel memory notes read-only in Mixtape Hub or offline in Mixtape Desktop, with a direct link back to `/agents/<slug>` and [CLI sync (`mxtp agents`)](/cli/#external-agent-workspaces-mxtp-agents).
+
 ## Managing proposals from the CLI
 
 ```sh
