@@ -227,10 +227,21 @@ func TestReadBoundedRegularRejectsSymlinkedGrandparentAndAnchoredHelperAllowsAbo
 	}
 	gotCanon, err := ReadBoundedRegularUnder(anchorViaLink, filePath, 4096)
 	if err != nil {
-		t.Fatalf("ReadBoundedRegularUnder(canonical target) failed: %v", err)
+		t.Fatalf("ReadBoundedRegularUnder(raw canonical target) failed: %v", err)
 	}
 	if string(gotCanon) != "{\"ok\":true}\n" {
 		t.Fatalf("gotCanon %q, want %q", gotCanon, "{\"ok\":true}\n")
+	}
+	evalFilePath, err := filepath.EvalSymlinks(filePath)
+	if err != nil {
+		t.Fatalf("EvalSymlinks(filePath): %v", err)
+	}
+	gotEval, err := ReadBoundedRegularUnder(anchorViaLink, evalFilePath, 4096)
+	if err != nil {
+		t.Fatalf("ReadBoundedRegularUnder(EvalSymlinks target) failed: %v", err)
+	}
+	if string(gotEval) != "{\"ok\":true}\n" {
+		t.Fatalf("gotEval %q, want %q", gotEval, "{\"ok\":true}\n")
 	}
 
 	// Symlink AT anchor MUST be rejected even when target uses canonical path.
@@ -248,12 +259,28 @@ func TestReadBoundedRegularRejectsSymlinkedGrandparentAndAnchoredHelperAllowsAbo
 		t.Fatalf("ReadBoundedRegularUnder(non-dir anchor) = %v, want ErrNotDir", err)
 	}
 
-	// Symlink INSIDE anchor (intermediate dir or leaf) MUST fail with ErrSymlink.
+	// Symlink INSIDE anchor (intermediate dir or leaf) MUST fail with ErrSymlink,
+	// both via anchorViaLink and via realRoot (which on macOS uses /var/folders/...).
 	if _, err := ReadBoundedRegularUnder(anchorViaLink, filepath.Join(anchorViaLink, "claude-link", "settings.json"), 4096); !errors.Is(err, ErrSymlink) {
 		t.Fatalf("ReadBoundedRegularUnder(symlink intermediate) = %v, want ErrSymlink", err)
 	}
 	if _, err := ReadBoundedRegularUnder(anchorViaLink, filepath.Join(anchorViaLink, ".claude", "leaf-link.json"), 4096); !errors.Is(err, ErrSymlink) {
 		t.Fatalf("ReadBoundedRegularUnder(symlink leaf) = %v, want ErrSymlink", err)
+	}
+	if _, err := ReadBoundedRegularUnder(anchorViaLink, filepath.Join(realRoot, "claude-link", "settings.json"), 4096); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("ReadBoundedRegularUnder(realRoot symlink intermediate) = %v, want ErrSymlink", err)
+	}
+	if _, err := ReadBoundedRegularUnder(anchorViaLink, filepath.Join(realRoot, ".claude", "leaf-link.json"), 4096); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("ReadBoundedRegularUnder(realRoot symlink leaf) = %v, want ErrSymlink", err)
+	}
+	if _, err := CheckNoSymlinksUnder(anchorViaLink, filepath.Join(realRoot, "claude-link", "settings.json"), false); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("CheckNoSymlinksUnder(realRoot symlink intermediate) = %v, want ErrSymlink", err)
+	}
+	if _, err := CheckNoSymlinksUnder(anchorViaLink, filepath.Join(realRoot, ".claude", "leaf-link.json"), false); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("CheckNoSymlinksUnder(realRoot symlink leaf) = %v, want ErrSymlink", err)
+	}
+	if err := WriteAtomicUnder(anchorViaLink, filepath.Join(realRoot, "claude-link", "out.json"), []byte("bad"), 0o600); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("WriteAtomicUnder(realRoot symlink intermediate) = %v, want ErrSymlink", err)
 	}
 	// Cap, FIFO, directory target, and traversal/outside checks.
 	if _, err := ReadBoundedRegularUnder(anchorViaLink, viaSymlinkedAncestors, 4); !errors.Is(err, ErrTooLarge) {
@@ -403,5 +430,55 @@ func TestCheckNoSymlinksAlongAllowsSymlinkedHomeAncestor(t *testing.T) {
 	}
 	if err := WriteAtomicPath(symHomeTarget, []byte("bad"), 0o600); !errors.Is(err, ErrSymlink) {
 		t.Fatalf("WriteAtomicPath(child under symlinked HOME) = %v, want ErrSymlink", err)
+	}
+}
+
+func TestDarwinCanonRootPrefix(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		in     string
+		want   string
+		wantOK bool
+	}{
+		{in: "/var", want: "/private/var", wantOK: true},
+		{in: "/tmp", want: "/private/tmp", wantOK: true},
+		{in: "/etc", want: "/private/etc", wantOK: true},
+		{in: "/var/folders/ab/cd/T/test", want: "/private/var/folders/ab/cd/T/test", wantOK: true},
+		{in: "/tmp/x", want: "/private/tmp/x", wantOK: true},
+		{in: "/etc/x", want: "/private/etc/x", wantOK: true},
+		{in: "/var2/x", want: "", wantOK: false},
+		{in: "/tmp2/x", want: "", wantOK: false},
+		{in: "/etc2/x", want: "", wantOK: false},
+		{in: "/private/var/x", want: "", wantOK: false},
+		{in: "/private/tmp/x", want: "", wantOK: false},
+		{in: "var/x", want: "", wantOK: false},
+		{in: "./var/x", want: "", wantOK: false},
+		{in: "tmp/x", want: "", wantOK: false},
+		{in: "", want: "", wantOK: false},
+		{in: "/", want: "", wantOK: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.in, func(t *testing.T) {
+			t.Parallel()
+			got, ok := darwinCanonRootPrefix(tc.in)
+			if ok != tc.wantOK || got != tc.want {
+				t.Fatalf("darwinCanonRootPrefix(%q) = (%q, %v), want (%q, %v)", tc.in, got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+
+	// Verify pure string prefix mapping preserves un-resolved symlink segments below anchor.
+	canonAnchor := "/private/var/folders/ab/cd/T/anchor"
+	rawTargetWithSymlinkBelow := "/var/folders/ab/cd/T/anchor/symlink-dir/secret.txt"
+	darwinTarget, ok := darwinCanonRootPrefix(rawTargetWithSymlinkBelow)
+	if !ok {
+		t.Fatalf("darwinCanonRootPrefix(%q) returned false", rawTargetWithSymlinkBelow)
+	}
+	baseAnchor, relParts, matched := stripRawAnchorPrefix(canonAnchor, darwinTarget)
+	if !matched || baseAnchor != canonAnchor || len(relParts) != 2 || relParts[0] != "symlink-dir" || relParts[1] != "secret.txt" {
+		t.Fatalf("stripRawAnchorPrefix(%q, %q) = (%q, %v, %v), want (%q, [symlink-dir secret.txt], true)",
+			canonAnchor, darwinTarget, baseAnchor, relParts, matched, canonAnchor)
 	}
 }

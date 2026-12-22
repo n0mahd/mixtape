@@ -160,12 +160,7 @@ func CheckNoSymlinksUnder(anchor, target string, expectDir bool) (bool, error) {
 		return false, err
 	}
 
-	baseAnchor, relParts, ok := stripRawAnchorPrefix(rawAnchor, rawTarget)
-	if !ok && anchorExists {
-		if canonAnchor, evalErr := filepath.EvalSymlinks(rawAnchor); evalErr == nil {
-			baseAnchor, relParts, ok = stripRawAnchorPrefix(trimTrailingSlashes(canonAnchor), rawTarget)
-		}
-	}
+	baseAnchor, relParts, ok := matchAnchoredTarget(rawAnchor, rawTarget, anchorExists)
 	if !ok {
 		return false, fmt.Errorf("%w: %s is outside %s", ErrPathEscapes, target, anchor)
 	}
@@ -378,13 +373,7 @@ func resolveAnchoredFile(anchor, target string) (baseAnchor string, relParts []s
 		return "", nil, err
 	}
 
-	var ok bool
-	baseAnchor, relParts, ok = stripRawAnchorPrefix(rawAnchor, rawTarget)
-	if !ok && anchorExists {
-		if canonAnchor, evalErr := filepath.EvalSymlinks(rawAnchor); evalErr == nil {
-			baseAnchor, relParts, ok = stripRawAnchorPrefix(trimTrailingSlashes(canonAnchor), rawTarget)
-		}
-	}
+	baseAnchor, relParts, ok := matchAnchoredTarget(rawAnchor, rawTarget, anchorExists)
 	if !ok {
 		return "", nil, fmt.Errorf("%w: %s is outside %s", ErrPathEscapes, target, anchor)
 	}
@@ -392,6 +381,41 @@ func resolveAnchoredFile(anchor, target string) (baseAnchor string, relParts []s
 		return "", nil, &os.PathError{Op: "lstat", Path: rawAnchor, Err: os.ErrNotExist}
 	}
 	return baseAnchor, relParts, nil
+}
+
+// matchAnchoredTarget matches rawTarget against rawAnchor without ever calling
+// filepath.EvalSymlinks on rawTarget (so symlinks below anchor remain rejected).
+// Callers must validate rawAnchor with lstatAnchorDir beforehand so a symlink
+// at rawAnchor itself is never followed.
+func matchAnchoredTarget(rawAnchor, rawTarget string, anchorExists bool) (baseAnchor string, relParts []string, ok bool) {
+	baseAnchor, relParts, ok = stripRawAnchorPrefix(rawAnchor, rawTarget)
+	if ok || !anchorExists {
+		return baseAnchor, relParts, ok
+	}
+	canonAnchor, evalErr := filepath.EvalSymlinks(rawAnchor)
+	if evalErr != nil {
+		return "", nil, false
+	}
+	canonAnchor = trimTrailingSlashes(canonAnchor)
+	baseAnchor, relParts, ok = stripRawAnchorPrefix(canonAnchor, rawTarget)
+	if !ok && runtime.GOOS == "darwin" {
+		if darwinTarget, dok := darwinCanonRootPrefix(rawTarget); dok {
+			baseAnchor, relParts, ok = stripRawAnchorPrefix(canonAnchor, darwinTarget)
+		}
+	}
+	return baseAnchor, relParts, ok
+}
+
+// darwinCanonRootPrefix maps macOS firmlink/symlink top-level paths (/var, /tmp,
+// /etc and paths beneath them) to their /private-prefixed form via pure string
+// manipulation without touching the filesystem.
+func darwinCanonRootPrefix(p string) (string, bool) {
+	for _, root := range []string{"/var", "/tmp", "/etc"} {
+		if p == root || strings.HasPrefix(p, root+"/") {
+			return "/private" + p, true
+		}
+	}
+	return "", false
 }
 
 func openPinnedAnchorRoot(baseAnchor string) (*os.Root, error) {
