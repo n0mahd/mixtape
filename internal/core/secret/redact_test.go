@@ -350,6 +350,122 @@ func TestRedactFailClosedProseApostrophesAndEvenTrailingBackslashes(t *testing.T
 		}
 	})
 
+	t.Run("POSIX shell embedded single quotes across opening and continuation lines", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			lines   []string
+			leaked  []string
+			redacts int
+		}{
+			{
+				name: "backslash-quote on opening line",
+				lines: []string{
+					"Before.",
+					`SECRET_KEY='sk-proj-open'\''part`,
+					"open_bs_second_line_secret'",
+					"After.",
+				},
+				leaked:  []string{"sk-proj-open", "open_bs_second_line_secret"},
+				redacts: 2,
+			},
+			{
+				name: "double-quoted-apostrophe on opening line",
+				lines: []string{
+					"Before.",
+					`SECRET_KEY='sk-proj-open'"'"'part`,
+					"open_dq_second_line_secret'",
+					"After.",
+				},
+				leaked:  []string{"sk-proj-open", "open_dq_second_line_secret"},
+				redacts: 2,
+			},
+			{
+				name: "backslash-quote on continuation line",
+				lines: []string{
+					"Before.",
+					"SECRET_KEY='sk-proj-line1",
+					`cont_bs_mid'\''part`,
+					"cont_bs_final_secret'",
+					"After.",
+				},
+				leaked:  []string{"sk-proj-line1", "cont_bs_mid", "cont_bs_final_secret"},
+				redacts: 3,
+			},
+			{
+				name: "double-quoted-apostrophe on continuation line",
+				lines: []string{
+					"Before.",
+					"SECRET_KEY='sk-proj-line1",
+					`cont_dq_mid'"'"'part`,
+					"cont_dq_final_secret'",
+					"After.",
+				},
+				leaked:  []string{"sk-proj-line1", "cont_dq_mid", "cont_dq_final_secret"},
+				redacts: 3,
+			},
+			{
+				name: "single-line closed secret with POSIX escape and comment apostrophe",
+				lines: []string{
+					"Before.",
+					`SECRET_KEY='sk-proj-1234567890abcdefghijklmnop'\''bar' # don't`,
+					"After.",
+				},
+				leaked:  []string{"sk-proj-", "bar"},
+				redacts: 1,
+			},
+			{
+				name: "single-line closed secret with double-quoted apostrophe and comment apostrophe",
+				lines: []string{
+					"Before.",
+					`SECRET_KEY='sk-proj-1234567890abcdefghijklmnop'"'"'bar' # don't`,
+					"After.",
+				},
+				leaked:  []string{"sk-proj-", "bar"},
+				redacts: 1,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, ok := secret.RedactFailClosed(strings.Join(tc.lines, "\n"), "")
+				if !ok {
+					t.Fatalf("expected ok=true for %s", tc.name)
+				}
+				for _, bad := range tc.leaked {
+					if strings.Contains(got, bad) {
+						t.Fatalf("leaked fragment %q:\n%s", bad, got)
+					}
+				}
+				wantParts := []string{"Before."}
+				for range tc.redacts {
+					wantParts = append(wantParts, secret.DefaultRedactedLineMarker)
+				}
+				wantParts = append(wantParts, "After.")
+				want := strings.Join(wantParts, "\n")
+				if got != want {
+					t.Fatalf("unexpected output:\n got: %q\nwant: %q", got, want)
+				}
+			})
+		}
+	})
+
+	t.Run("benign closed single-quoted assignment with comment apostrophe stays untouched", func(t *testing.T) {
+		in := strings.Join([]string{
+			"Before.",
+			`SECRET_KEY='foo' # don't`,
+			`SECRET_KEY='foo'\''bar' # don't`,
+			`SECRET_KEY='foo'"'"'bar' # don't`,
+			"After.",
+		}, "\n")
+		got, ok := secret.RedactFailClosed(in, "")
+		if !ok {
+			t.Fatal("expected ok=true for benign closed single-quoted assignments with comment apostrophes")
+		}
+		if got != in {
+			t.Fatalf("benign closed single-quoted assignments altered:\n got: %q\nwant: %q", got, in)
+		}
+	})
+
 	t.Run("even trailing backslashes do not swallow next safe line", func(t *testing.T) {
 		fakeTok := "sk-proj-" + "1234567890abcdefghijklmnop"
 		in := strings.Join([]string{
@@ -394,6 +510,26 @@ func TestRedactFailClosedRejectsAmbiguousAndInvalidMarker(t *testing.T) {
 		{
 			name:   "unterminated single-quoted multiline secret starting on next line",
 			text:   "SECRET_KEY='\nactual_secret_body",
+			marker: "",
+		},
+		{
+			name:   "unterminated single-quoted multiline secret with POSIX backslash-quote on opening line",
+			text:   "SECRET_KEY='foo'\\''bar\nunterminated_second_line",
+			marker: "",
+		},
+		{
+			name:   "unterminated single-quoted multiline secret with POSIX double-quoted apostrophe on opening line",
+			text:   "SECRET_KEY='foo'\"'\"'bar\nunterminated_second_line",
+			marker: "",
+		},
+		{
+			name:   "unterminated single-quoted multiline secret with POSIX backslash-quote on continuation line",
+			text:   "SECRET_KEY='line1\nmid'\\''part\nstill_unterminated",
+			marker: "",
+		},
+		{
+			name:   "unterminated single-quoted multiline secret with POSIX double-quoted apostrophe on continuation line",
+			text:   "SECRET_KEY='line1\nmid'\"'\"'part\nstill_unterminated",
 			marker: "",
 		},
 		{

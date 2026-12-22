@@ -562,6 +562,14 @@ func hasUnescapedSingleQuote(s string) bool {
 			continue
 		}
 		if s[i] == '\'' {
+			if i+3 < len(s) && s[i+1] == '\\' && s[i+2] == '\'' && s[i+3] == '\'' {
+				i += 3
+				continue
+			}
+			if i+4 < len(s) && s[i+1] == '"' && s[i+2] == '\'' && s[i+3] == '"' && s[i+4] == '\'' {
+				i += 4
+				continue
+			}
 			if i+1 < len(s) && s[i+1] == '\'' {
 				i++
 				continue
