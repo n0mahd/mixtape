@@ -268,3 +268,90 @@ func TestBoardFullPageReaderAndActions(t *testing.T) {
 		t.Fatalf("plain POST /board/action expected 303 /board?queued=1, got %d %q", redirRes.StatusCode, redirRes.Header.Get("Location"))
 	}
 }
+
+func TestBoardWaitingOnSubagentsRendersAsRunning(t *testing.T) {
+	t.Parallel()
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	rep := board.MachineReport{
+		SchemaVersion: board.SchemaVersion,
+		MachineID:     "devbox-1",
+		MachineName:   "devbox-1",
+		CollectedAt:   1_800_000_000,
+		Projects: []board.Project{
+			{ProjectID: "p-1", Title: "mixtape", RepoName: "mixtape"},
+		},
+		Threads: []board.Thread{
+			{
+				ThreadID:       "thr-completed-subagents",
+				ProjectID:      "p-1",
+				Title:          "Coordinator Completed Turn With Subagents",
+				Status:         board.ThreadCompleted,
+				UpdatedAt:      "1m ago",
+				SubagentCounts: board.SubagentCounts{Running: 2, Completed: 1, Total: 3},
+			},
+			{
+				ThreadID:       "thr-idle-subagents",
+				ProjectID:      "p-1",
+				Title:          "Coordinator Idle With Subagents",
+				Status:         board.ThreadIdle,
+				UpdatedAt:      "2m ago",
+				SubagentCounts: board.SubagentCounts{Running: 1, Total: 1},
+			},
+			{
+				ThreadID:       "thr-human-waiting",
+				ProjectID:      "p-1",
+				Title:          "Thread Waiting On Human Blocker",
+				Status:         board.ThreadWaitingOnYou,
+				UpdatedAt:      "3m ago",
+				SubagentCounts: board.SubagentCounts{Running: 1, Total: 1},
+			},
+			{
+				ThreadID:       "thr-completed-clean",
+				ProjectID:      "p-1",
+				Title:          "Thread Completed Cleanly",
+				Status:         board.ThreadCompleted,
+				UpdatedAt:      "4m ago",
+				SubagentCounts: board.SubagentCounts{Running: 0, Completed: 2, Total: 2},
+			},
+		},
+	}
+	if _, err := env.state.Board.UpsertReport(rep); err != nil {
+		t.Fatalf("UpsertReport: %v", err)
+	}
+
+	res, body := env.do(http.MethodGet, "/board?tab=running", nil, map[string]string{"Accept": "text/html"})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET /board?tab=running status = %d", res.StatusCode)
+	}
+
+	assertRow := func(threadID, wantClass, wantLED, wantLabel string) {
+		t.Helper()
+		marker := `data-thread-id="` + threadID + `"`
+		idx := strings.Index(body, marker)
+		if idx < 0 {
+			t.Fatalf("missing thread row %q in /board HTML", threadID)
+		}
+		btnStart := strings.LastIndex(body[:idx], "<button")
+		btnEnd := strings.Index(body[idx:], "</button>")
+		if btnStart < 0 || btnEnd < 0 {
+			t.Fatalf("could not isolate button markup for %q", threadID)
+		}
+		rowHTML := body[btnStart : idx+btnEnd]
+		if !strings.Contains(rowHTML, `class="board-list-row `+wantClass+`"`) {
+			t.Errorf("%s: expected row class %q in %s", threadID, wantClass, rowHTML)
+		}
+		if !strings.Contains(rowHTML, `class="board-led `+wantLED+`"`) {
+			t.Errorf("%s: expected LED class %q in %s", threadID, wantLED, rowHTML)
+		}
+		if !strings.Contains(rowHTML, `>`+wantLabel+`</span>`) {
+			t.Errorf("%s: expected status label %q in %s", threadID, wantLabel, rowHTML)
+		}
+	}
+
+	assertRow("thr-completed-subagents", "working", "pulse", "Running")
+	assertRow("thr-idle-subagents", "working", "pulse", "Running")
+	assertRow("thr-human-waiting", "waiting", "warn", "Waiting on you")
+	assertRow("thr-completed-clean", "completed", "live", "Completed")
+}

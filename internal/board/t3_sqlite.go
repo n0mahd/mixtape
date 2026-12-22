@@ -465,7 +465,7 @@ func appendThreadQueries(sql *strings.Builder, tables map[string]bool) {
 	}
 
 	if tables["orchestration_v2_projection_messages"] {
-		appendAssistantMessageQuery(sql, tables["orchestration_v2_projection_runs"])
+		appendAssistantMessageQuery(sql, tables)
 	}
 }
 
@@ -510,13 +510,19 @@ func buildThreadMessagesSQL() string {
 	)
 }
 
-func appendAssistantMessageQuery(sql *strings.Builder, hasRuns bool) {
+func appendAssistantMessageQuery(sql *strings.Builder, tables map[string]bool) {
 	notRunningClause := ""
-	if hasRuns {
-		notRunningClause = " AND COALESCE((SELECT lower(r2.status) FROM orchestration_v2_projection_runs r2 " +
+	if tables["orchestration_v2_projection_runs"] {
+		notRunningClause += " AND COALESCE((SELECT lower(r2.status) FROM orchestration_v2_projection_runs r2 " +
 			"WHERE r2.thread_id = t.thread_id " +
 			"ORDER BY (r2.completed_at IS NULL) DESC, r2.completed_at DESC, r2.ordinal DESC, r2.run_id DESC LIMIT 1), '') " +
-			"NOT IN ('running', 'queued', 'preparing', 'starting')"
+			"NOT IN ('running', 'queued', 'preparing', 'starting', 'waiting', 'waiting_for_children')"
+	}
+	if tables["orchestration_v2_projection_subagents"] {
+		notRunningClause += " AND NOT EXISTS (" +
+			"SELECT 1 FROM orchestration_v2_projection_subagents s " +
+			"WHERE s.thread_id = t.thread_id " +
+			"AND s.status IN ('running', 'queued', 'preparing', 'starting', 'waiting', 'pending'))"
 	}
 
 	activeWhere := sqlActiveThreadWhere()

@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -987,5 +988,108 @@ func TestDuplicateOriginAndWebSocketURIValidation(t *testing.T) {
 		if err := writeWebSocketUpgradeRequest(&buf, wsReq, "127.0.0.1:3773", badURI); err == nil {
 			t.Fatalf("writeWebSocketUpgradeRequest(%q) expected error, got nil", badURI)
 		}
+	}
+}
+
+func TestOverlayCoreGroupBoardWorkWaitingAndSubagents(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed in test environment")
+	}
+
+	absCore, err := filepath.Abs(filepath.Join("assets", "overlay-core.js"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	script := `
+import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+const { groupBoardWork } = await import(pathToFileURL(process.argv[1]).href);
+
+const board = {
+  machine_name: "devbox",
+  environment_id: "env-1",
+  collected_at: 1800000000,
+  projects: [{ project_id: "p1", title: "Mixtape", repo_name: "mixtape" }],
+  threads: [
+    {
+      thread_id: "thr-completed-subagents",
+      project_id: "p1",
+      title: "Coordinator with running subagents",
+      status: "completed",
+      unsettled: true,
+      updated_at: "2026-12-20T01:10:00Z",
+      subagent_counts: { running: 2, completed: 1, failed: 0, total: 3 },
+      pull_requests: [{ number: 101, state: "open", url: "https://github.com/n0mahd/mixtape/pull/101" }],
+    },
+    {
+      thread_id: "thr-waiting",
+      project_id: "p1",
+      title: "Waiting thread",
+      status: "waiting",
+      updated_at: "2026-12-20T01:11:00Z",
+    },
+    {
+      thread_id: "thr-waiting-children",
+      project_id: "p1",
+      title: "Waiting for children thread",
+      status: "waiting_for_children",
+      updated_at: "2026-12-20T01:12:00Z",
+    },
+    {
+      thread_id: "thr-unsettled-idle",
+      project_id: "p1",
+      title: "Unsettled idle thread",
+      status: "idle",
+      unsettled: true,
+      updated_at: "2026-12-20T01:20:00Z",
+    },
+    {
+      thread_id: "thr-completed-clean",
+      project_id: "p1",
+      title: "Completed clean thread",
+      status: "completed",
+      updated_at: "2026-12-20T01:05:00Z",
+      subagent_counts: { running: 0, completed: 2, failed: 0, total: 2 },
+    },
+    {
+      thread_id: "thr-merged-unsettled",
+      project_id: "p1",
+      title: "Merged awaiting deploy",
+      status: "completed",
+      unsettled: true,
+      updated_at: "2026-12-20T01:15:00Z",
+      subagent_counts: { running: 1, completed: 0, failed: 0, total: 1 },
+      pull_requests: [{ number: 102, state: "merged", url: "https://github.com/n0mahd/mixtape/pull/102" }],
+    },
+  ],
+};
+
+const model = groupBoardWork(board, { nowMs: Date.parse("2026-12-20T02:00:00Z") });
+const workingIds = model.groups.working.map((it) => it.threadId);
+assert.deepEqual(
+  workingIds,
+  ["thr-waiting-children", "thr-waiting", "thr-completed-subagents", "thr-unsettled-idle"],
+  "waiting/waiting_for_children/running-subagents threads must land in groups.working at rank 2 ahead of unsettled idle rank 3",
+);
+assert.deepEqual(
+  model.groups.done.map((it) => it.threadId),
+  ["thr-completed-clean"],
+  "completed thread without running subagents must remain in groups.done",
+);
+assert.deepEqual(
+  model.groups.mergedAwaitingDeploy.map((it) => it.threadId),
+  ["thr-merged-unsettled"],
+  "Merged != Done invariant must still hold for merged PR threads",
+);
+assert.equal(model.groups.readyForReview.length, 0);
+`
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	//nolint:gosec // G204: test invokes local node binary with fixed inline module script and checked-in asset path.
+	cmd := exec.CommandContext(ctx, nodeBin, "--input-type=module", "-e", script, absCore)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("overlay-core.js groupBoardWork test failed: %v\n%s", err, string(out))
 	}
 }

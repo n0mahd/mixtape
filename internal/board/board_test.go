@@ -2009,3 +2009,203 @@ PRAGMA wal_checkpoint(TRUNCATE);
 		}
 	}
 }
+
+func TestWaitingAndSubagentCoordinatorThreadsMarkedActive(t *testing.T) {
+	sqlite3Bin := FindSQLite3Binary()
+	if sqlite3Bin == "" {
+		t.Skip("sqlite3 CLI not installed in test environment")
+	}
+
+	tmp := t.TempDir()
+	userdata := filepath.Join(tmp, "t3-userdata")
+	ws := filepath.Join(tmp, "workspace-repo")
+	if err := os.MkdirAll(userdata, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(ws, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	dbPath := filepath.Join(userdata, "statev2.sqlite")
+	schemaAndData := fmt.Sprintf(`
+CREATE TABLE projection_projects (
+  project_id TEXT PRIMARY KEY,
+  title TEXT,
+  workspace_root TEXT,
+  updated_at TEXT,
+  deleted_at TEXT,
+  archived_at TEXT
+);
+CREATE TABLE orchestration_v2_projection_threads (
+  thread_id TEXT PRIMARY KEY,
+  project_id TEXT,
+  title TEXT,
+  updated_at TEXT,
+  deleted_at TEXT,
+  archived_at TEXT,
+  payload_json TEXT
+);
+CREATE TABLE orchestration_v2_projection_runs (
+  run_id TEXT PRIMARY KEY,
+  thread_id TEXT,
+  status TEXT,
+  ordinal INTEGER,
+  completed_at TEXT
+);
+CREATE TABLE orchestration_v2_projection_subagents (
+  subagent_id TEXT PRIMARY KEY,
+  thread_id TEXT,
+  status TEXT
+);
+CREATE TABLE orchestration_v2_projection_runtime_requests (
+  runtime_request_id TEXT PRIMARY KEY,
+  thread_id TEXT,
+  kind TEXT,
+  status TEXT,
+  created_at TEXT,
+  payload_json TEXT
+);
+CREATE TABLE orchestration_v2_projection_turn_items (
+  turn_item_id TEXT PRIMARY KEY,
+  thread_id TEXT,
+  type TEXT,
+  status TEXT,
+  updated_at TEXT,
+  payload_json TEXT
+);
+CREATE TABLE orchestration_v2_projection_messages (
+  message_id TEXT PRIMARY KEY,
+  thread_id TEXT,
+  role TEXT,
+  created_at TEXT,
+  payload_json TEXT
+);
+
+INSERT INTO projection_projects VALUES ('proj-1', 'Mixtape', '%s', '2026-12-20T01:00:00.000Z', NULL, NULL);
+
+-- 1. Coordinator with completed run + live subagent row + question-like assistant message:
+--    must be promoted to ThreadActive and NOT classified as assistant_question.
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-parent-subagent', 'proj-1', 'Coordinator with running subagent', '2026-12-20T01:30:00.000Z', NULL, NULL,
+  '{"unsettledAt":"2026-12-20T01:20:00.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_runs VALUES ('run-ps', 'thr-parent-subagent', 'completed', 1, '2026-12-20T01:29:00.000Z');
+INSERT INTO orchestration_v2_projection_subagents VALUES ('sub-live-1', 'thr-parent-subagent', 'running');
+INSERT INTO orchestration_v2_projection_messages VALUES (
+  'msg-ps', 'thr-parent-subagent', 'assistant', '2026-12-20T01:29:00.000Z',
+  '{"text":"Dispatched worker subagent. Should we merge once green?\n\n- **Option A**: Auto-merge\n- **Option B**: Wait for review"}'
+);
+
+-- 2. Coordinator with completed run + active child thread in lineage (no subagent table row):
+--    must be promoted to ThreadActive.
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-parent-child', 'proj-1', 'Coordinator with active child thread', '2026-12-20T01:28:00.000Z', NULL, NULL,
+  '{"unsettledAt":"2026-12-20T01:18:00.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_runs VALUES ('run-pc', 'thr-parent-child', 'completed', 1, '2026-12-20T01:27:00.000Z');
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-child-active', 'proj-1', 'Child worker', '2026-12-20T01:28:30.000Z', NULL, NULL,
+  '{"lineage":{"parentThreadId":"thr-parent-child","rootThreadId":"thr-parent-child","relationshipToParent":"subagent"},"unsettledAt":"2026-12-20T01:27:30.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_runs VALUES ('run-ca', 'thr-child-active', 'running', 1, NULL);
+
+-- 3. Thread with run status 'waiting' and zero blockers -> ThreadActive.
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-waiting-clean', 'proj-1', 'Waiting run no blockers', '2026-12-20T01:26:00.000Z', NULL, NULL,
+  '{"unsettledAt":"2026-12-20T01:25:00.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_runs VALUES ('run-wc', 'thr-waiting-clean', 'waiting', 1, NULL);
+
+-- 4. Thread with run status 'waiting_for_children' and zero blockers -> ThreadActive.
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-waiting-children', 'proj-1', 'Waiting for children', '2026-12-20T01:25:00.000Z', NULL, NULL,
+  '{"unsettledAt":"2026-12-20T01:24:00.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_runs VALUES ('run-wfc', 'thr-waiting-children', 'waiting_for_children', 1, NULL);
+
+-- 5. Thread with secret_request blocker stays ThreadWaitingOnYou.
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-secret-blocker', 'proj-1', 'Secret blocker', '2026-12-20T01:24:00.000Z', NULL, NULL,
+  '{"unsettledAt":"2026-12-20T01:23:00.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_runs VALUES ('run-sb', 'thr-secret-blocker', 'waiting', 1, NULL);
+INSERT INTO orchestration_v2_projection_runtime_requests VALUES (
+  'req-sb', 'thr-secret-blocker', 'secret', 'pending', '2026-12-20T01:24:00.000Z',
+  '{"title":"Deploy Token","reason":"Needed to push"}'
+);
+
+-- 6. Thread with approval_request blocker (even with running subagent) stays ThreadWaitingOnYou.
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-approval-blocker', 'proj-1', 'Approval blocker', '2026-12-20T01:23:00.000Z', NULL, NULL,
+  '{"unsettledAt":"2026-12-20T01:22:00.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_runs VALUES ('run-ab', 'thr-approval-blocker', 'completed', 1, '2026-12-20T01:22:30.000Z');
+INSERT INTO orchestration_v2_projection_subagents VALUES ('sub-ab-1', 'thr-approval-blocker', 'running');
+INSERT INTO orchestration_v2_projection_turn_items VALUES (
+  'ti-ab', 'thr-approval-blocker', 'approval_request', 'pending', '2026-12-20T01:23:00.000Z',
+  '{"requestId":"req-ab","title":"Approve shell command"}'
+);
+
+-- 7. Thread with failed run (even with running subagent) stays ThreadFailed.
+INSERT INTO orchestration_v2_projection_threads VALUES (
+  'thr-failed-subagent', 'proj-1', 'Failed with subagent', '2026-12-20T01:21:00.000Z', NULL, NULL,
+  '{"unsettledAt":"2026-12-20T01:20:00.000Z"}'
+);
+INSERT INTO orchestration_v2_projection_runs VALUES ('run-fs', 'thr-failed-subagent', 'failed', 1, '2026-12-20T01:21:00.000Z');
+INSERT INTO orchestration_v2_projection_subagents VALUES ('sub-fs-1', 'thr-failed-subagent', 'running');
+`, strings.ReplaceAll(ws, "'", "''"))
+
+	ctx := context.Background()
+	//nolint:gosec // G204: test seeds a temporary sqlite3 database inside t.TempDir().
+	initCmd := exec.CommandContext(ctx, sqlite3Bin, dbPath)
+	initCmd.Stdin = strings.NewReader(schemaAndData)
+	if out, err := initCmd.CombinedOutput(); err != nil {
+		t.Fatalf("sqlite3 seed failed: %v: %s", err, string(out))
+	}
+
+	report, err := CollectMachineBoard(ctx, CollectorConfig{
+		T3UserdataDir: userdata,
+		MachineID:     "devbox-1",
+		MachineName:   "Dev Box 1",
+		SQLite3Bin:    sqlite3Bin,
+		SQLiteTimeout: DefaultSQLiteTimeout,
+		Now:           func() time.Time { return time.Date(2026, 12, 20, 1, 35, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("CollectMachineBoard failed: %v", err)
+	}
+
+	byID := make(map[string]coreboard.Thread, len(report.Threads))
+	for _, th := range report.Threads {
+		byID[th.ThreadID] = th
+	}
+
+	wantStatus := map[string]coreboard.ThreadStatus{
+		"thr-parent-subagent":  coreboard.ThreadActive,
+		"thr-parent-child":     coreboard.ThreadActive,
+		"thr-child-active":     coreboard.ThreadActive,
+		"thr-waiting-clean":    coreboard.ThreadActive,
+		"thr-waiting-children": coreboard.ThreadActive,
+		"thr-secret-blocker":   coreboard.ThreadWaitingOnYou,
+		"thr-approval-blocker": coreboard.ThreadWaitingOnYou,
+		"thr-failed-subagent":  coreboard.ThreadFailed,
+	}
+	for tid, want := range wantStatus {
+		th, ok := byID[tid]
+		if !ok {
+			t.Fatalf("missing thread %s in report", tid)
+		}
+		if th.Status != want {
+			t.Errorf("thread %s status = %q, want %q (blockers=%+v, subagents=%+v)", tid, th.Status, want, th.Blockers, th.SubagentCounts)
+		}
+	}
+
+	if len(byID["thr-parent-subagent"].Blockers) != 0 {
+		t.Errorf("thr-parent-subagent must not be falsely classified as assistant_question: blockers=%+v", byID["thr-parent-subagent"].Blockers)
+	}
+	for _, need := range report.WaitingOnYou {
+		if need.ThreadID == "thr-parent-subagent" && need.Kind == coreboard.BlockerAssistantQuestion {
+			t.Errorf("thr-parent-subagent leaked into WaitingOnYou as assistant_question: %+v", need)
+		}
+	}
+}
