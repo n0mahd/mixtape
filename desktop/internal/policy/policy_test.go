@@ -177,9 +177,21 @@ func TestOnHubAndHubPathURL(t *testing.T) {
 	if err != nil || got.String() != hub+"/cookies" {
 		t.Fatalf("HubPathURL = (%v, %v)", got, err)
 	}
-	for _, badPath := range []string{"", "cookies", "//evil.example/a", "/a//b", "/a?b=1", "/a#b", "/a/..", "/a b"} {
+	for _, badPath := range []string{"", "cookies", "//evil.example/a", "/a//b", "/a?b=1", "/a#b", "/a/..", "/a b", "/./a", "/a/.", "/a..b"} {
 		if _, err := HubPathURL(hub, badPath); err == nil {
 			t.Errorf("HubPathURL(%q) succeeded, want error", badPath)
+		}
+	}
+	for _, detailPath := range []string{
+		"/instructions/global/AGENTS.md",
+		"/memory/foo.md",
+		"/skills/project:slug/name",
+		"/skills/private/name/files/SKILL.md",
+		"/agents/openbot-ops",
+		"/artifacts/my-report/v/2",
+	} {
+		if gotP, err := ValidateOpenPath(detailPath); err != nil || gotP != detailPath {
+			t.Errorf("ValidateOpenPath(%q) = (%q, %v), want (%q, nil)", detailPath, gotP, err, detailPath)
 		}
 	}
 }
@@ -430,7 +442,7 @@ func TestIsLocalFirstPathMatrix(t *testing.T) {
 		"/skills",
 		"/skills?scope=global",
 		"/skills/global/tdd",
-		"/skills/global/tdd/drawer",
+		"/skills/project:my-repo/tdd",
 		"/skills/global/tdd/files/SKILL.md",
 		"/skills/global/tdd/files/references/guide.md",
 		"/instructions",
@@ -438,14 +450,18 @@ func TestIsLocalFirstPathMatrix(t *testing.T) {
 		"/memory",
 		"/memory/index.md",
 		"/hooks",
-		"/hooks/global/my-hook",
 		"/mcp",
 		"/mcp?scope=global",
 		"/subagents",
 		"/subagents/reviewer",
+		"/agents",
+		"/agents/openbot-ops",
+		"/agents/openbot-ops?file=SOUL.md",
 		"/artifacts",
 		"/artifacts/my-report",
 		"/artifacts/my-report?tab=versions&v=2",
+		"/artifacts/my-report/v/1",
+		"/artifacts/my-report/v/42?tab=files",
 		"/_desktop/this-machine",
 		"/_desktop/this-machine#updates",
 	}
@@ -472,7 +488,8 @@ func TestIsLocalFirstPathMatrix(t *testing.T) {
 		"/artifacts?live=1",
 		"/artifacts/my-report?tab=files&live=1",
 		"/_desktop/this-machine?live=1",
-		// Skills write / live subpaths
+		// Skills write / live / fragment subpaths (drawer is not served by localui)
+		"/skills/global/tdd/drawer",
 		"/skills/new",
 		"/skills/edit",
 		"/skills/delete",
@@ -509,7 +526,8 @@ func TestIsLocalFirstPathMatrix(t *testing.T) {
 		"/memory/index.md/edit",
 		"/memory/index.md/delete",
 		"/memory/index.md/duplicate",
-		// Hooks write subpaths
+		// Hooks subpaths (localui only serves /hooks)
+		"/hooks/global/my-hook",
 		"/hooks/new",
 		"/hooks/new/import",
 		"/hooks/global/my-hook/edit",
@@ -524,12 +542,20 @@ func TestIsLocalFirstPathMatrix(t *testing.T) {
 		"/mcp/global/srv/tools",
 		"/mcp/approve",
 		"/mcp/connect",
-		// Subagents & artifacts write/live subpaths
+		// Subagents, agents & artifacts write/live/invalid subpaths
 		"/subagents/new",
 		"/subagents/reviewer/edit",
 		"/subagents/reviewer/delete",
+		"/agents/connect",
+		"/agents/new",
+		"/agents/openbot/remove",
+		"/agents/openbot/extra",
 		"/artifacts/domains",
+		"/artifacts/domains/v/1",
 		"/artifacts/upload",
+		"/artifacts/my-report/v/0",
+		"/artifacts/my-report/v/abc",
+		"/artifacts/my-report/v/99999999999",
 		"/artifacts/my-report/export",
 		"/artifacts/my-report/export.zip",
 		"/artifacts/my-report/delete",
@@ -785,10 +811,18 @@ func TestBuildInitScriptWithLocalAndBuildLocalInitScript(t *testing.T) {
 		`__MIXTAPE_PASSKEY_BUSY__`,
 		`stopImmediatePropagation`,
 		`hasLiveQueryParam`,
+		`addDocListener("mixtape:pjax", resetDirty, true)`,
+		`section === "agents"`,
 	} {
 		if !strings.Contains(hubScript, needle) {
 			t.Errorf("BuildInitScriptWithLocal(..., true) missing %q", needle)
 		}
+	}
+	if strings.Contains(hubScript, "mixtape:navigated") {
+		t.Error("bridge.js must listen for mixtape:pjax, not nonexistent mixtape:navigated")
+	}
+	if strings.Contains(hubScript, `=== "drawer"`) {
+		t.Error("bridge.js isLocalFirstPath must not include /skills/.../drawer")
 	}
 	// Hub script without local mode keeps LOCAL_MODE_ENABLED = false.
 	hubDisabled := BuildInitScript(hubOrigin, "encrypted-vault", "", hubNonce)

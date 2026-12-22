@@ -31,6 +31,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/n0mahd/mixtape/internal/safefs"
 )
 
 const (
@@ -1076,8 +1078,103 @@ func applyLinuxExtracted(extractDir, exePath, installDir, home string, renameFn 
 			_ = closeErr
 		}
 	}
-	_ = home
+	updateLinuxDesktopMetadataBestEffort(extractDir, exePath, home)
 	return nil
+}
+
+func rewriteDesktopEntry(template, exePath string) string {
+	var escaped strings.Builder
+	escaped.Grow(len(exePath))
+	for _, c := range exePath {
+		switch c {
+		case '\\':
+			escaped.WriteString(`\\`)
+		case '"':
+			escaped.WriteString(`\"`)
+		case '$':
+			escaped.WriteString(`\$`)
+		case '`':
+			escaped.WriteString("\\`")
+		case '%':
+			escaped.WriteString("%%")
+		default:
+			escaped.WriteRune(c)
+		}
+	}
+	esc := escaped.String()
+
+	if template == "" {
+		return ""
+	}
+	trimmed := strings.TrimSuffix(template, "\n")
+	trimmed = strings.TrimSuffix(trimmed, "\r")
+	var out strings.Builder
+	out.Grow(len(template) + len(esc))
+	for rawLine := range strings.SplitSeq(trimmed, "\n") {
+		line := strings.TrimSuffix(rawLine, "\r")
+		if line == "Exec=mixtape-desktop %u" {
+			out.WriteString(`Exec="`)
+			out.WriteString(esc)
+			out.WriteString("\" %u\n")
+		} else {
+			out.WriteString(line)
+			out.WriteByte('\n')
+		}
+	}
+	return out.String()
+}
+
+func updateLinuxDesktopMetadataBestEffort(extractDir, exePath, home string) {
+	var dataHome string
+	if xdg := os.Getenv("XDG_DATA_HOME"); xdg != "" && filepath.IsAbs(xdg) {
+		dataHome = filepath.Clean(xdg)
+	} else if home != "" && filepath.IsAbs(home) {
+		dataHome = filepath.Join(filepath.Clean(home), ".local", "share")
+	}
+	if dataHome == "" {
+		return
+	}
+
+	desktopSrc := filepath.Join(extractDir, "mixtape.desktop")
+	if isNonEmptyRegularFile(desktopSrc) {
+		if text, err := os.ReadFile(desktopSrc); err == nil { // #nosec G304 -- validated extracted archive file
+			rendered := rewriteDesktopEntry(string(text), exePath)
+			appsDir := filepath.Join(dataHome, "applications")
+			writeMetadataFileBestEffort(appsDir, "mixtape.desktop", []byte(rendered))
+		}
+	}
+
+	iconSrc := filepath.Join(extractDir, "icon-512.png")
+	if isNonEmptyRegularFile(iconSrc) {
+		if data, err := os.ReadFile(iconSrc); err == nil { // #nosec G304 -- validated extracted archive file
+			iconsDir := filepath.Join(dataHome, "icons", "hicolor", "512x512", "apps")
+			writeMetadataFileBestEffort(iconsDir, "mixtape.png", data)
+		}
+	}
+}
+
+func writeMetadataFileBestEffort(dir, filename string, data []byte) {
+	if err := safefs.CheckNoSymlinksAlong(dir); err != nil {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil { // #nosec G301,G703 -- symlink-checked XDG applications/icons dir
+		return
+	}
+	root, err := safefs.OpenRootNoSymlinkAncestors(dir)
+	if err != nil {
+		return
+	}
+	defer func() {
+		if closeErr := root.Close(); closeErr != nil {
+			_ = closeErr
+		}
+	}()
+	if info, lErr := root.Lstat(filename); lErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	if wErr := root.WriteAtomic(filename, data, 0o644); wErr != nil {
+		_ = wErr
+	}
 }
 
 func removeQuiet(p string) {

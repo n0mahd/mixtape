@@ -364,9 +364,6 @@ func IsLocalFirstPath(path string) bool {
 			}
 			return true
 		}
-		if n == 4 && asciiLower(parts[3]) == "drawer" {
-			return true
-		}
 		if n >= 5 && asciiLower(parts[3]) == "files" {
 			return true
 		}
@@ -400,21 +397,7 @@ func IsLocalFirstPath(path string) bool {
 		}
 		return false
 	case "hooks":
-		if n == 1 {
-			return true
-		}
-		if n == 3 {
-			switch asciiLower(parts[1]) {
-			case "new", "edit", "delete", "import":
-				return false
-			}
-			switch asciiLower(parts[2]) {
-			case "new", "edit", "delete", "import", "enabled", "script", "machine":
-				return false
-			}
-			return true
-		}
-		return false
+		return n == 1
 	case "subagents":
 		if n == 1 {
 			return true
@@ -427,21 +410,49 @@ func IsLocalFirstPath(path string) bool {
 			return true
 		}
 		return false
-	case "artifacts":
+	case "agents":
 		if n == 1 {
 			return true
 		}
 		if n == 2 {
 			switch asciiLower(parts[1]) {
-			case "domains", "upload", "new", "edit", "delete", "import":
+			case "connect", "new", "edit", "delete", "import", "remove":
 				return false
 			}
+			return true
+		}
+		return false
+	case "artifacts":
+		if n == 1 {
+			return true
+		}
+		switch asciiLower(parts[1]) {
+		case "domains", "upload", "new", "edit", "delete", "import":
+			return false
+		}
+		if n == 2 {
+			return true
+		}
+		if n == 4 && asciiLower(parts[2]) == "v" && isPositiveUint32Decimal(parts[3]) {
 			return true
 		}
 		return false
 	default:
 		return false
 	}
+}
+
+func isPositiveUint32Decimal(s string) bool {
+	if s == "" || len(s) > 10 {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	v, err := strconv.ParseUint(s, 10, 32)
+	return err == nil && v > 0
 }
 
 // IsSetupPage reports whether u is a first-run passkey setup page (/setup/<token>) on expectedOrigin.
@@ -905,7 +916,9 @@ func isExactLocalOrigin(rawURL, expectedOrigin string) bool {
 	return OnHub(u, expectedOrigin)
 }
 
-// ValidateOpenPath validates a relative hub path (such as / or /skills) for control sockets and CLI flags.
+// ValidateOpenPath validates a relative hub path (such as /, /skills, /memory/foo.md,
+// or /skills/project:slug/name) for control sockets, CLI flags, and in-app navigation.
+// Allows safe non-traversal '.' and ':' while rejecting '..', '.' path segments, '//', and '\'.
 func ValidateOpenPath(path string) (string, error) {
 	if path == "" || len(path) > maxOpenPathLen {
 		return "", errors.New("invalid path length")
@@ -919,8 +932,13 @@ func ValidateOpenPath(path string) (string, error) {
 	for i := range len(path) {
 		b := path[i]
 		isAlnum := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
-		if !isAlnum && b != '/' && b != '-' && b != '_' {
+		if !isAlnum && b != '/' && b != '-' && b != '_' && b != '.' && b != ':' {
 			return "", errors.New("path contains disallowed character")
+		}
+	}
+	for seg := range strings.SplitSeq(path[1:], "/") {
+		if seg == "." || seg == ".." {
+			return "", errors.New("path contains dot segment")
 		}
 	}
 	return path, nil
@@ -1050,7 +1068,7 @@ func ParsePairURI(raw string) (PairInput, error) {
 	if err != nil {
 		return PairInput{}, errors.New("invalid mixtape://pair URI")
 	}
-	if !strings.EqualFold(u.Scheme, "mixtape") || u.Hostname() != "pair" {
+	if !strings.EqualFold(u.Scheme, "mixtape") || !strings.EqualFold(u.Hostname(), "pair") {
 		return PairInput{}, errors.New("pairing link must start with mixtape://pair")
 	}
 	if (u.Path != "" && u.Path != "/") || u.User != nil || u.Fragment != "" || u.Port() != "" {

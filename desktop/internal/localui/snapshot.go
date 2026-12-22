@@ -3,6 +3,7 @@
 package localui
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -20,6 +21,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/dream"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/crypto"
+	"github.com/n0mahd/mixtape/internal/harness"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/webviews"
@@ -82,9 +84,25 @@ func (c *snapshotCache) Invalidate() {
 }
 
 // Fingerprint computes a lightweight lstat-only fingerprint across the key client
-// state, config, source HEAD, and artifact ETag paths.
+// state, config, source git refs/packed-refs, shallow workspace/harness/project
+// directories, and artifact ETag paths.
 func (c *snapshotCache) Fingerprint() uint64 {
-	return computeLocalFingerprint(c.paths)
+	c.mu.RLock()
+	snap := c.snap
+	c.mu.RUnlock()
+	return c.fingerprintForSnap(snap)
+}
+
+func (c *snapshotCache) fingerprintForSnap(snap *Snapshot) uint64 {
+	var roots []string
+	if snap != nil {
+		roots = snap.Config.ProjectRootPaths(c.paths.Home)
+	} else if cfg, err := ReadLocalReaderConfig(c.paths.Home); err == nil {
+		roots = cfg.ProjectRootPaths(c.paths.Home)
+	} else {
+		roots = []string{filepath.Join(c.paths.Home, "Projects")}
+	}
+	return computeLocalFingerprintWithRoots(c.paths, roots)
 }
 
 // Get returns the current cached Snapshot if its stat fingerprint is unchanged,
@@ -101,7 +119,7 @@ func (c *snapshotCache) Get() *Snapshot {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	fp = c.Fingerprint()
+	fp = c.fingerprintForSnap(c.snap)
 	if c.snap != nil && !c.dirty && c.snap.Fingerprint == fp {
 		return c.snap
 	}
@@ -143,7 +161,22 @@ func (c *snapshotCache) ArtifactMirror() *store.ArtifactMirror {
 	return mirror
 }
 
+const (
+	maxFingerprintDirEntries = 256
+	maxGitHeadBytes          = 4096
+)
+
 func computeLocalFingerprint(paths localPaths) uint64 {
+	var roots []string
+	if cfg, err := ReadLocalReaderConfig(paths.Home); err == nil {
+		roots = cfg.ProjectRootPaths(paths.Home)
+	} else {
+		roots = []string{filepath.Join(paths.Home, "Projects")}
+	}
+	return computeLocalFingerprintWithRoots(paths, roots)
+}
+
+func computeLocalFingerprintWithRoots(paths localPaths, projectRoots []string) uint64 {
 	h := fnv.New64a()
 	hashLstat(h, paths.State)
 	hashLstat(h, paths.LastUpdate)
@@ -151,15 +184,134 @@ func computeLocalFingerprint(paths localPaths) uint64 {
 	hashLstat(h, paths.Config)
 	hashLstat(h, paths.Sources)
 	hashLstat(h, paths.Knowledge)
-	hashLstat(h, filepath.Join(paths.Knowledge, coreagents.WorkspacesDir))
-	hashLstat(h, paths.KnowledgeHead)
+	hashGitRepoHead(h, paths.Knowledge)
+	hashShallowDir(h, filepath.Join(paths.Knowledge, coreagents.WorkspacesDir), 2)
+	hashShallowDir(h, filepath.Join(paths.Knowledge, "skills"), 1)
+	hashShallowDir(h, filepath.Join(paths.Knowledge, "memory"), 2)
+	hashShallowDir(h, filepath.Join(paths.Knowledge, "hooks"), 1)
+	hashShallowDir(h, filepath.Join(paths.Knowledge, "commands"), 1)
+	hashShallowDir(h, filepath.Join(paths.Knowledge, "agents"), 1)
+	hashShallowDir(h, filepath.Join(paths.Knowledge, "mixtape"), 1)
+
 	hashLstat(h, paths.PublicSkills)
-	hashLstat(h, paths.PublicSkillHead)
+	hashGitRepoHead(h, paths.PublicSkills)
+	hashShallowDir(h, paths.PublicSkills, 1)
+
 	hashLstat(h, paths.BuiltinSkills)
 	hashLstat(h, paths.BuiltinHooks)
 	hashLstat(h, paths.Artifacts)
 	hashLstat(h, paths.ArtifactsEtag)
+
+	// Shallow mtimes of watched harness marker & config directories.
+	for _, l := range harness.Layouts() {
+		hashLstat(h, filepath.Join(paths.Home, filepath.FromSlash(l.Marker)))
+		for _, sd := range l.SkillDirs {
+			hashShallowDir(h, filepath.Join(paths.Home, filepath.FromSlash(sd)), 1)
+		}
+		for _, inf := range l.InstructionFiles {
+			hashLstat(h, filepath.Join(paths.Home, filepath.FromSlash(inf)))
+		}
+		if l.HasHookConfig && l.HookConfig != "" {
+			hashLstat(h, filepath.Join(paths.Home, filepath.FromSlash(l.HookConfig)))
+		}
+		for _, cd := range l.CommandDirs {
+			hashShallowDir(h, filepath.Join(paths.Home, filepath.FromSlash(cd)), 1)
+		}
+		for _, ad := range l.AgentDirs {
+			hashShallowDir(h, filepath.Join(paths.Home, filepath.FromSlash(ad)), 1)
+		}
+	}
+
+	// Shallow mtimes and git HEAD/refs of watched project roots and direct repo checkouts.
+	for _, root := range projectRoots {
+		hashLstat(h, root)
+		if err := safefs.CheckNoSymlinksAlong(root); err != nil {
+			continue
+		}
+		entries, err := os.ReadDir(root)
+		if err != nil {
+			continue
+		}
+		limit := min(len(entries), maxFingerprintDirEntries)
+		for _, e := range entries[:limit] {
+			name := e.Name()
+			if strings.HasPrefix(name, ".") || e.Type()&fs.ModeSymlink != 0 || !e.IsDir() {
+				continue
+			}
+			projDir := filepath.Join(root, name)
+			hashLstat(h, projDir)
+			hashGitRepoHead(h, projDir)
+			hashShallowDir(h, filepath.Join(projDir, ".agents", "skills"), 1)
+			hashShallowDir(h, filepath.Join(projDir, ".claude", "skills"), 1)
+			hashShallowDir(h, filepath.Join(projDir, ".agents", "hooks"), 1)
+			hashLstat(h, filepath.Join(projDir, "AGENTS.md"))
+			hashLstat(h, filepath.Join(projDir, "CLAUDE.md"))
+		}
+	}
+
 	return h.Sum64()
+}
+
+// hashGitRepoHead hashes .git/HEAD, .git/packed-refs, and any resolved symbolic
+// ref target (e.g., .git/refs/heads/main) using symlink-refusing bounded I/O.
+func hashGitRepoHead(h interface{ Write([]byte) (int, error) }, repoDir string) {
+	gitDir := filepath.Join(repoDir, ".git")
+	headPath := filepath.Join(gitDir, "HEAD")
+	hashLstat(h, headPath)
+	hashLstat(h, filepath.Join(gitDir, "packed-refs"))
+
+	raw, err := safefs.ReadBoundedRegular(headPath, maxGitHeadBytes)
+	if err != nil {
+		return
+	}
+	line := strings.TrimSpace(string(raw))
+	refTarget, isSymRef := strings.CutPrefix(line, "ref:")
+	if !isSymRef {
+		writeQuiet(h, []byte(line))
+		writeQuiet(h, []byte{0})
+		return
+	}
+	refRel := strings.TrimSpace(refTarget)
+	if refRel == "" || filepath.IsAbs(refRel) || strings.HasPrefix(refRel, "/") ||
+		strings.Contains(refRel, "..") || strings.ContainsRune(refRel, '\\') || strings.ContainsRune(refRel, 0) {
+		return
+	}
+	refPath := filepath.Join(gitDir, filepath.FromSlash(refRel))
+	hashLstat(h, refPath)
+	if refRaw, rErr := safefs.ReadBoundedRegular(refPath, 256); rErr == nil {
+		writeQuiet(h, bytes.TrimSpace(refRaw))
+		writeQuiet(h, []byte{0})
+	}
+}
+
+// hashShallowDir hashes dir's lstat and bounded shallow children up to maxDepth,
+// never following symbolic links.
+func hashShallowDir(h interface{ Write([]byte) (int, error) }, dir string, maxDepth int) {
+	hashLstat(h, dir)
+	if maxDepth <= 0 {
+		return
+	}
+	info, err := os.Lstat(dir)
+	if err != nil || info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	limit := min(len(entries), maxFingerprintDirEntries)
+	for _, e := range entries[:limit] {
+		name := e.Name()
+		if name == ".git" {
+			continue
+		}
+		child := filepath.Join(dir, name)
+		if e.Type()&fs.ModeSymlink != 0 || !e.IsDir() {
+			hashLstat(h, child)
+			continue
+		}
+		hashShallowDir(h, child, maxDepth-1)
+	}
 }
 
 func computeArtifactFingerprint(paths localPaths) uint64 {

@@ -422,3 +422,67 @@ func TestHubReachabilityNonBlockingProbe(t *testing.T) {
 		t.Fatal("reachability did not flip offline after Hub stopped")
 	}
 }
+
+func TestValidateNavigationPathLocalDetailRoutes(t *testing.T) {
+	home := t.TempDir()
+	localSrv, err := localui.New(localui.Config{Home: home, InitialOnline: false})
+	if err != nil {
+		t.Fatalf("localui.New: %v", err)
+	}
+	defer func() {
+		if closeErr := localSrv.Close(); closeErr != nil {
+			t.Errorf("localSrv.Close: %v", closeErr)
+		}
+	}()
+
+	var navs []string
+	ctrl := &uiController{
+		mode:        policy.ModeHub,
+		hubOrigin:   testHubOrigin,
+		localOrigin: localSrv.LocalOrigin(),
+		localBase:   localSrv.LocalBase(),
+		localSrv:    localSrv,
+		navigate:    func(u string) { navs = append(navs, u) },
+	}
+
+	validDetailRoutes := []string{
+		"/instructions/global/AGENTS.md",
+		"/memory/foo.md",
+		"/skills/project:slug/name",
+		"/skills/private/name/files/SKILL.md",
+		"/agents",
+		"/agents/openbot-ops?file=SOUL.md",
+		"/artifacts/my-report/v/2?tab=files",
+	}
+	for _, p := range validDetailRoutes {
+		payload, mErr := json.Marshal(map[string]string{"path": p})
+		if mErr != nil {
+			t.Fatalf("marshal %q: %v", p, mErr)
+		}
+		if _, handled, ipcErr := ctrl.handleLocalIPC("open_local", payload); !handled || ipcErr != nil {
+			t.Errorf("open_local(%q) failed: handled=%t err=%v", p, handled, ipcErr)
+		}
+	}
+	if len(navs) != len(validDetailRoutes) {
+		t.Fatalf("recorded %d navigations, want %d", len(navs), len(validDetailRoutes))
+	}
+
+	deniedLocalRoutes := []string{
+		"/hooks/global/my-hook",
+		"/skills/private/name/drawer",
+		"/agents/connect",
+		"/artifacts/my-report/v/0",
+		"/instructions/./AGENTS.md",
+		"/memory/../secret.md",
+		"/skills/private/a..b/files/SKILL.md",
+	}
+	for _, bad := range deniedLocalRoutes {
+		payload, mErr := json.Marshal(map[string]string{"path": bad})
+		if mErr != nil {
+			t.Fatalf("marshal %q: %v", bad, mErr)
+		}
+		if _, handled, ipcErr := ctrl.handleLocalIPC("open_local", payload); !handled || !errors.Is(ipcErr, policy.ErrSecurity) {
+			t.Errorf("open_local(%q) = (handled=%t, err=%v), want ErrSecurity", bad, handled, ipcErr)
+		}
+	}
+}

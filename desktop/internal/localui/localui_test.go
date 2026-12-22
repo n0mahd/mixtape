@@ -1230,3 +1230,125 @@ func TestLocalUIAgentsReadOnlyOfflineAndGroupedScopes(t *testing.T) {
 		t.Fatalf("POST /agents/connect in localui = %d, want 405", postResp.StatusCode)
 	}
 }
+
+func TestLocalFingerprintDetectsRefsWorkspacesHarnessesAndProjects(t *testing.T) {
+	home := t.TempDir()
+	mustWriteFile(t, filepath.Join(home, ".config", "mixtape", "client.toml"),
+		[]byte("hub = \"https://hub.example.test\"\nmachine = \"fp-box\"\nproject_roots = [\"~/Projects\"]\n"), 0o600)
+
+	knowledgeDir := filepath.Join(home, ".local", "share", "mixtape", "sources", "knowledge")
+	mustWriteFile(t, filepath.Join(knowledgeDir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o600)
+	refPath := filepath.Join(knowledgeDir, ".git", "refs", "heads", "main")
+	mustWriteFile(t, refPath, []byte("1111111111111111111111111111111111111111\n"), 0o600)
+	mustWriteFile(t, filepath.Join(knowledgeDir, "workspaces", "openbot", "INSTRUCTIONS.md"), []byte("v1\n"), 0o600)
+
+	projDir := filepath.Join(home, "Projects", "demo-app")
+	mustWriteFile(t, filepath.Join(projDir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o600)
+	mustWriteFile(t, filepath.Join(projDir, ".git", "refs", "heads", "main"), []byte("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"), 0o600)
+	mustWriteFile(t, filepath.Join(projDir, "AGENTS.md"), []byte("# demo\n"), 0o600)
+
+	cache := newSnapshotCache(home)
+	_ = cache.Get()
+
+	// 1. Advancing .git/refs/heads/main (without touching .git/HEAD) must change Fingerprint.
+	fp0 := cache.Fingerprint()
+	mustWriteFile(t, refPath, []byte("2222222222222222222222222222222222222222\n"), 0o600)
+	fp1 := cache.Fingerprint()
+	if fp1 == fp0 {
+		t.Fatal("Fingerprint did not change when .git/refs/heads/main advanced")
+	}
+
+	// 2. Updating .git/packed-refs must change Fingerprint.
+	mustWriteFile(t, filepath.Join(knowledgeDir, ".git", "packed-refs"), []byte("# pack-refs\n3333333333333333333333333333333333333333 refs/heads/main\n"), 0o600)
+	fp2 := cache.Fingerprint()
+	if fp2 == fp1 {
+		t.Fatal("Fingerprint did not change when .git/packed-refs updated")
+	}
+
+	// 3. Editing a workspace file under knowledge/workspaces/<slug> must change Fingerprint.
+	mustWriteFile(t, filepath.Join(knowledgeDir, "workspaces", "openbot", "SOUL.md"), []byte("updated soul\n"), 0o600)
+	fp3 := cache.Fingerprint()
+	if fp3 == fp2 {
+		t.Fatal("Fingerprint did not change when workspace file changed")
+	}
+
+	// 4. Adding a harness skill folder under ~/.claude/skills must change Fingerprint.
+	mustWriteFile(t, filepath.Join(home, ".claude", "skills", "new-skill", "SKILL.md"), []byte("---\nname: new-skill\n---\n"), 0o600)
+	fp4 := cache.Fingerprint()
+	if fp4 == fp3 {
+		t.Fatal("Fingerprint did not change when harness skill directory changed")
+	}
+
+	// 5. Updating a project checkout's .git/refs/heads/main or AGENTS.md must change Fingerprint.
+	mustWriteFile(t, filepath.Join(projDir, ".git", "refs", "heads", "main"), []byte("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"), 0o600)
+	fp5 := cache.Fingerprint()
+	if fp5 == fp4 {
+		t.Fatal("Fingerprint did not change when project ref advanced")
+	}
+	mustWriteFile(t, filepath.Join(projDir, "AGENTS.md"), []byte("# demo updated\n"), 0o600)
+	fp6 := cache.Fingerprint()
+	if fp6 == fp5 {
+		t.Fatal("Fingerprint did not change when project AGENTS.md changed")
+	}
+}
+
+func TestLocalArtifactOpenAndFileLinksUseHubOrigin(t *testing.T) {
+	home := setupRichLocalHome(t)
+	srv, err := New(Config{Home: home, InitialOnline: true})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer closeTestServer(t, srv)
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp := doReq(t, client, http.MethodGet, srv.LocalURL("/artifacts/quarterly-report"), nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /artifacts/quarterly-report = %d", resp.StatusCode)
+	}
+	wantFrame := srv.ArtifactOrigin() + srv.ArtifactBase() + "/a/quarterly-report/v/1/"
+	if !strings.Contains(resp.Body, `src="`+wantFrame+`"`) {
+		t.Fatalf("artifact preview iframe missing ArtifactOrigin+ArtifactBase src %q", wantFrame)
+	}
+	wantOpen := `href="https://hub.example.test/a/quarterly-report/"`
+	if !strings.Contains(resp.Body, wantOpen) {
+		t.Fatalf("artifact Open button should target HubOrigin %q", wantOpen)
+	}
+	if strings.Contains(resp.Body, `href="`+srv.ArtifactOrigin()) {
+		t.Fatalf("artifact Open button must never emit target=_blank ArtifactOrigin link")
+	}
+
+	filesResp := doReq(t, client, http.MethodGet, srv.LocalURL("/artifacts/quarterly-report?tab=files"), nil, "")
+	if filesResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /artifacts/quarterly-report?tab=files = %d", filesResp.StatusCode)
+	}
+	if !strings.Contains(filesResp.Body, `href="https://hub.example.test/a/quarterly-report/index.html"`) {
+		t.Fatalf("artifact files tab should target HubOrigin /a/quarterly-report/index.html")
+	}
+	if strings.Contains(filesResp.Body, `href="`+srv.ArtifactOrigin()) {
+		t.Fatalf("artifact files tab must never emit ArtifactOrigin hrefs")
+	}
+
+	// Unpaired (no HubOrigin): Open button & file anchors must be omitted (no dead ArtifactOrigin links),
+	// while the sandboxed preview iframe still loads from ArtifactOrigin.
+	if rmErr := os.Remove(filepath.Join(home, ".config", "mixtape", "client.toml")); rmErr != nil {
+		t.Fatal(rmErr)
+	}
+	srv.NotifySynced()
+	unpairedResp := doReq(t, client, http.MethodGet, srv.LocalURL("/artifacts/quarterly-report"), nil, "")
+	if unpairedResp.StatusCode != http.StatusOK {
+		t.Fatalf("unpaired GET /artifacts/quarterly-report = %d", unpairedResp.StatusCode)
+	}
+	if !strings.Contains(unpairedResp.Body, `src="`+wantFrame+`"`) {
+		t.Fatalf("unpaired preview iframe missing ArtifactOrigin src")
+	}
+	if strings.Contains(unpairedResp.Body, `href="`+srv.ArtifactOrigin()) || strings.Contains(unpairedResp.Body, ">Open</a>") {
+		t.Fatalf("unpaired artifact view must omit dead Open link")
+	}
+	unpairedFiles := doReq(t, client, http.MethodGet, srv.LocalURL("/artifacts/quarterly-report?tab=files"), nil, "")
+	if unpairedFiles.StatusCode != http.StatusOK {
+		t.Fatalf("unpaired GET /artifacts/quarterly-report?tab=files = %d", unpairedFiles.StatusCode)
+	}
+	if strings.Contains(unpairedFiles.Body, `href="`+srv.ArtifactOrigin()) || strings.Contains(unpairedFiles.Body, `target="_blank"`) {
+		t.Fatalf("unpaired artifact files tab must omit dead target=_blank links")
+	}
+}

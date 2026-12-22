@@ -20,6 +20,7 @@ import (
 	"github.com/n0mahd/mixtape/desktop/internal/tray"
 	"github.com/n0mahd/mixtape/desktop/internal/updater"
 	mxcrypto "github.com/n0mahd/mixtape/internal/crypto"
+	"github.com/n0mahd/mixtape/internal/harness"
 )
 
 type fakeTray struct {
@@ -728,4 +729,190 @@ func TestDaemonLocalSyncedEventsAndDualOriginIPCEnforcement(t *testing.T) {
 	d.childMu.Lock()
 	d.activeIPC = nil
 	d.childMu.Unlock()
+}
+
+func TestConfigureTailscaleServeNotes(t *testing.T) {
+	// Zero port or missing tailscale binary produces no note and runs nothing.
+	called := false
+	noopRun := func(string, []string, time.Duration, []string) RunOutput {
+		called = true
+		return RunOutput{OK: true}
+	}
+	if note := configureTailscaleServe(0, 7443, func() string { return "/usr/bin/tailscale" }, noopRun); note != "" || called {
+		t.Fatalf("tailscalePort=0: got note=%q called=%t, want empty & false", note, called)
+	}
+	if note := configureTailscaleServe(7443, 7443, func() string { return "" }, noopRun); note != "" || called {
+		t.Fatalf("missing tailscale: got note=%q called=%t, want empty & false", note, called)
+	}
+
+	// Success case runs `tailscale serve --bg --https=<port> http://127.0.0.1:<listenPort>`.
+	var gotProg string
+	var gotArgs []string
+	okNote := configureTailscaleServe(7443, 7443, func() string { return "/usr/bin/tailscale" }, func(prog string, args []string, _ time.Duration, _ []string) RunOutput {
+		gotProg = prog
+		gotArgs = append([]string(nil), args...)
+		return RunOutput{OK: true}
+	})
+	if gotProg != "/usr/bin/tailscale" || strings.Join(gotArgs, " ") != "serve --bg --https=7443 http://127.0.0.1:7443" {
+		t.Fatalf("unexpected tailscale invocation: %q %v", gotProg, gotArgs)
+	}
+	if okNote != "Published the hub on Tailscale HTTPS port 7443." {
+		t.Fatalf("unexpected ok note: %q", okNote)
+	}
+
+	// Failure case surfaces clean operator-permission remediation note.
+	failNote := configureTailscaleServe(8443, 7443, func() string { return "/usr/bin/tailscale" }, func(string, []string, time.Duration, []string) RunOutput {
+		return RunOutput{OK: false, Text: "operator permission denied"}
+	})
+	wantSub := "tailscale serve --bg --https=8443 http://127.0.0.1:7443"
+	if !strings.Contains(failNote, "operator permission") || !strings.Contains(failNote, wantSub) {
+		t.Fatalf("unexpected failure note: %q", failNote)
+	}
+}
+
+func TestParseSimpleTOMLMultilineArraysAndSectionComments(t *testing.T) {
+	clientTOML := `
+hub = "https://hub.example.ts.net:7443"
+machine = "dev-box"
+token = "tok-secret"
+adopt = [
+  "~/adopted", # comment containing ] bracket
+  "~/with[bracket]",
+] # trailing comment
+project_roots = [
+  "~/Projects",
+  "~/Work"
+]
+board_remote_actions = true
+
+[artifacts] # mirror
+mirror = true
+max_mb = 2048
+
+[[extra]] # array table comment
+name = "ignored"
+`
+	cfg, err := parseClientTOML(clientTOML)
+	if err != nil {
+		t.Fatalf("parseClientTOML failed on valid multiline arrays + section comments: %v", err)
+	}
+	if cfg.Hub != "https://hub.example.ts.net:7443" || cfg.Machine != "dev-box" || !cfg.BoardRemoteActions {
+		t.Fatalf("unexpected parsed client config: %+v", cfg)
+	}
+
+	// Also verify LocalHubInfoAt handles hub.toml with trailing section comments & multiline arrays.
+	home := t.TempDir()
+	hubCfg := filepath.Join(home, ".config", "mixtape", "hub.toml")
+	if mkErr := os.MkdirAll(filepath.Dir(hubCfg), 0o700); mkErr != nil {
+		t.Fatal(mkErr)
+	}
+	hubTOML := `
+public_url = "https://hub.example.ts.net:7443"
+bind = "127.0.0.1:7443"
+allowed_origins = [
+  "https://hub.example.ts.net:7443",
+]
+
+[tailscale] # serve config
+serve_uid = 0
+`
+	if wErr := os.WriteFile(hubCfg, []byte(hubTOML), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+	info, ok := LocalHubInfoAt(home)
+	if !ok || info.Origin != "https://hub.example.ts.net:7443" || info.ListenPort != 7443 {
+		t.Fatalf("LocalHubInfoAt = (%+v, %t), want valid origin & port 7443", info, ok)
+	}
+
+	// Malformed headers and unterminated arrays must still fail closed.
+	for _, bad := range []string{
+		"[artifacts\nmirror = true\n",
+		"[artifacts] garbage\nmirror = true\n",
+		"[] # empty header\n",
+		"adopt = [\n  \"~/a\",\n",
+		"adopt = [\"~/a\"] trailing\n",
+		"hub = 'unterminated\n",
+		"hub = 'ok' trailing\n",
+	} {
+		if _, pErr := parseSimpleTOMLTopLevel(bad); pErr == nil {
+			t.Errorf("parseSimpleTOMLTopLevel(%q) succeeded, want error", bad)
+		}
+	}
+}
+
+func TestMainWindowURLAppUpdatesFocus(t *testing.T) {
+	base := "http://127.0.0.1:41234/index.html"
+	if got := mainWindowURL(base, "app-updates"); got != base+"#app-updates" {
+		t.Fatalf("mainWindowURL(app-updates) = %q, want %q", got, base+"#app-updates")
+	}
+	if got := mainWindowURL(base, "browser-signins"); got != base+"#browser-signins" {
+		t.Fatalf("mainWindowURL(browser-signins) = %q, want %q", got, base+"#browser-signins")
+	}
+	if got := mainWindowURL(base, ""); got != base {
+		t.Fatalf("mainWindowURL(\"\") = %q, want %q", got, base)
+	}
+}
+
+func TestDetectAgentsParityWithHarnessLayouts(t *testing.T) {
+	home := t.TempDir()
+	// Create markers for Antigravity, Muse, Herdr, Claude Desktop, and Claude Code,
+	// plus stale legacy paths (.gemini/antigravity, .muse) that must NOT match.
+	for _, rel := range []string{
+		".claude",
+		".gemini/config",
+		".config/muse",
+		".config/herdr",
+		harness.ClaudeDesktopDir,
+	} {
+		if err := os.MkdirAll(filepath.Join(home, filepath.FromSlash(rel)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	found := DetectAgents(home)
+	byID := make(map[string]DetectedAgent, len(found))
+	for _, a := range found {
+		byID[a.ID] = a
+	}
+	for _, want := range []struct {
+		id     string
+		marker string
+		host   bool
+	}{
+		{"claude-code", ".claude", false},
+		{"antigravity", ".gemini/config", false},
+		{"muse", ".config/muse", false},
+		{"herdr", ".config/herdr", true},
+		{"claude-desktop", harness.ClaudeDesktopDir, true},
+	} {
+		got, ok := byID[want.id]
+		if !ok {
+			t.Errorf("DetectAgents missing %q; found=%+v", want.id, found)
+			continue
+		}
+		if got.Marker != want.marker || got.Host != want.host {
+			t.Errorf("DetectAgents[%q] = %+v, want marker=%q host=%t", want.id, got, want.marker, want.host)
+		}
+	}
+
+	// Agents must sort before hosts.
+	seenHost := false
+	for _, a := range found {
+		if a.Host {
+			seenHost = true
+		} else if seenHost {
+			t.Fatalf("non-host agent %+v appeared after a host in %+v", a, found)
+		}
+	}
+
+	// Legacy stale markers alone must not falsely detect Antigravity or Muse.
+	staleHome := t.TempDir()
+	for _, stale := range []string{".gemini/antigravity", ".muse"} {
+		if err := os.MkdirAll(filepath.Join(staleHome, filepath.FromSlash(stale)), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if staleFound := DetectAgents(staleHome); len(staleFound) != 0 {
+		t.Fatalf("stale markers falsely detected agents: %+v", staleFound)
+	}
 }

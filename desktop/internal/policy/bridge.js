@@ -401,7 +401,7 @@
     addDocListener("submit", function (event) {
       if (event && !event.defaultPrevented) hasUnsavedFormEdits = false;
     }, true);
-    addDocListener("mixtape:navigated", resetDirty, true);
+    addDocListener("mixtape:pjax", resetDirty, true);
     addWinListener("pageshow", resetDirty, true);
     addWinListener("popstate", resetDirty, true);
 
@@ -475,7 +475,6 @@
           }
           return true;
         }
-        if (n === 4 && asciiLower(parts[3]) === "drawer") return true;
         if (n >= 5 && asciiLower(parts[3]) === "files") return true;
         return false;
       }
@@ -499,15 +498,7 @@
         return false;
       }
       if (section === "hooks") {
-        if (n === 1) return true;
-        if (n === 3) {
-          var h1 = asciiLower(parts[1]);
-          var h2 = asciiLower(parts[2]);
-          if (h1 === "new" || h1 === "edit" || h1 === "delete" || h1 === "import") return false;
-          if (h2 === "new" || h2 === "edit" || h2 === "delete" || h2 === "import" || h2 === "enabled" || h2 === "script" || h2 === "machine") return false;
-          return true;
-        }
-        return false;
+        return n === 1;
       }
       if (section === "subagents") {
         if (n === 1) return true;
@@ -517,11 +508,30 @@
         }
         return false;
       }
-      if (section === "artifacts") {
+      if (section === "agents") {
         if (n === 1) return true;
         if (n === 2) {
-          var a1 = asciiLower(parts[1]);
-          return a1 !== "domains" && a1 !== "upload" && a1 !== "new" && a1 !== "edit" && a1 !== "delete" && a1 !== "import";
+          var ag1 = asciiLower(parts[1]);
+          return ag1 !== "connect" && ag1 !== "new" && ag1 !== "edit" && ag1 !== "delete" && ag1 !== "import" && ag1 !== "remove";
+        }
+        return false;
+      }
+      if (section === "artifacts") {
+        if (n === 1) return true;
+        var a1 = asciiLower(parts[1]);
+        if (a1 === "domains" || a1 === "upload" || a1 === "new" || a1 === "edit" || a1 === "delete" || a1 === "import") {
+          return false;
+        }
+        if (n === 2) return true;
+        if (n === 4 && asciiLower(parts[2]) === "v") {
+          var verStr = parts[3];
+          if (!verStr || verStr.length > 10) return false;
+          for (var vi = 0; vi < verStr.length; vi++) {
+            var vc = verStr.charCodeAt(vi);
+            if (vc < 48 || vc > 57) return false;
+          }
+          var verNum = Number(verStr);
+          return NumberIsFinite(verNum) && verNum > 0 && verNum <= 4294967295;
         }
         return false;
       }
