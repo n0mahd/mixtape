@@ -1856,6 +1856,66 @@ func BenchmarkRenderSigninCached(b *testing.B) {
 	}
 }
 
+func TestOutsideLinksSingleEncodeQueryParams(t *testing.T) {
+	eng, err := NewEngine()
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+
+	mcpOut, err := eng.RenderString("mcp.html", MCPPage{
+		Page: samplePage("/mcp", "MCP"),
+		V: MCPView{
+			Outside: []MCPOutsideRow{
+				{
+					Key:   "claude-code:~/.claude/settings.json:my/server",
+					Name:  "my/server",
+					File:  "~/.claude/settings.json",
+					Keyed: true,
+					Agent: FormAgentInfo{ID: "claude-code", Name: "Claude Code"},
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("render mcp.html: %v", err)
+	}
+	if strings.Contains(strings.ToLower(mcpOut), "%252f") {
+		t.Fatalf("mcp.html double-encoded slash in bring-in/key href:\n%s", mcpOut)
+	}
+	if !strings.Contains(mcpOut, `href="/mcp/bring-in/key?agent=claude-code&amp;file=~%2f.claude%2fsettings.json&amp;name=my%2fserver"`) &&
+		!strings.Contains(mcpOut, `href="/mcp/bring-in/key?agent=claude-code&amp;file=%7e%2f.claude%2fsettings.json&amp;name=my%2fserver"`) &&
+		!strings.Contains(mcpOut, `href="/mcp/bring-in/key?agent=claude-code&amp;file=~%2F.claude%2Fsettings.json&amp;name=my%2Fserver"`) &&
+		!strings.Contains(mcpOut, `href="/mcp/bring-in/key?agent=claude-code&amp;file=%7E%2F.claude%2Fsettings.json&amp;name=my%2Fserver"`) {
+		t.Fatalf("mcp.html missing single-encoded bring-in/key href")
+	}
+
+	subOut, err := eng.RenderString("subagents.html", SubagentsPage{
+		Page: samplePage("/subagents", "Subagents"),
+		V: SubagentsList{
+			Outside: []OutsideSubagentRow{
+				{
+					Key:   "claude-code:~/.claude/agents/review.md",
+					Name:  "review",
+					State: "differs",
+					Agent: "Claude Code",
+				},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("render subagents.html: %v", err)
+	}
+	if strings.Contains(strings.ToLower(subOut), "%252f") {
+		t.Fatalf("subagents.html double-encoded slash in compare href:\n%s", subOut)
+	}
+	if !strings.Contains(subOut, `href="/import/subagent/compare?key=claude-code%3a~%2f.claude%2fagents%2freview.md"`) &&
+		!strings.Contains(subOut, `href="/import/subagent/compare?key=claude-code%3a%7e%2f.claude%2fagents%2freview.md"`) &&
+		!strings.Contains(subOut, `href="/import/subagent/compare?key=claude-code%3A~%2F.claude%2Fagents%2Freview.md"`) &&
+		!strings.Contains(subOut, `href="/import/subagent/compare?key=claude-code%3A%7E%2F.claude%2Fagents%2Freview.md"`) {
+		t.Fatalf("subagents.html missing single-encoded compare href")
+	}
+}
+
 func BenchmarkRenderOverviewCached(b *testing.B) {
 	eng, err := NewEngine()
 	if err != nil {

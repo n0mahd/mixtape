@@ -142,7 +142,7 @@
                 <button class="button-ink button-small" type="submit" aria-label="Import {{.Name}}">Import</button>
               </form>
               {{else if eq .State "differs"}}
-              <a class="button-ink button-small" href="/import/subagent/compare?key={{urlEncode .Key}}">Compare</a>
+              <a class="button-ink button-small" href="/import/subagent/compare?key={{.Key}}">Compare</a>
               {{end}}
               <form class="inline-form" method="post" action="/import/subagent/keep" data-send-on-save>
                 <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">

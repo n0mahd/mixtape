@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -453,5 +454,94 @@ func TestMarkdownPagesEmitSingleH1(t *testing.T) {
 		if !strings.Contains(body, tc.demoted) {
 			t.Errorf("GET %s missing demoted heading %q", tc.path, tc.demoted)
 		}
+	}
+}
+
+func TestSignedOutSkillUpdatesSigninNextNotDoubleEncoded(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	skillDir := filepath.Join(env.state.Sources.Knowledge, "skills", "held-skill")
+	if err := os.MkdirAll(skillDir, 0o750); err != nil {
+		t.Fatalf("mkdir skill: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: held-skill\ndescription: Tracked skill\n---\n\n# Held skill\n"), 0o600); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+	kRepo, err := git.Open(env.state.Sources.Knowledge)
+	if err != nil {
+		t.Fatalf("git.Open: %v", err)
+	}
+	if _, commitErr := kRepo.CommitPaths([]string{"skills/held-skill/SKILL.md"}, "Seed held skill", ""); commitErr != nil {
+		t.Fatalf("commit: %v", commitErr)
+	}
+	if closeErr := kRepo.Close(); closeErr != nil {
+		t.Fatalf("kRepo.Close: %v", closeErr)
+	}
+
+	reviewItems := []map[string]any{
+		{
+			"home_key": "private",
+			"name":     "held-skill",
+			"source":   "n0mahd/skills",
+			"reason":   "Adds an executable script",
+			"flags":    []string{"Executable script (0755)"},
+		},
+	}
+	rawReview, err := json.Marshal(reviewItems)
+	if err != nil {
+		t.Fatalf("marshal auto-review: %v", err)
+	}
+	if wErr := os.WriteFile(filepath.Join(env.stateDir, "auto-review.json"), rawReview, 0o600); wErr != nil {
+		t.Fatalf("write auto-review.json: %v", wErr)
+	}
+	env.state.Invalidate()
+
+	// Signed-out GET /skills/updates (Tailscale read-only browsing, CanSignIn is true).
+	const testProxyUID uint32 = 1000
+	const testLogin = "owner@example"
+	openSrv := web.NewServer(
+		env.state,
+		hubapi.TailscaleAccess([]string{testLogin}, tailscale.NewServe(testProxyUID)),
+		web.WithVersion("0.1.5"),
+	)
+	reqOut := httptest.NewRequestWithContext(
+		tailscale.ContextWithPeer(t.Context(), tailscale.PeerWithUID(testProxyUID)),
+		http.MethodGet,
+		"http://localhost/skills/updates",
+		nil,
+	)
+	reqOut.Header.Set(tailscale.LoginHeader, testLogin)
+	recOut := httptest.NewRecorder()
+	openSrv.Handler().ServeHTTP(recOut, reqOut)
+	if recOut.Code != http.StatusOK {
+		t.Fatalf("signed-out GET /skills/updates: status=%d", recOut.Code)
+	}
+	body := recOut.Body.String()
+
+	if strings.Contains(strings.ToLower(body), "%252f") {
+		t.Fatalf("signed-out /skills/updates HTML contains double-encoded %%252F")
+	}
+
+	const wantHref = "/signin?next=%2fskills%2fprivate%2fheld-skill%2fupdate"
+	if !strings.Contains(body, `href="`+wantHref+`"`) {
+		t.Fatalf("signed-out /skills/updates HTML missing expected href %q; body=%s", wantHref, body)
+	}
+
+	parsed, err := url.Parse(wantHref)
+	if err != nil {
+		t.Fatalf("url.Parse(%q): %v", wantHref, err)
+	}
+	if got := parsed.Query().Get("next"); got != "/skills/private/held-skill/update" {
+		t.Fatalf("parsed next = %q, want %q", got, "/skills/private/held-skill/update")
+	}
+
+	// Verify /signin resolves the next= parameter back to the skill update page when signed in.
+	resp, _ := env.do(http.MethodGet, wantHref, nil, nil)
+	if resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("GET %s (signed in): status=%d, want 303", wantHref, resp.StatusCode)
+	}
+	if loc := resp.Header.Get("Location"); loc != "/skills/private/held-skill/update" {
+		t.Fatalf("GET %s Location = %q, want %q", wantHref, loc, "/skills/private/held-skill/update")
 	}
 }

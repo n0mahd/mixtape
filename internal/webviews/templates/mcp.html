@@ -290,7 +290,7 @@ tools = ["search"]</pre>
             {{end}}
             {{if $.Page.SignedIn}}
             <div class="row-actions">
-              <a class="button-ink button-small" href="/mcp/bring-in/key?agent={{.Agent.ID}}&amp;file={{urlEncode .File}}&amp;name={{urlEncode .Name}}" aria-label="Import {{.Name}} with its key">Import</a>
+              <a class="button-ink button-small" href="/mcp/bring-in/key?agent={{.Agent.ID}}&amp;file={{.File}}&amp;name={{.Name}}" aria-label="Import {{.Name}} with its key">Import</a>
               <form class="inline-form" method="post" action="/import/keep" data-send-on-save>
                 <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
                 <input type="hidden" name="key" value="{{.Key}}">

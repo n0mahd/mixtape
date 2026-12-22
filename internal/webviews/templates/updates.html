@@ -43,7 +43,7 @@
           {{if .Href}}<a class="link-cap" href="{{.Href}}" aria-label="Preview the update to {{.Name}}">Preview</a>{{end}}
           {{else}}
           <span class="badge badge-muted">Auto: {{if .AutoUpdates}}On{{else}}Off{{end}}</span>
-          {{if and .Href $.Page.CanSignIn}}<a class="link-cap" href="/signin?next={{urlEncode .Href}}" aria-label="Sign in to review the update to {{.Name}}">Sign in to review</a>{{end}}
+          {{if and .Href $.Page.CanSignIn}}<a class="link-cap" href="/signin?next={{.Href}}" aria-label="Sign in to review the update to {{.Name}}">Sign in to review</a>{{end}}
           {{end}}
         </span>
       </div></li>
