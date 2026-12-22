@@ -649,7 +649,7 @@ func planMixtapeGlobalMigration(
 				Category:   "instructions",
 				SourcePath: source.Instructions.RelPath,
 				TargetPath: targetPath,
-				Summary:    "Prepared agent instructions for global AGENTS.md; review before merging with existing global instructions.",
+				Summary:    fmt.Sprintf("Appends agent instructions to global AGENTS.md under a labeled <!-- mixtape:migrated-from:%s --> section without overwriting existing global instructions.", sourceSlug),
 			})
 		}
 	}

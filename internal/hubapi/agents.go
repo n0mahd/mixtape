@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"github.com/n0mahd/mixtape/internal/agents"
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
@@ -936,17 +938,122 @@ type wipeableJSONSecret struct {
 }
 
 func (s *wipeableJSONSecret) UnmarshalJSON(data []byte) error {
+	s.Clear()
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		s.Clear()
 		return nil
 	}
-	var raw string
-	if err := json.Unmarshal(trimmed, &raw); err != nil {
-		return err
+	if len(trimmed) < 2 || trimmed[0] != '"' || trimmed[len(trimmed)-1] != '"' {
+		return errors.New("expected JSON string for secret value")
 	}
-	s.buf = append(s.buf[:0], raw...)
+	inner := trimmed[1 : len(trimmed)-1]
+	out := make([]byte, 0, len(inner))
+	for i := 0; i < len(inner); {
+		b := inner[i]
+		if b < 0x20 {
+			clear(out)
+			return errors.New("unescaped control character in JSON string")
+		}
+		if b == '"' {
+			clear(out)
+			return errors.New("unexpected unescaped quote in JSON string")
+		}
+		if b != '\\' {
+			if b < 0x80 {
+				out = append(out, b)
+				i++
+				continue
+			}
+			r, size := utf8.DecodeRune(inner[i:])
+			if r == utf8.RuneError && size == 1 {
+				clear(out)
+				return errors.New("invalid UTF-8 in JSON string")
+			}
+			out = append(out, inner[i:i+size]...)
+			i += size
+			continue
+		}
+		i++
+		if i >= len(inner) {
+			clear(out)
+			return errors.New("unterminated escape sequence in JSON string")
+		}
+		switch inner[i] {
+		case '"':
+			out = append(out, '"')
+			i++
+		case '\\':
+			out = append(out, '\\')
+			i++
+		case '/':
+			out = append(out, '/')
+			i++
+		case 'b':
+			out = append(out, '\b')
+			i++
+		case 'f':
+			out = append(out, '\f')
+			i++
+		case 'n':
+			out = append(out, '\n')
+			i++
+		case 'r':
+			out = append(out, '\r')
+			i++
+		case 't':
+			out = append(out, '\t')
+			i++
+		case 'u':
+			if i+5 > len(inner) {
+				clear(out)
+				return errors.New("truncated unicode escape in JSON string")
+			}
+			r1, ok := parseJSONHex4(inner[i+1 : i+5])
+			if !ok {
+				clear(out)
+				return errors.New("invalid unicode escape in JSON string")
+			}
+			i += 5
+			if utf16.IsSurrogate(r1) {
+				if r1 >= 0xD800 && r1 <= 0xDBFF && i+6 <= len(inner) && inner[i] == '\\' && inner[i+1] == 'u' {
+					if r2, ok2 := parseJSONHex4(inner[i+2 : i+6]); ok2 && r2 >= 0xDC00 && r2 <= 0xDFFF {
+						out = utf8.AppendRune(out, utf16.DecodeRune(r1, r2))
+						i += 6
+						continue
+					}
+				}
+				out = utf8.AppendRune(out, utf8.RuneError)
+				continue
+			}
+			out = utf8.AppendRune(out, r1)
+		default:
+			clear(out)
+			return errors.New("invalid escape sequence in JSON string")
+		}
+	}
+	s.buf = out
 	return nil
+}
+
+func parseJSONHex4(b []byte) (rune, bool) {
+	if len(b) != 4 {
+		return 0, false
+	}
+	var v rune
+	for _, c := range b {
+		v <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			v |= rune(c - '0')
+		case c >= 'a' && c <= 'f':
+			v |= rune(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			v |= rune(c-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return v, true
 }
 
 func (s *wipeableJSONSecret) Bytes() []byte {
@@ -1010,9 +1117,7 @@ func (s *State) loadAgentKeystoreSecret(keyName string) (*kernel.SecretString, e
 		return nil, fmt.Errorf("keystore key %q was not found", keyName)
 	}
 	defer sb.Zero()
-	buf := append([]byte(nil), sb.Bytes()...)
-	defer clear(buf)
-	return kernel.NewSecretString(string(buf)), nil
+	return kernel.NewSecretStringBytes(sb.Bytes()), nil
 }
 
 // HandleAdminAgentsDiscovered serves `GET /api/admin/agents/discovered`.
@@ -1039,9 +1144,23 @@ func (s *State) HandleAdminAgentsProbe(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.requireCLI(w, r); !ok {
 		return
 	}
+	rawBody, readErr := readBoundedBody(r, DefaultMaxSmallJSONBody)
+	defer clear(rawBody)
+	if readErr != nil {
+		if errors.Is(readErr, ErrBodyTooLarge) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "Probe request body exceeds size limit.")
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, "Invalid probe request JSON.")
+		return
+	}
+	if len(bytes.TrimSpace(rawBody)) == 0 {
+		writeJSONError(w, http.StatusBadRequest, "Invalid probe request JSON.")
+		return
+	}
 	var req AgentProbeRequest
 	defer req.SecretValue.Clear()
-	if err := decodeBoundedJSON(r, DefaultMaxSmallJSONBody, &req); err != nil {
+	if err := json.Unmarshal(rawBody, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "Invalid probe request JSON.")
 		return
 	}
@@ -1062,7 +1181,9 @@ func (s *State) HandleAdminAgentsProbe(w http.ResponseWriter, r *http.Request) {
 	}
 
 	secretKey := strings.TrimSpace(req.SecretKey)
-	secretSaved := false
+	var trimmedSecret []byte
+	defer func() { clear(trimmedSecret) }()
+
 	var auth *kernel.SecretString
 	defer func() {
 		if auth != nil {
@@ -1071,6 +1192,11 @@ func (s *State) HandleAdminAgentsProbe(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	if req.SecretValue.Len() > 0 {
+		trimmedSecret = append([]byte(nil), bytes.TrimSpace(req.SecretValue.Bytes())...)
+		if len(trimmedSecret) == 0 {
+			writeJSONError(w, http.StatusBadRequest, "secret_value cannot be blank or whitespace-only.")
+			return
+		}
 		if secretKey == "" {
 			writeJSONError(w, http.StatusBadRequest, "secret_key is required when saving secret_value to the hub keystore.")
 			return
@@ -1083,19 +1209,9 @@ func (s *State) HandleAdminAgentsProbe(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusNotFound, "Hub keystore is unavailable.")
 			return
 		}
-		rawVal := append([]byte(nil), req.SecretValue.Bytes()...)
-		defer clear(rawVal)
-		sb := mcrypto.NewSecretBytes(rawVal)
-		setErr := s.Gateway.Keystore().Set(secretKey, sb)
-		sb.Zero()
-		if setErr != nil {
-			writeJSONError(w, http.StatusBadRequest, "Failed to save secret to hub keystore.")
-			return
-		}
-		s.Gateway.KeyChanged(secretKey)
-		s.UIEvents.Bump()
-		secretSaved = true
-		auth = kernel.NewSecretString(string(rawVal))
+		// Construct ephemeral auth directly from trimmedSecret without mutating
+		// the keystore until remote discovery succeeds.
+		auth = kernel.NewSecretStringBytes(trimmedSecret)
 	} else if secretKey != "" {
 		loaded, loadErr := s.loadAgentKeystoreSecret(secretKey)
 		if loadErr != nil {
@@ -1124,6 +1240,20 @@ func (s *State) HandleAdminAgentsProbe(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSONError(w, status, msg)
 		return
+	}
+
+	secretSaved := false
+	if len(trimmedSecret) > 0 {
+		sb := mcrypto.NewSecretBytes(trimmedSecret)
+		setErr := s.Gateway.Keystore().Set(secretKey, sb)
+		sb.Zero()
+		if setErr != nil {
+			writeJSONError(w, http.StatusBadRequest, "Failed to save secret to hub keystore.")
+			return
+		}
+		s.Gateway.KeyChanged(secretKey)
+		s.UIEvents.Bump()
+		secretSaved = true
 	}
 	if discovered == nil {
 		discovered = []coreagents.DiscoveredAgent{}
@@ -1288,6 +1418,13 @@ func (s *State) HandleAdminAgentsBatchConnect(w http.ResponseWriter, r *http.Req
 	}}
 
 	unlock := s.lockAgentWorkspaces(slugs...)
+	for _, item := range prepared {
+		if workspaceDirExists(s.Sources.Knowledge, item.cfg.Slug) {
+			unlock()
+			writeJSONError(w, http.StatusConflict, fmt.Sprintf("workspace %q already exists", item.cfg.Slug))
+			return
+		}
+	}
 	outcome, changeErr := CommitAs(s, CLIActor(auth), repos, func() error {
 		kRoot, openErr := safefs.OpenRootNoSymlinkAncestors(s.Sources.Knowledge)
 		if openErr != nil {

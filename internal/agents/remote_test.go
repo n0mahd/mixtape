@@ -422,3 +422,22 @@ func TestRemoteProviderPushIfMatchSecretRefusalAnd405(t *testing.T) {
 		t.Fatalf("expected ErrPushConflict on 412, got %v", err)
 	}
 }
+
+func TestRemoteProviderReusesSharedHTTPClientsPerAllowTailnet(t *testing.T) {
+	prov := NewRemoteProvider(coreagents.ProviderOpenBot)
+
+	strict1 := prov.httpClientFor(false)
+	strict2 := prov.httpClientFor(false)
+	if strict1 == nil || strict1 != strict2 {
+		t.Fatalf("expected shared strict *http.Client across calls: %p vs %p", strict1, strict2)
+	}
+
+	tailnet1 := prov.httpClientFor(true)
+	tailnet2 := prov.httpClientFor(true)
+	if tailnet1 == nil || tailnet1 != tailnet2 {
+		t.Fatalf("expected shared tailnet *http.Client across calls: %p vs %p", tailnet1, tailnet2)
+	}
+	if strict1 == tailnet1 {
+		t.Fatalf("strict and tailnet clients must be distinct instances")
+	}
+}

@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -279,6 +280,10 @@ func isTailscaleIP(ip netip.Addr) bool {
 type RemoteProvider struct {
 	ProviderKind coreagents.ProviderKind
 	HTTPClient   *http.Client
+
+	mu            sync.Mutex
+	strictClient  *http.Client
+	tailnetClient *http.Client
 }
 
 // NewRemoteProvider constructs a RemoteProvider for kind using the default
@@ -304,10 +309,24 @@ func (p *RemoteProvider) Capabilities() coreagents.ProviderCapabilities {
 }
 
 func (p *RemoteProvider) httpClientFor(allowTailnet bool) *http.Client {
-	if p != nil && p.HTTPClient != nil {
+	if p == nil {
+		return NewAgentHTTPClient(allowTailnet)
+	}
+	if p.HTTPClient != nil {
 		return p.HTTPClient
 	}
-	return NewAgentHTTPClient(allowTailnet)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if allowTailnet {
+		if p.tailnetClient == nil {
+			p.tailnetClient = NewAgentHTTPClient(true)
+		}
+		return p.tailnetClient
+	}
+	if p.strictClient == nil {
+		p.strictClient = NewAgentHTTPClient(false)
+	}
+	return p.strictClient
 }
 
 func (p *RemoteProvider) effectiveProvider(cfg coreagents.WorkspaceConfig) coreagents.ProviderKind {

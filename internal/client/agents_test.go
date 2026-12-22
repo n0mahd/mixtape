@@ -392,16 +392,24 @@ machine = "workstation-1"
 mode = "two-way"
 machine = "workstation-1"
 `)
+	writeTestWorkspaceTOML(t, paths, "paused-bot", `provider = "openbot"
+mode = "backup"
+machine = "workstation-1"
+paused = true
+`)
 
 	discovered := discoverSyncedAgentEntries(paths, cfg)
-	if len(discovered) != 2 {
-		t.Fatalf("expected 2 discovered entries, got %d: %+v", len(discovered), discovered)
+	if len(discovered) != 3 {
+		t.Fatalf("expected 3 discovered entries (alpha-bot, twoway-bot, zeta-bot), got %d: %+v", len(discovered), discovered)
 	}
 	if discovered[0].Slug != "alpha-bot" || discovered[0].DataDir != homeOpenBot || discovered[0].IntervalSecs != 300 {
 		t.Fatalf("unexpected first discovered entry: %+v", discovered[0])
 	}
-	if discovered[1].Slug != "zeta-bot" || discovered[1].DataDir != homeOpenBot || discovered[1].ExternalID != "ext-zeta" || discovered[1].IntervalSecs != 300 {
+	if discovered[1].Slug != "twoway-bot" || discovered[1].DataDir != homeOpenBot || discovered[1].IntervalSecs != 300 {
 		t.Fatalf("unexpected second discovered entry: %+v", discovered[1])
+	}
+	if discovered[2].Slug != "zeta-bot" || discovered[2].DataDir != homeOpenBot || discovered[2].ExternalID != "ext-zeta" || discovered[2].IntervalSecs != 300 {
+		t.Fatalf("unexpected third discovered entry: %+v", discovered[2])
 	}
 
 	// Explicit [[agents]] overrides auto-discovery for the same slug and preserves explicit order first.
@@ -411,8 +419,8 @@ machine = "workstation-1"
 		{Slug: "manual-only", Provider: "openbot", DataDir: "/custom/manual", IntervalSecs: 120},
 	}
 	merged := mergeAgentSyncEntries(cfgWithExplicit.Agents, discoverSyncedAgentEntries(paths, cfgWithExplicit))
-	if len(merged) != 3 {
-		t.Fatalf("expected 3 merged entries, got %d: %+v", len(merged), merged)
+	if len(merged) != 4 {
+		t.Fatalf("expected 4 merged entries, got %d: %+v", len(merged), merged)
 	}
 	if merged[0].Slug != "zeta-bot" || merged[0].DataDir != "/custom/zeta" || merged[0].IntervalSecs != 60 {
 		t.Fatalf("expected explicit zeta-bot first with custom dir, got %+v", merged[0])
@@ -422,6 +430,9 @@ machine = "workstation-1"
 	}
 	if merged[2].Slug != "alpha-bot" || merged[2].DataDir != homeOpenBot {
 		t.Fatalf("expected discovered alpha-bot third, got %+v", merged[2])
+	}
+	if merged[3].Slug != "twoway-bot" || merged[3].DataDir != homeOpenBot {
+		t.Fatalf("expected discovered twoway-bot fourth, got %+v", merged[3])
 	}
 
 	// XDG_CONFIG_HOME takes priority over $HOME/.config/OpenBot.
@@ -435,7 +446,7 @@ machine = "workstation-1"
 	}
 	t.Setenv("XDG_CONFIG_HOME", xdgDir)
 	discoveredXDG := discoverSyncedAgentEntries(paths, cfg)
-	if len(discoveredXDG) != 2 || discoveredXDG[0].DataDir != xdgOpenBot {
+	if len(discoveredXDG) != 3 || discoveredXDG[0].DataDir != xdgOpenBot {
 		t.Fatalf("expected XDG OpenBot dir %q, got %+v", xdgOpenBot, discoveredXDG)
 	}
 }
@@ -732,7 +743,7 @@ func TestBuildDiscoveredAgentsAndMultiProviderSyncDispatch(t *testing.T) {
 		t.Fatalf("expected AgentsDiscovered populated in RunPass report, got %+v", passRes.Report.AgentsDiscovered)
 	}
 
-	// Multi-provider discoverSyncedAgentEntries supports grokbot & muse (backup-only; skips two-way).
+	// Multi-provider discoverSyncedAgentEntries supports grokbot & muse for both backup and two-way pull.
 	writeTestWorkspaceTOML(t, paths, "grok-backup", `provider = "grokbot"
 mode = "backup"
 machine = "multi-box"
@@ -747,8 +758,8 @@ machine = "multi-box"
 `)
 
 	entries := discoverSyncedAgentEntries(paths, cfg)
-	if len(entries) != 2 {
-		t.Fatalf("expected 2 discovered backup entries (grok-backup, muse-backup), got %+v", entries)
+	if len(entries) != 3 {
+		t.Fatalf("expected 3 discovered entries (grok-backup, grok-twoway, muse-backup), got %+v", entries)
 	}
 
 	// Verify syncOneAgentEntry dispatches grokbot and muse snapshots to the hub.

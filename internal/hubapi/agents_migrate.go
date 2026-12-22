@@ -16,6 +16,7 @@ import (
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
+	"github.com/n0mahd/mixtape/internal/core/secret"
 	"github.com/n0mahd/mixtape/internal/git"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
@@ -219,10 +220,8 @@ func (s *State) ExecuteAgentMigration(
 	if pErr != nil {
 		return AgentMigrateResult{}, http.StatusBadRequest, pErr
 	}
-	lockSlugs := []kernel.Slug{slug}
-	if prelimPlan.Target.Slug != "" && prelimPlan.Target.Slug != slug {
-		lockSlugs = append(lockSlugs, prelimPlan.Target.Slug)
-	}
+	lockSlugs := collectMigrationLockSlugs(slug, prelimPlan)
+	heldLocks := slugSet(lockSlugs)
 
 	unlock := s.lockAgentWorkspaces(lockSlugs...)
 	defer unlock()
@@ -235,6 +234,9 @@ func (s *State) ExecuteAgentMigration(
 	plan, pErr := coreagents.PlanMigration(view, target, mode, cats)
 	if pErr != nil {
 		return AgentMigrateResult{}, http.StatusBadRequest, pErr
+	}
+	if !allSlugsCovered(collectMigrationLockSlugs(slug, plan), heldLocks) {
+		return AgentMigrateResult{}, http.StatusConflict, errors.New("migration workspace set changed concurrently; retry migration")
 	}
 	if req.PlanHash != "" && req.PlanHash != plan.PlanHash {
 		return AgentMigrateResult{}, http.StatusConflict, errors.New("migration plan changed since preview; preview again before applying")
@@ -258,25 +260,22 @@ func (s *State) ExecuteAgentMigration(
 	if repoErr != nil {
 		return AgentMigrateResult{}, http.StatusInternalServerError, errors.New("failed to open knowledge git repository")
 	}
-	headBefore, headErr := repo.Head()
-	if headErr != nil {
-		return AgentMigrateResult{}, http.StatusInternalServerError, errors.New("failed to read pre-migration knowledge HEAD")
-	}
 
 	type fileWrite struct {
 		relPath string
 		data    []byte
 	}
-	writes := make([]fileWrite, 0, len(plan.Files)+1)
+	plannedWrites := make([]fileWrite, 0, len(plan.Files))
 	commitPaths := make([]string, 0, len(plan.Files)+1)
 	for _, pf := range plan.Files {
 		if pathErr := coreagents.ValidateRelPath(pf.RelPath); pathErr != nil {
 			return AgentMigrateResult{}, http.StatusBadRequest, fmt.Errorf("invalid migration path %q: %w", pf.RelPath, pathErr)
 		}
-		writes = append(writes, fileWrite{relPath: pf.RelPath, data: []byte(pf.Content)})
+		plannedWrites = append(plannedWrites, fileWrite{relPath: pf.RelPath, data: []byte(pf.Content)})
 		commitPaths = append(commitPaths, pf.RelPath)
 	}
 
+	var srcMoveWrite *fileWrite
 	movedSrc := false
 	if mode == coreagents.MigrationMove {
 		srcCfg := view.Config
@@ -291,7 +290,7 @@ func (s *State) ExecuteAgentMigration(
 			return AgentMigrateResult{}, http.StatusBadRequest, fmtErr
 		}
 		srcCfgPath := path.Join(coreagents.WorkspacesDir, string(slug), coreagents.WorkspaceConfigFile)
-		writes = append(writes, fileWrite{relPath: srcCfgPath, data: []byte(formattedSrc)})
+		srcMoveWrite = &fileWrite{relPath: srcCfgPath, data: []byte(formattedSrc)}
 		commitPaths = append(commitPaths, srcCfgPath)
 		movedSrc = true
 	}
@@ -310,21 +309,102 @@ func (s *State) ExecuteAgentMigration(
 		Message: fmt.Sprintf("Migrate %s agent workspace to %s (%s)", slug, targetDesc, mode.ID()),
 	}}
 
+	var headBefore git.CommitTree
 	outcome, changeErr := CommitAs(s, actor, repos, func() error {
+		// Capture pre-migration HEAD under GitLock before writing any files so
+		// concurrent commits can never skew LastMigrationUndoSHA.
+		head, headErr := repo.Head()
+		if headErr != nil {
+			return errors.New("failed to read pre-migration knowledge HEAD")
+		}
+		headBefore = head
+
 		kRoot, openErr := safefs.OpenRootNoSymlinkAncestors(s.Sources.Knowledge)
 		if openErr != nil {
 			return openErr
 		}
 		defer func() { ignoreErr(kRoot.Close()) }()
 
-		for _, fw := range writes {
+		// Pre-flight check EVERY planned destination file before writing any
+		// file so collisions or invalid targets never leave partial writes.
+		finalData := make([][]byte, len(plannedWrites))
+		var collisions []string
+		globalMarker := fmt.Sprintf("<!-- mixtape:migrated-from:%s -->", slug)
+
+		for i, fw := range plannedWrites {
+			info, lErr := kRoot.Lstat(fw.relPath)
+			if plan.Target.Kind == coreagents.TargetMixtapeGlobal && fw.relPath == "AGENTS.md" {
+				if lErr == nil {
+					if info.Mode()&os.ModeSymlink != 0 {
+						return fmt.Errorf("%w: %s", safefs.ErrSymlink, fw.relPath)
+					}
+					if !info.Mode().IsRegular() {
+						return fmt.Errorf("%w: %s", safefs.ErrNotRegular, fw.relPath)
+					}
+					existing, rErr := kRoot.ReadFileCapped(fw.relPath, int64(coreagents.MaxFileBytes))
+					if rErr != nil {
+						return rErr
+					}
+					if bytes.Contains(existing, []byte(globalMarker)) {
+						return fmt.Errorf("global AGENTS.md already contains migrated instructions from %q", slug)
+					}
+					combined := appendGlobalAgentsSection(existing, globalMarker, fw.data)
+					if len(combined) > coreagents.MaxFileBytes {
+						return fmt.Errorf("global AGENTS.md would exceed %d-byte limit after appending migrated instructions", coreagents.MaxFileBytes)
+					}
+					if line, hasSecret := secret.FirstLine(string(combined)); hasSecret {
+						return fmt.Errorf("global AGENTS.md line %d looks like a secret; migration refused", line)
+					}
+					finalData[i] = combined
+					continue
+				}
+				if !errors.Is(lErr, os.ErrNotExist) {
+					return lErr
+				}
+				combined := appendGlobalAgentsSection(nil, globalMarker, fw.data)
+				if len(combined) > coreagents.MaxFileBytes {
+					return fmt.Errorf("global AGENTS.md would exceed %d-byte limit", coreagents.MaxFileBytes)
+				}
+				if line, hasSecret := secret.FirstLine(string(combined)); hasSecret {
+					return fmt.Errorf("global AGENTS.md line %d looks like a secret; migration refused", line)
+				}
+				finalData[i] = combined
+				continue
+			}
+
+			if lErr == nil {
+				collisions = append(collisions, fw.relPath)
+				continue
+			}
+			if !errors.Is(lErr, os.ErrNotExist) {
+				return lErr
+			}
+			finalData[i] = fw.data
+		}
+
+		if len(collisions) > 0 {
+			slices.Sort(collisions)
+			return fmt.Errorf("migration refused because destination path(s) already exist: %s", strings.Join(collisions, ", "))
+		}
+
+		for i, fw := range plannedWrites {
 			if dir := path.Dir(fw.relPath); dir != "." && dir != "" {
 				if mkErr := ensureSubdirsNoSymlink(kRoot, dir); mkErr != nil {
 					return mkErr
 				}
 			}
 			// Strictly 0644 non-executable atomic write with symlink refusal.
-			if wErr := safefs.WriteAtomic(kRoot.Raw(), fw.relPath, fw.data, 0o644); wErr != nil {
+			if wErr := safefs.WriteAtomic(kRoot.Raw(), fw.relPath, finalData[i], 0o644); wErr != nil {
+				return wErr
+			}
+		}
+		if srcMoveWrite != nil {
+			if dir := path.Dir(srcMoveWrite.relPath); dir != "." && dir != "" {
+				if mkErr := ensureSubdirsNoSymlink(kRoot, dir); mkErr != nil {
+					return mkErr
+				}
+			}
+			if wErr := safefs.WriteAtomic(kRoot.Raw(), srcMoveWrite.relPath, srcMoveWrite.data, 0o644); wErr != nil {
 				return wErr
 			}
 		}
@@ -417,16 +497,12 @@ func (s *State) UndoAgentMigration(
 		return AgentUndoResult{}, http.StatusNotFound, fmt.Errorf("no recorded migration undo snapshot for workspace %q", slug)
 	}
 
-	lockSlugs := []kernel.Slug{slug}
-	for _, p := range prelimState.LastMigrationPaths {
-		if targetSlug, ok := workspaceSlugFromRepoPath(p); ok && targetSlug != slug {
-			lockSlugs = append(lockSlugs, targetSlug)
-		}
-	}
+	lockSlugs := collectUndoLockSlugs(slug, prelimState.LastMigrationPaths)
+	heldLocks := slugSet(lockSlugs)
 	unlock := s.lockAgentWorkspaces(lockSlugs...)
 	defer unlock()
 
-	// Re-load under lock.
+	// Re-load under lock and verify all touched workspace slugs remain covered.
 	st, hasState, loadErr := s.AgentStates.Load(slug)
 	if loadErr != nil {
 		return AgentUndoResult{}, http.StatusInternalServerError, errors.New("failed to load agent workspace state")
@@ -435,21 +511,31 @@ func (s *State) UndoAgentMigration(
 	if !hasState || undoSHA == "" {
 		return AgentUndoResult{}, http.StatusNotFound, fmt.Errorf("no recorded migration undo snapshot for workspace %q", slug)
 	}
+	commitSHA := strings.TrimSpace(st.LastMigrationCommitSHA)
+	if commitSHA == "" {
+		return AgentUndoResult{}, http.StatusConflict, errors.New("recorded migration commit SHA is missing; cannot verify post-migration edits")
+	}
+	if !allSlugsCovered(collectUndoLockSlugs(slug, st.LastMigrationPaths), heldLocks) {
+		return AgentUndoResult{}, http.StatusConflict, errors.New("recorded migration workspace set changed concurrently; retry undo")
+	}
 	if err := git.CheckOID(undoSHA); err != nil {
 		return AgentUndoResult{}, http.StatusConflict, errors.New("recorded migration undo SHA is invalid")
+	}
+	if err := git.CheckOID(commitSHA); err != nil {
+		return AgentUndoResult{}, http.StatusConflict, errors.New("recorded migration commit SHA is invalid")
 	}
 
 	repo, repoErr := s.Writer.Repo(s.Sources.Knowledge)
 	if repoErr != nil {
 		return AgentUndoResult{}, http.StatusInternalServerError, errors.New("failed to open knowledge git repository")
 	}
-	if !repo.HasCommit(undoSHA) {
-		return AgentUndoResult{}, http.StatusConflict, errors.New("recorded migration undo commit is no longer present in knowledge git")
+	if !repo.HasCommit(undoSHA) || !repo.HasCommit(commitSHA) {
+		return AgentUndoResult{}, http.StatusConflict, errors.New("recorded migration commit or undo snapshot is no longer present in knowledge git")
 	}
 
 	affectedPaths := slices.Clone(st.LastMigrationPaths)
-	if len(affectedPaths) == 0 && st.LastMigrationCommitSHA != "" && git.CheckOID(st.LastMigrationCommitSHA) == nil {
-		if changed, cErr := repo.ChangedPaths(undoSHA, st.LastMigrationCommitSHA); cErr == nil {
+	if len(affectedPaths) == 0 {
+		if changed, cErr := repo.ChangedPaths(undoSHA, commitSHA); cErr == nil {
 			for _, ch := range changed {
 				affectedPaths = append(affectedPaths, ch.Path)
 			}
@@ -460,22 +546,37 @@ func (s *State) UndoAgentMigration(
 	}
 	slices.Sort(affectedPaths)
 	affectedPaths = slices.Compact(affectedPaths)
+	if !allSlugsCovered(collectUndoLockSlugs(slug, affectedPaths), heldLocks) {
+		return AgentUndoResult{}, http.StatusConflict, errors.New("recorded migration workspace set changed concurrently; retry undo")
+	}
 
 	type restoreOp struct {
-		relPath string
-		existed bool
-		content []byte
+		relPath         string
+		undoExisted     bool
+		undoContent     []byte
+		migratedExisted bool
+		migratedContent []byte
 	}
 	ops := make([]restoreOp, 0, len(affectedPaths))
 	for _, rel := range affectedPaths {
 		if err := coreagents.ValidateRelPath(rel); err != nil {
 			return AgentUndoResult{}, http.StatusBadRequest, fmt.Errorf("invalid recorded undo path %q: %w", rel, err)
 		}
-		data, existed, fErr := repo.FileAt(undoSHA, rel, uint64(coreagents.MaxFileBytes))
+		undoData, undoExisted, fErr := repo.FileAt(undoSHA, rel, uint64(coreagents.MaxFileBytes))
 		if fErr != nil {
 			return AgentUndoResult{}, http.StatusInternalServerError, fmt.Errorf("failed to read %q from pre-migration commit", rel)
 		}
-		ops = append(ops, restoreOp{relPath: rel, existed: existed, content: data})
+		migData, migExisted, mErr := repo.FileAt(commitSHA, rel, uint64(coreagents.MaxFileBytes))
+		if mErr != nil {
+			return AgentUndoResult{}, http.StatusInternalServerError, fmt.Errorf("failed to read %q from migration commit", rel)
+		}
+		ops = append(ops, restoreOp{
+			relPath:         rel,
+			undoExisted:     undoExisted,
+			undoContent:     undoData,
+			migratedExisted: migExisted,
+			migratedContent: migData,
+		})
 	}
 
 	repos := []store.RepoChange{{
@@ -492,15 +593,54 @@ func (s *State) UndoAgentMigration(
 		}
 		defer func() { ignoreErr(kRoot.Close()) }()
 
+		// Under GitLock, verify EVERY affected path still matches its exact
+		// existence and content at LastMigrationCommitSHA so post-migration
+		// edits are never overwritten or deleted.
+		var drifted []string
+		for _, op := range ops {
+			linfo, lErr := kRoot.Lstat(op.relPath)
+			if lErr != nil {
+				if errors.Is(lErr, os.ErrNotExist) {
+					if op.migratedExisted {
+						drifted = append(drifted, op.relPath)
+					}
+					continue
+				}
+				return lErr
+			}
+			if linfo.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%w: %s", safefs.ErrSymlink, op.relPath)
+			}
+			if !op.migratedExisted || !linfo.Mode().IsRegular() {
+				drifted = append(drifted, op.relPath)
+				continue
+			}
+			curBytes, rErr := kRoot.ReadFileCapped(op.relPath, int64(coreagents.MaxFileBytes))
+			if rErr != nil {
+				if errors.Is(rErr, safefs.ErrTooLarge) {
+					drifted = append(drifted, op.relPath)
+					continue
+				}
+				return rErr
+			}
+			if !bytes.Equal(curBytes, op.migratedContent) {
+				drifted = append(drifted, op.relPath)
+			}
+		}
+		if len(drifted) > 0 {
+			slices.Sort(drifted)
+			return fmt.Errorf("cannot undo migration because path(s) were modified after migration: %s", strings.Join(drifted, ", "))
+		}
+
 		var removedDirs []string
 		for _, op := range ops {
-			if op.existed {
+			if op.undoExisted {
 				if dir := path.Dir(op.relPath); dir != "." && dir != "" {
 					if mkErr := ensureSubdirsNoSymlink(kRoot, dir); mkErr != nil {
 						return mkErr
 					}
 				}
-				if wErr := safefs.WriteAtomic(kRoot.Raw(), op.relPath, op.content, 0o644); wErr != nil {
+				if wErr := safefs.WriteAtomic(kRoot.Raw(), op.relPath, op.undoContent, 0o644); wErr != nil {
 					return wErr
 				}
 				continue
@@ -566,6 +706,69 @@ func workspaceSlugFromRepoPath(rel string) (kernel.Slug, bool) {
 		return "", false
 	}
 	return slug, true
+}
+
+func collectMigrationLockSlugs(sourceSlug kernel.Slug, plan coreagents.MigrationPlan) []kernel.Slug {
+	slugs := []kernel.Slug{sourceSlug}
+	if plan.Target.Slug != "" {
+		slugs = append(slugs, plan.Target.Slug)
+	}
+	for _, pf := range plan.Files {
+		if wsSlug, ok := workspaceSlugFromRepoPath(pf.RelPath); ok {
+			slugs = append(slugs, wsSlug)
+		}
+	}
+	return slugs
+}
+
+func collectUndoLockSlugs(sourceSlug kernel.Slug, paths []string) []kernel.Slug {
+	slugs := []kernel.Slug{sourceSlug}
+	for _, p := range paths {
+		if wsSlug, ok := workspaceSlugFromRepoPath(p); ok {
+			slugs = append(slugs, wsSlug)
+		}
+	}
+	return slugs
+}
+
+func slugSet(slugs []kernel.Slug) map[kernel.Slug]struct{} {
+	m := make(map[kernel.Slug]struct{}, len(slugs))
+	for _, sl := range slugs {
+		if sl != "" {
+			m[sl] = struct{}{}
+		}
+	}
+	return m
+}
+
+func allSlugsCovered(required []kernel.Slug, held map[kernel.Slug]struct{}) bool {
+	for _, sl := range required {
+		if sl == "" {
+			continue
+		}
+		if _, ok := held[sl]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func appendGlobalAgentsSection(existing []byte, marker string, planned []byte) []byte {
+	trimmedExisting := bytes.TrimRight(existing, "\n")
+	if len(trimmedExisting) == 0 {
+		out := make([]byte, 0, len(marker)+1+len(planned))
+		out = append(out, marker...)
+		out = append(out, '\n')
+		out = append(out, planned...)
+		return out
+	}
+	out := make([]byte, 0, len(trimmedExisting)+2+len(marker)+1+len(planned))
+	out = append(out, trimmedExisting...)
+	out = append(out, "\n\n"...)
+	out = append(out, marker...)
+	out = append(out, '\n')
+	out = append(out, planned...)
+	return out
 }
 
 func pruneEmptyMigrationDirs(root *safefs.Root, relDir string) {

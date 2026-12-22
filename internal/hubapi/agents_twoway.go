@@ -139,6 +139,23 @@ func (s *State) SetAgentSyncMode(
 // upgrading backup -> two-way) or a CLI admin token (permitted for downgrading
 // two-way -> backup; upgrading via CLI token alone returns 403 needs_passkey).
 func (s *State) HandleAdminAgentMode(w http.ResponseWriter, r *http.Request) {
+	// Authenticate BEFORE reading/decoding the request body so unauthenticated
+	// malformed requests always return 401/403 rather than 400.
+	var (
+		hasOwnerSession bool
+		cliAuth         webauth.CLIAuth
+	)
+	if s.Writer != nil && s.Writer.Auth != nil {
+		_, _, hasOwnerSession = s.Writer.Auth.SessionWithKey(r.Header)
+	}
+	if !hasOwnerSession {
+		var okCLI bool
+		cliAuth, okCLI = s.requireCLI(w, r)
+		if !okCLI {
+			return
+		}
+	}
+
 	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, "Invalid workspace slug.")
@@ -155,33 +172,41 @@ func (s *State) HandleAdminAgentMode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	csrf := strings.TrimSpace(r.Header.Get("X-Mixtape-CSRF"))
-	if csrf == "" {
-		csrf = strings.TrimSpace(req.CSRF)
-	}
-
 	var (
 		actor           Actor
 		passkeyVerified bool
 	)
-	if s.Writer != nil && s.Writer.Auth != nil && csrf != "" {
-		if sessKey, _, okSess := s.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.Writer.Origin, csrf); okSess {
-			actor = OwnerActor(r.Header, csrf)
-			if req.PasskeyGrant != "" {
-				passkeyVerified = s.Writer.Auth.UseGrant(req.PasskeyGrant, sessKey, ConfirmAgentTwoWay(slug))
-			}
-			if !passkeyVerified {
-				passkeyVerified = s.Writer.Auth.IsVerified(sessKey)
+	if hasOwnerSession {
+		csrf := strings.TrimSpace(r.Header.Get("X-Mixtape-CSRF"))
+		if csrf == "" {
+			csrf = strings.TrimSpace(req.CSRF)
+		}
+		if csrf != "" {
+			if sessKey, _, okSess := s.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.Writer.Origin, csrf); okSess {
+				actor = OwnerActor(r.Header, csrf)
+				if req.PasskeyGrant != "" {
+					passkeyVerified = s.Writer.Auth.UseGrant(req.PasskeyGrant, sessKey, ConfirmAgentTwoWay(slug))
+				}
+				if !passkeyVerified {
+					passkeyVerified = s.Writer.Auth.IsVerified(sessKey)
+				}
 			}
 		}
-	}
-	if actor.Kind == 0 {
-		cliAuth, okCLI := s.requireCLI(w, r)
-		if !okCLI {
-			return
+		if actor.Kind == 0 {
+			if tok, okTok := bearerFromHeader(r.Header); okTok && tok != "" {
+				var okCLI bool
+				cliAuth, okCLI = s.requireCLI(w, r)
+				if !okCLI {
+					return
+				}
+				actor = CLIActor(cliAuth)
+			} else {
+				writeJSONError(w, http.StatusForbidden, "Valid CSRF token and same-origin request required.")
+				return
+			}
 		}
+	} else {
 		actor = CLIActor(cliAuth)
-		passkeyVerified = false
 	}
 
 	outcome, nextCfg, statusCode, modeErr := s.SetAgentSyncMode(r.Context(), actor, slug, targetMode, AgentModeUpdateOptions{
@@ -1017,7 +1042,11 @@ func (s *State) HandleAPIAgentsPushAck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if rmErr := root.Remove(filename); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+	if rmErr := root.Remove(filename); rmErr != nil {
+		if errors.Is(rmErr, os.ErrNotExist) {
+			writeJSONError(w, http.StatusNotFound, "Pending push not found.")
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, "Failed to remove acknowledged push.")
 		return
 	}

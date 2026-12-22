@@ -1328,4 +1328,607 @@ func TestPhase2TwoWayModeTrustAsymmetryConflictsPushAndMachineQueueIsolation(t *
 	if rec := th.do(cliDowngrade); rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 for CLI downgrade to backup, got %d body=%s", rec.Code, rec.Body.String())
 	}
+
+	// 5. Unauthenticated malformed request to /mode must return 401 (auth checked BEFORE body decode).
+	unauthBadMode := newReq(http.MethodPost, "/api/admin/agents/grok-a/mode", bytes.NewReader([]byte(`{not-valid-json`)))
+	if rec := th.do(unauthBadMode); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated malformed /mode request, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 6. Strict once-only concurrent ACK handling on /api/agents/push-ack: one 200 and one 404.
+	ackNow := int64(nowUnix()) //nolint:gosec // current Unix timestamp fits int64
+	if err := th.state.saveQueuedAgentPush(QueuedAgentPush{
+		ID:        "0123456789abcdef0123456789abcdef",
+		Slug:      "grok-a",
+		Provider:  coreagents.ProviderGrokBot,
+		Machine:   "machine-a",
+		CreatedAt: ackNow,
+		ExpiresAt: ackNow + agentPushQueueTTLSecs,
+		Files:     []coreagents.RemoteFile{{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "# Race ACK\n"}},
+	}, ackNow); err != nil {
+		t.Fatalf("saveQueuedAgentPush: %v", err)
+	}
+	ackStart := make(chan struct{})
+	var ackWG sync.WaitGroup
+	codes := make([]int, 2)
+	for i := range 2 {
+		ackWG.Add(1)
+		go func(idx int) {
+			defer ackWG.Done()
+			<-ackStart
+			req := newReq(http.MethodPost, "/api/agents/push-ack", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+				"push_id": "0123456789abcdef0123456789abcdef",
+				"ok":      true,
+			})))
+			req.Header.Set("Authorization", "Bearer "+pairedA.Token)
+			codes[idx] = th.do(req).Code
+		}(i)
+	}
+	close(ackStart)
+	ackWG.Wait()
+	okCount, notFoundCount := 0, 0
+	for _, c := range codes {
+		switch c {
+		case http.StatusOK:
+			okCount++
+		case http.StatusNotFound:
+			notFoundCount++
+		}
+	}
+	if okCount != 1 || notFoundCount != 1 {
+		t.Fatalf("expected strictly one 200 and one 404 on concurrent push-ack, got %v", codes)
+	}
+}
+
+func TestProbeDoesNotMutateKeystoreOnFailure(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+
+	// Seed an existing keystore entry to verify failed probes NEVER overwrite it.
+	//nolint:gosec // G101: synthetic test-only credential for keystore isolation test.
+	existingVal := "existing-good-" + "SECRETVALUE123456789"
+	const existingKey = "existing-probe-key"
+	if err := th.state.Gateway.Keystore().Set(existingKey, mcrypto.NewSecretBytes([]byte(existingVal))); err != nil {
+		t.Fatalf("seed keystore: %v", err)
+	}
+
+	assertKeyValue := func(key, want string) {
+		t.Helper()
+		sb, found, err := th.state.Gateway.Keystore().Get(key)
+		if err != nil {
+			t.Fatalf("keystore.Get(%q): %v", key, err)
+		}
+		if !found || sb == nil {
+			t.Fatalf("expected keystore key %q to exist", key)
+		}
+		defer sb.Zero()
+		if string(sb.Bytes()) != want {
+			t.Fatalf("keystore key %q mutated: got %q, want %q", key, string(sb.Bytes()), want)
+		}
+	}
+	assertKeyAbsent := func(key string) {
+		t.Helper()
+		sb, found, err := th.state.Gateway.Keystore().Get(key)
+		if err != nil {
+			t.Fatalf("keystore.Get(%q): %v", key, err)
+		}
+		if found {
+			if sb != nil {
+				sb.Zero()
+			}
+			t.Fatalf("keystore key %q must NOT exist after failed probe", key)
+		}
+	}
+
+	// 1. Whitespace-only secret_value -> 400 and keystore untouched.
+	wsReq := newReq(http.MethodPost, "/api/admin/agents/probe", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"endpoint":     "http://127.0.0.1:9999",
+		"secret_key":   existingKey,
+		"secret_value": "   \t\n  ",
+	})))
+	wsReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	if rec := th.do(wsReq); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for whitespace-only secret_value, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	assertKeyValue(existingKey, existingVal)
+
+	// 2. SSRF blocked IP -> 400, never creates new key or overwrites existing key.
+	for _, keyName := range []string{"ssrf-new-key", existingKey} {
+		req := newReq(http.MethodPost, "/api/admin/agents/probe", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+			"endpoint":     "http://169.254.169.254",
+			"secret_key":   keyName,
+			"secret_value": "attacker-token-value",
+		})))
+		req.Header.Set("Authorization", "Bearer "+th.cliToken)
+		if rec := th.do(req); rec.Code != http.StatusBadRequest {
+			t.Fatalf("SSRF probe (%s): expected 400, got %d body=%s", keyName, rec.Code, rec.Body.String())
+		}
+	}
+	assertKeyAbsent("ssrf-new-key")
+	assertKeyValue(existingKey, existingVal)
+
+	// 3. Redirect refusal -> 400, keystore untouched.
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "http://127.0.0.1:1/steal", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+	for _, keyName := range []string{"redir-new-key", existingKey} {
+		req := newReq(http.MethodPost, "/api/admin/agents/probe", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+			"endpoint":     redirSrv.URL,
+			"secret_key":   keyName,
+			"secret_value": "redirect-token-value",
+		})))
+		req.Header.Set("Authorization", "Bearer "+th.cliToken)
+		if rec := th.do(req); rec.Code != http.StatusBadRequest {
+			t.Fatalf("redirect probe (%s): expected 400, got %d body=%s", keyName, rec.Code, rec.Body.String())
+		}
+	}
+	assertKeyAbsent("redir-new-key")
+	assertKeyValue(existingKey, existingVal)
+
+	// 4. Remote 401 and 502 -> 502, keystore untouched.
+	for _, code := range []int{http.StatusUnauthorized, http.StatusBadGateway} {
+		errSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(code)
+		}))
+		newKey := "fail-" + strconv.Itoa(code) + "-key"
+		for _, keyName := range []string{newKey, existingKey} {
+			req := newReq(http.MethodPost, "/api/admin/agents/probe", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+				"endpoint":     errSrv.URL,
+				"secret_key":   keyName,
+				"secret_value": "bad-remote-token",
+			})))
+			req.Header.Set("Authorization", "Bearer "+th.cliToken)
+			if rec := th.do(req); rec.Code != http.StatusBadGateway {
+				errSrv.Close()
+				t.Fatalf("HTTP %d probe (%s): expected 502, got %d body=%s", code, keyName, rec.Code, rec.Body.String())
+			}
+		}
+		errSrv.Close()
+		assertKeyAbsent(newKey)
+		assertKeyValue(existingKey, existingVal)
+	}
+
+	// 5. Successful probe persists secret ONLY after Discover succeeds.
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/agents" && r.Header.Get("Authorization") == "Bearer fresh-valid-token" {
+			w.Header().Set("Content-Type", "application/json")
+			if _, err := w.Write([]byte(`{"agents":[{"id":"ok-1","name":"OK Agent"}]}`)); err != nil {
+				t.Errorf("write ok agents: %v", err)
+			}
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer okSrv.Close()
+
+	okReq := newReq(http.MethodPost, "/api/admin/agents/probe", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"endpoint":     okSrv.URL,
+		"secret_key":   "saved-after-ok-key",
+		"secret_value": "  fresh-valid-token  ",
+	})))
+	okReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	okRec := th.do(okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("successful probe expected 200, got %d body=%s", okRec.Code, okRec.Body.String())
+	}
+	assertKeyValue("saved-after-ok-key", "fresh-valid-token")
+}
+
+func TestWipeableJSONSecretUnmarshalAndClear(t *testing.T) {
+	// Standard JSON escapes, BMP unicode, and UTF-16 surrogate pair (rocket U+1F680).
+	var s wipeableJSONSecret
+	input := []byte(`"a\"b\\c\/d\be\ff\ng\rh\ti\u0041\u00e9\uD83D\uDE80"`)
+	if err := s.UnmarshalJSON(input); err != nil {
+		t.Fatalf("UnmarshalJSON valid escapes: %v", err)
+	}
+	want := "a\"b\\c/d\be\ff\ng\rh\tiAé🚀"
+	if string(s.Bytes()) != want {
+		t.Fatalf("decoded bytes = %q, want %q", string(s.Bytes()), want)
+	}
+	if s.String() != "[REDACTED]" || s.GoString() != "wipeableJSONSecret([REDACTED])" {
+		t.Fatalf("unexpected redaction strings: %q / %q", s.String(), s.GoString())
+	}
+
+	// Verify Clear zeroes the underlying byte slice.
+	backing := s.Bytes()
+	s.Clear()
+	if s.Len() != 0 || s.Bytes() != nil {
+		t.Fatalf("expected cleared secret")
+	}
+	for i, b := range backing {
+		if b != 0 {
+			t.Fatalf("backing byte %d not zeroed after Clear(): %d", i, b)
+		}
+	}
+
+	// Lone high surrogate decodes as U+FFFD without panic or string conversion.
+	if err := s.UnmarshalJSON([]byte(`"\uD800x"`)); err != nil {
+		t.Fatalf("lone high surrogate: %v", err)
+	}
+	if string(s.Bytes()) != "\uFFFDx" {
+		t.Fatalf("lone high surrogate decoded as %q, want %q", string(s.Bytes()), "\uFFFDx")
+	}
+
+	// JSON null clears previous secret.
+	if err := s.UnmarshalJSON([]byte(`null`)); err != nil {
+		t.Fatalf("UnmarshalJSON null: %v", err)
+	}
+	if s.Len() != 0 {
+		t.Fatalf("expected empty secret after null, got len=%d", s.Len())
+	}
+
+	// Invalid tokens, raw control bytes, bad escapes, and unescaped quotes must fail.
+	badInputs := [][]byte{
+		[]byte(`123`),
+		[]byte(`true`),
+		[]byte(`{}`),
+		[]byte(`[]`),
+		[]byte(`"unclosed`),
+		[]byte(`"a" "b"`),
+		[]byte("\"raw\nnewline\""),
+		[]byte("\"raw\x00nul\""),
+		[]byte("\"raw\x1fctrl\""),
+		[]byte(`"\q"`),
+		[]byte(`"\u12"`),
+		[]byte(`"\u123Z"`),
+		[]byte(`"trailing\`),
+		[]byte("\"\xff\xfe\""),
+	}
+	for _, bad := range badInputs {
+		var target wipeableJSONSecret
+		if err := target.UnmarshalJSON(bad); err == nil {
+			t.Errorf("UnmarshalJSON(%q) expected error, got nil (buf=%q)", string(bad), string(target.Bytes()))
+		}
+	}
+}
+
+func TestMigrateMixtapeGlobalPreservesAgentsMDAndRejectsCollisions(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+
+	// Seed pre-existing global AGENTS.md in Knowledge git.
+	origGlobalAgents := "# Global Mixtape Instructions\n\nExisting global rules must never be clobbered.\n"
+	globalAgentsPath := filepath.Join(th.knowledge, "AGENTS.md")
+	if err := os.WriteFile(globalAgentsPath, []byte(origGlobalAgents), 0o600); err != nil {
+		t.Fatalf("write global AGENTS.md: %v", err)
+	}
+	runGitTest(t, th.knowledge, "add", "AGENTS.md")
+	runGitTest(t, th.knowledge, "commit", "-q", "-m", "Seed global AGENTS.md")
+
+	// Create and populate source workspace.
+	paired, err := th.state.Writer.Clients.Pair("global-mig-host", "dev", "")
+	if err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+	createReq := newReq(http.MethodPost, "/api/admin/agents", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"slug":         "global-src",
+		"provider":     "openbot",
+		"display_name": "Global Source",
+		"machine":      "global-mig-host",
+	})))
+	createReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	if rec := th.do(createReq); rec.Code != http.StatusOK {
+		t.Fatalf("create global-src: %d %s", rec.Code, rec.Body.String())
+	}
+	syncReq := newReq(http.MethodPost, "/api/agents/sync", bytes.NewReader(mustMarshalJSON(t, AgentSyncRequest{
+		Slug: "global-src",
+		Snapshot: coreagents.RemoteSnapshot{
+			Provider:          coreagents.ProviderOpenBot,
+			ExternalID:        "g-1",
+			CompleteInventory: true,
+			Files: []coreagents.RemoteFile{
+				{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "# Agent Specific\n\nKeep logs tidy.\n"},
+				{RelPath: "memory/notes.md", Kind: coreagents.FileKindMemory, Content: "# Agent Notes\n\nCheck metrics.\n"},
+				{RelPath: "routines/nightly.md", Kind: coreagents.FileKindRoutine, Content: "# Nightly Audit\n\nAudit backups.\n"},
+			},
+		},
+	})))
+	syncReq.Header.Set("Authorization", "Bearer "+paired.Token)
+	if rec := th.do(syncReq); rec.Code != http.StatusOK {
+		t.Fatalf("sync global-src: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 1. Migrate to mixtape-global -> preserves existing AGENTS.md + appends delimited section.
+	migReq := newReq(http.MethodPost, "/api/admin/agents/global-src/migrate", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"target": map[string]any{"kind": "mixtape-global"},
+		"mode":   "copy",
+	})))
+	migReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	migRec := th.do(migReq)
+	if migRec.Code != http.StatusOK {
+		t.Fatalf("migrate to mixtape-global: %d %s", migRec.Code, migRec.Body.String())
+	}
+
+	afterAgentsBytes, err := os.ReadFile(globalAgentsPath) //nolint:gosec // test reads temp knowledge repo
+	if err != nil {
+		t.Fatalf("read global AGENTS.md: %v", err)
+	}
+	afterAgents := string(afterAgentsBytes)
+	if !strings.Contains(afterAgents, "Existing global rules must never be clobbered.") {
+		t.Fatalf("existing global AGENTS.md content was clobbered:\n%s", afterAgents)
+	}
+	if !strings.Contains(afterAgents, "<!-- mixtape:migrated-from:global-src -->") || !strings.Contains(afterAgents, "Keep logs tidy.") {
+		t.Fatalf("missing delimited migrated section in AGENTS.md:\n%s", afterAgents)
+	}
+
+	// 2. Re-migrating the same slug (instructions-only) MUST return 409 Conflict!
+	reMigReq := newReq(http.MethodPost, "/api/admin/agents/global-src/migrate", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"target":     map[string]any{"kind": "mixtape-global"},
+		"mode":       "copy",
+		"categories": map[string]bool{"instructions": true},
+	})))
+	reMigReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	if rec := th.do(reMigReq); rec.Code != http.StatusConflict {
+		t.Fatalf("re-migrating same slug expected 409 Conflict, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Undo cleanly restores original global AGENTS.md and removes migrated memory/routines.
+	undoReq := newReq(http.MethodPost, "/api/admin/agents/global-src/migrate/undo", nil)
+	undoReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	if rec := th.do(undoReq); rec.Code != http.StatusOK {
+		t.Fatalf("undo global migration: %d %s", rec.Code, rec.Body.String())
+	}
+	restoredAgents, err := os.ReadFile(globalAgentsPath) //nolint:gosec // test reads temp knowledge repo
+	if err != nil {
+		t.Fatalf("read restored AGENTS.md: %v", err)
+	}
+	if string(restoredAgents) != origGlobalAgents {
+		t.Fatalf("undo did not restore original AGENTS.md:\ngot:  %q\nwant: %q", string(restoredAgents), origGlobalAgents)
+	}
+	if _, statErr := os.Stat(filepath.Join(th.knowledge, "memory", "global-src", "notes.md")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected migrated global memory note removed on undo, statErr=%v", statErr)
+	}
+
+	// 4. Colliding global memory/ file returns 409 Conflict without modifying AGENTS.md or the colliding file.
+	collideMemPath := filepath.Join(th.knowledge, "memory", "global-src", "notes.md")
+	if mkErr := os.MkdirAll(filepath.Dir(collideMemPath), 0o750); mkErr != nil {
+		t.Fatalf("mkdir collide mem: %v", mkErr)
+	}
+	const existingMem = "# Existing Global Note\n\nDo not overwrite me.\n"
+	if wErr := os.WriteFile(collideMemPath, []byte(existingMem), 0o600); wErr != nil {
+		t.Fatalf("write colliding memory note: %v", wErr)
+	}
+	runGitTest(t, th.knowledge, "add", "memory/global-src/notes.md")
+	runGitTest(t, th.knowledge, "commit", "-q", "-m", "Seed colliding global memory note")
+
+	collideReq := newReq(http.MethodPost, "/api/admin/agents/global-src/migrate", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"target": map[string]any{"kind": "mixtape-global"},
+		"mode":   "copy",
+	})))
+	collideReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	collideRec := th.do(collideReq)
+	if collideRec.Code != http.StatusConflict {
+		t.Fatalf("colliding global memory expected 409 Conflict, got %d body=%s", collideRec.Code, collideRec.Body.String())
+	}
+	if !strings.Contains(collideRec.Body.String(), "memory/global-src/notes.md") {
+		t.Fatalf("409 response should name colliding path, got: %s", collideRec.Body.String())
+	}
+	// Neither AGENTS.md nor the colliding memory note may have been modified.
+	agentsStillOrig, err := os.ReadFile(globalAgentsPath) //nolint:gosec // test reads temp knowledge repo
+	if err != nil || string(agentsStillOrig) != origGlobalAgents {
+		t.Fatalf("AGENTS.md was modified despite collision: err=%v body=%q", err, string(agentsStillOrig))
+	}
+	memStillOrig, err := os.ReadFile(collideMemPath) //nolint:gosec // test reads temp knowledge repo
+	if err != nil || string(memStillOrig) != existingMem {
+		t.Fatalf("colliding memory file was modified: err=%v body=%q", err, string(memStillOrig))
+	}
+
+	// 5. Colliding global routines/ file also returns 409 Conflict without modifying any file.
+	prevRoutineReq := newReq(http.MethodPost, "/api/admin/agents/global-src/migrate/preview", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"target":     map[string]any{"kind": "mixtape-global"},
+		"mode":       "copy",
+		"categories": map[string]bool{"instructions": true, "routines": true},
+	})))
+	prevRoutineReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	prevRoutineRec := th.do(prevRoutineReq)
+	if prevRoutineRec.Code != http.StatusOK {
+		t.Fatalf("preview routine migration: %d %s", prevRoutineRec.Code, prevRoutineRec.Body.String())
+	}
+	var prevRoutineResp map[string]any
+	if uErr := json.Unmarshal(prevRoutineRec.Body.Bytes(), &prevRoutineResp); uErr != nil {
+		t.Fatalf("unmarshal routine preview: %v", uErr)
+	}
+	var plannedRoutineRel string
+	for _, rawFile := range mustSlice(t, prevRoutineResp["files"], "preview files") {
+		fm := mustMap(t, rawFile, "preview file")
+		rp := mustString(t, fm["rel_path"], "rel_path")
+		if strings.HasPrefix(rp, "routines/") && strings.HasSuffix(rp, "/routine.toml") {
+			plannedRoutineRel = rp
+			break
+		}
+	}
+	if plannedRoutineRel == "" {
+		t.Fatalf("expected planned routines/*/routine.toml in preview, got %+v", prevRoutineResp["files"])
+	}
+
+	collideRoutinePath := filepath.Join(th.knowledge, filepath.FromSlash(plannedRoutineRel))
+	if mkErr := os.MkdirAll(filepath.Dir(collideRoutinePath), 0o750); mkErr != nil {
+		t.Fatalf("mkdir collide routine: %v", mkErr)
+	}
+	const existingRoutine = "title = \"Existing Global Routine\"\n"
+	if wErr := os.WriteFile(collideRoutinePath, []byte(existingRoutine), 0o600); wErr != nil {
+		t.Fatalf("write colliding routine.toml: %v", wErr)
+	}
+	runGitTest(t, th.knowledge, "add", plannedRoutineRel)
+	runGitTest(t, th.knowledge, "commit", "-q", "-m", "Seed colliding global routine")
+
+	collideRoutineReq := newReq(http.MethodPost, "/api/admin/agents/global-src/migrate", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"target":     map[string]any{"kind": "mixtape-global"},
+		"mode":       "copy",
+		"categories": map[string]bool{"instructions": true, "routines": true},
+	})))
+	collideRoutineReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	collideRoutineRec := th.do(collideRoutineReq)
+	if collideRoutineRec.Code != http.StatusConflict {
+		t.Fatalf("colliding global routine expected 409 Conflict, got %d body=%s", collideRoutineRec.Code, collideRoutineRec.Body.String())
+	}
+	if !strings.Contains(collideRoutineRec.Body.String(), plannedRoutineRel) {
+		t.Fatalf("409 response should name colliding routine path %q, got: %s", plannedRoutineRel, collideRoutineRec.Body.String())
+	}
+	agentsStillOrig2, err := os.ReadFile(globalAgentsPath) //nolint:gosec // test reads temp knowledge repo
+	if err != nil || string(agentsStillOrig2) != origGlobalAgents {
+		t.Fatalf("AGENTS.md was modified despite routine collision: err=%v body=%q", err, string(agentsStillOrig2))
+	}
+	routineStillOrig, err := os.ReadFile(collideRoutinePath) //nolint:gosec // test reads temp knowledge repo
+	if err != nil || string(routineStillOrig) != existingRoutine {
+		t.Fatalf("colliding routine.toml was modified: err=%v body=%q", err, string(routineStillOrig))
+	}
+}
+
+func TestMigrateUndoRefusesPostMigrationEdits(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+
+	paired, err := th.state.Writer.Clients.Pair("undo-guard-host", "dev", "")
+	if err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+
+	setupSource := func(slug string) {
+		t.Helper()
+		createReq := newReq(http.MethodPost, "/api/admin/agents", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+			"slug":     slug,
+			"provider": "openbot",
+			"machine":  "undo-guard-host",
+		})))
+		createReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+		if rec := th.do(createReq); rec.Code != http.StatusOK {
+			t.Fatalf("create %s: %d %s", slug, rec.Code, rec.Body.String())
+		}
+		syncReq := newReq(http.MethodPost, "/api/agents/sync", bytes.NewReader(mustMarshalJSON(t, AgentSyncRequest{
+			Slug: slug,
+			Snapshot: coreagents.RemoteSnapshot{
+				Provider:          coreagents.ProviderOpenBot,
+				ExternalID:        slug + "-1",
+				CompleteInventory: true,
+				Files: []coreagents.RemoteFile{
+					{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "# Instructions for " + slug + "\n"},
+				},
+			},
+		})))
+		syncReq.Header.Set("Authorization", "Bearer "+paired.Token)
+		if rec := th.do(syncReq); rec.Code != http.StatusOK {
+			t.Fatalf("sync %s: %d %s", slug, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Case A: Post-migration edit to migrated agent workspace file blocks undo with 409.
+	setupSource("undo-src-ws")
+	migWSReq := newReq(http.MethodPost, "/api/admin/agents/undo-src-ws/migrate", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"target": map[string]any{"kind": "muse", "slug": "undo-dst-muse"},
+		"mode":   "copy",
+	})))
+	migWSReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	if rec := th.do(migWSReq); rec.Code != http.StatusOK {
+		t.Fatalf("migrate to undo-dst-muse: %d %s", rec.Code, rec.Body.String())
+	}
+
+	dstInstrPath := filepath.Join(th.knowledge, "workspaces", "undo-dst-muse", "INSTRUCTIONS.md")
+	const laterWSEdit = "# Post-Migration Hand Edit\n\nMust survive undo refusal.\n"
+	if wErr := os.WriteFile(dstInstrPath, []byte(laterWSEdit), 0o600); wErr != nil {
+		t.Fatalf("write post-migration workspace edit: %v", wErr)
+	}
+	runGitTest(t, th.knowledge, "add", "workspaces/undo-dst-muse/INSTRUCTIONS.md")
+	runGitTest(t, th.knowledge, "commit", "-q", "-m", "Post-migration edit to dst-muse")
+
+	undoWSReq := newReq(http.MethodPost, "/api/admin/agents/undo-src-ws/migrate/undo", nil)
+	undoWSReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	undoWSRec := th.do(undoWSReq)
+	if undoWSRec.Code != http.StatusConflict {
+		t.Fatalf("undo after workspace edit expected 409 Conflict, got %d body=%s", undoWSRec.Code, undoWSRec.Body.String())
+	}
+	if !strings.Contains(undoWSRec.Body.String(), "workspaces/undo-dst-muse/INSTRUCTIONS.md") {
+		t.Fatalf("409 response should name edited path, got: %s", undoWSRec.Body.String())
+	}
+	keptWS, err := os.ReadFile(dstInstrPath) //nolint:gosec // test reads temp workspace
+	if err != nil || string(keptWS) != laterWSEdit {
+		t.Fatalf("post-migration workspace edit was lost: err=%v body=%q", err, string(keptWS))
+	}
+
+	// Case B: Post-migration edit to global AGENTS.md blocks undo with 409 and preserves edit.
+	setupSource("undo-src-global")
+	migGlobReq := newReq(http.MethodPost, "/api/admin/agents/undo-src-global/migrate", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"target":     map[string]any{"kind": "mixtape-global"},
+		"mode":       "copy",
+		"categories": map[string]bool{"instructions": true},
+	})))
+	migGlobReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	if rec := th.do(migGlobReq); rec.Code != http.StatusOK {
+		t.Fatalf("migrate to mixtape-global: %d %s", rec.Code, rec.Body.String())
+	}
+
+	globalAgentsPath := filepath.Join(th.knowledge, "AGENTS.md")
+	const laterGlobalEdit = "# Edited Global AGENTS.md\n\nOwner edited after migration.\n"
+	if wErr := os.WriteFile(globalAgentsPath, []byte(laterGlobalEdit), 0o600); wErr != nil {
+		t.Fatalf("write post-migration AGENTS.md edit: %v", wErr)
+	}
+	runGitTest(t, th.knowledge, "add", "AGENTS.md")
+	runGitTest(t, th.knowledge, "commit", "-q", "-m", "Post-migration edit to global AGENTS.md")
+
+	undoGlobReq := newReq(http.MethodPost, "/api/admin/agents/undo-src-global/migrate/undo", nil)
+	undoGlobReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	undoGlobRec := th.do(undoGlobReq)
+	if undoGlobRec.Code != http.StatusConflict {
+		t.Fatalf("undo after AGENTS.md edit expected 409 Conflict, got %d body=%s", undoGlobRec.Code, undoGlobRec.Body.String())
+	}
+	if !strings.Contains(undoGlobRec.Body.String(), "AGENTS.md") {
+		t.Fatalf("409 response should name AGENTS.md, got: %s", undoGlobRec.Body.String())
+	}
+	keptGlob, err := os.ReadFile(globalAgentsPath) //nolint:gosec // test reads temp knowledge repo
+	if err != nil || string(keptGlob) != laterGlobalEdit {
+		t.Fatalf("post-migration AGENTS.md edit was lost: err=%v body=%q", err, string(keptGlob))
+	}
+}
+
+func TestBatchConnectConflictRejectedUnderLock(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+
+	// Hold the per-slug lock for "race-slug" while invoking batch-connect so the
+	// handler passes its pre-lock check, blocks on lockAgentWorkspaces, and then
+	// must reject with 409 once we create "race-slug" and release the lock.
+	unlock := th.state.LockAgentWorkspace(kernel.Slug("race-slug"))
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		req := newReq(http.MethodPost, "/api/admin/agents/batch-connect", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+			"agents": []map[string]any{{
+				"slug":         "race-slug",
+				"provider":     "openbot",
+				"display_name": "Raced Bot",
+			}},
+		})))
+		req.Header.Set("Authorization", "Bearer "+th.cliToken)
+		done <- th.do(req)
+	}()
+
+	// Wait until the handler has entered lockAgentWorkspace (refs > 1).
+	for {
+		th.state.agentLocksMu.Lock()
+		entry := th.state.agentLocks[kernel.Slug("race-slug")]
+		waiting := entry != nil && entry.refs >= 2
+		th.state.agentLocksMu.Unlock()
+		if waiting {
+			break
+		}
+	}
+
+	// Create race-slug workspace on disk while holding the lock.
+	existingDir := filepath.Join(th.knowledge, "workspaces", "race-slug")
+	if err := os.MkdirAll(existingDir, 0o750); err != nil {
+		unlock()
+		t.Fatalf("mkdir existingDir: %v", err)
+	}
+	const origToml = "provider = \"openbot\"\nmode = \"backup\"\ndisplay_name = \"Original Owner\"\n"
+	if err := os.WriteFile(filepath.Join(existingDir, "workspace.toml"), []byte(origToml), 0o600); err != nil {
+		unlock()
+		t.Fatalf("write existing workspace.toml: %v", err)
+	}
+	unlock()
+
+	rec := <-done
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict on TOCTOU slug race under lock, got %d body=%s", rec.Code, rec.Body.String())
+	}
+	afterToml, err := os.ReadFile(filepath.Join(existingDir, "workspace.toml")) //nolint:gosec // test reads temp workspace
+	if err != nil || string(afterToml) != origToml {
+		t.Fatalf("existing workspace.toml was overwritten: err=%v body=%q", err, string(afterToml))
+	}
 }

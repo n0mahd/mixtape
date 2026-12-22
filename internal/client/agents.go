@@ -315,8 +315,9 @@ func BuildDiscoveredAgents(home string, cfg Config) []coreagents.DiscoveredAgent
 
 // discoverSyncedAgentEntries inspects the local synced Knowledge mirror for
 // Hub-connected OpenBot, GrokBot, and Muse workspaces assigned to this machine,
-// returning synthesized backup entries for any slug not explicitly overridden
-// in cfg.Agents.
+// returning synthesized pull entries (for both backup and two-way workspaces;
+// push remains disabled until Slice 4's push worker) for any slug not
+// explicitly overridden in cfg.Agents.
 func discoverSyncedAgentEntries(paths Paths, cfg Config) []AgentSyncEntry {
 	knowledgeDir := filepath.Join(paths.Sources, "knowledge")
 	if !store.IsRealDir(filepath.Join(knowledgeDir, coreagents.WorkspacesDir)) {
@@ -353,7 +354,7 @@ func discoverSyncedAgentEntries(paths Paths, cfg Config) []AgentSyncEntry {
 		if ws.Config.Paused {
 			continue
 		}
-		if ws.Config.Mode != "" && ws.Config.Mode != coreagents.SyncModeBackup {
+		if ws.Config.Mode != "" && ws.Config.Mode != coreagents.SyncModeBackup && ws.Config.Mode != coreagents.SyncModeTwoWay {
 			continue
 		}
 		wsMachine := strings.TrimSpace(ws.Config.Machine)
