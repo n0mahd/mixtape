@@ -1,5 +1,5 @@
 // Package hubapi implements the non-HTML programmatic, machine sync, Core MCP
-// (35 tools), Admin JSON, Artifacts, Cookie Sync, Live Work Board, Gateway
+// (40 tools), Admin JSON, Artifacts, Cookie Sync, Live Work Board, Gateway
 // mount, and OAuth 2.1 Authorization Server subsystems of Mixtape Hub in pure Go.
 //
 // It also owns the shared Hub runtime composition struct ([State] / [Writer]),

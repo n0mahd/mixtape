@@ -117,8 +117,9 @@ func ReadAttachmentBytes(t3UserdataDir, file string) ([]byte, error) {
 // ---------------------------------------------------------------- Hub FSBoardStore
 
 type persistedBoardLease struct {
-	MachineID string `json:"machine_id"`
-	ExpiresAt uint64 `json:"expires_at"`
+	MachineID string               `json:"machine_id"`
+	ExpiresAt uint64               `json:"expires_at"`
+	Request   *board.ActionRequest `json:"request,omitempty"`
 }
 
 type persistedBoardResult struct {
@@ -422,7 +423,8 @@ func (s *FSBoardStore) ClaimActions(machineID string, now uint64) []board.Action
 			continue
 		}
 		if remainingSlots > 0 {
-			s.claimed[req.ID] = persistedBoardLease{MachineID: machineID, ExpiresAt: req.ExpiresAt}
+			reqCopy := req
+			s.claimed[req.ID] = persistedBoardLease{MachineID: machineID, ExpiresAt: req.ExpiresAt, Request: &reqCopy}
 			live = append(live, req)
 			remainingSlots--
 		} else {
@@ -482,6 +484,109 @@ func (s *FSBoardStore) ListRecentResults(limit int) []board.ActionResult {
 		out = append(out, s.recentResults[i].Result)
 	}
 	return out
+}
+
+// ListActions prunes expired pending/claimed actions as of now and returns
+// pending, claimed, and recent action results, optionally filtered to machineID.
+func (s *FSBoardStore) ListActions(machineID string, now uint64, recentLimit int) board.ActionsSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	changed := false
+	for id, lease := range s.claimed {
+		if lease.ExpiresAt <= now {
+			delete(s.claimed, id)
+			changed = true
+		}
+	}
+	for mid, q := range s.pending {
+		live := make([]board.ActionRequest, 0, len(q))
+		for _, existing := range q {
+			if existing.ExpiresAt > now {
+				live = append(live, existing)
+			} else {
+				changed = true
+			}
+		}
+		if len(live) == 0 {
+			if len(q) > 0 {
+				changed = true
+			}
+			delete(s.pending, mid)
+		} else {
+			s.pending[mid] = live
+		}
+	}
+	if changed {
+		if err := s.saveLocked(); err != nil {
+			_ = err
+		}
+	}
+
+	pending := make([]board.ActionRequest, 0)
+	if machineID != "" {
+		pending = append(pending, s.pending[machineID]...)
+	} else {
+		mids := make([]string, 0, len(s.pending))
+		for mid := range s.pending {
+			mids = append(mids, mid)
+		}
+		slices.Sort(mids)
+		for _, mid := range mids {
+			pending = append(pending, s.pending[mid]...)
+		}
+	}
+
+	claimed := make([]board.ActionRequest, 0)
+	for _, lease := range s.claimed {
+		if machineID != "" && lease.MachineID != machineID {
+			continue
+		}
+		if lease.Request == nil || lease.Request.Action.Value == nil {
+			continue
+		}
+		claimed = append(claimed, *lease.Request)
+	}
+	slices.SortFunc(claimed, func(a, b board.ActionRequest) int {
+		if a.TargetMachineID != b.TargetMachineID {
+			if a.TargetMachineID < b.TargetMachineID {
+				return -1
+			}
+			return 1
+		}
+		if a.CreatedAt != b.CreatedAt {
+			if a.CreatedAt < b.CreatedAt {
+				return -1
+			}
+			return 1
+		}
+		if a.ID < b.ID {
+			return -1
+		}
+		if a.ID > b.ID {
+			return 1
+		}
+		return 0
+	})
+
+	recent := make([]board.ActionResult, 0)
+	if recentLimit > 0 {
+		for _, rec := range s.recentResults {
+			if machineID != "" && rec.MachineID != machineID {
+				continue
+			}
+			recent = append(recent, rec.Result)
+			if len(recent) >= recentLimit {
+				break
+			}
+		}
+	}
+
+	return board.ActionsSnapshot{
+		Pending:       pending,
+		Claimed:       claimed,
+		RecentResults: recent,
+	}
 }
 
 // StorePreview verifies expectedSHA256 (when non-empty), enforces per-machine 64-file

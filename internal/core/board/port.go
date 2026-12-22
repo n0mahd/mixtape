@@ -55,11 +55,13 @@ type Store interface {
 	ClaimActions(machineID string, now uint64) []ActionRequest
 	RecordActionResult(machineID string, result ActionResult) error
 	ListRecentResults(limit int) []ActionResult
+	ListActions(machineID string, now uint64, recentLimit int) ActionsSnapshot
 }
 
 type claimedLease struct {
 	machineID string
 	expiresAt uint64
+	request   ActionRequest
 }
 
 type resultRecord struct {
@@ -250,7 +252,7 @@ func (s *MemoryStore) ClaimActions(machineID string, now uint64) []ActionRequest
 			continue
 		}
 		if remainingSlots > 0 {
-			s.claimed[req.ID] = claimedLease{machineID: machineID, expiresAt: req.ExpiresAt}
+			s.claimed[req.ID] = claimedLease{machineID: machineID, expiresAt: req.ExpiresAt, request: req}
 			live = append(live, req)
 			remainingSlots--
 		} else {
@@ -306,4 +308,97 @@ func (s *MemoryStore) ListRecentResults(limit int) []ActionResult {
 		out = append(out, s.recentResults[i].result)
 	}
 	return out
+}
+
+// ListActions prunes expired pending/claimed actions as of now and returns
+// pending, claimed, and recent action results, optionally filtered to machineID.
+func (s *MemoryStore) ListActions(machineID string, now uint64, recentLimit int) ActionsSnapshot {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for id, lease := range s.claimed {
+		if lease.expiresAt <= now {
+			delete(s.claimed, id)
+		}
+	}
+	for mid, q := range s.pending {
+		live := q[:0]
+		for _, existing := range q {
+			if existing.ExpiresAt > now {
+				live = append(live, existing)
+			}
+		}
+		if len(live) == 0 {
+			delete(s.pending, mid)
+		} else {
+			s.pending[mid] = live
+		}
+	}
+
+	pending := make([]ActionRequest, 0)
+	if machineID != "" {
+		pending = append(pending, s.pending[machineID]...)
+	} else {
+		mids := make([]string, 0, len(s.pending))
+		for mid := range s.pending {
+			mids = append(mids, mid)
+		}
+		slices.Sort(mids)
+		for _, mid := range mids {
+			pending = append(pending, s.pending[mid]...)
+		}
+	}
+
+	claimed := make([]ActionRequest, 0)
+	for _, lease := range s.claimed {
+		if machineID != "" && lease.machineID != machineID {
+			continue
+		}
+		if lease.request.Action.Value == nil {
+			continue
+		}
+		claimed = append(claimed, lease.request)
+	}
+	slices.SortFunc(claimed, compareActionRequests)
+
+	recent := make([]ActionResult, 0)
+	if recentLimit > 0 {
+		for _, rec := range s.recentResults {
+			if machineID != "" && rec.machineID != machineID {
+				continue
+			}
+			recent = append(recent, rec.result)
+			if len(recent) >= recentLimit {
+				break
+			}
+		}
+	}
+
+	return ActionsSnapshot{
+		Pending:       pending,
+		Claimed:       claimed,
+		RecentResults: recent,
+	}
+}
+
+func compareActionRequests(a, b ActionRequest) int {
+	if a.TargetMachineID != b.TargetMachineID {
+		if a.TargetMachineID < b.TargetMachineID {
+			return -1
+		}
+		return 1
+	}
+	if a.CreatedAt != b.CreatedAt {
+		if a.CreatedAt < b.CreatedAt {
+			return -1
+		}
+		return 1
+	}
+	if a.ID < b.ID {
+		return -1
+	}
+	if a.ID > b.ID {
+		return 1
+	}
+	return 0
 }

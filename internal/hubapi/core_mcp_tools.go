@@ -39,7 +39,7 @@ const (
 	maxMCPArtifactReadBytes = 1 << 20
 )
 
-// DispatchCoreMCPTool dispatches any of the 35 built-in Core MCP tools.
+// DispatchCoreMCPTool dispatches any of the 40 built-in Core MCP tools.
 func (s *State) DispatchCoreMCPTool(ctx context.Context, machine, name string, args map[string]any) ToolOutcome {
 	agent := AgentActor(machine)
 	switch name {
@@ -113,6 +113,8 @@ func (s *State) DispatchCoreMCPTool(ctx context.Context, machine, name string, a
 		return s.wrapWriteTool(s.opUpsertSubagent(agent, args))
 	case "delete_subagent":
 		return s.wrapWriteTool(s.opDeleteSubagent(agent, args))
+	case "board_status", "board_read_context", "board_actions", "board_reply", "board_workflow_action":
+		return s.dispatchBoardMCPTool(name, args)
 	default:
 		return toolUnknown()
 	}
