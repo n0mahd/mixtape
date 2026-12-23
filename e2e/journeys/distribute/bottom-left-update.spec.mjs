@@ -41,6 +41,40 @@ async function assertInsideViewport(locator, label) {
   expect(box.y, `${label}: clipped top`).toBeGreaterThanOrEqual(-1);
   expect(box.x + box.width, `${label}: clipped right`).toBeLessThanOrEqual(vp.w + 1);
   expect(box.y + box.height, `${label}: clipped bottom`).toBeLessThanOrEqual(vp.h + 1);
+  return box;
+}
+
+async function assertPopoverUnclipped(page, label) {
+  const pop = page.locator("#rail-update-pop");
+  const popBox = await assertInsideViewport(pop, `${label}: popover`);
+  const sendBtn = pop.getByRole("button", { name: "Send to machines" });
+  const btnBox = await assertInsideViewport(sendBtn, `${label}: Send to machines button`);
+
+  // Popover must live outside #nav-rail so rail overflow/transform never clips it.
+  const domCheck = await page.evaluate(() => {
+    const rail = document.getElementById("nav-rail");
+    const popEl = document.getElementById("rail-update-pop");
+    const insideRail = !!(rail && popEl && rail.contains(popEl));
+    const popOverflowX = popEl ? popEl.scrollWidth - popEl.clientWidth : 999;
+    return { insideRail, popOverflowX };
+  });
+  expect(domCheck.insideRail, `${label}: #rail-update-pop must not be inside #nav-rail`).toBe(false);
+  expect(domCheck.popOverflowX, `${label}: #rail-update-pop internal horizontal overflow`).toBeLessThanOrEqual(1);
+
+  // "Send to machines" button must sit completely within #rail-update-pop and be hit-testable (not covered/clipped by #nav-rail).
+  expect(btnBox.width, `${label}: Send to machines width`).toBeGreaterThan(20);
+  expect(btnBox.height, `${label}: Send to machines height`).toBeGreaterThan(16);
+  expect(btnBox.x, `${label}: Send to machines left inside popover`).toBeGreaterThanOrEqual(popBox.x - 1);
+  expect(btnBox.x + btnBox.width, `${label}: Send to machines right inside popover`).toBeLessThanOrEqual(popBox.x + popBox.width + 1);
+  expect(btnBox.y, `${label}: Send to machines top inside popover`).toBeGreaterThanOrEqual(popBox.y - 1);
+  expect(btnBox.y + btnBox.height, `${label}: Send to machines bottom inside popover`).toBeLessThanOrEqual(popBox.y + popBox.height + 1);
+
+  const hitOk = await page.evaluate(({ cx, cy }) => {
+    const hit = document.elementFromPoint(cx, cy);
+    const popEl = document.getElementById("rail-update-pop");
+    return !!(hit && popEl && popEl.contains(hit));
+  }, { cx: btnBox.x + btnBox.width / 2, cy: btnBox.y + btnBox.height / 2 });
+  expect(hitOk, `${label}: Send to machines button covered or clipped at center`).toBe(true);
 }
 
 async function setScheme(page, scheme) {
@@ -146,7 +180,7 @@ test("bottom-left update button and popover work for Hub updates, collapsed rail
     expect(popText).not.toContain("release");
     expect(popText).not.toContain("sha-256");
 
-    await assertInsideViewport(pop, "popover open");
+    await assertPopoverUnclipped(owner, "popover open");
     await assertNoOverflow(owner, "home popover open");
 
     // Escape closes popover first and restores focus to trigger
@@ -180,7 +214,7 @@ test("bottom-left update button and popover work for Hub updates, collapsed rail
 
           await trigger.click();
           await expect(pop).toBeVisible();
-          await assertInsideViewport(pop, `desktop ${scheme} popover`);
+          await assertPopoverUnclipped(owner, `desktop ${scheme} popover`);
           await saveProof(owner, `desktop-${scheme}-popover.png`);
           await owner.keyboard.press("Escape");
           await expect(pop).toBeHidden();
@@ -195,7 +229,7 @@ test("bottom-left update button and popover work for Hub updates, collapsed rail
           // Popover also stays unclipped & inside viewport when opened from collapsed rail
           await trigger.click();
           await expect(pop).toBeVisible();
-          await assertInsideViewport(pop, `collapsed ${scheme} popover`);
+          await assertPopoverUnclipped(owner, `collapsed ${scheme} popover`);
           await owner.keyboard.press("Escape");
           await expect(pop).toBeHidden();
           await owner.evaluate(() => document.documentElement.removeAttribute("data-rail-collapsed"));
@@ -235,7 +269,7 @@ test("bottom-left update button and popover work for Hub updates, collapsed rail
               await expect(pTrigger).toBeVisible();
               await pTrigger.click();
               await expect(pPop).toBeVisible();
-              await assertInsideViewport(pPop, `phone ${scheme} drawer popover`);
+              await assertPopoverUnclipped(phone, `phone ${scheme} drawer popover`);
               await assertNoOverflow(phone, `phone ${scheme} drawer open`);
               await saveProof(phone, `phone-${scheme}-drawer-open.png`);
               await phone.keyboard.press("Escape");

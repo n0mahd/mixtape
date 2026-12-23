@@ -497,9 +497,10 @@ test("Agent Workspaces Phase 2 (Flows 1A–4): discovery import, direct sign-in,
     await owner.locator(".agent-tabs a", { hasText: "Files" }).click();
     await expect(owner.locator(".agent-prose")).toContainText("Follow release checklists carefully.");
 
-    // Navigate to /routines from the agent deck and back.
+    // Navigate to embedded #routines section on /agents from the agent deck and back.
     await owner.locator(".agent-deck-right a", { hasText: "Routines" }).click();
-    await expect(owner).toHaveURL(/\/routines\?scope=agent%3Aremote-grok/);
+    await expect(owner).toHaveURL(/\/agents\?scope=agent%3Aremote-grok#routines/);
+    await expect(owner.locator("#routines")).toBeVisible();
 
     // Remove the synthetic secret file before Flow 3 migration so migration proceeds cleanly.
     git(world, world.knowledge, "rm", secretFileRel);

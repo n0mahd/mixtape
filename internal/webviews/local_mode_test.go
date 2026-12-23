@@ -1970,3 +1970,30 @@ func TestBuildAgentLocalUIReadOnlyTwoWayPillAndConflicts(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalNavRoutinesInsideAgents(t *testing.T) {
+	in := LocalInput{
+		Base:      testHexBase,
+		HubOrigin: testHubOrigin,
+		Catalog:   &catalog.StoreCatalog{},
+	}
+
+	for _, sec := range []string{"/agents", "/routines"} {
+		nav := BuildLocalNav(in, sec, "global")
+		foundAgents := false
+		for _, item := range nav {
+			if item.Label == "Routines" || item.Href == "/routines" {
+				t.Fatalf("BuildLocalNav(%q) must not contain standalone Routines nav item", sec)
+			}
+			if item.Label == "Agents" {
+				foundAgents = true
+				if !item.Active {
+					t.Fatalf("BuildLocalNav(%q) expected Agents item active", sec)
+				}
+			}
+		}
+		if !foundAgents {
+			t.Fatalf("BuildLocalNav(%q) missing Agents nav item", sec)
+		}
+	}
+}

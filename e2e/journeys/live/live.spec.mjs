@@ -34,7 +34,7 @@ const DETAIL_EXCLUDED_EXACT = new Set([
   "/artifacts/domains",
   "/artifacts/new",
 ]);
-const PJAX_SAFE_RAIL_ROUTES = ["/instructions", "/memory", "/hooks", "/mcp", "/machines", "/routines"];
+const PJAX_SAFE_RAIL_ROUTES = ["/instructions", "/memory", "/hooks", "/mcp", "/machines", "/agents"];
 
 async function installReadOnlyGuard(page) {
   const refused = [];

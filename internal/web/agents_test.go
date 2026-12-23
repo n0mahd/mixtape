@@ -963,7 +963,7 @@ func TestHubAgentsPhase2Flow2TabsAndFlow3MigrationUndoAndBundleZip(t *testing.T)
 		want   []string
 		forbid []string
 	}{
-		{"identity", []string{"Keep morning briefs under 6 bullets.", `role="tablist"`, "Migrate / Copy", "/routines"}, []string{fakeSecret}},
+		{"identity", []string{"Keep morning briefs under 6 bullets.", `role="tablist"`, "Migrate / Copy", "/agents?scope=agent%3Aalfred#routines"}, []string{fakeSecret}},
 		{"memory", []string{"Lead with calendar conflicts.", "File withheld:"}, []string{fakeSecret}},
 		{"skills", []string{"Daily briefing", "Secrets stay encrypted on Hub"}, []string{fakeSecret}},
 		{"routines", []string{"Weekdays at 08:00", "Webhooks &amp; secrets excluded"}, []string{fakeSecret}},

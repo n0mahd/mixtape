@@ -312,7 +312,7 @@ func BuildLocalNav(in LocalInput, section, scope string) []NavItem {
 		Icon:       SectionIcon("Agents"),
 		Label:      "Agents",
 		Href:       "/agents",
-		Active:     section == "/agents",
+		Active:     section == "/agents" || section == "/routines",
 		Sep:        !hasHub,
 		Badge:      agentsCount,
 		BadgeMuted: true,
@@ -322,13 +322,6 @@ func BuildLocalNav(in LocalInput, section, scope string) []NavItem {
 		agentsItem.BadgeTitle = fmt.Sprintf("%d connected", agentsCount)
 	}
 	items = append(items, agentsItem)
-	items = append(items, NavItem{
-		Stripe: "",
-		Icon:   SectionIcon("Routines"),
-		Label:  "Routines",
-		Href:   "/routines",
-		Active: section == "/routines",
-	})
 	if in.ArtifactsOn || in.ArtifactMirror != nil {
 		items = append(items, NavItem{
 			Stripe: "",
@@ -2341,20 +2334,35 @@ func BuildSubagentDetailView(in LocalInput, name kernel.Slug) (SubagentPage, boo
 
 // ---------------------------------------------------------------- Agents (Phase 1C)
 
-// BuildAgentsView projects local read-only agent workspaces into AgentsPage.
+// BuildAgentsView projects local read-only agent workspaces and routines into AgentsPage.
 func BuildAgentsView(in LocalInput) AgentsPage {
+	return BuildAgentsViewWithRoutinesFilter(in, "", "")
+}
+
+// BuildAgentsViewWithRoutinesFilter projects local read-only agent workspaces and
+// embedded filtered routines into AgentsPage.
+func BuildAgentsViewWithRoutinesFilter(in LocalInput, routineScope, routineSource string) AgentsPage {
 	cat := localCatalog(in)
 	page := BuildLocalPage(in, "/agents", "Agents", "global", false)
+	if page.HubOrigin != "" && (strings.TrimSpace(routineScope) != "" || strings.TrimSpace(routineSource) != "") {
+		q := url.Values{}
+		if strings.TrimSpace(routineScope) != "" {
+			q.Set("scope", strings.TrimSpace(routineScope))
+		}
+		if strings.TrimSpace(routineSource) != "" {
+			q.Set("source", strings.TrimSpace(routineSource))
+		}
+		q.Set("live", "1")
+		page.LiveHref = HubURL(page.HubOrigin, "/agents?"+q.Encode()+"#routines")
+	}
 
 	rows := make([]AgentRow, 0, len(cat.Workspaces))
 	syncedCount := 0
 	attentionCount := 0
-	routinesTotal := len(cat.Routines)
 	for i := range cat.Workspaces {
 		ws := &cat.Workspaces[i]
 		files := WorkspaceAllFiles(ws)
 		hasInstr, notes, skills, routines, mcp := WorkspaceInventoryCounts(ws)
-		routinesTotal += routines
 		conflictCount := 0
 		if in.AgentConflictCounts != nil {
 			conflictCount = in.AgentConflictCounts[ws.Config.Slug]
@@ -2404,6 +2412,17 @@ func BuildAgentsView(in LocalInput) AgentsPage {
 		})
 	}
 
+	routinesView := BuildRoutinesListView(
+		cat.Routines,
+		cat.Workspaces,
+		nil,
+		nil,
+		in.RoutinesT3Backup,
+		routineScope,
+		routineSource,
+		nil,
+	)
+
 	page.Totals = fmt.Sprintf("%d connected", len(rows))
 	return AgentsPage{
 		Page: page,
@@ -2412,10 +2431,11 @@ func BuildAgentsView(in LocalInput) AgentsPage {
 			TotalCount:     len(rows),
 			SyncedCount:    syncedCount,
 			AttentionCount: attentionCount,
-			RoutinesTotal:  routinesTotal,
+			RoutinesTotal:  routinesView.TotalCount,
+			Routines:       routinesView,
 			ConnectHref:    "/agents?connect=1#connect-agent",
 			CancelHref:     "/agents",
-			RoutinesHref:   "/routines",
+			RoutinesHref:   "#routines",
 			CLISnippet:     AgentCLISyncSnippet("openbot-ops", coreagents.ProviderOpenBot),
 			Icon:           IconPersistentAgent,
 			SubagentIcon:   SectionIcon("Subagents"),
@@ -2639,7 +2659,7 @@ func BuildAgentDetailViewWithTab(in LocalInput, slug kernel.Slug, tabParam, file
 			RemoveAction:        "/agents/" + string(slug) + "/remove",
 			InstructionsHref:    "/instructions?scope=" + url.QueryEscape("agent:"+string(slug)),
 			MemoryHref:          "/memory?scope=" + url.QueryEscape("agent:"+string(slug)),
-			RoutinesHref:        "/routines?scope=" + url.QueryEscape("agent:"+string(slug)),
+			RoutinesHref:        "/agents?scope=" + url.QueryEscape("agent:"+string(slug)) + "#routines",
 			Icon:                IconPersistentAgent,
 			RoutineIcon:         IconRoutines,
 		},
@@ -2751,9 +2771,8 @@ func sameDeviceInode(a, b os.FileInfo) bool {
 // into RoutinesPage for Mixtape Desktop's offline localui.
 func BuildLocalRoutinesList(in LocalInput, scope, source string) RoutinesPage {
 	cat := localCatalog(in)
-	page := BuildLocalPage(in, "/routines", "Routines", "global", false)
+	page := BuildLocalPage(in, "/agents", "Routines", "global", false)
 	if page.HubOrigin != "" {
-		livePath := "/routines"
 		q := url.Values{}
 		if strings.TrimSpace(scope) != "" {
 			q.Set("scope", strings.TrimSpace(scope))
@@ -2762,7 +2781,7 @@ func BuildLocalRoutinesList(in LocalInput, scope, source string) RoutinesPage {
 			q.Set("source", strings.TrimSpace(source))
 		}
 		q.Set("live", "1")
-		page.LiveHref = HubURL(page.HubOrigin, livePath+"?"+q.Encode())
+		page.LiveHref = HubURL(page.HubOrigin, "/agents?"+q.Encode()+"#routines")
 	}
 
 	v := BuildRoutinesListView(
@@ -2813,9 +2832,9 @@ func BuildLocalRoutineDetail(in LocalInput, slug kernel.Slug) (RoutineDetailPage
 	base := NormalizeBase(in.Base)
 	v := BuildRoutineDetailViewModel(rv, promptText, gateText, hasGate, nil, in.HomeDir, base, nil)
 
-	page := BuildLocalPage(in, "/routines", v.Title, "global", false)
+	page := BuildLocalPage(in, "/agents", v.Title, "global", false)
 	page.IsDetail = true
-	page.BackHref = "/routines"
+	page.BackHref = "/agents#routines"
 	page.Totals = v.ScheduleText
 	if page.HubOrigin != "" {
 		page.LiveHref = HubURL(page.HubOrigin, "/routines/"+url.PathEscape(string(slug))+"?live=1")

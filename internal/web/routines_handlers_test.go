@@ -82,38 +82,61 @@ func TestHubRoutinesEmptySettingsToggleAndCSRF(t *testing.T) {
 	env := newTestHub(t)
 	env.enrolAndSignIn()
 
-	// 1. Empty /routines renders calm empty state, 1-click toggle Off, Advanced/CLI disclosure, and unstriped rail icon.
-	resp, body := env.do(http.MethodGet, "/routines", nil, nil)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /routines empty: status=%d", resp.StatusCode)
+	// 0. GET /routines redirects cleanly (303) to /agents#routines, preserving source/scope/t3_backup query params.
+	redirResp, _ := env.do(http.MethodGet, "/routines", nil, nil)
+	if redirResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("GET /routines: status=%d want 303", redirResp.StatusCode)
 	}
-	assertStrictCSPHygiene(t, "GET /routines empty", body)
+	if loc := redirResp.Header.Get("Location"); loc != "/agents#routines" {
+		t.Fatalf("GET /routines Location=%q want /agents#routines", loc)
+	}
+	redirQueryResp, _ := env.do(http.MethodGet, "/routines?source=t3&scope=agent:openbot-ops&t3_backup=true", nil, nil)
+	if redirQueryResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("GET /routines?query: status=%d want 303", redirQueryResp.StatusCode)
+	}
+	if loc := redirQueryResp.Header.Get("Location"); !strings.HasPrefix(loc, "/agents?") || !strings.HasSuffix(loc, "#routines") ||
+		!strings.Contains(loc, "source=t3") || !strings.Contains(loc, "scope=agent%3Aopenbot-ops") || !strings.Contains(loc, "t3_backup=true") {
+		t.Fatalf("GET /routines?query Location=%q did not preserve params", loc)
+	}
+
+	// 1. Empty /agents renders embedded #routines section with calm empty state, 1-click toggle Off, Advanced/CLI disclosure, and NO standalone Routines nav item.
+	resp, body := env.do(http.MethodGet, "/agents", nil, nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents empty: status=%d", resp.StatusCode)
+	}
+	assertStrictCSPHygiene(t, "GET /agents empty", body)
 	for _, want := range []string{
+		`id="routines"`,
 		`id="routines-empty"`,
 		"No routines backed up yet",
 		"Automatic T3 Code task backup",
 		`action="/routines/settings"`,
 		`name="t3_backup" value="true"`,
+		`name="back" value="/agents#routines"`,
 		"Advanced / CLI",
 		"mxtp routines sync",
 		"[routines]",
 		`href="/agents"`,
-		`href="/routines"`,
-		string(webviews.SectionIcon("Routines")),
+		`href="#routines"`,
+		string(webviews.IconRoutines),
 	} {
 		if !strings.Contains(body, want) {
-			t.Fatalf("GET /routines empty missing %q", want)
+			t.Fatalf("GET /agents empty missing %q", want)
 		}
 	}
 
-	// Verify Routines nav item is unstriped (stripe class with no stripe-* suffix) and placed right beside Agents.
-	agentsIdx := strings.Index(body, `href="/agents"`)
-	routinesIdx := strings.Index(body, `href="/routines"`)
-	if agentsIdx < 0 || routinesIdx < 0 || routinesIdx < agentsIdx {
-		t.Fatalf("expected Routines rail link directly after Agents: agents=%d routines=%d", agentsIdx, routinesIdx)
+	// Verify standalone Routines link is NOT in the left nav rail.
+	navStart := strings.Index(body, `<nav id="nav-rail"`)
+	navEnd := strings.Index(body, `</nav>`)
+	if navStart < 0 || navEnd <= navStart {
+		t.Fatalf("GET /agents missing #nav-rail")
 	}
-	if strings.Contains(body, `stripe-routines`) {
-		t.Fatalf("Routines rail link must remain unstriped")
+	navHTML := body[navStart:navEnd]
+	if strings.Contains(navHTML, `href="/routines"`) || strings.Contains(navHTML, `>Routines<`) {
+		t.Fatalf("left nav rail must not contain standalone Routines item")
+	}
+	if !strings.Contains(navHTML, `href="/agents"`) {
+		t.Fatalf("left nav rail missing Agents link")
 	}
 
 	// 2. GET /routines/settings -> 405 Method Not Allowed.
@@ -148,21 +171,27 @@ func TestHubRoutinesEmptySettingsToggleAndCSRF(t *testing.T) {
 		t.Fatalf("POST /routines/settings invalid value: status=%d want 400", badVal.StatusCode)
 	}
 
-	// 5. Valid owner POST turns t3_backup on and commits mixtape/routines.toml.
+	// 5. Valid owner POST turns t3_backup on, commits mixtape/routines.toml, and redirects to /agents?t3_backup=true#routines.
 	onResp, onBody := env.postForm("/routines/settings", url.Values{
 		"t3_backup": {"true"},
+		"back":      {"/agents#routines"},
 	})
 	if onResp.StatusCode != http.StatusOK && onResp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("POST /routines/settings true: status=%d body=%s", onResp.StatusCode, onBody)
+	}
+	if onResp.StatusCode == http.StatusSeeOther {
+		if loc := onResp.Header.Get("Location"); !strings.HasPrefix(loc, "/agents?") || !strings.Contains(loc, "t3_backup=true") || !strings.HasSuffix(loc, "#routines") {
+			t.Fatalf("POST /routines/settings redirect=%q want /agents?...t3_backup=true...#routines", loc)
+		}
 	}
 	if !hubapi.ReadRoutineSettings(env.state.Sources.Knowledge).T3Backup {
 		t.Fatalf("expected mixtape/routines.toml t3_backup=true after toggle")
 	}
 
-	// Re-fetch /routines and verify toggle reflects On (next value is false).
-	respOn, bodyOn := env.do(http.MethodGet, "/routines?t3_backup=true", nil, nil)
+	// Re-fetch /agents?t3_backup=true and verify toggle reflects On (next value is false).
+	respOn, bodyOn := env.do(http.MethodGet, "/agents?t3_backup=true", nil, nil)
 	if respOn.StatusCode != http.StatusOK {
-		t.Fatalf("GET /routines after toggle on: status=%d", respOn.StatusCode)
+		t.Fatalf("GET /agents after toggle on: status=%d", respOn.StatusCode)
 	}
 	for _, want := range []string{
 		"Automatic T3 Code task backup turned on.",
@@ -170,16 +199,22 @@ func TestHubRoutinesEmptySettingsToggleAndCSRF(t *testing.T) {
 		`aria-checked="true"`,
 	} {
 		if !strings.Contains(bodyOn, want) {
-			t.Fatalf("GET /routines after toggle on missing %q", want)
+			t.Fatalf("GET /agents after toggle on missing %q", want)
 		}
 	}
 
-	// 6. Toggle back off.
+	// 6. Toggle back off (also verify unsafe external back falls back to /agents#routines).
 	offResp, _ := env.postForm("/routines/settings", url.Values{
 		"t3_backup": {"false"},
+		"back":      {"https://evil.example/steal"},
 	})
 	if offResp.StatusCode != http.StatusOK && offResp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("POST /routines/settings false: status=%d", offResp.StatusCode)
+	}
+	if offResp.StatusCode == http.StatusSeeOther {
+		if loc := offResp.Header.Get("Location"); !strings.HasPrefix(loc, "/agents?") || !strings.HasSuffix(loc, "#routines") {
+			t.Fatalf("unsafe back did not fall back to /agents#routines: got %q", loc)
+		}
 	}
 	if hubapi.ReadRoutineSettings(env.state.Sources.Knowledge).T3Backup {
 		t.Fatalf("expected mixtape/routines.toml t3_backup=false after toggle off")
@@ -307,13 +342,14 @@ func TestHubRoutinesUnifiedListFiltersBadgesAndDetail(t *testing.T) {
 		"routines/nightly-triage.md": "# Nightly Triage\n\nReview alerts.\n",
 	})
 
-	// 1. Unified list on GET /routines.
-	resp, body := env.do(http.MethodGet, "/routines", nil, nil)
+	// 1. Unified list inside #routines on GET /agents.
+	resp, body := env.do(http.MethodGet, "/agents", nil, nil)
 	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /routines: status=%d", resp.StatusCode)
+		t.Fatalf("GET /agents: status=%d", resp.StatusCode)
 	}
-	assertStrictCSPHygiene(t, "GET /routines unified", body)
+	assertStrictCSPHygiene(t, "GET /agents unified routines", body)
 	for _, want := range []string{
+		`id="routines"`,
 		"Nightly Digest",
 		"Mon/Wed/Fri at 09:00",
 		"Deploy Webhook",
@@ -334,23 +370,24 @@ func TestHubRoutinesUnifiedListFiltersBadgesAndDetail(t *testing.T) {
 		"agent:openbot-ops",
 		"T3 Code",
 		"OpenBot",
+		`href="/agents?source=t3#routines"`,
 	} {
 		if !strings.Contains(body, want) {
-			t.Fatalf("GET /routines unified missing %q", want)
+			t.Fatalf("GET /agents unified routines missing %q", want)
 		}
 	}
 
 	// 2. Filter by source=t3 hides OpenBot agent routine.
-	respT3, bodyT3 := env.do(http.MethodGet, "/routines?source=t3", nil, nil)
+	respT3, bodyT3 := env.do(http.MethodGet, "/agents?source=t3", nil, nil)
 	if respT3.StatusCode != http.StatusOK {
-		t.Fatalf("GET /routines?source=t3: status=%d", respT3.StatusCode)
+		t.Fatalf("GET /agents?source=t3: status=%d", respT3.StatusCode)
 	}
 	if !strings.Contains(bodyT3, "Nightly Digest") || strings.Contains(bodyT3, "nightly-triage") {
 		t.Fatalf("source=t3 filter failed to isolate T3 routines")
 	}
 
 	// 3. Filter by source=openbot and scope=agent:openbot-ops isolates agent routine.
-	for _, qURL := range []string{"/routines?source=openbot", "/routines?scope=agent:openbot-ops"} {
+	for _, qURL := range []string{"/agents?source=openbot", "/agents?scope=agent:openbot-ops"} {
 		rF, bF := env.do(http.MethodGet, qURL, nil, nil)
 		if rF.StatusCode != http.StatusOK {
 			t.Fatalf("GET %s: status=%d", qURL, rF.StatusCode)
@@ -360,13 +397,15 @@ func TestHubRoutinesUnifiedListFiltersBadgesAndDetail(t *testing.T) {
 		}
 	}
 
-	// 4. Detail page GET /routines/{slug} renders metadata grid, sanitized markdown, gate.sh (0644) + scanner flags, and Drift notice.
+	// 4. Detail page GET /routines/{slug} renders metadata grid, sanitized markdown, gate.sh (0644) + scanner flags, Drift notice, Agents active in rail, and BackHref to /agents#routines.
 	respDet, bodyDet := env.do(http.MethodGet, "/routines/devbox-nightly-digest-a1b2c3", nil, nil)
 	if respDet.StatusCode != http.StatusOK {
 		t.Fatalf("GET /routines/devbox-nightly-digest-a1b2c3: status=%d", respDet.StatusCode)
 	}
 	assertStrictCSPHygiene(t, "GET /routines/{slug}", bodyDet)
 	for _, want := range []string{
+		`href="/agents#routines"`,
+		`href="/agents" title="Agents" aria-label="Agents" class="active" aria-current="page"`,
 		"Nightly Digest",
 		"T3 Code",
 		"devbox",
@@ -390,7 +429,7 @@ func TestHubRoutinesUnifiedListFiltersBadgesAndDetail(t *testing.T) {
 		t.Fatalf("PROMPT.md raw <script> tag was not sanitized!")
 	}
 
-	// 5. Remove backup via POST /routines/{slug}/remove preserves git history and prunes RoutineStates.
+	// 5. Remove backup via POST /routines/{slug}/remove preserves git history, prunes RoutineStates, and redirects to /agents?routine_removed=...#routines.
 	getRm, _ := env.do(http.MethodGet, "/routines/devbox-nightly-digest-a1b2c3/remove", nil, nil)
 	if getRm.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatalf("GET remove: status=%d want 405", getRm.StatusCode)
@@ -406,6 +445,11 @@ func TestHubRoutinesUnifiedListFiltersBadgesAndDetail(t *testing.T) {
 	rmResp, rmBody := env.postForm("/routines/devbox-nightly-digest-a1b2c3/remove", url.Values{})
 	if rmResp.StatusCode != http.StatusOK && rmResp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("POST remove: status=%d body=%s", rmResp.StatusCode, rmBody)
+	}
+	if rmResp.StatusCode == http.StatusSeeOther {
+		if loc := rmResp.Header.Get("Location"); !strings.HasPrefix(loc, "/agents?") || !strings.Contains(loc, "routine_removed=devbox-nightly-digest-a1b2c3") || !strings.HasSuffix(loc, "#routines") {
+			t.Fatalf("POST remove redirect=%q want /agents?...routine_removed=devbox-nightly-digest-a1b2c3...#routines", loc)
+		}
 	}
 	if _, statErr := os.Stat(filepath.Join(env.state.Sources.Knowledge, "routines", "devbox-nightly-digest-a1b2c3")); !os.IsNotExist(statErr) {
 		t.Fatalf("routine folder still exists after remove: err=%v", statErr)

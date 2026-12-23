@@ -83,18 +83,18 @@ func (s *Server) buildAgentsListView(
 	signIn webviews.AgentSignInForm,
 	importBanner *webviews.AgentImportBanner,
 	justImportedSlug string,
+	routineScope string,
+	routineSource string,
 ) webviews.AgentsListView {
 	states := s.agentStateMap()
 	rows := make([]webviews.AgentRow, 0, len(snap.Catalog.Workspaces))
 	syncedCount := 0
 	attentionCount := 0
-	routinesTotal := len(snap.Catalog.Routines)
 
 	for i := range snap.Catalog.Workspaces {
 		ws := &snap.Catalog.Workspaces[i]
 		files := webviews.WorkspaceAllFiles(ws)
 		hasInstr, notesCount, skillsCount, routinesCount, mcpCount := webviews.WorkspaceInventoryCounts(ws)
-		routinesTotal += routinesCount
 		var stPtr *coreagents.SyncState
 		if st, ok := states[ws.Config.Slug]; ok {
 			cp := st
@@ -166,12 +166,25 @@ func (s *Server) buildAgentsListView(
 	discoveredRaw := s.state.DiscoveredAgents()
 	discoveredGroups := webviews.GroupDiscoveredAgents(discoveredRaw, expandDiscovery)
 
+	routineSettings := hubapi.ReadRoutineSettings(s.state.Sources.Knowledge)
+	routinesView := webviews.BuildRoutinesListView(
+		snap.Catalog.Routines,
+		snap.Catalog.Workspaces,
+		s.routineStatesList(),
+		states,
+		routineSettings.T3Backup,
+		routineScope,
+		routineSource,
+		formatRelTime,
+	)
+
 	return webviews.AgentsListView{
 		Rows:            rows,
 		TotalCount:      len(rows),
 		SyncedCount:     syncedCount,
 		AttentionCount:  attentionCount,
-		RoutinesTotal:   routinesTotal,
+		RoutinesTotal:   routinesView.TotalCount,
+		Routines:        routinesView,
 		DiscoveredTotal: len(discoveredRaw),
 		Discovered:      discoveredGroups,
 		ImportBanner:    importBanner,
@@ -181,7 +194,7 @@ func (s *Server) buildAgentsListView(
 		ConnectHref:     "/agents?connect=1#connect-agent",
 		SignInHref:      "/agents?signin=1#platform-signin",
 		CancelHref:      "/agents",
-		RoutinesHref:    "/routines",
+		RoutinesHref:    "#routines",
 		CLISnippet:      webviews.AgentCLISyncSnippet("openbot-ops", coreagents.ProviderOpenBot),
 		Icon:            webviews.IconPersistentAgent,
 		SubagentIcon:    webviews.SectionIcon("Subagents"),
@@ -227,6 +240,16 @@ func (s *Server) handleAgentsPageInner(w http.ResponseWriter, r *http.Request) {
 				OpenAgentName: openName,
 			}
 		}
+	} else if q.Get("t3_backup") == "true" {
+		page.Flash = "Automatic T3 Code task backup turned on."
+	} else if q.Get("t3_backup") == "false" {
+		page.Flash = "Automatic T3 Code task backup turned off."
+	} else if routineRemoved := strings.TrimSpace(q.Get("routine_removed")); routineRemoved != "" {
+		if slug, okErr := kernel.NewSlug(routineRemoved); okErr == nil {
+			page.Flash = fmt.Sprintf("Removed %s backup from Mixtape. Git history is preserved.", slug)
+		} else {
+			page.Flash = "Removed routine backup from Mixtape. Git history is preserved."
+		}
 	} else if removed := strings.TrimSpace(q.Get("removed")); removed != "" {
 		if slug, okErr := kernel.NewSlug(removed); okErr == nil {
 			page.Flash = fmt.Sprintf("Disconnected %s and removed its backed-up workspace.", slug)
@@ -246,7 +269,7 @@ func (s *Server) handleAgentsPageInner(w http.ResponseWriter, r *http.Request) {
 		Open:     q.Get("signin") == "1",
 		Provider: strings.TrimSpace(q.Get("signin_provider")),
 	}
-	v := s.buildAgentsListView(snap, openConnect, expandDiscovery, form, signIn, importBanner, justImportedSlug)
+	v := s.buildAgentsListView(snap, openConnect, expandDiscovery, form, signIn, importBanner, justImportedSlug, q.Get("scope"), q.Get("source"))
 	page.Totals = fmt.Sprintf("%d connected", v.TotalCount)
 	s.renderPageForRequest(w, r, "agents.html", page, webviews.AgentsPage{
 		Page: page,
@@ -327,7 +350,7 @@ func (s *Server) handleAgentConnect(w http.ResponseWriter, r *http.Request) {
 		}
 		page := s.buildPage(r.Header, "/agents", "Agents", snap, "global", false)
 		connectForm.Error = msg
-		v := s.buildAgentsListView(snap, true, false, connectForm, webviews.AgentSignInForm{}, nil, "")
+		v := s.buildAgentsListView(snap, true, false, connectForm, webviews.AgentSignInForm{}, nil, "", "", "")
 		page.Totals = fmt.Sprintf("%d connected", v.TotalCount)
 		s.renderPageStatus(w, http.StatusBadRequest, "agents.html", webviews.AgentsPage{
 			Page: page,
@@ -701,7 +724,7 @@ func (s *Server) renderSignInFallback(w http.ResponseWriter, r *http.Request, st
 		return
 	}
 	page := s.buildPage(r.Header, "/agents", "Agents", snap, "global", false)
-	v := s.buildAgentsListView(snap, false, false, webviews.AgentConnectForm{}, signIn, nil, "")
+	v := s.buildAgentsListView(snap, false, false, webviews.AgentConnectForm{}, signIn, nil, "", "", "")
 	page.Totals = fmt.Sprintf("%d connected", v.TotalCount)
 	s.renderPageStatus(w, status, "agents.html", webviews.AgentsPage{
 		Page: page,
@@ -1112,7 +1135,7 @@ func (s *Server) renderAgentDetailWithPreview(
 			PushAction:            "/agents/" + string(slug) + "/push",
 			InstructionsHref:      "/instructions?scope=" + url.QueryEscape("agent:"+string(slug)),
 			MemoryHref:            "/memory?scope=" + url.QueryEscape("agent:"+string(slug)),
-			RoutinesHref:          "/routines?scope=" + url.QueryEscape("agent:"+string(slug)),
+			RoutinesHref:          "/agents?scope=" + url.QueryEscape("agent:"+string(slug)) + "#routines",
 			MigrateHref:           "/agents/" + string(slug) + "?migrate=1#migrate-agent",
 			BundleHref:            "/agents/" + string(slug) + "/bundle.zip",
 			MigrateAction:         "/agents/" + string(slug) + "/migrate",

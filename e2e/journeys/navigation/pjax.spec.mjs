@@ -975,7 +975,7 @@ test("LocalMode PJAX syncs View live on Hub link across navigations, absence, an
   }
 });
 
-test("additional PJAX-safe rail routes (/routines, /cookies, /machines, /agents, /artifacts) swap without reload or double-fetch", async ({ owner }) => {
+test("additional PJAX-safe rail routes (/cookies, /machines, /agents, /artifacts) swap without reload or double-fetch", async ({ owner }) => {
   // Ensure Cookies is enabled so /cookies appears as a real rail link.
   await owner.goto("/cookies");
   const turnOn = owner.getByRole("button", { name: "Turn on…" });
@@ -985,7 +985,6 @@ test("additional PJAX-safe rail routes (/routines, /cookies, /machines, /agents,
   }
 
   const targets = [
-    { href: "/routines", titleRe: /Routines/i },
     { href: "/cookies", titleRe: /Cookies/i },
     { href: "/machines", titleRe: /Machines/i },
     { href: "/agents", titleRe: /Agents/i },

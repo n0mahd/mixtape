@@ -2731,8 +2731,15 @@
         return;
       }
 
-      if (popoverOpen && !event.target.closest("[data-update-wrap]")) {
-        setPopoverOpen(false, false);
+      if (popoverOpen) {
+        var wrap = document.querySelector("[data-update-wrap]");
+        var pop = document.querySelector("[data-update-pop]");
+        var path = typeof event.composedPath === "function" ? event.composedPath() : null;
+        var inWrap = !!(wrap && (wrap.contains(event.target) || (path && path.indexOf(wrap) !== -1)));
+        var inPop = !!(pop && (pop.contains(event.target) || (path && path.indexOf(pop) !== -1)));
+        if (!inWrap && !inPop) {
+          setPopoverOpen(false, false);
+        }
       }
     });
 

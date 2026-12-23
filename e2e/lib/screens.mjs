@@ -46,7 +46,6 @@ export const SCREENS = [
 export const EXTRA_SCREENS = [
   { name: "board", path: "/board", hasBaseline: false },
   { name: "agents", path: "/agents", hasBaseline: false },
-  { name: "routines", path: "/routines", hasBaseline: false },
   { name: "artifacts", path: "/artifacts", hasBaseline: false },
   { name: "cookies", path: "/cookies", hasBaseline: false },
   { name: "skills-updates", path: "/skills/updates", hasBaseline: false },
@@ -57,8 +56,8 @@ export const EXTRA_SCREENS = [
 export const ALL_SCREENS = [...SCREENS, ...EXTRA_SCREENS];
 
 /**
- * The 16 top-level routes exercised by the read-only live dogfood suite
- * (`e2e/journeys/live/live.spec.mjs`).
+ * The 15 top-level routes exercised by the read-only live dogfood suite
+ * (`e2e/journeys/live/live.spec.mjs`). Routines lives inside `/agents#routines`.
  */
 export const LIVE_SCREENS = [
   { name: "front", path: "/" },
@@ -72,7 +71,6 @@ export const LIVE_SCREENS = [
   { name: "mcp-activity", path: "/mcp/activity" },
   { name: "subagents", path: "/subagents" },
   { name: "agents", path: "/agents" },
-  { name: "routines", path: "/routines" },
   { name: "artifacts", path: "/artifacts" },
   { name: "cookies", path: "/cookies" },
   { name: "machines", path: "/machines" },

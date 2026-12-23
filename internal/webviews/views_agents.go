@@ -144,6 +144,7 @@ type AgentsListView struct {
 	SyncedCount     int
 	AttentionCount  int
 	RoutinesTotal   int
+	Routines        RoutinesListView
 	DiscoveredTotal int
 	Discovered      []DiscoveredAgentGroup
 	ImportBanner    *AgentImportBanner

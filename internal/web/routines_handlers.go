@@ -17,6 +17,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
+	"github.com/n0mahd/mixtape/internal/webauth"
 	"github.com/n0mahd/mixtape/internal/webviews"
 )
 
@@ -32,49 +33,48 @@ func (s *Server) routineStatesList() []coreroutines.SyncState {
 }
 
 func (s *Server) handleRoutinesPage(w http.ResponseWriter, r *http.Request) {
-	s.serveCachedPage(w, r, "/routines", "", s.handleRoutinesPageInner)
+	q := r.URL.Query()
+	out := url.Values{}
+	for _, key := range []string{"source", "scope", "t3_backup"} {
+		if v := strings.TrimSpace(q.Get(key)); v != "" {
+			out.Set(key, v)
+		}
+	}
+	if v := strings.TrimSpace(q.Get("removed")); v != "" {
+		out.Set("routine_removed", v)
+	}
+	target := "/agents#routines"
+	if enc := out.Encode(); enc != "" {
+		target = "/agents?" + enc + "#routines"
+	}
+	http.Redirect(w, r, target, http.StatusSeeOther) // #nosec G710 -- hardcoded internal /agents route with encoded query
 }
 
-func (s *Server) handleRoutinesPageInner(w http.ResponseWriter, r *http.Request) {
-	snap, err := s.state.Snapshot()
+func routineBackTarget(rawBack, defaultTarget string) string {
+	trimmed := strings.TrimSpace(rawBack)
+	if trimmed == "" {
+		return defaultTarget
+	}
+	if webauth.SafeNext(trimmed) != trimmed {
+		return defaultTarget
+	}
+	return trimmed
+}
+
+func appendQueryParamPreservingFragment(target, key, val string) string {
+	base, frag, hasFrag := strings.Cut(target, "#")
+	u, err := url.Parse(base)
 	if err != nil {
-		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
-		return
+		return target
 	}
-	page := s.buildPageForRequest(r, "/routines", "Routines", snap, "global", false)
-
-	q := r.URL.Query()
-	switch {
-	case q.Get("t3_backup") == "true":
-		page.Flash = "Automatic T3 Code task backup turned on."
-	case q.Get("t3_backup") == "false":
-		page.Flash = "Automatic T3 Code task backup turned off."
-	case strings.TrimSpace(q.Get("removed")) != "":
-		if slug, okErr := kernel.NewSlug(strings.TrimSpace(q.Get("removed"))); okErr == nil {
-			page.Flash = fmt.Sprintf("Removed %s backup from Mixtape. Git history is preserved.", slug)
-		} else {
-			page.Flash = "Removed routine backup from Mixtape. Git history is preserved."
-		}
-	case q.Get("sent") == "1":
-		page.Flash = "Saved"
+	q := u.Query()
+	q.Set(key, val)
+	u.RawQuery = q.Encode()
+	out := u.String()
+	if hasFrag {
+		out += "#" + frag
 	}
-
-	settings := hubapi.ReadRoutineSettings(s.state.Sources.Knowledge)
-	v := webviews.BuildRoutinesListView(
-		snap.Catalog.Routines,
-		snap.Catalog.Workspaces,
-		s.routineStatesList(),
-		s.agentStateMap(),
-		settings.T3Backup,
-		q.Get("scope"),
-		q.Get("source"),
-		formatRelTime,
-	)
-	page.Totals = webviews.Plural(v.TotalCount, "routine", "routines")
-	s.renderPageForRequest(w, r, "routines.html", page, webviews.RoutinesPage{
-		Page: page,
-		V:    v,
-	})
+	return out
 }
 
 func (s *Server) handleRoutinesSettings(w http.ResponseWriter, r *http.Request) {
@@ -104,7 +104,8 @@ func (s *Server) handleRoutinesSettings(w http.ResponseWriter, r *http.Request) 
 		hubapi.WriteChangeError(w, r, changeErr)
 		return
 	}
-	s.finishSave(w, r, "/routines?t3_backup="+strconv.FormatBool(enabled))
+	back := routineBackTarget(formVals.Get("back"), "/agents#routines")
+	s.finishSave(w, r, appendQueryParamPreservingFragment(back, "t3_backup", strconv.FormatBool(enabled)))
 }
 
 func (s *Server) handleRoutineDetail(w http.ResponseWriter, r *http.Request) {
@@ -147,9 +148,9 @@ func (s *Server) handleRoutineDetail(w http.ResponseWriter, r *http.Request) {
 		formatRelTime,
 	)
 
-	page := s.buildPage(r.Header, "/routines", v.Title, snap, "global", false)
+	page := s.buildPage(r.Header, "/agents", v.Title, snap, "global", false)
 	page.IsDetail = true
-	page.BackHref = "/routines"
+	page.BackHref = "/agents#routines"
 	page.Totals = v.ScheduleText
 	if r.URL.Query().Get("sent") == "1" {
 		page.Flash = "Saved"
@@ -248,7 +249,8 @@ func (s *Server) handleRoutineRemove(w http.ResponseWriter, r *http.Request) {
 		unlock = nil
 	}
 	s.state.PruneRoutineFromStates(slug, "")
-	s.finishSave(w, r, "/routines?removed="+url.QueryEscape(string(slug)))
+	back := routineBackTarget(formVals.Get("back"), "/agents#routines")
+	s.finishSave(w, r, appendQueryParamPreservingFragment(back, "routine_removed", string(slug)))
 }
 
 func resolvedFormCSRF(form url.Values, h http.Header) string {

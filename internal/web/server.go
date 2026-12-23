@@ -1254,7 +1254,7 @@ func (s *Server) buildNav(section, scope string) []webviews.NavItem {
 		Icon:          webviews.SectionIcon("Agents"),
 		Label:         "Agents",
 		Href:          "/agents",
-		Active:        section == "/agents",
+		Active:        section == "/agents" || section == "/routines",
 		Badge:         agentsConnected,
 		BadgeReady:    agentsDiscovered > 0,
 		BadgeShowZero: agentsDiscovered > 0,
@@ -1268,13 +1268,6 @@ func (s *Server) buildNav(section, scope string) []webviews.NavItem {
 		agentsNav.BadgeTitle = fmt.Sprintf("%d connected", agentsConnected)
 	}
 	items = append(items, agentsNav)
-	items = append(items, webviews.NavItem{
-		Stripe: "",
-		Icon:   webviews.SectionIcon("Routines"),
-		Label:  "Routines",
-		Href:   "/routines",
-		Active: section == "/routines",
-	})
 	if s.state != nil && s.state.ArtifactsActive() != nil {
 		items = append(items, webviews.NavItem{
 			Stripe: "",

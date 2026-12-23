@@ -445,6 +445,157 @@
   </details>
   {{end}}
 
+  <section class="section agent-routines-section" id="routines" aria-labelledby="agents-routines-head">
+    <div class="section-head">
+      <span class="agent-head-icon" aria-hidden="true">{{.V.RoutineIcon}}</span>
+      <h2 id="agents-routines-head">Routines</h2>
+      <span class="count">{{.V.Routines.TotalCount}}</span>
+      <details class="info">
+        <summary aria-label="About Routines backups">i</summary>
+        <p><strong>Routines</strong> shows read-only git backups of scheduled tasks from T3 Code (<code class="mono">routines/</code>) alongside routines inside connected persistent agent workspaces (<code class="mono">workspaces/&lt;agent&gt;/routines/</code>). Webhook tokens and signing secrets are never backed up.</p>
+      </details>
+      <span class="badge{{if .V.Routines.T3BackupEnabled}} agent-badge-ok{{else}} badge-muted{{end}} agent-routines-badge">T3 backup: {{if .V.Routines.T3BackupEnabled}}On{{else}}Off{{end}}</span>
+    </div>
+
+    <div class="routine-settings-body agent-routines-settings" id="t3-backup-settings">
+      <div class="routine-settings-row">
+        <div class="routine-settings-copy">
+          <p class="routine-settings-lead">Automatic T3 Code task backup</p>
+          <p class="routine-settings-note">Paired machines automatically back up T3 Code scheduled tasks as read-only git history. Webhook tokens, signing secrets, and execution permissions are never backed up.</p>
+        </div>
+        <div class="routine-settings-control">
+          {{if .Page.LocalMode}}
+            <span class="badge{{if .V.Routines.T3BackupEnabled}} agent-badge-ok{{else}} badge-muted{{end}}">Hub setting: {{if .V.Routines.T3BackupEnabled}}On{{else}}Off{{end}}</span>
+          {{else if .Page.SignedIn}}
+            <form method="post" action="/routines/settings" class="routine-toggle-form">
+              <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+              <input type="hidden" name="t3_backup" value="{{if .V.Routines.T3BackupEnabled}}false{{else}}true{{end}}">
+              <input type="hidden" name="back" value="/agents#routines">
+              <button type="submit" class="toggle routine-toggle-btn" role="switch" aria-checked="{{.V.Routines.T3BackupEnabled}}" aria-label="Automatic T3 Code task backup">
+                <span class="switch-track" aria-hidden="true"></span>
+                <span class="toggle-label">Back up T3 tasks</span>
+                <span class="toggle-state">{{if .V.Routines.T3BackupEnabled}}On{{else}}Off{{end}}</span>
+              </button>
+            </form>
+          {{else if .Page.CanSignIn}}
+            <a class="button-ink button-small" href="/signin?next=%2Fagents%23routines">Sign in to toggle</a>
+          {{else}}
+            <span class="badge badge-muted">Read-only</span>
+          {{end}}
+        </div>
+      </div>
+
+      <details class="cli-disclosure agent-cli-disclosure">
+        <summary>Advanced / CLI</summary>
+        <div class="agent-cli-box">
+          <pre class="mono agent-cli-pre">{{.V.Routines.CLISnippet}}</pre>
+          <button class="button-plain button-small copy-btn" type="button" data-copy="{{.V.Routines.CLISnippet}}" hidden>Copy</button>
+        </div>
+      </details>
+    </div>
+
+    {{if gt .V.Routines.TotalCount 0}}
+    <nav class="routine-filters agent-routines-filters" aria-label="Filter routines by source or scope">
+      {{range .V.Routines.Filters}}
+      <a class="routine-filter-pill{{if .Active}} active{{end}}" href="{{route $.Page.Base .Href}}"{{if .Active}} aria-current="page"{{end}}>
+        <span>{{.Label}}</span>
+        <span class="routine-filter-count mono">{{.Count}}</span>
+      </a>
+      {{end}}
+    </nav>
+    {{end}}
+
+    {{if eq .V.Routines.TotalCount 0}}
+    <div class="agent-empty-panel" id="routines-empty">
+      <div class="agent-empty-hero">
+        <div class="agent-empty-emblem" aria-hidden="true">{{.V.RoutineIcon}}</div>
+        <div class="agent-empty-copy-wrap">
+          <h3 class="agent-empty-title">No routines backed up yet</h3>
+          <p class="agent-empty-copy">{{if .V.Routines.T3BackupEnabled}}Automatic T3 Code task backup is enabled. Your paired machines will back up their scheduled tasks on the next sync pass — or connect a persistent agent above to see its routines here.{{else}}Turn on automatic T3 Code task backup above to snapshot scheduled tasks from your paired machines, or connect a persistent agent above to inspect its routines here.{{end}}</p>
+        </div>
+      </div>
+    </div>
+    {{else if eq .V.Routines.ShownCount 0}}
+    <div class="agent-empty-panel" id="routines-filtered-empty">
+      <p class="agent-empty-copy">No routines match the selected filter.</p>
+      <div class="agent-empty-actions">
+        <a class="button-plain button-small" href="{{route .Page.Base "/agents#routines"}}">Show all routines</a>
+      </div>
+    </div>
+    {{else}}
+      {{if .V.Routines.GlobalRows}}
+      <div class="agent-routines-group" id="global-routines">
+        <div class="agent-routines-subhead">
+          <h3>Global &amp; machine routines</h3>
+          <span class="count">{{len .V.Routines.GlobalRows}}</span>
+        </div>
+        <ul class="rows">
+          {{range .V.Routines.GlobalRows}}
+          <li>
+            <a class="row routine-row" href="{{route $.Page.Base .Href}}">
+              <span class="agent-row-icon" aria-hidden="true">{{.Icon}}</span>
+              <span class="row-main">
+                <span class="row-title-line">
+                  <span class="row-name">{{.Title}}</span>
+                  <span class="badge badge-muted">{{.Source}}</span>
+                  <span class="badge{{if .Enabled}} routine-state-on{{else}} badge-muted{{end}}">{{if .Enabled}}Enabled{{else}}Paused{{end}}</span>
+                  <span class="badge agent-sync-badge routine-sync-{{.Sync.State}}"><span class="led {{.Sync.LED}}" aria-hidden="true"></span>{{.Sync.Label}}</span>
+                  {{if .HasGateScript}}<span class="badge badge-muted mono">gate.sh</span>{{end}}
+                  {{if gt .FlagCount 0}}<span class="badge routine-risk-chip" title="{{.Risk.Summary}}">{{.FlagCount}} {{if eq .FlagCount 1}}flag{{else}}flags{{end}}</span>{{end}}
+                </span>
+                <span class="row-desc">
+                  <span class="routine-schedule-text">{{.ScheduleText}}</span>{{if .Machine}} · <span class="mono">{{.Machine}}</span>{{end}}{{if .Project}} · {{.Project}}{{end}}{{if .LastSyncText}} · {{.LastSyncText}}{{end}}
+                </span>
+                {{if .WebhookNote}}
+                <span class="routine-webhook-note">{{.WebhookNote}}</span>
+                {{end}}
+                {{if .ErrorText}}
+                <span class="agent-row-error warn">{{.ErrorText}}</span>
+                {{end}}
+              </span>
+              <span class="link-cap agent-inspect-cap">Inspect</span>
+              <span class="chev right" aria-hidden="true"></span>
+            </a>
+          </li>
+          {{end}}
+        </ul>
+      </div>
+      {{end}}
+
+      {{if .V.Routines.AgentRows}}
+      <div class="agent-routines-group" id="agent-routines">
+        <div class="agent-routines-subhead">
+          <h3>Agent workspace routines</h3>
+          <span class="count">{{len .V.Routines.AgentRows}}</span>
+        </div>
+        <ul class="rows">
+          {{range .V.Routines.AgentRows}}
+          <li>
+            <a class="row routine-row" href="{{route $.Page.Base .Href}}">
+              <span class="agent-row-icon" aria-hidden="true">{{.Icon}}</span>
+              <span class="row-main">
+                <span class="row-title-line">
+                  <span class="row-name">{{.Slug}}</span>
+                  <span class="badge badge-muted">{{.Provider}}</span>
+                  <span class="badge badge-muted mono">{{.ScopeLabel}}</span>
+                  <span class="badge agent-sync-badge routine-sync-{{.Sync.State}}"><span class="led {{.Sync.LED}}" aria-hidden="true"></span>{{.Sync.Label}}</span>
+                  {{if gt .FlagCount 0}}<span class="badge routine-risk-chip" title="{{.Risk.Summary}}">{{.FlagCount}} {{if eq .FlagCount 1}}flag{{else}}flags{{end}}</span>{{end}}
+                </span>
+                <span class="row-desc">
+                  {{.AgentName}} · <span class="mono">{{breakable .RelPath}}</span> · {{.SizeLabel}}
+                </span>
+              </span>
+              <span class="link-cap agent-inspect-cap">Open in Agent</span>
+              <span class="chev right" aria-hidden="true"></span>
+            </a>
+          </li>
+          {{end}}
+        </ul>
+      </div>
+      {{end}}
+    {{end}}
+  </section>
+
   {{if and .Page.SignedIn (not .Page.LocalMode)}}
   <div class="modal-backdrop" id="signin-modal" hidden role="dialog" aria-modal="true" aria-labelledby="signin-modal-title" data-signin-modal data-cli-snippet="{{.V.CLISnippet}}" data-keystore-keys="{{join .V.SignIn.KeystoreKeys ","}}">
     <div class="modal-sheet">
