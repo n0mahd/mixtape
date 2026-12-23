@@ -555,7 +555,7 @@ func (s *Server) computeLiveStateFP(route string) uint64 {
 		}
 	}
 
-	if route == "/routines" {
+	if route == "/agents" || route == "/routines" {
 		if hubapi.ReadRoutineSettings(s.state.Sources.Knowledge).T3Backup {
 			writeU64(1)
 		} else {

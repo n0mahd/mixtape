@@ -1515,13 +1515,33 @@ type = "webhook"
 	defer closeTestServer(t, srv)
 
 	client := &http.Client{Timeout: 5 * time.Second}
+	noRedirClient := &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 
-	// 1. GET /routines renders unified offline view without write forms.
+	// 1. GET /routines redirects (303) to /<base>/agents#routines (preserving source/scope query params).
+	redirResp := doReq(t, noRedirClient, http.MethodGet, srv.LocalURL("/routines"), nil, "")
+	if redirResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("GET /routines = %d, want 303", redirResp.StatusCode)
+	}
+	if loc := redirResp.Header.Get("Location"); loc != srv.LocalBase()+"/agents#routines" {
+		t.Fatalf("GET /routines Location = %q, want %q", loc, srv.LocalBase()+"/agents#routines")
+	}
+	redirT3 := doReq(t, noRedirClient, http.MethodGet, srv.LocalURL("/routines?source=t3"), nil, "")
+	if redirT3.StatusCode != http.StatusSeeOther || redirT3.Header.Get("Location") != srv.LocalBase()+"/agents?source=t3#routines" {
+		t.Fatalf("GET /routines?source=t3 = (%d, %q)", redirT3.StatusCode, redirT3.Header.Get("Location"))
+	}
+
+	// 1b. GET /agents (and following /routines) renders embedded offline #routines section without write forms or standalone Routines nav item.
 	listResp := doReq(t, client, http.MethodGet, srv.LocalURL("/routines"), nil, "")
 	if listResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /routines = %d", listResp.StatusCode)
+		t.Fatalf("GET /routines (followed) = %d", listResp.StatusCode)
 	}
 	for _, want := range []string{
+		`id="routines"`,
 		"Local offline view (read-only)",
 		"Hub setting: On",
 		"Nightly Digest",
@@ -1531,27 +1551,35 @@ type = "webhook"
 		"nightly-triage",
 		srv.LocalBase() + "/agents/openbot-ops?file=routines%2Fnightly-triage.md",
 		srv.LocalBase() + "/routines/devbox-nightly-digest-a1b2c3",
-		`href="https://hub.example.test/routines?live=1"`,
+		`href="https://hub.example.test/agents?live=1"`,
 	} {
 		if !strings.Contains(listResp.Body, want) {
-			t.Fatalf("localui /routines missing %q", want)
+			t.Fatalf("localui /agents embedded routines missing %q", want)
 		}
 	}
 	if strings.Contains(listResp.Body, `action="/routines/settings"`) {
-		t.Fatalf("localui /routines must not render owner write form")
+		t.Fatalf("localui /agents must not render owner write form")
+	}
+	navStart := strings.Index(listResp.Body, `<nav id="nav-rail"`)
+	navEnd := strings.Index(listResp.Body, `</nav>`)
+	if navStart < 0 || navEnd <= navStart {
+		t.Fatalf("localui /agents missing #nav-rail")
+	}
+	if strings.Contains(listResp.Body[navStart:navEnd], `>Routines<`) {
+		t.Fatalf("localui left rail must not include standalone Routines item")
 	}
 
-	// 2. Source/scope filters work offline.
-	t3Resp := doReq(t, client, http.MethodGet, srv.LocalURL("/routines?source=t3"), nil, "")
+	// 2. Source/scope filters work offline on /agents (and via /routines redirect).
+	t3Resp := doReq(t, client, http.MethodGet, srv.LocalURL("/agents?source=t3"), nil, "")
 	if t3Resp.StatusCode != http.StatusOK || !strings.Contains(t3Resp.Body, "Nightly Digest") || strings.Contains(t3Resp.Body, "nightly-triage") {
-		t.Fatalf("localui /routines?source=t3 filter failed: status=%d", t3Resp.StatusCode)
+		t.Fatalf("localui /agents?source=t3 filter failed: status=%d", t3Resp.StatusCode)
 	}
-	obResp := doReq(t, client, http.MethodGet, srv.LocalURL("/routines?source=openbot"), nil, "")
+	obResp := doReq(t, client, http.MethodGet, srv.LocalURL("/agents?source=openbot"), nil, "")
 	if obResp.StatusCode != http.StatusOK || !strings.Contains(obResp.Body, "nightly-triage") || strings.Contains(obResp.Body, "Nightly Digest") {
-		t.Fatalf("localui /routines?source=openbot filter failed: status=%d", obResp.StatusCode)
+		t.Fatalf("localui /agents?source=openbot filter failed: status=%d", obResp.StatusCode)
 	}
 
-	// 3. GET /routines/{slug} renders PROMPT.md, non-executable gate.sh (0644), metadata, and read-only banner.
+	// 3. GET /routines/{slug} renders PROMPT.md, non-executable gate.sh (0644), metadata, Agents active in rail, BackHref to /agents#routines, and read-only banner.
 	detResp := doReq(t, client, http.MethodGet, srv.LocalURL("/routines/devbox-nightly-digest-a1b2c3"), nil, "")
 	if detResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /routines/{slug} = %d", detResp.StatusCode)
@@ -1563,6 +1591,7 @@ type = "webhook"
 		"Non-executable backup (0644)",
 		"echo gate-ok",
 		"anthropic / claude-sonnet",
+		`href="` + srv.LocalBase() + `/agents#routines"`,
 		`href="https://hub.example.test/routines/devbox-nightly-digest-a1b2c3?live=1"`,
 	} {
 		if !strings.Contains(detResp.Body, want) {

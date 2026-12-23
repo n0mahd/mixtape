@@ -25,9 +25,11 @@ Deterministic slugs for synced T3 tasks take the form `<machine-slug>-<title-slu
 
 ## Opt-in backup & zero-terminal Hub toggle
 
-T3 scheduled task backup is **off by default** (`t3_backup = false`). You can enable it across all paired machines from the Hub without editing config files on each machine:
+In Mixtape Hub and Mixtape Desktop, **Routines** lives as a dedicated section inside **Agents** (`/agents#routines`; visiting `/routines` redirects there automatically).
 
-- **Hub-wide toggle (`<knowledge>/mixtape/routines.toml`):** Controlled via `GET`/`PATCH /api/admin/routines/settings` (and the Hub UI toggle):
+T3 scheduled task backup is **off by default** (`t3_backup = false`). You can enable it across all paired machines from the **Routines** section inside **Agents** without editing config files on each machine:
+
+- **Hub-wide toggle (`<knowledge>/mixtape/routines.toml`):** Controlled via the 1-click toggle in **Agents → Routines** or `GET`/`PATCH /api/admin/routines/settings`:
   ```toml
   schema = 1
   t3_backup = true

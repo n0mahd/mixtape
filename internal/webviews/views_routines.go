@@ -656,19 +656,19 @@ func BuildRoutinesListView(
 	filters := []RoutineFilterPill{
 		{
 			Label:  "All",
-			Href:   "/routines",
+			Href:   "/agents#routines",
 			Active: activeFilterKey == "all",
 			Count:  totalCount,
 		},
 		{
 			Label:  "T3 Code",
-			Href:   "/routines?source=t3",
+			Href:   "/agents?source=t3#routines",
 			Active: activeFilterKey == "source:t3",
 			Count:  t3Count,
 		},
 		{
 			Label:  "OpenBot",
-			Href:   "/routines?source=openbot",
+			Href:   "/agents?source=openbot#routines",
 			Active: activeFilterKey == "source:openbot",
 			Count:  openbotCount,
 		},
@@ -676,7 +676,7 @@ func BuildRoutinesListView(
 	if manualCount > 0 || activeFilterKey == "source:manual" {
 		filters = append(filters, RoutineFilterPill{
 			Label:  "Manual",
-			Href:   "/routines?source=manual",
+			Href:   "/agents?source=manual#routines",
 			Active: activeFilterKey == "source:manual",
 			Count:  manualCount,
 		})
@@ -685,7 +685,7 @@ func BuildRoutinesListView(
 		scopeVal := "agent:" + string(agSlug)
 		filters = append(filters, RoutineFilterPill{
 			Label:  scopeVal,
-			Href:   "/routines?scope=" + url.QueryEscape(scopeVal),
+			Href:   "/agents?scope=" + url.QueryEscape(scopeVal) + "#routines",
 			Active: activeFilterKey == scopeVal,
 			Count:  agentCounts[agSlug],
 		})

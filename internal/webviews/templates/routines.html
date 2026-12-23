@@ -46,6 +46,7 @@
             <form method="post" action="/routines/settings" class="routine-toggle-form">
               <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
               <input type="hidden" name="t3_backup" value="{{if .V.T3BackupEnabled}}false{{else}}true{{end}}">
+              <input type="hidden" name="back" value="/agents#routines">
               <button type="submit" class="toggle routine-toggle-btn" role="switch" aria-checked="{{.V.T3BackupEnabled}}" aria-label="Automatic T3 Code task backup">
                 <span class="switch-track" aria-hidden="true"></span>
                 <span class="toggle-label">Back up T3 tasks</span>
@@ -110,7 +111,7 @@
     <div class="agent-empty-panel">
       <p class="agent-empty-copy">No routines match the selected filter.</p>
       <div class="agent-empty-actions">
-        <a class="button-plain button-small" href="{{route .Page.Base "/routines"}}">Show all routines</a>
+        <a class="button-plain button-small" href="{{route .Page.Base "/agents#routines"}}">Show all routines</a>
       </div>
     </div>
   </section>

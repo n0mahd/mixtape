@@ -739,7 +739,7 @@ func allTemplateFixtures() map[string]any {
 				RemoveAction:       "/agents/openbot-ops/remove",
 				InstructionsHref:   "/instructions?scope=agent%3Aopenbot-ops",
 				MemoryHref:         "/memory?scope=agent%3Aopenbot-ops",
-				RoutinesHref:       "/routines?scope=agent%3Aopenbot-ops",
+				RoutinesHref:       "/agents?scope=agent%3Aopenbot-ops#routines",
 				MigrateHref:        "/agents/openbot-ops?migrate=1#migrate-agent",
 				BundleHref:         "/agents/openbot-ops/bundle.zip",
 				MigrateAction:      "/agents/openbot-ops/migrate",
@@ -779,9 +779,52 @@ func allTemplateFixtures() map[string]any {
 					MigrateHref:   "/agents/openbot-ops?migrate=1#migrate-agent",
 					Icon:          IconPersistentAgent,
 				}},
-				TotalCount:      1,
-				SyncedCount:     1,
-				RoutinesTotal:   2,
+				TotalCount:    1,
+				SyncedCount:   1,
+				RoutinesTotal: 2,
+				Routines: RoutinesListView{
+					T3BackupEnabled: true,
+					Filters: []RoutineFilterPill{
+						{Label: "All", Href: "/agents#routines", Active: true, Count: 2},
+						{Label: "T3 Code", Href: "/agents?source=t3#routines", Count: 1},
+						{Label: "OpenBot", Href: "/agents?source=openbot#routines", Count: 1},
+						{Label: "agent:openbot-ops", Href: "/agents?scope=agent%3Aopenbot-ops#routines", Count: 1},
+					},
+					ActiveFilter: "all",
+					GlobalRows: []RoutineRow{{
+						Slug:         "devbox-nightly-digest-a1b2c3",
+						Title:        "Nightly Digest",
+						Source:       "T3 Code",
+						SourceID:     "t3",
+						Machine:      "devbox",
+						ScheduleText: "Mon/Wed/Fri at 09:00",
+						Enabled:      true,
+						Sync:         RoutineSyncBadge{State: "synced", LED: "live", Label: "Synced", Detail: "2m ago"},
+						LastSyncText: "2m ago",
+						Href:         "/routines/devbox-nightly-digest-a1b2c3",
+						Icon:         IconRoutines,
+					}},
+					AgentRows: []AgentRoutineRow{{
+						Slug:       "nightly-triage",
+						AgentSlug:  "openbot-ops",
+						AgentName:  "OpenBot · Ops",
+						Provider:   "OpenBot",
+						ProviderID: "openbot",
+						ScopeLabel: "agent:openbot-ops",
+						RelPath:    "routines/nightly-triage.md",
+						SizeLabel:  "128 B",
+						Sync:       RoutineSyncBadge{State: "synced", LED: "live", Label: "Synced", Detail: "2m ago"},
+						Href:       "/agents/openbot-ops?file=routines%2Fnightly-triage.md",
+						Icon:       IconPersistentAgent,
+					}},
+					TotalCount:  2,
+					ShownCount:  2,
+					GlobalCount: 1,
+					AgentCount:  1,
+					CLISnippet:  RoutineCLISnippet(),
+					Icon:        IconRoutines,
+					AgentIcon:   IconPersistentAgent,
+				},
 				DiscoveredTotal: 1,
 				Discovered: []DiscoveredAgentGroup{{
 					ID:           "discover-openbot-1",
@@ -813,7 +856,7 @@ func allTemplateFixtures() map[string]any {
 					Provider:     "grokbot",
 					KeystoreKeys: []string{"openbot-support-key"},
 				},
-				RoutinesHref: "/routines",
+				RoutinesHref: "#routines",
 				SignInHref:   "/agents?signin=1#platform-signin",
 				RoutineIcon:  IconRoutines,
 				Connect: AgentConnectForm{ //nolint:gosec // SecretKey is a keystore key name, not a credential.
@@ -1255,9 +1298,9 @@ func allTemplateFixtures() map[string]any {
 		},
 		"routine_detail.html": RoutineDetailPage{
 			Page: func() Page {
-				p := samplePage("/routines", "Nightly Digest")
+				p := samplePage("/agents", "Nightly Digest")
 				p.IsDetail = true
-				p.BackHref = "/routines"
+				p.BackHref = "/agents#routines"
 				p.Totals = "Mon/Wed/Fri at 09:00"
 				return p
 			}(),
@@ -1297,14 +1340,14 @@ func allTemplateFixtures() map[string]any {
 			},
 		},
 		"routines.html": RoutinesPage{
-			Page: samplePage("/routines", "Routines"),
+			Page: samplePage("/agents", "Routines"),
 			V: RoutinesListView{
 				T3BackupEnabled: true,
 				Filters: []RoutineFilterPill{
-					{Label: "All", Href: "/routines", Active: true, Count: 2},
-					{Label: "T3 Code", Href: "/routines?source=t3", Count: 1},
-					{Label: "OpenBot", Href: "/routines?source=openbot", Count: 1},
-					{Label: "agent:openbot-ops", Href: "/routines?scope=agent%3Aopenbot-ops", Count: 1},
+					{Label: "All", Href: "/agents#routines", Active: true, Count: 2},
+					{Label: "T3 Code", Href: "/agents?source=t3#routines", Count: 1},
+					{Label: "OpenBot", Href: "/agents?source=openbot#routines", Count: 1},
+					{Label: "agent:openbot-ops", Href: "/agents?scope=agent%3Aopenbot-ops#routines", Count: 1},
 				},
 				ActiveFilter: "all",
 				GlobalRows: []RoutineRow{{
@@ -1642,6 +1685,14 @@ func TestAllTemplatesCompileAndRender(t *testing.T) {
 		if !strings.Contains(overviewHTML, landmark) {
 			t.Errorf("overview.html missing landmark %q", landmark)
 		}
+	}
+	// #rail-update-pop must live outside <nav id="nav-rail"> (as a direct child of .frame)
+	// so rail scroll/overflow/transform rules never clip it.
+	navCloseIdx := strings.Index(overviewHTML, `</nav>`)
+	popIdx := strings.Index(overviewHTML, `id="rail-update-pop"`)
+	mainIdx := strings.Index(overviewHTML, `<main id="main"`)
+	if navCloseIdx < 0 || popIdx < 0 || mainIdx < 0 || navCloseIdx >= popIdx || popIdx >= mainIdx {
+		t.Errorf("expected #rail-update-pop between </nav> and <main>, got navClose=%d pop=%d main=%d", navCloseIdx, popIdx, mainIdx)
 	}
 
 	settingsHTML, err := eng.RenderString("settings.html", fixtures["settings.html"])

@@ -89,12 +89,12 @@
             <span class="label" data-update-label>Update</span>
             <span class="rail-update-dot" aria-hidden="true"></span>
           </button>
-          <div class="rail-update-pop" id="rail-update-pop" data-update-pop role="dialog" aria-label="Mixtape updates" hidden></div>
         </div>
         {{if .Page.Hub}}<span class="hub-line" title="Hub: {{.Page.Hub}}"><span class="dot{{if gt .Page.Problems 0}} warn-dot{{end}}" aria-hidden="true"></span><span class="label">{{.Page.Hub}}</span></span>{{end}}
       </div>
     </div>
   </nav>
+  <div class="rail-update-pop" id="rail-update-pop" data-update-pop role="dialog" aria-label="Mixtape updates" hidden></div>
   <main id="main"{{if .Page.PageStripe}} data-stripe="{{.Page.PageStripe}}"{{end}}>
     <div class="page-inner">
     {{block "masthead" .}}
