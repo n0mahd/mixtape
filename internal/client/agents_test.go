@@ -343,7 +343,10 @@ INSERT INTO projection_agents VALUES ('a1', 'AutoBot', '` + prompt + `', '2026-1
 }
 
 func TestDiscoverSyncedAgentEntriesAndPrecedence(t *testing.T) {
+	t.Setenv("OPENBOT_DATA_DIR", "")
+	t.Setenv("OPENBOT_HOME", "")
 	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_DATA_HOME", "")
 
 	home := t.TempDir()
 	paths := NewPaths(home)
@@ -453,7 +456,10 @@ paused = true
 }
 
 func TestDiscoverLocalOpenBotDataDirRefusesSymlinks(t *testing.T) {
+	t.Setenv("OPENBOT_DATA_DIR", "")
+	t.Setenv("OPENBOT_HOME", "")
 	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_DATA_HOME", "")
 
 	// Case 1: symlinked openbot.db must be refused.
 	home1 := t.TempDir()
@@ -498,7 +504,10 @@ func TestRunLocalAgentsSyncAutoDiscovered(t *testing.T) {
 	if sqlite3Bin == "" {
 		t.Skip("sqlite3 binary not available on this host")
 	}
+	t.Setenv("OPENBOT_DATA_DIR", "")
+	t.Setenv("OPENBOT_HOME", "")
 	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_DATA_HOME", "")
 
 	home := t.TempDir()
 	paths := NewPaths(home)
@@ -588,7 +597,10 @@ func TestRunAgentSyncLoopDynamicAutoDiscovery(t *testing.T) {
 	if sqlite3Bin == "" {
 		t.Skip("sqlite3 binary not available on this host")
 	}
+	t.Setenv("OPENBOT_DATA_DIR", "")
+	t.Setenv("OPENBOT_HOME", "")
 	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_DATA_HOME", "")
 
 	home := t.TempDir()
 	paths := NewPaths(home)
@@ -677,6 +689,8 @@ machine = "dyn-host"
 }
 
 func TestBuildDiscoveredAgentsAndMultiProviderSyncDispatch(t *testing.T) {
+	t.Setenv("OPENBOT_DATA_DIR", "")
+	t.Setenv("OPENBOT_HOME", "")
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("XDG_DATA_HOME", "")
 
@@ -811,6 +825,8 @@ machine = "multi-box"
 }
 
 func TestBuildDiscoveredAgentsHeartbeatDedupAndSnapshotReport(t *testing.T) {
+	t.Setenv("OPENBOT_DATA_DIR", "")
+	t.Setenv("OPENBOT_HOME", "")
 	t.Setenv("XDG_CONFIG_HOME", "")
 	t.Setenv("XDG_DATA_HOME", "")
 
@@ -1577,5 +1593,101 @@ func TestOptInPushWorkerFailsClosedWhenWorkspaceTOMLMissingOrDataDirUnavailable(
 	}
 	if ackBadDir.OK || ackBadDir.Error != "refused push: local agent directory is unavailable" {
 		t.Fatalf("unexpected ack for unavailable data_dir: %+v", ackBadDir)
+	}
+}
+
+func TestBuildDiscoveredAgentsPureGoOpenBotWithoutPathAndEnvDirs(t *testing.T) {
+	sqlite3Bin := agents.FindSQLite3Binary()
+	if sqlite3Bin == "" {
+		t.Skip("sqlite3 binary not available to seed test SQLite fixture")
+	}
+
+	seedV094 := func(dir, agentID, displayName string) {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+		dbPath := filepath.Join(dir, "openbot.db")
+		//nolint:gosec // G204: test-only sqlite3 seeding.
+		cmd := exec.CommandContext(context.Background(), sqlite3Bin, dbPath)
+		cmd.Stdin = strings.NewReader(`
+CREATE TABLE projection_agents (
+  agent_id TEXT PRIMARY KEY,
+  thread_id TEXT,
+  model TEXT,
+  updated_at TEXT,
+  sort_order INTEGER,
+  agent_json TEXT,
+  last_event_sequence INTEGER
+);
+INSERT INTO projection_agents VALUES (
+  '` + agentID + `', 'thr-1', 'claude-sonnet-4-6', '2026-12-21T10:00:00Z', 1,
+  '{"display_name":"` + displayName + `","role":"Container assistant"}', 1
+);
+`)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("seed %s: %v\n%s", dbPath, err, string(out))
+		}
+	}
+
+	home := t.TempDir()
+	lowerConfigDir := filepath.Join(home, ".config", "openbot")
+	seedV094(lowerConfigDir, "ag-lower", "Lowercase Bot")
+
+	envDataDir := filepath.Join(t.TempDir(), "custom-openbot-data")
+	seedV094(envDataDir, "ag-env", "Env Override Bot")
+
+	// Clear PATH so no sqlite3 binary is discoverable via PATH; pure-Go reader must work natively.
+	t.Setenv("PATH", "")
+	t.Setenv("OPENBOT_DATA_DIR", "")
+	t.Setenv("OPENBOT_HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("XDG_DATA_HOME", "")
+
+	cfg := Config{
+		Hub:      "https://hub.example.test",
+		ClientID: "cid-purego",
+		Token:    NewSecretString("tok-purego"),
+		Machine:  "minimal-container",
+	}
+
+	// 1. Discovers lowercase $HOME/.config/openbot with PATH="".
+	if gotDir := discoverLocalOpenBotDataDir(home); gotDir != lowerConfigDir {
+		t.Fatalf("discoverLocalOpenBotDataDir(lowercase) = %q, want %q", gotDir, lowerConfigDir)
+	}
+	foundLower := BuildDiscoveredAgents(home, cfg)
+	if len(foundLower) != 1 || foundLower[0].Provider != coreagents.ProviderOpenBot || foundLower[0].DisplayName != "Lowercase Bot" || foundLower[0].ExternalID != "ag-lower" {
+		t.Fatalf("expected OpenBot Lowercase Bot discovered with PATH='', got %+v", foundLower)
+	}
+
+	// 2. Relative OPENBOT_DATA_DIR is ignored; absolute OPENBOT_DATA_DIR takes top priority.
+	t.Setenv("OPENBOT_DATA_DIR", "relative/openbot")
+	if gotDir := discoverLocalOpenBotDataDir(home); gotDir != lowerConfigDir {
+		t.Fatalf("relative OPENBOT_DATA_DIR should be ignored, got %q", gotDir)
+	}
+
+	t.Setenv("OPENBOT_DATA_DIR", envDataDir)
+	if gotDir := discoverLocalOpenBotDataDir(home); gotDir != envDataDir {
+		t.Fatalf("discoverLocalOpenBotDataDir(OPENBOT_DATA_DIR) = %q, want %q", gotDir, envDataDir)
+	}
+	foundEnv := BuildDiscoveredAgents(home, cfg)
+	if len(foundEnv) != 1 || foundEnv[0].Provider != coreagents.ProviderOpenBot || foundEnv[0].DisplayName != "Env Override Bot" || foundEnv[0].ExternalID != "ag-env" {
+		t.Fatalf("expected OpenBot Env Override Bot discovered via OPENBOT_DATA_DIR with PATH='', got %+v", foundEnv)
+	}
+
+	// 3. Container root fallback ($HOME/openbot.db) and XDG_DATA_HOME/openbot.
+	t.Setenv("OPENBOT_DATA_DIR", "")
+	homeContainer := t.TempDir()
+	seedV094(homeContainer, "ag-root", "Container Root Bot")
+	if gotDir := discoverLocalOpenBotDataDir(homeContainer); gotDir != homeContainer {
+		t.Fatalf("discoverLocalOpenBotDataDir($HOME) = %q, want %q", gotDir, homeContainer)
+	}
+
+	xdgData := t.TempDir()
+	xdgDataLower := filepath.Join(xdgData, "openbot")
+	seedV094(xdgDataLower, "ag-xdgdata", "XDG Data Bot")
+	t.Setenv("XDG_DATA_HOME", xdgData)
+	if gotDir := discoverLocalOpenBotDataDir(homeContainer); gotDir != xdgDataLower {
+		t.Fatalf("discoverLocalOpenBotDataDir(XDG_DATA_HOME/openbot) = %q, want %q", gotDir, xdgDataLower)
 	}
 }

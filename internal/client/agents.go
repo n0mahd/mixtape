@@ -491,19 +491,54 @@ func discoverLocalMuseShareSkillsDir(home string) string {
 // priority order, refusing symlinks along every ancestor and on openbot.db.
 func discoverLocalOpenBotDataDir(home string) string {
 	var candidates []string
-	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" && filepath.IsAbs(xdg) {
-		candidates = append(candidates, filepath.Join(xdg, "OpenBot"))
+	addAbs := func(dir string) {
+		dir = strings.TrimSpace(dir)
+		if dir != "" && filepath.IsAbs(dir) {
+			candidates = append(candidates, dir)
+		}
 	}
+
+	// 1. Explicit OpenBot environment overrides (absolute paths only).
+	addAbs(os.Getenv("OPENBOT_DATA_DIR"))
+	addAbs(os.Getenv("OPENBOT_HOME"))
+
+	// 2. XDG config directories.
+	if xdgCfg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdgCfg != "" && filepath.IsAbs(xdgCfg) {
+		candidates = append(candidates,
+			filepath.Join(xdgCfg, "OpenBot"),
+			filepath.Join(xdgCfg, "openbot"),
+		)
+	}
+
+	// 3. XDG data directories.
+	if xdgData := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdgData != "" && filepath.IsAbs(xdgData) {
+		candidates = append(candidates,
+			filepath.Join(xdgData, "OpenBot"),
+			filepath.Join(xdgData, "openbot"),
+		)
+	}
+
+	// 4. Home-relative standard locations (including container roots where openbot.db sits in $HOME).
 	if strings.TrimSpace(home) != "" {
 		candidates = append(candidates,
 			filepath.Join(home, ".config", "OpenBot"),
+			filepath.Join(home, ".config", "openbot"),
 			filepath.Join(home, "Library", "Application Support", "OpenBot"),
+			filepath.Join(home, ".local", "share", "OpenBot"),
 			filepath.Join(home, ".openbot"),
+			home,
 		)
 	}
+
+	seen := make(map[string]struct{}, len(candidates))
 	for _, cand := range candidates {
-		if hasRegularOpenBotDB(cand) {
-			return cand
+		clean := filepath.Clean(cand)
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		if hasRegularOpenBotDB(clean) {
+			return clean
 		}
 	}
 	return ""
