@@ -3905,12 +3905,13 @@ func (s *Server) buildHookProposalDetails(p hubapi.StoredProposal, files []hubap
 		return details, "", fmt.Sprintf("hook.toml isn't valid: %v", mErr)
 	}
 
-	details.Event = manifest.Event.Label()
-	details.EventID = manifest.Event.ID()
+	details.IsCustom = manifest.IsCustom()
+	details.Event = webviews.HookWhenLabel(manifest)
+	details.EventID = webviews.HookWhenIDs(manifest)
 	details.Run = manifest.Run
 	if manifest.Matcher != nil && strings.TrimSpace(*manifest.Matcher) != "" {
 		details.Matcher = strings.TrimSpace(*manifest.Matcher)
-	} else if manifest.Event.TakesMatcher() {
+	} else if manifest.HasToolEvent() {
 		details.Matcher = "Any tool"
 	}
 	if manifest.Timeout != nil {
@@ -3919,7 +3920,7 @@ func (s *Server) buildHookProposalDetails(p hubapi.StoredProposal, files []hubap
 		details.Timeout = "Default"
 	}
 	if len(manifest.Harnesses) == 0 {
-		details.Harnesses = "every agent with this event"
+		details.Harnesses = webviews.HookHarnessesDefaultLabel(manifest)
 	} else {
 		details.Harnesses = webviews.JoinNames(manifest.Harnesses)
 	}

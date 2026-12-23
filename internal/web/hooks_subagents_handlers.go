@@ -65,8 +65,10 @@ func hookEventFormLabel(ev catalog.HookEvent) string {
 		return "After a tool"
 	case catalog.HookStop:
 		return "Agent stops"
-	case catalog.HookSessionStart, catalog.HookUserPrompt:
-		return ev.Label()
+	case catalog.HookSessionStart:
+		return "Session start"
+	case catalog.HookUserPrompt:
+		return "User prompt"
 	default:
 		return ev.Label()
 	}
@@ -80,6 +82,24 @@ func (s *Server) hookEventOptions(selected catalog.HookEvent) []webviews.HookEve
 			ID:      ev.ID(),
 			Label:   hookEventFormLabel(ev),
 			Checked: ev == selected,
+		})
+	}
+	return out
+}
+
+func (s *Server) hookCustomEventOptions(selected []catalog.HookEvent) []webviews.HookEventOption {
+	events := catalog.AllHookEvents()
+	set := make(map[catalog.HookEvent]struct{}, len(selected))
+	for _, ev := range selected {
+		set[ev] = struct{}{}
+	}
+	out := make([]webviews.HookEventOption, 0, len(events))
+	for _, ev := range events {
+		_, checked := set[ev]
+		out = append(out, webviews.HookEventOption{
+			ID:      ev.ID(),
+			Label:   hookEventFormLabel(ev),
+			Checked: checked,
 		})
 	}
 	return out
@@ -150,7 +170,7 @@ func (s *Server) handleHooksPageInner(w http.ResponseWriter, r *http.Request) {
 		if h.Manifest.Matcher != nil {
 			matcher = *h.Manifest.Matcher
 		}
-		harnessesLbl := "every agent with this event"
+		harnessesLbl := webviews.HookHarnessesDefaultLabel(h.Manifest)
 		if len(h.Manifest.Harnesses) > 0 {
 			harnessesLbl = webviews.JoinNames(h.Manifest.Harnesses)
 		}
@@ -169,7 +189,8 @@ func (s *Server) handleHooksPageInner(w http.ResponseWriter, r *http.Request) {
 			ScopeKey:      sKey,
 			ScopeLabel:    scopeLbl,
 			Description:   h.Manifest.Description,
-			Event:         h.Manifest.Event.Label(),
+			IsCustom:      h.Manifest.IsCustom(),
+			Event:         webviews.HookWhenLabel(h.Manifest),
 			Matcher:       matcher,
 			Run:           run,
 			Timeout:       timeout,
@@ -330,7 +351,9 @@ func (s *Server) handleHookNewForm(w http.ResponseWriter, r *http.Request) {
 			Action:         "/hooks/new",
 			Enabled:        true,
 			Run:            "run.sh",
+			HookMode:       catalog.HookModeStandard.ID(),
 			Events:         s.hookEventOptions(catalog.HookPreToolUse),
+			CustomEvents:   s.hookCustomEventOptions(nil),
 			MaxDescription: 200,
 			MaxTimeout:     300,
 			Mode:           "all",
@@ -1044,7 +1067,9 @@ func (s *Server) handleHookImportSnippet(w http.ResponseWriter, r *http.Request)
 		Action:         "/hooks/new",
 		Enabled:        true,
 		Run:            "run.sh",
+		HookMode:       catalog.HookModeStandard.ID(),
 		Events:         s.hookEventOptions(catalog.HookPreToolUse),
+		CustomEvents:   s.hookCustomEventOptions(nil),
 		MaxDescription: 200,
 		MaxTimeout:     store.MaxHookTimeout,
 		Mode:           "all",
@@ -1159,6 +1184,10 @@ func (s *Server) handleHookEditForm(w http.ResponseWriter, r *http.Request) {
 	if loaded.ScriptMissing {
 		scriptText = hookStarterScript
 	}
+	stdEvent := loaded.Manifest.Event
+	if stdEvent == "" {
+		stdEvent = catalog.HookPreToolUse
+	}
 	s.renderPage(w, "hook_form.html", webviews.HookFormPage{
 		Page: page,
 		F: webviews.HookForm{
@@ -1169,7 +1198,9 @@ func (s *Server) handleHookEditForm(w http.ResponseWriter, r *http.Request) {
 			Description:    loaded.Manifest.Description,
 			MaxDescription: 200,
 			Enabled:        loaded.Manifest.Enabled,
-			Events:         s.hookEventOptions(loaded.Manifest.Event),
+			HookMode:       loaded.Manifest.EffectiveMode().ID(),
+			Events:         s.hookEventOptions(stdEvent),
+			CustomEvents:   s.hookCustomEventOptions(loaded.Manifest.Events),
 			Matcher:        matcherStr,
 			Timeout:        timeoutStr,
 			MaxTimeout:     store.MaxHookTimeout,
@@ -1219,11 +1250,68 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 	}
 
 	var problems []string
-	ev, evErr := catalog.ParseHookEvent(get("event"))
-	if evErr != nil {
-		ev = catalog.HookPreToolUse
-		problems = append(problems, "Pick when the hook runs.")
+	hookMode := catalog.HookModeStandard
+	if rawHookMode := strings.TrimSpace(get("hook_mode")); rawHookMode != "" {
+		parsedHM, hmErr := catalog.ParseHookMode(rawHookMode)
+		if hmErr != nil {
+			problems = append(problems, "Pick Standard or Custom (code) mode.")
+		} else {
+			hookMode = parsedHM
+		}
 	}
+
+	var ev catalog.HookEvent
+	var customEvents []catalog.HookEvent
+	var matcherPtr *string
+	matcherRaw := strings.TrimSpace(get("matcher"))
+	matcherErr := false
+
+	if hookMode == catalog.HookModeCustom {
+		ev = catalog.HookPreToolUse
+		if parsedStd, okStd := catalog.ParseHookEvent(get("event")); okStd == nil {
+			ev = parsedStd
+		}
+		seenEv := make(map[catalog.HookEvent]struct{}, len(form["events"]))
+		for _, rawEv := range form["events"] {
+			parsedEv, pErr := catalog.ParseHookEvent(strings.TrimSpace(rawEv))
+			if pErr != nil {
+				problems = append(problems, fmt.Sprintf("Unknown event %q.", rawEv))
+				continue
+			}
+			if _, dup := seenEv[parsedEv]; !dup {
+				seenEv[parsedEv] = struct{}{}
+				customEvents = append(customEvents, parsedEv)
+			}
+		}
+		hasToolEvent := false
+		for _, ce := range customEvents {
+			if ce.TakesMatcher() {
+				hasToolEvent = true
+				break
+			}
+		}
+		if matcherRaw != "" {
+			if !hasToolEvent {
+				matcherErr = true
+				problems = append(problems, "A matcher only applies when a custom hook includes a tool event (before or after a tool runs).")
+			} else {
+				m := matcherRaw
+				matcherPtr = &m
+			}
+		}
+	} else {
+		var evErr error
+		ev, evErr = catalog.ParseHookEvent(get("event"))
+		if evErr != nil {
+			ev = catalog.HookPreToolUse
+			problems = append(problems, "Pick when the hook runs.")
+		}
+		if matcherRaw != "" && ev.TakesMatcher() {
+			m := matcherRaw
+			matcherPtr = &m
+		}
+	}
+
 	var timeoutPtr *uint32
 	if rawT := strings.TrimSpace(get("timeout")); rawT != "" {
 		n, err := strconv.ParseUint(rawT, 10, 32)
@@ -1233,10 +1321,6 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 			v := uint32(n)
 			timeoutPtr = &v
 		}
-	}
-	var matcherPtr *string
-	if m := strings.TrimSpace(get("matcher")); m != "" && ev.TakesMatcher() {
-		matcherPtr = &m
 	}
 	mode := strings.TrimSpace(get("mode"))
 	if mode == "" {
@@ -1286,11 +1370,13 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 	var carriedReplaces *string
 	if !isNew && existing != nil {
 		carriedMachines = slices.Clone(existing.Manifest.Machines)
-		carriedReplaces = existing.Manifest.Replaces
+		if hookMode != catalog.HookModeCustom {
+			carriedReplaces = existing.Manifest.Replaces
+		}
 	}
 	fields := store.HookFields{
 		Description: strings.TrimSpace(get("description")),
-		Event:       ev,
+		Mode:        hookMode,
 		Matcher:     matcherPtr,
 		Timeout:     timeoutPtr,
 		Harnesses:   chosenHarnesses,
@@ -1298,6 +1384,11 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 		Replaces:    carriedReplaces,
 		Run:         runFile,
 		Enabled:     enabled,
+	}
+	if hookMode == catalog.HookModeCustom {
+		fields.Events = customEvents
+	} else {
+		fields.Event = ev
 	}
 	manifestText, mErr := store.HookManifestText(fields)
 	script := strings.ReplaceAll(get("script"), "\r\n", "\n")
@@ -1384,8 +1475,11 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 				Description:    fields.Description,
 				MaxDescription: 200,
 				Enabled:        fields.Enabled,
+				HookMode:       hookMode.ID(),
 				Events:         s.hookEventOptions(ev),
-				Matcher:        strings.TrimSpace(get("matcher")),
+				CustomEvents:   s.hookCustomEventOptions(customEvents),
+				Matcher:        matcherRaw,
+				MatcherError:   matcherErr,
 				Timeout:        strings.TrimSpace(get("timeout")),
 				MaxTimeout:     store.MaxHookTimeout,
 				Mode:           mode,

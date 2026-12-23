@@ -145,7 +145,7 @@ Reads a store memory note from the Knowledge repo (including frontmatter and bod
 
 ### `list_hooks`
 
-Lists all hooks managed by Mixtape (Global and project hooks) with their event, matcher, harnesses, and machine limits.
+Lists all hooks managed by Mixtape (Global and project hooks) with their `mode` (`"standard"` or `"custom"`), `event` (standard) or `events` (custom), matcher, harnesses, and machine limits.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
@@ -153,7 +153,7 @@ Lists all hooks managed by Mixtape (Global and project hooks) with their event, 
 
 ### `read_hook`
 
-Reads a hook's `hook.toml`, `run.sh`, and any carried script files inside its folder.
+Reads a hook's `mode`, `event` or `events`, `enabled` state, `hook.toml`, `run.sh`, and any carried script files inside its folder.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
@@ -301,12 +301,14 @@ Stages a new Global hook or a proposed edit to an existing Global hook in `<stat
 | Argument | Type | Required | Description |
 |---|---|---|---|
 | `name` | `string` | Yes | Hook slug (lowercase `a-z`, `0-9`, single hyphens). If `hooks/<name>` already exists, stages an edit proposal with a diff against the live hook. |
-| `event` | `string` | Yes | Lifecycle event: `"session-start"`, `"user-prompt"`, `"pre-tool-use"`, `"post-tool-use"`, or `"stop"`. |
+| `mode` | `string` | No | `"standard"` (default, single event) or `"custom"` (code-backed hook receiving `MIXTAPE_HOOK_EVENT` across 1–5 events). |
+| `event` | `string` | When standard | Standard-mode lifecycle event: `"session-start"`, `"user-prompt"`, `"pre-tool-use"`, `"post-tool-use"`, or `"stop"`. Omit when `mode` is `"custom"`. |
+| `events` | `string[]` | When custom | Custom-mode lifecycle events (1 to 5 unique event IDs; tool events are optional). Omit when `mode` is `"standard"`. |
 | `script` | `string` | One of | Full text of the hook script (`run.sh`, or the existing hook's run file when editing). Must start with `#!` and stay under 64 KiB. |
 | `run_sh` | `string` | One of | Alias for `script`. |
 | `scope` | `string` | No | `"global"` (default). Project hooks are edited directly in `<project>/.agents/hooks/`. |
 | `description` | `string` | No | One-line description of what the hook does. |
-| `matcher` | `string` | No | Tool matcher (only valid for `"pre-tool-use"` and `"post-tool-use"`). |
+| `matcher` | `string` | No | Tool matcher (only valid when `"pre-tool-use"` or `"post-tool-use"` is configured). |
 | `timeout` | `integer` | No | Timeout in seconds (`1`–`3600`). |
 | `harnesses` | `string[]` | No | Allowlisted hook harness IDs (e.g. `["claude-code", "codex", "antigravity", "copilot"]`); omit for all supporting harnesses. |
 | `machines` | `string[]` | No | Restrict to named machines; omit for every machine. |

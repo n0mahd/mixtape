@@ -548,11 +548,11 @@ func (s *State) toolListHooks(args map[string]any) ToolOutcome {
 			}
 			harnesses = hs
 		}
-		out = append(out, map[string]any{
+		entry := map[string]any{
 			"name":           string(h.Name),
 			"scope":          scopeKey(h.Scope),
 			"description":    h.Manifest.Description,
-			"event":          h.Manifest.Event.ID(),
+			"mode":           h.Manifest.EffectiveMode().ID(),
 			"matcher":        h.Manifest.Matcher,
 			"run":            h.Manifest.Run,
 			"timeout":        h.Manifest.Timeout,
@@ -561,7 +561,17 @@ func (s *State) toolListHooks(args map[string]any) ToolOutcome {
 			"enabled":        h.Manifest.Enabled,
 			"script_present": h.ScriptPresent,
 			"path":           h.Path,
-		})
+		}
+		if h.Manifest.IsCustom() {
+			evIDs := make([]string, len(h.Manifest.Events))
+			for i, ev := range h.Manifest.Events {
+				evIDs[i] = ev.ID()
+			}
+			entry["events"] = evIDs
+		} else {
+			entry["event"] = h.Manifest.Event.ID()
+		}
+		out = append(out, entry)
 	}
 	return toolOK(map[string]any{"count": len(out), "hooks": out})
 }
@@ -592,13 +602,25 @@ func (s *State) toolReadHook(args map[string]any) ToolOutcome {
 	if err != nil {
 		return toolErr("not found", fmt.Sprintf("Hook %s was not found in scope %s.", slug, scopeKey(sc)))
 	}
-	return toolOK(map[string]any{
+	res := map[string]any{
 		"name":      string(slug),
 		"scope":     scopeKey(sc),
+		"mode":      loaded.Manifest.EffectiveMode().ID(),
+		"enabled":   loaded.Manifest.Enabled,
 		"hook_toml": loaded.ManifestText,
 		"run_sh":    loaded.Script,
 		"run":       loaded.Manifest.Run,
-	})
+	}
+	if loaded.Manifest.IsCustom() {
+		evIDs := make([]string, len(loaded.Manifest.Events))
+		for i, ev := range loaded.Manifest.Events {
+			evIDs[i] = ev.ID()
+		}
+		res["events"] = evIDs
+	} else {
+		res["event"] = loaded.Manifest.Event.ID()
+	}
+	return toolOK(res)
 }
 
 func (s *State) toolListInstructions(args map[string]any) ToolOutcome {
@@ -2781,7 +2803,9 @@ type stagedHookFile struct {
 
 type parsedProposeHookArgs struct {
 	Slug        kernel.Slug
+	Mode        catalog.HookMode
 	Event       catalog.HookEvent
+	Events      []catalog.HookEvent
 	Description string
 	Matcher     string
 	Timeout     *uint32
@@ -2920,7 +2944,7 @@ func parseProposedHookFilesArg(args map[string]any) ([]proposedHookFileArg, stri
 func parseProposeHookArgs(args map[string]any) (parsedProposeHookArgs, string, string) {
 	for k := range args {
 		switch k {
-		case "name", "scope", "event", "description", "matcher", "timeout", "harnesses", "machines", "script", "run_sh", "files":
+		case "name", "scope", "mode", "event", "events", "description", "matcher", "timeout", "harnesses", "machines", "script", "run_sh", "files":
 		default:
 			return parsedProposeHookArgs{}, "invalid arguments", fmt.Sprintf("Unknown argument %q for propose_hook.", k)
 		}
@@ -2946,16 +2970,62 @@ func parseProposeHookArgs(args map[string]any) (parsedProposeHookArgs, string, s
 		return parsedProposeHookArgs{}, "invalid input", "propose_hook stages Global hooks only."
 	}
 
+	modeRaw, hasMode, err := optionalStringArg(args, "mode")
+	if err != nil {
+		return parsedProposeHookArgs{}, "invalid arguments", err.Error()
+	}
+	mode := catalog.HookModeStandard
+	if hasMode && strings.TrimSpace(modeRaw) != "" {
+		parsedMode, mErr := catalog.ParseHookMode(strings.TrimSpace(modeRaw))
+		if mErr != nil {
+			return parsedProposeHookArgs{}, "invalid input", mErr.Error()
+		}
+		mode = parsedMode
+	}
+
 	eventRaw, hasEvent, err := optionalStringArg(args, "event")
 	if err != nil {
 		return parsedProposeHookArgs{}, "invalid arguments", err.Error()
 	}
-	if !hasEvent {
-		return parsedProposeHookArgs{}, "invalid arguments", "`event` is required."
-	}
-	ev, err := catalog.ParseHookEvent(strings.TrimSpace(eventRaw))
+	eventsRaw, hasEvents, err := optionalStrictStringSliceArg(args, "events")
 	if err != nil {
-		return parsedProposeHookArgs{}, "invalid input", "event must be session-start, user-prompt, pre-tool-use, post-tool-use, or stop."
+		return parsedProposeHookArgs{}, "invalid arguments", err.Error()
+	}
+
+	var ev catalog.HookEvent
+	var events []catalog.HookEvent
+	if mode == catalog.HookModeCustom {
+		if hasEvent {
+			return parsedProposeHookArgs{}, "invalid input", "custom hook cannot set `event`; use `events` instead."
+		}
+		if !hasEvents || len(eventsRaw) == 0 {
+			return parsedProposeHookArgs{}, "invalid arguments", "`events` is required and must list at least one event when mode is \"custom\"."
+		}
+		seenEv := make(map[catalog.HookEvent]struct{}, len(eventsRaw))
+		events = make([]catalog.HookEvent, 0, len(eventsRaw))
+		for _, rawEv := range eventsRaw {
+			parsedEv, evErr := catalog.ParseHookEvent(strings.TrimSpace(rawEv))
+			if evErr != nil {
+				return parsedProposeHookArgs{}, "invalid input", "events entries must be session-start, user-prompt, pre-tool-use, post-tool-use, or stop."
+			}
+			if _, dup := seenEv[parsedEv]; dup {
+				return parsedProposeHookArgs{}, "invalid input", fmt.Sprintf("Duplicate event %q in `events`.", parsedEv.ID())
+			}
+			seenEv[parsedEv] = struct{}{}
+			events = append(events, parsedEv)
+		}
+	} else {
+		if hasEvents {
+			return parsedProposeHookArgs{}, "invalid input", "`events` requires `mode: \"custom\"`."
+		}
+		if !hasEvent {
+			return parsedProposeHookArgs{}, "invalid arguments", "`event` is required."
+		}
+		parsedEv, evErr := catalog.ParseHookEvent(strings.TrimSpace(eventRaw))
+		if evErr != nil {
+			return parsedProposeHookArgs{}, "invalid input", "event must be session-start, user-prompt, pre-tool-use, post-tool-use, or stop."
+		}
+		ev = parsedEv
 	}
 
 	scriptVal, hasScript, err := optionalStringArg(args, "script")
@@ -2988,6 +3058,18 @@ func parseProposeHookArgs(args map[string]any) (parsedProposeHookArgs, string, s
 	matcherRaw, _, err := optionalStringArg(args, "matcher")
 	if err != nil {
 		return parsedProposeHookArgs{}, "invalid arguments", err.Error()
+	}
+	if mode == catalog.HookModeCustom && strings.TrimSpace(matcherRaw) != "" {
+		hasToolEvent := false
+		for _, item := range events {
+			if item.TakesMatcher() {
+				hasToolEvent = true
+				break
+			}
+		}
+		if !hasToolEvent {
+			return parsedProposeHookArgs{}, "invalid input", "`matcher` on a custom hook requires at least one tool event (`pre-tool-use` or `post-tool-use`) in `events`."
+		}
 	}
 
 	timeoutPtr, reason, msg := parseHookTimeoutArg(args)
@@ -3050,7 +3132,9 @@ func parseProposeHookArgs(args map[string]any) (parsedProposeHookArgs, string, s
 
 	return parsedProposeHookArgs{
 		Slug:        slug,
+		Mode:        mode,
 		Event:       ev,
+		Events:      events,
 		Description: descRaw,
 		Matcher:     matcherRaw,
 		Timeout:     timeoutPtr,
@@ -3187,9 +3271,15 @@ func (s *State) toolProposeHook(machine string, args map[string]any) ToolOutcome
 		return toolErr("secret detected", serr.Error())
 	}
 
+	if parsed.Mode == catalog.HookModeCustom {
+		replaces = nil
+	}
+
 	manifestText, err := store.HookManifestText(store.HookFields{
 		Description: description,
+		Mode:        parsed.Mode,
 		Event:       parsed.Event,
+		Events:      parsed.Events,
 		Matcher:     matcherPtr,
 		Run:         runName,
 		Timeout:     parsed.Timeout,

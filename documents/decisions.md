@@ -5264,3 +5264,48 @@ machine fault at all: a global skill whose only project has its own skill of tha
   owner-allowlisted signed-in sites through a small, auditable pure-Go MCP server while
   cookies remain blind, arbitrary JS execution stays impossible, and hub revocations cut
   off active tabs immediately.
+
+## 00XX · 2026-12-22 · Custom code-backed hooks
+
+- **Context.** Standard Mixtape hooks bind one script to one static lifecycle event
+  (`event = "pre-tool-use"`), which works well for simple single-event rules but forces
+  authors who want dynamic logic in code (or lifecycle-only hooks across `session-start`,
+  `user-prompt`, and `stop` without touching tool-use events) to duplicate manifests and
+  scripts across multiple hook folders.
+- **Decision.**
+  - **Two hook modes (`internal/core/catalog/hook.go`, `internal/store/hook_files.go`):**
+    - Add `HookMode` (`"standard"` default, `"custom"`) and `events = [...]` on
+      `HookManifest` / `hook.toml`. Standard hooks remain 100% backward-compatible with
+      single `event = "..."` and omit `mode`.
+    - Custom (code) hooks set `mode = "custom"` and `events = [...]` (1 to 5 unique
+      canonical events in canonical display order, with zero requirement to include a
+      tool-use event), forbid `event` and `replaces`, and permit an optional `matcher`
+      only when `pre-tool-use` or `post-tool-use` is listed in `events`.
+  - **Uniform event environment variable & per-event harness emission (`internal/harness/`,
+    `internal/client/`):**
+    - `ReadDesired` expands each enabled hook over `EffectiveEvents()`, setting
+      `PassEventEnv = hk.Manifest.IsCustom()` and attaching `Matcher` strictly to events
+      where `TakesMatcher()` is true (never to `session-start`, `user-prompt`, or `stop`).
+    - Harness writers prefix custom hook commands with `MIXTAPE_HOOK_EVENT=<event-id>`
+      across Claude Code, Codex, Grok Build, Antigravity, and Copilot CLI so one script
+      branches cleanly on the triggering event and exits silently (`exit 0`, no output)
+      with zero token overhead when nothing applies.
+    - Grok/Claude deduplication matches `(Name, Event)` pairs, and `countManagedHooks`
+      counts distinct managed hook slugs across every harness so a custom hook subscribed
+      to multiple events reports as one hook.
+  - **Hub API, Core MCP, Web UI, and offline Desktop parity (`internal/hubapi/`,
+    `internal/web/`, `internal/webviews/`, `desktop/internal/localui/`):**
+    - `propose_hook` and `PUT /api/admin/hooks/global/{name}` accept optional `mode` and
+      `events` while enforcing the same Standard vs. Custom validation rules; `list_hooks`
+      and `read_hook` return `mode` and `events` for custom hooks (keeping `event` for
+      standard hooks); approving a custom hook proposal preserves `mode` and `events`
+      for both enabled and paused approvals.
+    - The hook editor (`hook_form.html`) adds a **Standard | Custom (code)** segmented
+      toggle (`name="hook_mode"`) under **When it runs** with progressive enhancement
+      under strict CSP (CSS `:has()` + delegated `mixtape.js` starter script fill), and
+      `/hooks`, pending hook proposals, and offline Desktop `localui` display a subtle
+      `Custom` badge and plain-English `When` labels.
+- **Consequences.** Owners and agents can author one code-backed hook that handles
+  dynamic logic across any subset of lifecycle events — including pure non-tool lifecycle
+  hooks — with uniform `MIXTAPE_HOOK_EVENT` dispatch, zero silent-exit token overhead,
+  accurate managed-hook counts, and unchanged behavior for existing standard hooks.

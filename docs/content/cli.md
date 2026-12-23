@@ -126,7 +126,7 @@ mxtp hooks propose [key | --all] [--allow-tool] [--dry-run] [--json]
 mxtp hooks remove <name> [--project P]
 ```
 
-`mxtp hooks import` imports hub-local outside hooks (add `--allow-tool` to include tool-owned hooks; importing remote machine hooks directly requires passkey confirmation on `/hooks#outside`). `mxtp hooks propose` runs locally on any paired machine using its machine token (`client.toml`, no CLI token required): without arguments it lists local outside hooks (secret-masked); with a hook key/name or `--all` (and optional `--allow-tool` for tool-owned hooks) it stages secret-clean hooks as proposals on the hub and prints `/hooks#hook-proposals` for passkey-guarded approval.
+`mxtp hooks list` and `mxtp hooks show` include `mode` (`"standard"` or `"custom"`) and `event` or `events` for each hook. `mxtp hooks import` imports hub-local outside hooks (add `--allow-tool` to include tool-owned hooks; importing remote machine hooks directly requires passkey confirmation on `/hooks#outside`). `mxtp hooks propose` runs locally on any paired machine using its machine token (`client.toml`, no CLI token required): without arguments it lists local outside hooks (secret-masked); with a hook key/name or `--all` (and optional `--allow-tool` for tool-owned hooks) it stages secret-clean hooks as proposals on the hub and prints `/hooks#hook-proposals` for passkey-guarded approval.
 
 ### MCP servers & secrets (`mxtp mcp`)
 

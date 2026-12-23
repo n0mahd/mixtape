@@ -169,7 +169,7 @@ func baseCoreMCPTools() []CoreMCPToolDef {
 		},
 		{
 			Name:        "list_hooks",
-			Description: "List all hooks managed by Mixtape (Global and project hooks) with their event, matcher, harnesses, and machine limits.",
+			Description: "List all hooks managed by Mixtape (Global and project hooks) with their mode, event(s), matcher, harnesses, and machine limits.",
 			InputSchema: objSchema(map[string]any{
 				"scope": strProp(`Filter by scope: "all" (default), "global", or a registered project name.`),
 			}),
@@ -380,9 +380,11 @@ func baseCoreMCPTools() []CoreMCPToolDef {
 			InputSchema: objSchema(map[string]any{
 				"name":        strProp("Hook slug."),
 				"scope":       strProp(`Hook scope: "global" (default).`),
-				"event":       strProp(`Lifecycle event: "session-start", "user-prompt", "pre-tool-use", "post-tool-use", or "stop".`),
+				"mode":        map[string]any{"type": "string", "enum": []string{"standard", "custom"}, "description": `Hook mode: "standard" (default, single event) or "custom" (code-backed script receiving MIXTAPE_HOOK_EVENT across one or more events).`},
+				"event":       strProp(`Standard-mode lifecycle event: "session-start", "user-prompt", "pre-tool-use", "post-tool-use", or "stop". Required for mode "standard"; omit for mode "custom".`),
+				"events":      map[string]any{"type": "array", "minItems": 1, "maxItems": 5, "items": map[string]any{"type": "string", "enum": []string{"session-start", "user-prompt", "pre-tool-use", "post-tool-use", "stop"}}, "description": `Custom-mode lifecycle events (1 to 5 unique event IDs; tool events are optional). Required for mode "custom"; omit for mode "standard".`},
 				"description": strProp("One-line description."),
-				"matcher":     strProp("Optional tool matcher."),
+				"matcher":     strProp("Optional tool matcher (only valid when pre-tool-use or post-tool-use is configured)."),
 				"timeout":     intProp("Optional timeout in seconds (1..3600).", 1),
 				"harnesses":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"machines":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
@@ -402,7 +404,7 @@ func baseCoreMCPTools() []CoreMCPToolDef {
 						"additionalProperties": false,
 					},
 				},
-			}, "name", "event"),
+			}, "name"),
 		},
 		{
 			Name:        "request_secret_link",
