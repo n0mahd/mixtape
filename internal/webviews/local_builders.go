@@ -2605,6 +2605,7 @@ func BuildAgentDetailViewWithTab(in LocalInput, slug kernel.Slug, tabParam, file
 	hasInstr, notesCount, skillsCount, routinesCount, mcpCount := WorkspaceInventoryCounts(ws)
 	inventoryText := FormatAgentInventoryCounts(hasInstr, notesCount, skillsCount, routinesCount, mcpCount)
 	identityDocs, memoryItems, skillItems, skillsDoc, routineItems, mcpDoc := BuildAgentTabContent(ws, readDisk, in.HomeDir, page.Base)
+	skillItems = EnrichAgentSkillItems(skillItems, cat.Skills)
 
 	conflictCount := 0
 	if in.AgentConflictCounts != nil {
@@ -2643,6 +2644,7 @@ func BuildAgentDetailViewWithTab(in LocalInput, slug kernel.Slug, tabParam, file
 			Mode:                ws.Config.Mode.ID(),
 			ModeLabel:           AgentModeLabel(ws.Config.Mode),
 			IsTwoWay:            ws.Config.Mode == coreagents.SyncModeTwoWay,
+			IsLocalOpenBot:      ws.Config.Provider == coreagents.ProviderOpenBot && strings.TrimSpace(ws.Config.Endpoint) == "",
 			CanTwoWay:           AgentCanTwoWay(ws.Config),
 			NeedsLocalAllowPush: AgentNeedsLocalAllowPush(ws.Config),
 			AllowPushSnippet:    AgentAllowPushCLISnippet(string(slug), ws.Config.Provider),

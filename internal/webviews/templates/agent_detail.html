@@ -79,7 +79,7 @@
       <span class="badge{{if .V.IsTwoWay}} agent-mode-twoway{{else}} badge-muted{{end}}">{{.V.ModeLabel}}</span>
       <div class="agent-sync-actions">
         {{if not .V.CanTwoWay}}
-          <span class="muted agent-sync-note">Local OpenBot workspaces stay backup-only because Mixtape never modifies <code class="mono">openbot.db</code>.</span>
+          <span class="muted agent-sync-note">This provider stays backup-only.</span>
         {{else if .V.IsTwoWay}}
           <form method="post" action="{{.V.PushPreviewAction}}" class="agent-inline-form">
             <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
@@ -94,7 +94,15 @@
           <details class="agent-twoway-optin">
             <summary class="button-plain button-small">Enable two-way sync</summary>
             <div class="agent-twoway-confirm-box">
+              {{if .V.IsLocalOpenBot}}
+              <p class="agent-twoway-copy">Two-way sync pushes <code class="mono">INSTRUCTIONS.md</code> (<code class="mono">AGENTS.md</code>/<code class="mono">CLAUDE.md</code>) and selected Mixtape skills natively into <strong>{{.V.DisplayName}}</strong>’s OpenBot workspace (<code class="mono">.claude/skills/</code> for Claude, <code class="mono">.agents/skills/</code> otherwise) with <code class="mono">.mixtape-managed.json</code> markers, while memories, routines, and <code class="mono">openbot.db</code> always stay read-only backups. Every push is bound to a verified <code class="mono">PlanHash</code>, blocks secrets, and never overwrites conflicts.</p>
+              {{else if eq .V.ProviderID "grokbot"}}
+              <p class="agent-twoway-copy">Two-way sync pushes <code class="mono">AGENTS.md</code>, <code class="mono">memory/*.md</code>, <code class="mono">rules/*.md</code>, and selected Mixtape skills (<code class="mono">~/.grok/skills/</code>) to <strong>{{.V.DisplayName}}</strong>. Every push is bound to a verified <code class="mono">PlanHash</code>, blocks secrets, and never overwrites conflicts.</p>
+              {{else if eq .V.ProviderID "muse"}}
+              <p class="agent-twoway-copy">Two-way sync pushes <code class="mono">AGENTS.md</code>, <code class="mono">memory/*.md</code>, and selected Mixtape skills (<code class="mono">~/.config/muse/skills/</code>) to <strong>{{.V.DisplayName}}</strong>. Every push is bound to a verified <code class="mono">PlanHash</code>, blocks secrets, and never overwrites conflicts.</p>
+              {{else}}
               <p class="agent-twoway-copy">Two-way sync lets you preview and confirm pushing Mixtape Markdown edits back to <strong>{{.V.DisplayName}}</strong>. Every push is bound to a verified <code class="mono">PlanHash</code>, blocks secrets, and never overwrites conflicts.</p>
+              {{end}}
               <form method="post" action="{{.V.ModeAction}}" class="agent-twoway-form" data-confirm="agent_two_way:{{.V.Slug}}">
                 <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
                 <input type="hidden" name="grant" value="">
@@ -107,16 +115,25 @@
         {{end}}
       </div>
     </div>
-    {{if and .V.IsTwoWay .V.NeedsLocalAllowPush}}
+    {{if .V.IsTwoWay}}
     <div class="agent-sync-foot">
+      {{if .V.IsLocalOpenBot}}
+      <p class="agent-sync-hint">Pushes <code class="mono">INSTRUCTIONS.md</code> (<code class="mono">AGENTS.md</code>/<code class="mono">CLAUDE.md</code>) and selected Mixtape skills natively (<code class="mono">.claude/skills/</code> for Claude, <code class="mono">.agents/skills/</code> otherwise) with <code class="mono">.mixtape-managed.json</code> markers. Memories, routines, and <code class="mono">openbot.db</code> always stay read-only backups.</p>
+      {{else if eq .V.ProviderID "grokbot"}}
+      <p class="agent-sync-hint">Pushes <code class="mono">AGENTS.md</code>, <code class="mono">memory/*.md</code>, <code class="mono">rules/*.md</code>, and selected Mixtape skills (<code class="mono">~/.grok/skills/</code>).</p>
+      {{else if eq .V.ProviderID "muse"}}
+      <p class="agent-sync-hint">Pushes <code class="mono">AGENTS.md</code>, <code class="mono">memory/*.md</code>, and selected Mixtape skills (<code class="mono">~/.config/muse/skills/</code>).</p>
+      {{end}}
+      {{if .V.NeedsLocalAllowPush}}
       <details class="cli-disclosure agent-cli-disclosure">
         <summary>Advanced: client.toml</summary>
-        <p class="agent-sync-hint">Paired-machine local push uses dual consent. Add <code class="mono">allow_push = true</code> to <code class="mono">~/.config/mixtape/client.toml</code> on <strong>{{if .V.Machine}}{{.V.Machine}}{{else}}the paired machine{{end}}</strong> so <code class="mono">mxtp</code> can apply confirmed pushes (with automatic <code class="mono">0600</code> backups under <code class="mono">replaced/agents/{{.V.Slug}}/</code>):</p>
+        <p class="agent-sync-hint">Paired-machine local push uses dual consent. Add <code class="mono">allow_push = true</code> to <code class="mono">~/.config/mixtape/client.toml</code> on <strong>{{if .V.Machine}}{{.V.Machine}}{{else}}the paired machine{{end}}</strong> so <code class="mono">mxtp</code> can apply confirmed pushes and selected Mixtape skills (with automatic <code class="mono">0600</code> backups under <code class="mono">replaced/agents/{{.V.Slug}}/</code>):</p>
         <div class="agent-cli-box">
           <pre class="mono agent-cli-pre">{{.V.AllowPushSnippet}}</pre>
           <button class="button-plain button-small copy-btn" type="button" data-copy="{{.V.AllowPushSnippet}}" hidden>Copy</button>
         </div>
       </details>
+      {{end}}
     </div>
     {{end}}
   </section>
@@ -187,6 +204,9 @@
       {{end}}
       {{if .SecretBlocks}}
       <div class="marginalia warn-note" role="alert"><strong>Push blocked:</strong> secret-shaped content detected in {{range $i, $p := .SecretBlocks}}{{if $i}}, {{end}}<code class="mono">{{$p}}</code>{{end}}.</div>
+      {{end}}
+      {{range .Warnings}}
+      <div class="marginalia" role="status">{{.}}</div>
       {{end}}
       {{if .Items}}
       <ul class="agent-push-file-list">
@@ -345,11 +365,68 @@
           {{end}}
         </section>
       {{else if eq .V.ActiveTab "skills"}}
-        <section class="section">
+        {{if and (not .Page.LocalMode) .Page.SignedIn}}
+        <section class="section agent-skills-picker-section" id="agent-skills-picker" aria-labelledby="agent-skills-picker-heading">
           <div class="section-head">
-            <h2>Skills</h2>
-            <span class="count">{{.V.SkillCount}}</span>
+            <h2 id="agent-skills-picker-heading">Mixtape skills</h2>
+            <span class="count">{{len .V.SkillItems}}</span>
             <span class="badge-privacy agent-head-privacy">Secrets stay encrypted on Hub</span>
+          </div>
+          <p class="agent-skills-note">
+            {{if eq .V.ProviderID "openbot"}}
+              Selected Mixtape skills sync natively into <code class="mono">.claude/skills/</code> (Claude) or <code class="mono">.agents/skills/</code> (other OpenBot providers) when two-way sync and <code class="mono">allow_push = true</code> are enabled. OpenBot-managed and hand-created skills are never overwritten.
+            {{else if eq .V.ProviderID "grokbot"}}
+              Selected Mixtape skills sync natively into <code class="mono">~/.grok/skills/</code> when two-way sync and <code class="mono">allow_push = true</code> are enabled. OpenBot-managed and hand-created skills are never overwritten.
+            {{else if eq .V.ProviderID "muse"}}
+              Selected Mixtape skills sync natively into <code class="mono">~/.config/muse/skills/</code> when two-way sync and <code class="mono">allow_push = true</code> are enabled. OpenBot-managed and hand-created skills are never overwritten.
+            {{else}}
+              Selected Mixtape skills sync natively (<code class="mono">.claude/skills/</code> or <code class="mono">.agents/skills/</code> on OpenBot, <code class="mono">~/.grok/skills/</code> on GrokBot, <code class="mono">~/.config/muse/skills/</code> on Muse) when two-way sync and <code class="mono">allow_push = true</code> are enabled. OpenBot-managed and hand-created skills are never overwritten.
+            {{end}}
+          </p>
+          {{if .V.SkillPicker}}
+          <form method="post" action="{{.V.SkillsAction}}" class="agent-skills-form" data-agent-skills-form>
+            <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+            <ul class="picker-list agent-skills-picker-list">
+              {{range .V.SkillPicker}}
+              <li>
+                <label class="picker-row{{if .Checked}} checked{{end}}" data-skill-picker-row>
+                  <input type="checkbox" name="skill" value="{{.Slug}}"{{if .Checked}} checked{{end}} data-skill-picker-check>
+                  <span class="picker-info">
+                    <span class="picker-name-line">
+                      <span class="picker-name mono">{{.Name}}</span>
+                      {{if .Missing}}<span class="badge badge-warn">Not in catalog</span>{{end}}
+                    </span>
+                    {{if .Description}}<span class="picker-counts">{{.Description}}</span>{{end}}
+                  </span>
+                </label>
+              </li>
+              {{end}}
+            </ul>
+            <div class="agent-form-foot agent-skills-foot">
+              <button type="submit" class="button-ink button-small">Save skills</button>
+            </div>
+          </form>
+          {{else}}
+          <div class="agent-empty-panel">
+            <p class="agent-empty-copy">No Mixtape skills in your library yet. Add a skill in Mixtape first, then pick which ones sync to <strong>{{.V.DisplayName}}</strong>.</p>
+            <div class="agent-empty-actions">
+              <a class="button-plain button-small" href="{{route .Page.Base "/skills"}}">Browse skills</a>
+            </div>
+          </div>
+          {{end}}
+        </section>
+        {{else}}
+        <section class="section agent-skills-readonly-section" id="agent-skills-linked" aria-labelledby="agent-skills-linked-heading">
+          <div class="section-head">
+            <h2 id="agent-skills-linked-heading">Mixtape skills</h2>
+            <span class="count">{{len .V.SkillItems}}</span>
+            {{if and .Page.LocalMode .Page.HubOrigin}}
+              <a class="button-plain button-small agent-head-link" href="{{hubURL .Page.HubOrigin (printf "/agents/%s?tab=skills&live=1" .V.Slug)}}">Manage on Hub</a>
+            {{else if and (not .Page.LocalMode) .Page.CanSignIn .V.SignInHref}}
+              <a class="button-plain button-small agent-head-link" href="{{.V.SignInHref}}">Sign in to manage</a>
+            {{else}}
+              <span class="badge-privacy agent-head-privacy">Secrets stay encrypted on Hub</span>
+            {{end}}
           </div>
           {{if .V.SkillItems}}
           <ul class="rows">
@@ -358,7 +435,7 @@
               <div class="row agent-tab-row">
                 <span class="row-main">
                   <span class="row-title-line">
-                    <span class="row-name">{{.Name}}</span>
+                    <span class="row-name mono">{{.Name}}</span>
                     <span class="badge{{if .Portable}} agent-badge-ok{{else}} badge-warn{{end}}">{{.SourceLabel}}</span>
                   </span>
                   <span class="row-desc">{{.Description}}</span>
@@ -367,28 +444,36 @@
             </li>
             {{end}}
           </ul>
-          {{end}}
-          {{with .V.SkillsDoc}}
-            {{if .BodyWithheld}}
-            <div class="routine-withheld-box" role="alert">
-              <strong>File withheld:</strong> <code class="mono">{{.RelPath}}</code> appears to contain a secret and is not rendered in HTML.
-            </div>
-            {{else}}
-              {{if not .Risk.IsEmpty}}
-              <div class="agent-risk-wrap">
-                {{template "risk.html" (riskPartial $.Page .Risk)}}
-              </div>
-              {{end}}
-              <article class="prose agent-prose">{{.BodyHTML}}</article>
-            {{end}}
           {{else}}
-            {{if not .V.SkillItems}}
-            <div class="agent-empty-panel">
-              <p class="agent-empty-copy">No skills manifest (<code class="mono">skills.md</code>) or linked Mixtape skills recorded for this agent yet.</p>
-            </div>
-            {{end}}
+          <div class="agent-empty-panel">
+            <p class="agent-empty-copy">No Mixtape skills linked to this agent yet.</p>
+          </div>
           {{end}}
         </section>
+        {{end}}
+
+        {{with .V.SkillsDoc}}
+        <section class="section agent-preview-section">
+          <div class="section-head">
+            <h2 class="mono agent-preview-title">{{.RelPath}}</h2>
+            <span class="badge badge-muted">{{.KindLabel}}</span>
+            {{if .SizeLabel}}<span class="count">{{.SizeLabel}}</span>{{end}}
+            <span class="badge badge-muted agent-ro-badge">Synced backup (read-only)</span>
+          </div>
+          {{if .BodyWithheld}}
+          <div class="routine-withheld-box" role="alert">
+            <strong>File withheld:</strong> <code class="mono">{{.RelPath}}</code> appears to contain a secret and is not rendered in HTML.
+          </div>
+          {{else}}
+            {{if not .Risk.IsEmpty}}
+            <div class="agent-risk-wrap">
+              {{template "risk.html" (riskPartial $.Page .Risk)}}
+            </div>
+            {{end}}
+            <article class="prose agent-prose">{{.BodyHTML}}</article>
+          {{end}}
+        </section>
+        {{end}}
       {{else if eq .V.ActiveTab "routines"}}
         <section class="section">
           <div class="section-head">

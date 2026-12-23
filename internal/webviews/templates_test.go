@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
+	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/core/scan"
 )
@@ -2216,6 +2217,134 @@ func TestAgentsTemplatesRenderAvatarImgAndProviderLogosWithoutInlineStyles(t *te
 	}
 	if strings.Contains(strings.ToLower(detailHTML), `style="`) {
 		t.Errorf("agent_detail.html contains forbidden inline style attribute")
+	}
+}
+
+func TestAgentTwoWayHelpersAndSkillsPickerTemplate(t *testing.T) {
+	t.Parallel()
+
+	// 1. AgentCanTwoWay & AgentNeedsLocalAllowPush include local OpenBot alongside GrokBot & Muse.
+	for _, tc := range []struct {
+		name      string
+		cfg       coreagents.WorkspaceConfig
+		wantTwo   bool
+		wantLocal bool
+		wantDir   string
+	}{
+		{"local_openbot", coreagents.WorkspaceConfig{Slug: "ob", Provider: coreagents.ProviderOpenBot}, true, true, "~/.openbot"},
+		{"remote_openbot", coreagents.WorkspaceConfig{Slug: "ob", Provider: coreagents.ProviderOpenBot, Endpoint: "https://ob.example.test"}, true, false, "~/.openbot"},
+		{"local_grokbot", coreagents.WorkspaceConfig{Slug: "gb", Provider: coreagents.ProviderGrokBot}, true, true, "~/.grok"},
+		{"remote_grokbot", coreagents.WorkspaceConfig{Slug: "gb", Provider: coreagents.ProviderGrokBot, Endpoint: "https://gb.example.test"}, true, false, "~/.grok"},
+		{"local_muse", coreagents.WorkspaceConfig{Slug: "ms", Provider: coreagents.ProviderMuse}, true, true, "~/.config/muse"},
+		{"invalid_provider", coreagents.WorkspaceConfig{Slug: "bad", Provider: coreagents.ProviderKind("unknown")}, false, false, "~/.grok"},
+	} {
+		if got := AgentCanTwoWay(tc.cfg); got != tc.wantTwo {
+			t.Errorf("%s: AgentCanTwoWay = %v, want %v", tc.name, got, tc.wantTwo)
+		}
+		if got := AgentNeedsLocalAllowPush(tc.cfg); got != tc.wantLocal {
+			t.Errorf("%s: AgentNeedsLocalAllowPush = %v, want %v", tc.name, got, tc.wantLocal)
+		}
+		snip := AgentAllowPushCLISnippet(string(tc.cfg.Slug), tc.cfg.Provider)
+		if !strings.Contains(snip, tc.wantDir) || !strings.Contains(snip, "allow_push = true") {
+			t.Errorf("%s: AgentAllowPushCLISnippet missing %q or allow_push: %s", tc.name, tc.wantDir, snip)
+		}
+	}
+
+	// 2. BuildAgentSkillPicker deduplicates Private > Public, skips Project skills, preserves missing assigned slugs.
+	catSkills := []catalog.Skill{
+		{Name: "daily-brief", Home: catalog.PublicHome(), Description: "Public version"},
+		{Name: "daily-brief", Home: catalog.PrivateHome(), Description: "Private version"},
+		{Name: "release-notes", Home: catalog.PublicHome(), Description: "Draft release notes"},
+		{Name: "shop-only", Home: catalog.ProjectHome("shop"), Description: "Project-scoped"},
+	}
+	picker := BuildAgentSkillPicker(catSkills, []kernel.Slug{"daily-brief", "legacy-skill"})
+	if len(picker) != 3 {
+		t.Fatalf("BuildAgentSkillPicker len = %d, want 3: %+v", len(picker), picker)
+	}
+	if picker[0].Slug != "daily-brief" || !picker[0].Checked || picker[0].Description != "Private version" || picker[0].Missing {
+		t.Errorf("unexpected picker[0]: %+v", picker[0])
+	}
+	if picker[1].Slug != "legacy-skill" || !picker[1].Checked || !picker[1].Missing {
+		t.Errorf("unexpected picker[1]: %+v", picker[1])
+	}
+	if picker[2].Slug != "release-notes" || picker[2].Checked || picker[2].Description != "Draft release notes" {
+		t.Errorf("unexpected picker[2]: %+v", picker[2])
+	}
+
+	// 3. Render agent_detail.html for local OpenBot ?tab=skills (signed in + LocalMode) with zero inline styles/handlers.
+	eng, err := NewEngine()
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	signedInPage := AgentDetailPage{
+		Page: samplePage("/agents", "OpenBot Local"),
+		V: AgentDetailView{
+			Slug:                "openbot-local",
+			DisplayName:         "OpenBot Local",
+			Provider:            "OpenBot",
+			ProviderID:          "openbot",
+			ModeLabel:           "Two-way sync",
+			IsTwoWay:            true,
+			IsLocalOpenBot:      true,
+			CanTwoWay:           true,
+			NeedsLocalAllowPush: true,
+			AllowPushSnippet:    AgentAllowPushCLISnippet("openbot-local", coreagents.ProviderOpenBot),
+			Sync:                AgentSyncBadge{State: "synced", LED: "live", Label: "Synced"},
+			ActiveTab:           "skills",
+			SkillItems:          EnrichAgentSkillItems([]AgentSkillEntry{{Name: "daily-brief", Portable: true, SourceLabel: "Portable"}}, catSkills),
+			SkillPicker:         picker,
+			SkillsAction:        "/agents/openbot-local/skills",
+			ModeAction:          "/agents/openbot-local/mode",
+			PushPreviewAction:   "/agents/openbot-local/push/preview",
+			SkillsDoc: &AgentFilePreview{
+				RelPath:   "skills.md",
+				Name:      "skills.md",
+				KindLabel: "Skills",
+				BodyHTML:  RenderMarkdown("# Skills\n\n- `local-helper`\n", nil),
+			},
+			Icon: AgentProviderIcon(coreagents.ProviderOpenBot),
+		},
+	}
+	htmlSignedIn, err := eng.RenderString("agent_detail.html", signedInPage)
+	if err != nil {
+		t.Fatalf("render signed-in skills picker: %v", err)
+	}
+	for _, want := range []string{
+		"Preview push",
+		"Switch to backup",
+		"Advanced: client.toml",
+		"allow_push = true",
+		"openbot.db",
+		`action="/agents/openbot-local/skills"`,
+		`name="skill" value="daily-brief" checked`,
+		"Save skills",
+		"local-helper",
+	} {
+		if !strings.Contains(htmlSignedIn, want) {
+			t.Errorf("signed-in agent_detail.html missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{`style="`, "onclick=", "onchange="} {
+		if strings.Contains(strings.ToLower(htmlSignedIn), forbidden) {
+			t.Errorf("signed-in agent_detail.html contains forbidden %q", forbidden)
+		}
+	}
+
+	localPage := signedInPage
+	localPage.Page.LocalMode = true
+	localPage.Page.SignedIn = false
+	localPage.Page.HubOrigin = "https://hub.example.test"
+	htmlLocal, err := eng.RenderString("agent_detail.html", localPage)
+	if err != nil {
+		t.Fatalf("render local skills tab: %v", err)
+	}
+	for _, want := range []string{"Mixtape skills", "daily-brief", "Private version", "Manage on Hub"} {
+		if !strings.Contains(htmlLocal, want) {
+			t.Errorf("local agent_detail.html missing %q", want)
+		}
+	}
+	if strings.Contains(htmlLocal, `action="/agents/openbot-local/skills"`) || strings.Contains(htmlLocal, "Save skills") {
+		t.Errorf("local agent_detail.html must not render write form")
 	}
 }
 

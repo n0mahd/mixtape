@@ -527,6 +527,11 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 		w.Header().Set("Allow", http.MethodPost)
 		s.writeForbiddenOrJSON(w, r, http.StatusMethodNotAllowed, "Use POST to update agent sync mode.")
 	})
+	mux.HandleFunc("POST /agents/{slug}/skills", s.handleAgentSkills)
+	mux.HandleFunc("GET /agents/{slug}/skills", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Allow", http.MethodPost)
+		s.writeForbiddenOrJSON(w, r, http.StatusMethodNotAllowed, "Use POST to update agent workspace skills.")
+	})
 	mux.HandleFunc("POST /agents/{slug}/conflicts/resolve", s.handleAgentConflictResolve)
 	mux.HandleFunc("GET /agents/{slug}/conflicts/resolve", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Allow", http.MethodPost)

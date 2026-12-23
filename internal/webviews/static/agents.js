@@ -1327,6 +1327,13 @@
       body.appendChild(sb);
     }
 
+    var warnings = Array.isArray(d.warnings) ? d.warnings : [];
+    for (var wIdx = 0; wIdx < warnings.length; wIdx++) {
+      var warnBox = el("div", "marginalia", String(warnings[wIdx]));
+      warnBox.setAttribute("role", "status");
+      body.appendChild(warnBox);
+    }
+
     var items = Array.isArray(d.items) ? d.items : [];
     var panel = el("div", "compat-panel");
     var pHead = el("div", "compat-head");
@@ -1405,6 +1412,15 @@
     if (cb) {
       var form = cb.closest("[data-discovery-form]");
       if (form) syncDiscoveryForm(form);
+      return;
+    }
+    var skillCb = ev.target && ev.target.closest ? ev.target.closest("[data-skill-picker-check]") : null;
+    if (skillCb) {
+      var skillRow = skillCb.closest("[data-skill-picker-row]");
+      if (skillRow) {
+        if (skillCb.checked) skillRow.classList.add("checked");
+        else skillRow.classList.remove("checked");
+      }
     }
   });
 
