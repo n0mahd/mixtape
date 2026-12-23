@@ -5231,26 +5231,35 @@ machine fault at all: a global skill whose only project has its own skill of tha
     - Serve a closed 8-tool MCP surface (`browser_navigate`, `browser_snapshot`,
       `browser_click`, `browser_fill`, `browser_press_key`, `browser_scroll`,
       `browser_screenshot`, `browser_status`) over stdio (default) or HTTP (`--listen`).
-    - Enforce a closed CDP method allowlist strictly within `Target`, `Page` (excluding
-      `Page.getResourceContent`), `Accessibility`, `DOM`, and `Input` over UID-checked
-      loopback CDP (`ConnectCDP` / `CheckCDPOwner`). `Runtime.*`, `Network.*`, `Storage.*`,
-      `Debugger.*`, and `Page.getResourceContent` are structurally forbidden.
+    - Enforce a closed 17-method CDP allowlist strictly within `Target` (including
+      `Target.closeTarget` for popup cleanup), `Page` (excluding `Page.getResourceContent`),
+      `Accessibility`, `DOM`, and `Input` over UID-checked loopback CDP (`ConnectCDP` /
+      `CheckCDPOwner`). `Runtime.*`, `Network.*`, `Storage.*`, `Debugger.*`, and
+      `Page.getResourceContent` are structurally forbidden.
     - Enforce the live Mixtape allowlist directly from `<stateDir>/cookies.json` via
       symlink-refused `os.Lstat` (mtime + size + inode) on every tool call so revocations
       take effect immediately without restart. Require `https://` without userinfo, refuse
       non-public/blocked IP literals and DNS resolutions (loopback, RFC1918, ULA,
       link-local, Tailscale `100.64.0.0/10` and `fd7a:115c:a1e0::/48`, unspecified
-      `0.0.0.0/8` / `::`, multicast), and unconditionally block the Mixtape Hub host.
-    - Check the real tab URL via `Page.getFrameTree` / `Target.getTargetInfo` before every
-      action and immediately after navigation, clicks, or `Enter`: any off-allowlist
-      redirect or live domain revocation resets the tab to `about:blank` and fails closed.
-    - Redact password inputs (`[redacted]`) via AX properties and DOM `type="password"`
-      checks, scrub returned text/titles via `internal/core/secret`, never echo filled
-      text back, and strip query/fragment strings from returned URLs.
+      `0.0.0.0/8` / `::`, multicast, stripping IPv6 zone IDs before prefix checks), and
+      unconditionally block the Mixtape Hub host.
+    - Check both `Page.getFrameTree` and `Target.getTargetInfo` URLs before every action
+      and immediately after navigation, clicks, or `Enter`: any off-allowlist redirect,
+      URL mismatch, cancelled post-navigation wait, or live domain revocation resets the
+      tab to `about:blank` using a non-cancelled cleanup context and closes any spawned
+      non-tracked `type == "page"` popup targets via `Target.closeTarget`.
+    - Fail closed on password redaction (`[redacted]`) via AX properties, `textbox`/`textField`
+      DOM `type="password"` checks (redacting on `DOM.describeNode` errors or past the
+      32-check budget), and recursive subtree propagation across child `StaticText` /
+      `InlineTextBox` nodes; scrub node fields individually via `secret.RedactFailClosed`
+      (failing closed to `[REDACTED]` on ambiguous inputs), never echo filled text back,
+      and strip query/fragment strings from returned URLs.
     - Fail closed on HTTP transport: non-loopback `--listen` requires `--auth-token-file`
-      (regular, symlink-free, mode `0600` max, bounded read, constant-time Bearer compare),
-      any non-empty `Origin` header returns `403 Forbidden`, and request bodies are capped
-      at 1 MiB with explicit server timeouts.
+      (opened once with `O_NOFOLLOW|O_NONBLOCK`, `f.Stat()` regular/`0600` max/size-capped,
+      guarded by `authMu` with constant-time Bearer compare and `503` after `Close()`),
+      any `Origin` header (even empty) returns `403 Forbidden`, loopback/unauthenticated
+      requests validate `Host` against `127.0.0.1` / `::1` / `localhost`, and request
+      bodies are capped at 1 MiB with explicit server timeouts.
 - **Consequences.** Agents on headless hosts and isolated containers can interact with
   owner-allowlisted signed-in sites through a small, auditable pure-Go MCP server while
   cookies remain blind, arbitrary JS execution stays impossible, and hub revocations cut

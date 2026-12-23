@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -55,6 +56,7 @@ const (
 var allowedBrowserMCPMethods = map[string]struct{}{
 	"Target.getTargets":           {},
 	"Target.createTarget":         {},
+	"Target.closeTarget":          {},
 	"Target.attachToTarget":       {},
 	"Target.detachFromTarget":     {},
 	"Target.getTargetInfo":        {},
@@ -134,13 +136,18 @@ type BrowserMCPConfig struct {
 // BrowserMCPServer serves a minimal cookie-blind, zero-JS-execution MCP surface
 // over stdio or HTTP backed by a loopback UID-checked Chromium DevTools sink.
 type BrowserMCPServer struct {
-	cfg         BrowserMCPConfig
-	hubHost     string
-	authToken   *crypto.SecretBytes
-	lookupIP    func(ctx context.Context, host string) ([]netip.Addr, error)
-	connectCDP  func(ctx context.Context, port uint16) (*CDP, error)
-	postNavWait time.Duration
-	osKind      OS
+	cfg                 BrowserMCPConfig
+	hubHost             string
+	requireAuth         bool
+	enforceLoopbackHost bool
+	lookupIP            func(ctx context.Context, host string) ([]netip.Addr, error)
+	connectCDP          func(ctx context.Context, port uint16) (*CDP, error)
+	postNavWait         time.Duration
+	osKind              OS
+
+	authMu    sync.RWMutex
+	authToken *crypto.SecretBytes
+	closed    bool
 
 	allowMu        sync.Mutex
 	allowStat      os.FileInfo
@@ -163,7 +170,7 @@ func NewBrowserMCPServer(cfg BrowserMCPConfig) (*BrowserMCPServer, error) {
 		return nil, errors.New("state file path (--state-file) is required")
 	}
 
-	var authTok *crypto.SecretBytes
+	isLoopbackListen := false
 	if strings.TrimSpace(cfg.ListenAddr) != "" {
 		host, _, err := net.SplitHostPort(cfg.ListenAddr)
 		if err != nil {
@@ -171,16 +178,20 @@ func NewBrowserMCPServer(cfg BrowserMCPConfig) (*BrowserMCPServer, error) {
 		}
 		ip := net.ParseIP(host)
 		isLoopback := ip != nil && ip.IsLoopback()
+		isLoopbackListen = isLoopback || strings.EqualFold(host, "localhost")
 		if !isLoopback && strings.TrimSpace(cfg.AuthTokenFile) == "" {
 			return nil, errors.New("non-loopback --listen address requires --auth-token-file")
 		}
 	}
+	var authTok *crypto.SecretBytes
+	requireAuth := false
 	if strings.TrimSpace(cfg.AuthTokenFile) != "" {
 		tok, err := loadBrowserMCPTokenFile(cfg.AuthTokenFile)
 		if err != nil {
 			return nil, err
 		}
 		authTok = tok
+		requireAuth = true
 	}
 
 	hubHost := normalizeHubHostInput(cfg.HubHost)
@@ -203,13 +214,15 @@ func NewBrowserMCPServer(cfg BrowserMCPConfig) (*BrowserMCPServer, error) {
 	}
 
 	return &BrowserMCPServer{
-		cfg:         cfg,
-		hubHost:     hubHost,
-		authToken:   authTok,
-		lookupIP:    lookupFn,
-		connectCDP:  connectFn,
-		postNavWait: wait,
-		osKind:      cfg.OS,
+		cfg:                 cfg,
+		hubHost:             hubHost,
+		requireAuth:         requireAuth,
+		enforceLoopbackHost: !requireAuth || isLoopbackListen,
+		authToken:           authTok,
+		lookupIP:            lookupFn,
+		connectCDP:          connectFn,
+		postNavWait:         wait,
+		osKind:              cfg.OS,
 	}, nil
 }
 
@@ -218,14 +231,17 @@ func (s *BrowserMCPServer) Close() error {
 	if s == nil {
 		return nil
 	}
-	s.cdpMu.Lock()
-	defer s.cdpMu.Unlock()
-	err := s.closeCDPLocked()
+	s.authMu.Lock()
+	s.closed = true
 	if s.authToken != nil {
 		s.authToken.Zero()
 		s.authToken = nil
 	}
-	return err
+	s.authMu.Unlock()
+
+	s.cdpMu.Lock()
+	defer s.cdpMu.Unlock()
+	return s.closeCDPLocked()
 }
 
 func (s *BrowserMCPServer) closeCDPLocked() error {
@@ -256,16 +272,30 @@ func normalizeHubHostInput(raw string) string {
 	return strings.ToLower(strings.TrimSuffix(strings.Trim(trimmed, "[]"), "."))
 }
 
-func loadBrowserMCPTokenFile(path string) (*crypto.SecretBytes, error) {
-	if err := safefs.CheckNoSymlinksAlong(path); err != nil {
+func loadBrowserMCPTokenFile(path string) (tok *crypto.SecretBytes, err error) {
+	if strings.HasSuffix(path, "/") {
+		return nil, fmt.Errorf("refusing --auth-token-file %s: not a regular file", path)
+	}
+	if err = safefs.CheckNoSymlinksAlong(path); err != nil {
 		return nil, fmt.Errorf("refusing --auth-token-file %s: %w", path, err)
 	}
-	info, err := os.Lstat(path)
+	//nolint:gosec // G304: path is verified with CheckNoSymlinksAlong and opened once with O_NOFOLLOW|O_NONBLOCK before f.Stat checks.
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
+		if errors.Is(err, syscall.ELOOP) {
+			return nil, fmt.Errorf("refusing --auth-token-file %s: symlink not allowed", path)
+		}
 		return nil, fmt.Errorf("cannot read --auth-token-file %s: %w", path, err)
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("refusing --auth-token-file %s: symlink not allowed", path)
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil && err == nil {
+			err = fmt.Errorf("cannot close --auth-token-file %s: %w", path, closeErr)
+		}
+	}()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("cannot stat --auth-token-file %s: %w", path, err)
 	}
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("refusing --auth-token-file %s: not a regular file", path)
@@ -273,11 +303,18 @@ func loadBrowserMCPTokenFile(path string) (*crypto.SecretBytes, error) {
 	if info.Mode().Perm()&0o077 != 0 {
 		return nil, fmt.Errorf("refusing --auth-token-file %s: permissions %04o must not grant group or other access (use 0600)", path, info.Mode().Perm())
 	}
-	raw, err := safefs.ReadBoundedRegular(path, maxBrowserMCPTokenFileBytes)
+	if info.Size() > maxBrowserMCPTokenFileBytes {
+		return nil, fmt.Errorf("refusing --auth-token-file %s: exceeds maximum size of %d bytes", path, maxBrowserMCPTokenFileBytes)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxBrowserMCPTokenFileBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("cannot read --auth-token-file %s: %w", path, err)
 	}
 	defer clear(raw)
+	if int64(len(raw)) > maxBrowserMCPTokenFileBytes {
+		return nil, fmt.Errorf("refusing --auth-token-file %s: exceeds maximum size of %d bytes", path, maxBrowserMCPTokenFileBytes)
+	}
 	trimmed := bytes.TrimRight(raw, "\r\n")
 	if len(bytes.TrimSpace(trimmed)) == 0 {
 		return nil, fmt.Errorf("refusing --auth-token-file %s: token is empty", path)
@@ -291,7 +328,7 @@ func isBlockedIP(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return true
 	}
-	addr = addr.Unmap()
+	addr = addr.Unmap().WithZone("")
 	if addr.IsLoopback() ||
 		addr.IsPrivate() ||
 		addr.IsUnspecified() ||
@@ -490,23 +527,28 @@ func scrubBrowserText(text string) string {
 	if text == "" {
 		return ""
 	}
-	scrubbed := text
-	if cleaned, ok := secret.RedactFailClosed(text, "[REDACTED]"); ok {
-		scrubbed = cleaned
-	} else {
-		lines := strings.Split(text, "\n")
-		for i, line := range lines {
-			if _, hit := secret.FirstLine(line); hit {
-				lines[i] = "[REDACTED]"
-			}
-		}
-		scrubbed = strings.Join(lines, "\n")
+	cleaned, ok := secret.RedactFailClosed(text, "[REDACTED]")
+	if !ok {
+		return "[REDACTED]"
 	}
-	lines := strings.Split(scrubbed, "\n")
+	lines := strings.Split(cleaned, "\n")
 	for i, line := range lines {
 		lines[i] = secret.MaskSecrets(line)
 	}
 	return strings.Join(lines, "\n")
+}
+
+func isStaleTargetOrSessionDetail(detail string) bool {
+	lower := strings.ToLower(detail)
+	return strings.Contains(lower, "session with given id not found") ||
+		strings.Contains(lower, "no target with given id") ||
+		strings.Contains(lower, "target closed") ||
+		strings.Contains(lower, "target with given id not found") ||
+		strings.Contains(lower, "session closed") ||
+		strings.Contains(lower, "detached from target") ||
+		strings.Contains(lower, "inspected target navigated or closed") ||
+		(strings.Contains(lower, "session") && strings.Contains(lower, "not found")) ||
+		(strings.Contains(lower, "target") && strings.Contains(lower, "not found"))
 }
 
 // callCDP invokes one strictly allowlisted CDP method on the active connection.
@@ -520,9 +562,15 @@ func (s *BrowserMCPServer) callCDP(ctx context.Context, method string, params an
 	err := s.cdp.call(ctx, method, params, session, dst)
 	if err != nil {
 		var cdpErr *CDPError
-		if errors.As(err, &cdpErr) && cdpErr.Kind == CDPErrUnreachable {
-			if closeErr := s.closeCDPLocked(); closeErr != nil {
-				_ = closeErr
+		if errors.As(err, &cdpErr) {
+			if cdpErr.Kind == CDPErrUnreachable {
+				if closeErr := s.closeCDPLocked(); closeErr != nil {
+					_ = closeErr
+				}
+			} else if cdpErr.Kind == CDPErrProtocol && isStaleTargetOrSessionDetail(cdpErr.Detail) {
+				s.refs = nil
+				s.sessionID = ""
+				s.targetID = ""
 			}
 		}
 	}
@@ -607,7 +655,7 @@ func (s *BrowserMCPServer) ensurePageSessionLocked(ctx context.Context) error {
 	return nil
 }
 
-func (s *BrowserMCPServer) currentPageMetaLocked(ctx context.Context) (pageURL, title string, err error) {
+func (s *BrowserMCPServer) currentPageMetaLocked(ctx context.Context) (frameURL, targetURL, title string, err error) {
 	var frameTree struct {
 		FrameTree struct {
 			Frame struct {
@@ -616,9 +664,9 @@ func (s *BrowserMCPServer) currentPageMetaLocked(ctx context.Context) (pageURL, 
 		} `json:"frameTree"`
 	}
 	if fErr := s.callCDP(ctx, "Page.getFrameTree", struct{}{}, s.sessionID, &frameTree); fErr != nil {
-		return "", "", fErr
+		return "", "", "", fErr
 	}
-	pageURL = strings.TrimSpace(frameTree.FrameTree.Frame.URL)
+	frameURL = strings.TrimSpace(frameTree.FrameTree.Frame.URL)
 
 	var targetInfo struct {
 		TargetInfo struct {
@@ -627,12 +675,38 @@ func (s *BrowserMCPServer) currentPageMetaLocked(ctx context.Context) (pageURL, 
 		} `json:"targetInfo"`
 	}
 	if tErr := s.callCDP(ctx, "Target.getTargetInfo", map[string]string{"targetId": s.targetID}, "", &targetInfo); tErr == nil {
-		if pageURL == "" {
-			pageURL = strings.TrimSpace(targetInfo.TargetInfo.URL)
-		}
+		targetURL = strings.TrimSpace(targetInfo.TargetInfo.URL)
 		title = targetInfo.TargetInfo.Title
 	}
-	return pageURL, title, nil
+	return frameURL, targetURL, title, nil
+}
+
+func (s *BrowserMCPServer) validatePageURLs(ctx context.Context, frameURL, targetURL string, allowBlank bool) (string, error) {
+	hasFrame := frameURL != "" && frameURL != "about:blank"
+	hasTarget := targetURL != "" && targetURL != "about:blank"
+	if !hasFrame && !hasTarget {
+		if allowBlank {
+			if frameURL != "" {
+				return frameURL, nil
+			}
+			return targetURL, nil
+		}
+		return "", errors.New("no allowlisted page is loaded; call browser_navigate first")
+	}
+	if hasFrame {
+		if _, err := s.validateURL(ctx, frameURL); err != nil {
+			return "", err
+		}
+	}
+	if hasTarget && targetURL != frameURL {
+		if _, err := s.validateURL(ctx, targetURL); err != nil {
+			return "", err
+		}
+	}
+	if hasFrame {
+		return frameURL, nil
+	}
+	return targetURL, nil
 }
 
 func (s *BrowserMCPServer) blankTabLocked(ctx context.Context) {
@@ -640,9 +714,46 @@ func (s *BrowserMCPServer) blankTabLocked(ctx context.Context) {
 	if s.cdp == nil || s.sessionID == "" {
 		return
 	}
-	if navErr := s.callCDP(ctx, "Page.navigate", map[string]string{"url": "about:blank"}, s.sessionID, nil); navErr != nil {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+	if navErr := s.callCDP(cleanupCtx, "Page.navigate", map[string]string{"url": "about:blank"}, s.sessionID, nil); navErr != nil {
 		_ = navErr
 	}
+}
+
+func (s *BrowserMCPServer) closeExtraPageTargetsLocked(ctx context.Context) error {
+	if s.cdp == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+	defer cancel()
+
+	var targets struct {
+		TargetInfos []struct {
+			TargetID string `json:"targetId"`
+			Type     string `json:"type"`
+			URL      string `json:"url"`
+		} `json:"targetInfos"`
+	}
+	if err := s.callCDP(cleanupCtx, "Target.getTargets", struct{}{}, "", &targets); err != nil {
+		return err
+	}
+	var closeErr error
+	for _, t := range targets.TargetInfos {
+		if t.Type != "page" || t.TargetID == "" || t.TargetID == s.targetID {
+			continue
+		}
+		if err := s.callCDP(cleanupCtx, "Target.closeTarget", map[string]string{"targetId": t.TargetID}, "", nil); err != nil && closeErr == nil {
+			closeErr = err
+		}
+	}
+	return closeErr
 }
 
 // enforceCurrentPageAllowedLocked checks the tab's real CDP URL against the live
@@ -652,14 +763,17 @@ func (s *BrowserMCPServer) enforceCurrentPageAllowedLocked(ctx context.Context) 
 	if err := s.ensurePageSessionLocked(ctx); err != nil {
 		return "", err
 	}
-	curURL, _, err := s.currentPageMetaLocked(ctx)
+	frameURL, targetURL, _, err := s.currentPageMetaLocked(ctx)
 	if err != nil {
 		return "", err
 	}
-	if curURL == "" || curURL == "about:blank" {
+	hasFrame := frameURL != "" && frameURL != "about:blank"
+	hasTarget := targetURL != "" && targetURL != "about:blank"
+	if !hasFrame && !hasTarget {
 		return "", errors.New("no allowlisted page is loaded; call browser_navigate first")
 	}
-	if _, vErr := s.validateURL(ctx, curURL); vErr != nil {
+	curURL, vErr := s.validatePageURLs(ctx, frameURL, targetURL, false)
+	if vErr != nil {
 		s.blankTabLocked(ctx)
 		return "", fmt.Errorf("current page is no longer allowed (%w); reset tab to about:blank", vErr)
 	}
@@ -682,19 +796,29 @@ func (s *BrowserMCPServer) waitPostNav(ctx context.Context) error {
 
 func (s *BrowserMCPServer) checkPostActionRedirectLocked(ctx context.Context, prevURL string) error {
 	if err := s.waitPostNav(ctx); err != nil {
+		if closeErr := s.closeExtraPageTargetsLocked(ctx); closeErr != nil {
+			_ = closeErr
+		}
+		s.blankTabLocked(ctx)
 		return err
 	}
-	curURL, _, err := s.currentPageMetaLocked(ctx)
+	if popupErr := s.closeExtraPageTargetsLocked(ctx); popupErr != nil {
+		s.blankTabLocked(ctx)
+		return fmt.Errorf("failed to close spawned popup target (%w); reset tab to about:blank", popupErr)
+	}
+	frameURL, targetURL, _, err := s.currentPageMetaLocked(ctx)
 	if err != nil {
+		s.blankTabLocked(ctx)
 		return err
+	}
+	curURL, vErr := s.validatePageURLs(ctx, frameURL, targetURL, true)
+	if vErr != nil {
+		s.blankTabLocked(ctx)
+		return fmt.Errorf("page redirected to disallowed URL (%w); reset tab to about:blank", vErr)
 	}
 	if curURL == "" || curURL == "about:blank" {
 		s.refs = nil
 		return nil
-	}
-	if _, vErr := s.validateURL(ctx, curURL); vErr != nil {
-		s.blankTabLocked(ctx)
-		return fmt.Errorf("page redirected to disallowed URL (%w); reset tab to about:blank", vErr)
 	}
 	if curURL != prevURL {
 		s.refs = nil
@@ -735,19 +859,33 @@ func (s *BrowserMCPServer) toolNavigate(ctx context.Context, args map[string]any
 		return nil, err
 	}
 	if navRes.ErrorText != "" {
+		if closeErr := s.closeExtraPageTargetsLocked(ctx); closeErr != nil {
+			_ = closeErr
+		}
+		s.blankTabLocked(ctx)
 		return nil, fmt.Errorf("navigation failed: %s", scrubBrowserText(navRes.ErrorText))
 	}
 
 	if err = s.waitPostNav(ctx); err != nil {
+		if closeErr := s.closeExtraPageTargetsLocked(ctx); closeErr != nil {
+			_ = closeErr
+		}
+		s.blankTabLocked(ctx)
 		return nil, err
 	}
 
-	landedURL, title, err := s.currentPageMetaLocked(ctx)
+	if popupErr := s.closeExtraPageTargetsLocked(ctx); popupErr != nil {
+		s.blankTabLocked(ctx)
+		return nil, fmt.Errorf("failed to close spawned popup target (%w); reset tab to about:blank", popupErr)
+	}
+
+	frameURL, targetURL, title, err := s.currentPageMetaLocked(ctx)
 	if err != nil {
 		s.blankTabLocked(ctx)
 		return nil, err
 	}
-	if _, vErr := s.validateURL(ctx, landedURL); vErr != nil {
+	landedURL, vErr := s.validatePageURLs(ctx, frameURL, targetURL, false)
+	if vErr != nil {
 		s.blankTabLocked(ctx)
 		return nil, fmt.Errorf("navigation redirected to disallowed URL (%w); reset tab to about:blank", vErr)
 	}
@@ -824,28 +962,27 @@ func axNodeIsPasswordByAX(n *axNode) bool {
 	return false
 }
 
-func (s *BrowserMCPServer) domNodeIsPasswordLocked(ctx context.Context, backendNodeID int64) bool {
+func (s *BrowserMCPServer) domNodeIsPasswordLocked(ctx context.Context, backendNodeID int64) (bool, error) {
 	var desc struct {
 		Node struct {
 			Attributes []string `json:"attributes"`
 		} `json:"node"`
 	}
-	err := s.callCDP(ctx, "DOM.describeNode", map[string]any{"backendNodeId": backendNodeID}, s.sessionID, &desc)
-	if err != nil {
-		return false
+	if err := s.callCDP(ctx, "DOM.describeNode", map[string]any{"backendNodeId": backendNodeID}, s.sessionID, &desc); err != nil {
+		return true, err
 	}
 	attrs := desc.Node.Attributes
 	for i := 0; i+1 < len(attrs); i += 2 {
 		k := strings.ToLower(attrs[i])
 		v := strings.ToLower(attrs[i+1])
 		if k == "type" && v == "password" {
-			return true
+			return true, nil
 		}
 		if k == "autocomplete" && strings.Contains(v, "password") {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func (s *BrowserMCPServer) toolSnapshot(ctx context.Context) (string, error) {
@@ -893,30 +1030,43 @@ func (s *BrowserMCPServer) toolSnapshot(ctx context.Context) (string, error) {
 	visited := make(map[string]bool, len(axRes.Nodes))
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "URL: %s\n", sanitizeSafeURL(curURL))
+	fmt.Fprintf(&b, "URL: %s\n", scrubBrowserText(sanitizeSafeURL(curURL)))
 
-	var walk func(n *axNode, depth int)
-	walk = func(n *axNode, depth int) {
+	var walk func(n *axNode, depth int, inPassword bool)
+	walk = func(n *axNode, depth int, inPassword bool) {
 		if n == nil || truncated || visited[n.NodeID] {
 			return
 		}
 		visited[n.NodeID] = true
 
+		nodeInPassword := inPassword || axNodeIsPasswordByAX(n)
 		if !n.Ignored {
 			role := strings.TrimSpace(axValString(n.Role))
 			name := strings.TrimSpace(axValString(n.Name))
 			val := axValString(n.Value)
 
-			isPassword := axNodeIsPasswordByAX(n)
 			lowerRole := strings.ToLower(role)
-			if !isPassword && n.BackendDOMNodeID > 0 && val != "" && domChecks < maxBrowserMCPDOMChecks &&
-				(lowerRole == "textbox" || lowerRole == "searchbox" || lowerRole == "combobox" || lowerRole == "") {
-				domChecks++
-				if s.domNodeIsPasswordLocked(ctx, n.BackendDOMNodeID) {
-					isPassword = true
+			isInputRole := lowerRole == "textbox" || lowerRole == "textfield" || lowerRole == "searchbox" || lowerRole == "combobox"
+			if !nodeInPassword && ((val != "" && (isInputRole || lowerRole == "")) || (isInputRole && len(n.ChildIDs) > 0)) {
+				if n.BackendDOMNodeID <= 0 || domChecks >= maxBrowserMCPDOMChecks {
+					nodeInPassword = true
+				} else {
+					domChecks++
+					isPwd, domErr := s.domNodeIsPasswordLocked(ctx, n.BackendDOMNodeID)
+					if domErr != nil || isPwd {
+						nodeInPassword = true
+					}
 				}
 			}
-			if isPassword {
+
+			if inPassword {
+				if name != "" {
+					name = "[redacted]"
+				}
+				if val != "" {
+					val = "[redacted]"
+				}
+			} else if nodeInPassword && val != "" {
 				val = "[redacted]"
 			}
 
@@ -938,16 +1088,20 @@ func (s *BrowserMCPServer) toolSnapshot(ctx context.Context) (string, error) {
 					fmt.Fprintf(&line, "[%s] ", ref)
 				}
 				if role != "" {
-					line.WriteString(role)
+					line.WriteString(scrubBrowserText(role))
 				} else {
 					line.WriteString("node")
 				}
 				if name != "" {
-					fmt.Fprintf(&line, " %q", scrubBrowserText(name))
+					if inPassword {
+						line.WriteString(` "[redacted]"`)
+					} else {
+						fmt.Fprintf(&line, " %q", scrubBrowserText(name))
+					}
 				}
 				if val != "" {
-					if isPassword {
-						line.WriteString(" value=\"[redacted]\"")
+					if nodeInPassword {
+						line.WriteString(` value="[redacted]"`)
 					} else {
 						fmt.Fprintf(&line, " value=%q", scrubBrowserText(val))
 					}
@@ -971,20 +1125,20 @@ func (s *BrowserMCPServer) toolSnapshot(ctx context.Context) (string, error) {
 				return
 			}
 			if child, ok := nodesByID[cid]; ok {
-				walk(child, nextDepth)
+				walk(child, nextDepth, nodeInPassword)
 			}
 		}
 	}
 
 	for _, root := range roots {
-		walk(root, 0)
+		walk(root, 0, false)
 	}
 	if truncated {
 		b.WriteString("...[truncated]\n")
 	}
 
 	s.refs = refs
-	return scrubBrowserText(b.String()), nil
+	return b.String(), nil
 }
 
 func (s *BrowserMCPServer) resolveRefLocked(ref string) (int64, error) {
@@ -1106,6 +1260,9 @@ func (s *BrowserMCPServer) toolFill(ctx context.Context, args map[string]any) (s
 		"code":                  "KeyA",
 		"windowsVirtualKeyCode": 65,
 		"modifiers":             mod,
+	}
+	if s.osKind == OSMacOS {
+		selectDown["commands"] = []string{"selectAll"}
 	}
 	selectUp := map[string]any{
 		"type":                  "keyUp",
@@ -1299,17 +1456,16 @@ func (s *BrowserMCPServer) toolStatus(ctx context.Context) (map[string]any, erro
 		out["browser"] = s.cdp.Browser
 	}
 
-	curURL, title, err := s.currentPageMetaLocked(ctx)
+	frameURL, targetURL, title, err := s.currentPageMetaLocked(ctx)
 	if err != nil {
 		return out, nil
 	}
-	if curURL != "" && curURL != "about:blank" {
-		if _, vErr := s.validateURL(ctx, curURL); vErr != nil {
-			s.blankTabLocked(ctx)
-			out["url"] = "about:blank"
-			out["title"] = ""
-			return out, nil
-		}
+	curURL, vErr := s.validatePageURLs(ctx, frameURL, targetURL, true)
+	if vErr != nil {
+		s.blankTabLocked(ctx)
+		out["url"] = "about:blank"
+		out["title"] = ""
+		return out, nil
 	}
 	out["url"] = sanitizeSafeURL(curURL)
 	out["title"] = scrubBrowserText(title)
@@ -1720,27 +1876,70 @@ func readBrowserMCPLine(br *bufio.Reader, maxBytes int) (line []byte, tooLong, e
 	}
 }
 
+func isAllowedLoopbackHostHeader(hostHeader string) bool {
+	raw := strings.TrimSpace(hostHeader)
+	if raw == "" {
+		return false
+	}
+	host := raw
+	if h, port, err := net.SplitHostPort(raw); err == nil {
+		pNum, pErr := strconv.ParseUint(port, 10, 16)
+		if pErr != nil || pNum == 0 {
+			return false
+		}
+		host = h
+	} else if strings.HasPrefix(raw, "[") && strings.HasSuffix(raw, "]") {
+		host = raw[1 : len(raw)-1]
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	return host == "127.0.0.1" || host == "::1"
+}
+
 // Handler returns the hardened HTTP JSON-RPC 2.0 MCP handler.
 func (s *BrowserMCPServer) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 
-		// Reject any browser cross-origin / DNS-rebinding attempt carrying an Origin header.
-		if r.Header.Get("Origin") != "" {
+		// Reject any browser cross-origin / DNS-rebinding attempt carrying an Origin header (even empty).
+		if _, hasOrigin := r.Header["Origin"]; hasOrigin {
 			http.Error(w, "forbidden: Origin header not allowed", http.StatusForbidden)
 			return
 		}
 
-		// Constant-time Bearer auth whenever an auth token is configured.
-		if s.authToken != nil {
-			authHdr := r.Header.Get("Authorization")
-			provided, hasBearer := strings.CutPrefix(authHdr, "Bearer ")
-			want := s.authToken.Bytes()
-			if !hasBearer || len(provided) == 0 || subtle.ConstantTimeCompare([]byte(provided), want) != 1 {
-				w.Header().Set("WWW-Authenticate", "Bearer")
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
+		// Validate loopback Host header to block DNS-rebinding whenever auth is not required or serving on loopback.
+		if s.enforceLoopbackHost && !isAllowedLoopbackHostHeader(r.Host) {
+			http.Error(w, "forbidden: Host header not allowed", http.StatusForbidden)
+			return
+		}
+
+		// Guard shutdown state and constant-time Bearer auth under authMu.RLock.
+		s.authMu.RLock()
+		isClosed := s.closed
+		authOK := false
+		if !isClosed {
+			if s.requireAuth {
+				if s.authToken != nil {
+					authHdr := r.Header.Get("Authorization")
+					provided, hasBearer := strings.CutPrefix(authHdr, "Bearer ")
+					want := s.authToken.Bytes()
+					authOK = hasBearer && len(provided) > 0 && subtle.ConstantTimeCompare([]byte(provided), want) == 1
+				}
+			} else {
+				authOK = true
 			}
+		}
+		s.authMu.RUnlock()
+
+		if isClosed {
+			http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if !authOK {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
 		}
 
 		if r.Method != http.MethodPost {

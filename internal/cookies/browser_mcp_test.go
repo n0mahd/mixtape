@@ -32,18 +32,27 @@ type fakeBrowserCDP struct {
 	ln   net.Listener
 	port uint16
 
-	mu           sync.Mutex
-	calls        []fakeCDPMethodCall
-	currentURL   string
-	currentTitle string
-	redirectMap  map[string]string
-	clickURL     string
-	enterURL     string
-	axNodes      []map[string]any
-	domAttrs     map[int64][]string
-	screenshot   []byte
-	closed       bool
-	wg           sync.WaitGroup
+	mu               sync.Mutex
+	calls            []fakeCDPMethodCall
+	currentURL       string
+	targetInfoURL    string // optional override to simulate frameTree/targetInfo URL mismatch
+	currentTitle     string
+	redirectMap      map[string]string
+	clickURL         string
+	enterURL         string
+	clickPopupTarget map[string]any
+	navPopupTarget   map[string]any
+	extraTargets     []map[string]any
+	closedTargets    []string
+	axNodes          []map[string]any
+	domAttrs         map[int64][]string
+	domErrors        map[int64]string
+	staleSessionOnce bool
+	sessionSeq       int
+	activeSession    string
+	screenshot       []byte
+	closed           bool
+	wg               sync.WaitGroup
 }
 
 func startFakeBrowserCDP(t *testing.T) *fakeBrowserCDP {
@@ -61,6 +70,7 @@ func startFakeBrowserCDP(t *testing.T) *fakeBrowserCDP {
 		currentTitle: "",
 		redirectMap:  make(map[string]string),
 		domAttrs:     make(map[int64][]string),
+		domErrors:    make(map[int64]string),
 		screenshot:   []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00},
 	}
 	f.wg.Add(1)
@@ -174,11 +184,23 @@ func (f *fakeBrowserCDP) handleConn(conn net.Conn) {
 		if jErr := json.Unmarshal(payload, &req); jErr != nil {
 			return
 		}
-		result := f.dispatchCDP(req.Method, req.Params)
-		respBytes, mErr := json.Marshal(map[string]any{
-			"id":     req.ID,
-			"result": result,
-		})
+		result, rpcErrMsg := f.dispatchCDP(req.Method, req.Params, req.SessionID)
+		var respObj map[string]any
+		if rpcErrMsg != "" {
+			respObj = map[string]any{
+				"id": req.ID,
+				"error": map[string]any{
+					"code":    -32000,
+					"message": rpcErrMsg,
+				},
+			}
+		} else {
+			respObj = map[string]any{
+				"id":     req.ID,
+				"result": result,
+			}
+		}
+		respBytes, mErr := json.Marshal(respObj)
 		if mErr != nil {
 			return
 		}
@@ -188,7 +210,7 @@ func (f *fakeBrowserCDP) handleConn(conn net.Conn) {
 	}
 }
 
-func (f *fakeBrowserCDP) dispatchCDP(method string, params map[string]any) map[string]any {
+func (f *fakeBrowserCDP) dispatchCDP(method string, params map[string]any, sessionID string) (map[string]any, string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
@@ -198,24 +220,48 @@ func (f *fakeBrowserCDP) dispatchCDP(method string, params map[string]any) map[s
 	}
 	f.calls = append(f.calls, fakeCDPMethodCall{Method: method, Params: copied})
 
+	if f.staleSessionOnce && sessionID != "" {
+		f.staleSessionOnce = false
+		return nil, "Session with given id not found."
+	}
+
 	switch method {
 	case "Target.getTargets":
-		return map[string]any{
-			"targetInfos": []map[string]any{
-				{"targetId": "page-1", "type": "page", "url": f.currentURL, "title": f.currentTitle},
-			},
+		infos := []map[string]any{
+			{"targetId": "page-1", "type": "page", "url": f.currentURL, "title": f.currentTitle},
 		}
+		infos = append(infos, f.extraTargets...)
+		return map[string]any{
+			"targetInfos": infos,
+		}, ""
+	case "Target.closeTarget":
+		tid := asString(params["targetId"])
+		f.closedTargets = append(f.closedTargets, tid)
+		kept := make([]map[string]any, 0, len(f.extraTargets))
+		for _, et := range f.extraTargets {
+			if asString(et["targetId"]) != tid {
+				kept = append(kept, et)
+			}
+		}
+		f.extraTargets = kept
+		return map[string]any{"success": true}, ""
 	case "Target.attachToTarget":
-		return map[string]any{"sessionId": "sess-1"}
+		f.sessionSeq++
+		f.activeSession = fmt.Sprintf("sess-%d", f.sessionSeq)
+		return map[string]any{"sessionId": f.activeSession}, ""
 	case "Target.getTargetInfo":
+		infoURL := f.currentURL
+		if f.targetInfoURL != "" {
+			infoURL = f.targetInfoURL
+		}
 		return map[string]any{
 			"targetInfo": map[string]any{
 				"targetId": "page-1",
 				"type":     "page",
-				"url":      f.currentURL,
+				"url":      infoURL,
 				"title":    f.currentTitle,
 			},
-		}
+		}, ""
 	case "Page.navigate":
 		target := asString(params["url"])
 		if redir, ok := f.redirectMap[target]; ok {
@@ -225,8 +271,12 @@ func (f *fakeBrowserCDP) dispatchCDP(method string, params map[string]any) map[s
 		}
 		if f.currentURL == "about:blank" {
 			f.currentTitle = ""
+			f.targetInfoURL = ""
+		} else if f.navPopupTarget != nil {
+			f.extraTargets = append(f.extraTargets, f.navPopupTarget)
+			f.navPopupTarget = nil
 		}
-		return map[string]any{"frameId": "frame-1"}
+		return map[string]any{"frameId": "frame-1"}, ""
 	case "Page.getFrameTree":
 		return map[string]any{
 			"frameTree": map[string]any{
@@ -235,42 +285,51 @@ func (f *fakeBrowserCDP) dispatchCDP(method string, params map[string]any) map[s
 					"url": f.currentURL,
 				},
 			},
-		}
+		}, ""
 	case "Accessibility.getFullAXTree":
-		return map[string]any{"nodes": f.axNodes}
+		return map[string]any{"nodes": f.axNodes}, ""
 	case "DOM.describeNode":
 		nodeID := int64(asFloat(params["backendNodeId"]))
+		if errMsg, ok := f.domErrors[nodeID]; ok {
+			return nil, errMsg
+		}
 		return map[string]any{
 			"node": map[string]any{
 				"attributes": f.domAttrs[nodeID],
 			},
-		}
+		}, ""
 	case "DOM.scrollIntoViewIfNeeded", "DOM.focus", "Input.insertText":
-		return map[string]any{}
+		return map[string]any{}, ""
 	case "DOM.getBoxModel":
 		return map[string]any{
 			"model": map[string]any{
 				"content": []float64{10, 20, 110, 20, 110, 60, 10, 60},
 			},
-		}
+		}, ""
 	case "Input.dispatchMouseEvent":
-		if asString(params["type"]) == "mouseReleased" && f.clickURL != "" {
-			f.currentURL = f.clickURL
-			f.clickURL = ""
+		if asString(params["type"]) == "mouseReleased" {
+			if f.clickURL != "" {
+				f.currentURL = f.clickURL
+				f.clickURL = ""
+			}
+			if f.clickPopupTarget != nil {
+				f.extraTargets = append(f.extraTargets, f.clickPopupTarget)
+				f.clickPopupTarget = nil
+			}
 		}
-		return map[string]any{}
+		return map[string]any{}, ""
 	case "Input.dispatchKeyEvent":
 		if asString(params["type"]) == "keyUp" && asString(params["key"]) == "Enter" && f.enterURL != "" {
 			f.currentURL = f.enterURL
 			f.enterURL = ""
 		}
-		return map[string]any{}
+		return map[string]any{}, ""
 	case "Page.captureScreenshot":
 		return map[string]any{
 			"data": base64.StdEncoding.EncodeToString(f.screenshot),
-		}
+		}, ""
 	default:
-		return map[string]any{}
+		return map[string]any{}, ""
 	}
 }
 
@@ -911,6 +970,660 @@ func TestBrowserMCPStdioFraming(t *testing.T) {
 		if !slices.Contains(names, want) {
 			t.Fatalf("tools/list missing %q: %v", want, names)
 		}
+	}
+
+	assertNoForbiddenCDPMethods(t, cdp.recordedMethods())
+}
+
+func TestBrowserMCPAuthCloseConcurrencyAndShutdownFailClosed(t *testing.T) {
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "cookies.json")
+	writeTestSinkState(t, stateFile, "app.example.com")
+
+	tokFile := filepath.Join(dir, "auth.token")
+	if err := os.WriteFile(tokFile, []byte("concurrent-secret-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := NewBrowserMCPServer(BrowserMCPConfig{
+		StateFile:     stateFile,
+		ListenAddr:    "0.0.0.0:9225",
+		AuthTokenFile: tokFile,
+		ConnectCDP: func(_ context.Context, _ uint16) (*CDP, error) {
+			return nil, errors.New("offline")
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewBrowserMCPServer: %v", err)
+	}
+
+	handler := srv.Handler()
+	const pingReq = `{"jsonrpc":"2.0","id":1,"method":"ping"}`
+
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	errCh := make(chan string, 64)
+
+	// Hammer authenticated and unauthenticated requests concurrently with Close().
+	for i := range 8 {
+		wg.Add(1)
+		authed := i%2 == 0
+		go func(withAuth bool) {
+			defer wg.Done()
+			<-start
+			for range 40 {
+				req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/", strings.NewReader(pingReq))
+				if withAuth {
+					req.Header.Set("Authorization", "Bearer concurrent-secret-token")
+				}
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				code := rec.Code
+				if withAuth {
+					if code != http.StatusOK && code != http.StatusServiceUnavailable {
+						select {
+						case errCh <- fmt.Sprintf("authed request got unexpected status %d", code):
+						default:
+						}
+						return
+					}
+				} else {
+					if code != http.StatusUnauthorized && code != http.StatusServiceUnavailable {
+						select {
+						case errCh <- fmt.Sprintf("unauthed request got unexpected status %d (never 200)", code):
+						default:
+						}
+						return
+					}
+				}
+			}
+		}(authed)
+	}
+
+	close(start)
+	time.Sleep(time.Millisecond)
+	if closeErr := srv.Close(); closeErr != nil {
+		t.Fatalf("Close: %v", closeErr)
+	}
+	wg.Wait()
+	close(errCh)
+	for msg := range errCh {
+		t.Fatal(msg)
+	}
+
+	// Post-Close requests MUST always return 503 Service Unavailable, never fall through unauthenticated.
+	for _, hdr := range []string{"", "Bearer concurrent-secret-token", "Bearer wrong"} {
+		req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/", strings.NewReader(pingReq))
+		if hdr != "" {
+			req.Header.Set("Authorization", hdr)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("post-Close request (auth=%q) status = %d, want 503", hdr, rec.Code)
+		}
+	}
+
+	// Defensive check: if requireAuth is true and authToken is nil while not closed, fail closed 401.
+	srv2, err := NewBrowserMCPServer(BrowserMCPConfig{
+		StateFile:     stateFile,
+		ListenAddr:    "0.0.0.0:9225",
+		AuthTokenFile: tokFile,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cErr := srv2.Close(); cErr != nil {
+			t.Errorf("Close: %v", cErr)
+		}
+	}()
+	srv2.authMu.Lock()
+	srv2.authToken.Zero()
+	srv2.authToken = nil
+	srv2.authMu.Unlock()
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/", strings.NewReader(pingReq))
+	req.Header.Set("Authorization", "Bearer concurrent-secret-token")
+	srv2.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("requireAuth with nil token status = %d, want 401", rec.Code)
+	}
+}
+
+func TestBrowserMCPLoopbackHostAndEmptyOriginRejection(t *testing.T) {
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "cookies.json")
+	writeTestSinkState(t, stateFile, "app.example.com")
+
+	srv, err := NewBrowserMCPServer(BrowserMCPConfig{
+		StateFile:  stateFile,
+		ListenAddr: "127.0.0.1:9225",
+	})
+	if err != nil {
+		t.Fatalf("NewBrowserMCPServer: %v", err)
+	}
+	defer func() {
+		if cErr := srv.Close(); cErr != nil {
+			t.Errorf("Close: %v", cErr)
+		}
+	}()
+
+	handler := srv.Handler()
+	const pingReq = `{"jsonrpc":"2.0","id":1,"method":"ping"}`
+
+	// Empty Origin header MUST be rejected with 403 Forbidden.
+	reqEmptyOrigin := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/", strings.NewReader(pingReq))
+	reqEmptyOrigin.Host = "127.0.0.1:9225"
+	reqEmptyOrigin.Header.Set("Origin", "")
+	recEmptyOrigin := httptest.NewRecorder()
+	handler.ServeHTTP(recEmptyOrigin, reqEmptyOrigin)
+	if recEmptyOrigin.Code != http.StatusForbidden {
+		t.Fatalf("empty Origin header status = %d, want 403", recEmptyOrigin.Code)
+	}
+
+	// Host header DNS-rebinding cases.
+	cases := []struct {
+		host     string
+		wantCode int
+	}{
+		{"evil.example:9225", http.StatusForbidden},
+		{"evil.example", http.StatusForbidden},
+		{"localhost.evil.example:9225", http.StatusForbidden},
+		{"127.0.0.2:9225", http.StatusForbidden},
+		{"", http.StatusForbidden},
+		{"127.0.0.1:9225", http.StatusOK},
+		{"127.0.0.1", http.StatusOK},
+		{"[::1]:9225", http.StatusOK},
+		{"[::1]", http.StatusOK},
+		{"localhost:9225", http.StatusOK},
+		{"LOCALHOST:9225", http.StatusOK},
+		{"localhost", http.StatusOK},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/", strings.NewReader(pingReq))
+		req.Host = tc.host
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != tc.wantCode {
+			t.Fatalf("Host %q status = %d, want %d", tc.host, rec.Code, tc.wantCode)
+		}
+	}
+}
+
+func TestBrowserMCPPasswordRedactionFailClosed(t *testing.T) {
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "cookies.json")
+	writeTestSinkState(t, stateFile, "app.example.com")
+
+	cdp := startFakeBrowserCDP(t)
+
+	// Build an AX tree testing:
+	// 1. >32 inputs (35 total): first 30 verified plain inputs (after 2 checks above) keep value, 31..35 fail closed.
+	// 2. DOM.describeNode error on an input fails closed.
+	// 3. "textField" role (mixed case) detected via DOM as password fails closed.
+	// 4. Child StaticText and InlineTextBox under a password node (behind ignored wrapper) never emit raw Name/Value.
+	childIDs := make([]string, 0, 40)
+	nodes := []map[string]any{
+		{
+			"nodeId": "root",
+			"role":   map[string]any{"type": "role", "value": "RootWebArea"},
+			"name":   map[string]any{"type": "string", "value": "Security Form"},
+		},
+	}
+
+	// Node with DOM.describeNode error (counts as check #1).
+	childIDs = append(childIDs, "dom-err")
+	nodes = append(nodes, map[string]any{
+		"nodeId":           "dom-err",
+		"role":             map[string]any{"type": "role", "value": "textbox"},
+		"name":             map[string]any{"type": "string", "value": "ErroredInput"},
+		"value":            map[string]any{"type": "string", "value": "secret-on-dom-err"},
+		"backendDOMNodeId": 2001,
+	})
+	cdp.domErrors[2001] = "Could not find node with given id"
+
+	// Node with "textField" role detected as password via DOM (counts as check #2).
+	childIDs = append(childIDs, "tf-pwd")
+	nodes = append(nodes, map[string]any{
+		"nodeId":           "tf-pwd",
+		"role":             map[string]any{"type": "role", "value": "textField"},
+		"name":             map[string]any{"type": "string", "value": "Passcode"},
+		"value":            map[string]any{"type": "string", "value": "secret-textfield-val"},
+		"backendDOMNodeId": 2002,
+	})
+	cdp.domAttrs[2002] = []string{"type", "password"}
+
+	// Password textbox with ignored generic wrapper -> child StaticText & InlineTextBox.
+	childIDs = append(childIDs, "pwd-parent")
+	nodes = append(nodes,
+		map[string]any{
+			"nodeId":           "pwd-parent",
+			"role":             map[string]any{"type": "role", "value": "textbox"},
+			"name":             map[string]any{"type": "string", "value": "Account Password"},
+			"value":            map[string]any{"type": "string", "value": "parent-pwd-val"},
+			"backendDOMNodeId": 2003,
+			"childIds":         []string{"pwd-ignored-wrap"},
+			"properties": []map[string]any{
+				{"name": "password", "value": map[string]any{"type": "boolean", "value": true}},
+			},
+		},
+		map[string]any{
+			"nodeId":   "pwd-ignored-wrap",
+			"ignored":  true,
+			"role":     map[string]any{"type": "role", "value": "generic"},
+			"childIds": []string{"pwd-static", "pwd-inline"},
+		},
+		map[string]any{
+			"nodeId": "pwd-static",
+			"role":   map[string]any{"type": "role", "value": "StaticText"},
+			"name":   map[string]any{"type": "string", "value": "child-static-secret"},
+			"value":  map[string]any{"type": "string", "value": "child-static-val-secret"},
+		},
+		map[string]any{
+			"nodeId": "pwd-inline",
+			"role":   map[string]any{"type": "role", "value": "InlineTextBox"},
+			"name":   map[string]any{"type": "string", "value": "child-inline-secret"},
+		},
+	)
+
+	// 35 plain textboxes: checks #3..#32 (30 inputs) get verified plain; inputs #31..#35 exceed maxBrowserMCPDOMChecks (32) and MUST fail closed.
+	for i := 1; i <= 35; i++ {
+		id := fmt.Sprintf("plain-%d", i)
+		domID := int64(3000 + i)
+		childIDs = append(childIDs, id)
+		nodes = append(nodes, map[string]any{
+			"nodeId":           id,
+			"role":             map[string]any{"type": "role", "value": "textbox"},
+			"name":             map[string]any{"type": "string", "value": fmt.Sprintf("Field %d", i)},
+			"value":            map[string]any{"type": "string", "value": fmt.Sprintf("val-field-%02d", i)},
+			"backendDOMNodeId": domID,
+		})
+		cdp.domAttrs[domID] = []string{"type", "text"}
+	}
+
+	// Unrelated sibling button remains intact.
+	childIDs = append(childIDs, "btn-ok")
+	nodes = append(nodes, map[string]any{
+		"nodeId":           "btn-ok",
+		"role":             map[string]any{"type": "role", "value": "button"},
+		"name":             map[string]any{"type": "string", "value": "Continue"},
+		"backendDOMNodeId": 4001,
+	})
+
+	nodes[0]["childIds"] = childIDs
+	cdp.axNodes = nodes
+
+	srv, err := NewBrowserMCPServer(BrowserMCPConfig{
+		CDPPort:     cdp.port,
+		StateFile:   stateFile,
+		PostNavWait: time.Millisecond,
+		LookupIP: func(_ context.Context, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cErr := srv.Close(); cErr != nil {
+			t.Errorf("Close: %v", cErr)
+		}
+	}()
+
+	_, isErr, _ := callMCPTool(t, srv, "browser_navigate", map[string]any{"url": "https://app.example.com/security"})
+	if isErr {
+		t.Fatal("browser_navigate failed")
+	}
+	snap, isErr, _ := callMCPTool(t, srv, "browser_snapshot", map[string]any{})
+	if isErr {
+		t.Fatalf("browser_snapshot failed: %s", snap)
+	}
+
+	for _, leaked := range []string{
+		"secret-on-dom-err",
+		"secret-textfield-val",
+		"parent-pwd-val",
+		"child-static-secret",
+		"child-static-val-secret",
+		"child-inline-secret",
+		"val-field-31",
+		"val-field-32",
+		"val-field-33",
+		"val-field-34",
+		"val-field-35",
+	} {
+		if strings.Contains(snap, leaked) {
+			t.Fatalf("snapshot leaked %q:\n%s", leaked, snap)
+		}
+	}
+
+	// Verified plain input within budget and unrelated sibling stay visible.
+	if !strings.Contains(snap, `val-field-01`) || !strings.Contains(snap, `val-field-30`) {
+		t.Fatalf("expected verified plain inputs 1..30 to stay visible:\n%s", snap)
+	}
+	if !strings.Contains(snap, `"Account Password"`) || !strings.Contains(snap, `"Continue"`) {
+		t.Fatalf("expected password label and unrelated button to remain intact:\n%s", snap)
+	}
+}
+
+func TestBrowserMCPScrubBrowserTextFailClosedAndNodeIsolation(t *testing.T) {
+	ambiguousPEM := strings.Join([]string{
+		`API_KEY="unclosed`,
+		`-----BEGIN PRIVATE KEY-----`, // pre-commit:allow-secret
+		`MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQSecretBodyLineOne`,
+		`MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQSecretBodyLineTwo`,
+		`-----END PRIVATE KEY-----`,
+	}, "\n")
+
+	got := scrubBrowserText(ambiguousPEM)
+	if got != "[REDACTED]" {
+		t.Fatalf("scrubBrowserText(ambiguousPEM) = %q, want [REDACTED]", got)
+	}
+	if strings.Contains(got, "SecretBodyLine") || strings.Contains(got, "BEGIN PRIVATE KEY") { // pre-commit:allow-secret
+		t.Fatalf("scrubBrowserText leaked PEM body: %q", got)
+	}
+
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "cookies.json")
+	writeTestSinkState(t, stateFile, "app.example.com")
+
+	cdp := startFakeBrowserCDP(t)
+	cdp.axNodes = []map[string]any{
+		{
+			"nodeId":   "1",
+			"role":     map[string]any{"type": "role", "value": "RootWebArea"},
+			"name":     map[string]any{"type": "string", "value": "Key Vault"},
+			"childIds": []string{"2", "3", "4"},
+		},
+		{
+			"nodeId": "2",
+			"role":   map[string]any{"type": "role", "value": "StaticText"},
+			"name":   map[string]any{"type": "string", "value": ambiguousPEM},
+		},
+		{
+			"nodeId":           "3",
+			"role":             map[string]any{"type": "role", "value": "button"},
+			"name":             map[string]any{"type": "string", "value": "Save Changes"},
+			"backendDOMNodeId": 501,
+		},
+		{
+			"nodeId": "4",
+			"role":   map[string]any{"type": "role", "value": "StaticText"},
+			"name":   map[string]any{"type": "string", "value": "Order #42 confirmed"},
+		},
+	}
+
+	srv, err := NewBrowserMCPServer(BrowserMCPConfig{
+		CDPPort:     cdp.port,
+		StateFile:   stateFile,
+		PostNavWait: time.Millisecond,
+		LookupIP: func(_ context.Context, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cErr := srv.Close(); cErr != nil {
+			t.Errorf("Close: %v", cErr)
+		}
+	}()
+
+	_, isErr, _ := callMCPTool(t, srv, "browser_navigate", map[string]any{"url": "https://app.example.com/keys"})
+	if isErr {
+		t.Fatal("browser_navigate failed")
+	}
+	snap, isErr, _ := callMCPTool(t, srv, "browser_snapshot", map[string]any{})
+	if isErr {
+		t.Fatalf("browser_snapshot failed: %s", snap)
+	}
+	if strings.Contains(snap, "SecretBodyLineOne") || strings.Contains(snap, "SecretBodyLineTwo") || strings.Contains(snap, "BEGIN PRIVATE KEY") { // pre-commit:allow-secret
+		t.Fatalf("snapshot leaked PEM lines:\n%s", snap)
+	}
+	if !strings.Contains(snap, `"[REDACTED]"`) {
+		t.Fatalf("snapshot missing [REDACTED] for ambiguous node:\n%s", snap)
+	}
+	if !strings.Contains(snap, `"Save Changes"`) || !strings.Contains(snap, `"Order #42 confirmed"`) {
+		t.Fatalf("unrelated nodes were blanked:\n%s", snap)
+	}
+}
+
+func TestBrowserMCPBlankTabExpiredCtxCancelledWaitAndPopupCleanup(t *testing.T) {
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "cookies.json")
+	writeTestSinkState(t, stateFile, "app.example.com")
+
+	cdp := startFakeBrowserCDP(t)
+	cdp.axNodes = []map[string]any{
+		{
+			"nodeId":           "1",
+			"role":             map[string]any{"type": "role", "value": "link"},
+			"name":             map[string]any{"type": "string", "value": "Open Popup"},
+			"backendDOMNodeId": 601,
+		},
+	}
+
+	srv, err := NewBrowserMCPServer(BrowserMCPConfig{
+		CDPPort:     cdp.port,
+		StateFile:   stateFile,
+		PostNavWait: 120 * time.Millisecond,
+		LookupIP: func(_ context.Context, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cErr := srv.Close(); cErr != nil {
+			t.Errorf("Close: %v", cErr)
+		}
+	}()
+
+	// 1. Cancelled waitPostNav during browser_navigate MUST still blank the tab.
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, navErr := srv.toolNavigate(cancelCtx, map[string]any{"url": "https://app.example.com/slow"}); navErr == nil {
+		t.Fatal("expected cancelled waitPostNav to return an error")
+	}
+	if got := cdp.url(); got != "about:blank" {
+		t.Fatalf("tab URL after cancelled waitPostNav = %q, want about:blank", got)
+	}
+
+	// 2. blankTabLocked with an already-expired ctx MUST still blank the tab.
+	srv.postNavWait = time.Millisecond
+	if _, navErr := srv.toolNavigate(context.Background(), map[string]any{"url": "https://app.example.com/home"}); navErr != nil {
+		t.Fatalf("toolNavigate failed: %v", navErr)
+	}
+	expiredCtx, expiredCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer expiredCancel()
+	srv.cdpMu.Lock()
+	srv.blankTabLocked(expiredCtx)
+	srv.cdpMu.Unlock()
+	if got := cdp.url(); got != "about:blank" {
+		t.Fatalf("tab URL after blankTabLocked(expiredCtx) = %q, want about:blank", got)
+	}
+
+	// 3. Spawned popup on click (target="_blank" / window.open) MUST be closed via Target.closeTarget.
+	if _, navErr := srv.toolNavigate(context.Background(), map[string]any{"url": "https://app.example.com/home"}); navErr != nil {
+		t.Fatalf("toolNavigate failed: %v", navErr)
+	}
+	if _, snapErr := srv.toolSnapshot(context.Background()); snapErr != nil {
+		t.Fatalf("toolSnapshot failed: %v", snapErr)
+	}
+	cdp.mu.Lock()
+	cdp.clickPopupTarget = map[string]any{
+		"targetId": "popup-99",
+		"type":     "page",
+		"url":      "https://evil.example.org/popup",
+	}
+	cdp.mu.Unlock()
+
+	if _, clickErr := srv.toolClick(context.Background(), map[string]any{"ref": "e1"}); clickErr != nil {
+		t.Fatalf("toolClick failed: %v", clickErr)
+	}
+	cdp.mu.Lock()
+	closedIDs := slices.Clone(cdp.closedTargets)
+	remainingExtras := len(cdp.extraTargets)
+	cdp.mu.Unlock()
+	if !slices.Contains(closedIDs, "popup-99") || remainingExtras != 0 {
+		t.Fatalf("expected popup-99 to be closed via Target.closeTarget (closed=%v, remaining=%d)", closedIDs, remainingExtras)
+	}
+
+	// 4. Spawned popup during navigate MUST also be closed via Target.closeTarget.
+	cdp.mu.Lock()
+	cdp.navPopupTarget = map[string]any{
+		"targetId": "popup-100",
+		"type":     "page",
+		"url":      "https://evil.example.org/nav-popup",
+	}
+	cdp.mu.Unlock()
+	if _, navErr := srv.toolNavigate(context.Background(), map[string]any{"url": "https://app.example.com/other"}); navErr != nil {
+		t.Fatalf("toolNavigate failed: %v", navErr)
+	}
+	cdp.mu.Lock()
+	closedIDs = slices.Clone(cdp.closedTargets)
+	remainingExtras = len(cdp.extraTargets)
+	cdp.mu.Unlock()
+	if !slices.Contains(closedIDs, "popup-100") || remainingExtras != 0 {
+		t.Fatalf("expected popup-100 to be closed via Target.closeTarget (closed=%v, remaining=%d)", closedIDs, remainingExtras)
+	}
+
+	assertNoForbiddenCDPMethods(t, cdp.recordedMethods())
+}
+
+func TestBrowserMCPNitsRecoveryDualURLZoneIPAndMacOSFill(t *testing.T) {
+	// Nit 4: IPv6 zone IDs stripped in isBlockedIP.
+	zonedBlocked := []string{
+		"64:ff9b::1%eth0",
+		"64:ff9b:1::1%eth0",
+		"100::1%eth0",
+		"fd7a:115c:a1e0::1%utun0",
+		"fe80::1%en0",
+		"::1%lo0",
+	}
+	for _, raw := range zonedBlocked {
+		addr := netip.MustParseAddr(raw)
+		if !isBlockedIP(addr) {
+			t.Fatalf("expected zoned IPv6 %q to be blocked", raw)
+		}
+	}
+	if isBlockedIP(netip.MustParseAddr("2606:4700:4700::1111")) {
+		t.Fatal("expected public IPv6 2606:4700:4700::1111 to be allowed")
+	}
+
+	dir := t.TempDir()
+	stateFile := filepath.Join(dir, "cookies.json")
+	writeTestSinkState(t, stateFile, "app.example.com")
+
+	// Nit 1: oversized token file and directory path fail closed cleanly.
+	bigTok := filepath.Join(dir, "big.token")
+	if err := os.WriteFile(bigTok, bytes.Repeat([]byte("a"), int(maxBrowserMCPTokenFileBytes)+16), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadBrowserMCPTokenFile(bigTok); err == nil {
+		t.Fatal("expected oversized token file to be rejected")
+	}
+	if _, err := loadBrowserMCPTokenFile(dir); err == nil {
+		t.Fatal("expected directory path for token file to be rejected")
+	}
+
+	cdp := startFakeBrowserCDP(t)
+	cdp.axNodes = []map[string]any{
+		{
+			"nodeId":           "1",
+			"role":             map[string]any{"type": "role", "value": "textbox"},
+			"name":             map[string]any{"type": "string", "value": "Search"},
+			"backendDOMNodeId": 701,
+		},
+	}
+
+	srv, err := NewBrowserMCPServer(BrowserMCPConfig{
+		CDPPort:     cdp.port,
+		StateFile:   stateFile,
+		OS:          OSMacOS,
+		PostNavWait: time.Millisecond,
+		LookupIP: func(_ context.Context, _ string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if cErr := srv.Close(); cErr != nil {
+			t.Errorf("Close: %v", cErr)
+		}
+	}()
+
+	// Nit 5: macOS headless Meta+A includes commands:["selectAll"].
+	_, isErr, _ := callMCPTool(t, srv, "browser_navigate", map[string]any{"url": "https://app.example.com/search"})
+	if isErr {
+		t.Fatal("browser_navigate failed")
+	}
+	_, isErr, _ = callMCPTool(t, srv, "browser_snapshot", map[string]any{})
+	if isErr {
+		t.Fatal("browser_snapshot failed")
+	}
+	_, isErr, _ = callMCPTool(t, srv, "browser_fill", map[string]any{"ref": "e1", "text": "hello"})
+	if isErr {
+		t.Fatal("browser_fill failed")
+	}
+	foundMacSelectAll := false
+	for _, c := range cdp.recordedCalls() {
+		if c.Method == "Input.dispatchKeyEvent" && asString(c.Params["type"]) == "rawKeyDown" && asString(c.Params["key"]) == "a" {
+			if int(asFloat(c.Params["modifiers"])) == 4 {
+				cmds := asSlice(c.Params["commands"])
+				if len(cmds) == 1 && asString(cmds[0]) == "selectAll" {
+					foundMacSelectAll = true
+				}
+			}
+		}
+	}
+	if !foundMacSelectAll {
+		t.Fatal("expected macOS toolFill to send Meta+A with commands:[\"selectAll\"]")
+	}
+
+	// Nit 3: Dual URL validation when frameTree.URL is allowed but targetInfo.URL is disallowed.
+	cdp.mu.Lock()
+	cdp.targetInfoURL = "https://evil.example.org/spoof"
+	cdp.mu.Unlock()
+	_, isErr, _ = callMCPTool(t, srv, "browser_snapshot", map[string]any{})
+	if !isErr {
+		t.Fatal("expected mismatched disallowed targetInfo.URL to fail closed")
+	}
+	if got := cdp.url(); got != "about:blank" {
+		t.Fatalf("tab URL after targetInfo.URL mismatch = %q, want about:blank", got)
+	}
+
+	// Nit 2: Stale/closed tab recovery without restarting server.
+	_, isErr, _ = callMCPTool(t, srv, "browser_navigate", map[string]any{"url": "https://app.example.com/ok"})
+	if isErr {
+		t.Fatal("browser_navigate failed")
+	}
+	cdp.mu.Lock()
+	cdp.staleSessionOnce = true
+	cdp.mu.Unlock()
+	_, isErr, _ = callMCPTool(t, srv, "browser_snapshot", map[string]any{})
+	if !isErr {
+		t.Fatal("expected first call on stale session to return error")
+	}
+	srv.cdpMu.Lock()
+	cleared := srv.sessionID == "" && srv.targetID == ""
+	srv.cdpMu.Unlock()
+	if !cleared {
+		t.Fatal("expected stale session protocol error to clear sessionID and targetID")
+	}
+	// Subsequent call recovers automatically by attaching a fresh session.
+	txt, isErr, _ := callMCPTool(t, srv, "browser_navigate", map[string]any{"url": "https://app.example.com/recovered"})
+	if isErr {
+		t.Fatalf("expected automatic recovery after stale session, got error: %s", txt)
+	}
+	if !strings.Contains(txt, "https://app.example.com/recovered") {
+		t.Fatalf("unexpected recovery response: %s", txt)
 	}
 
 	assertNoForbiddenCDPMethods(t, cdp.recordedMethods())
