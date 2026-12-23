@@ -61,7 +61,7 @@ const AdminUsage = `  mxtp skills list|show|add|edit|toggle|machines|scope|outsi
   mxtp projects [list]
   mxtp settings show|set|artifacts on|off
   mxtp sync status|pause|lock
-  mxtp cookies enable|disable|status|doctor|sync|discover|launch|list|revoke|off|revoke-all
+  mxtp cookies enable|disable|status|doctor|sync|discover|launch|browser-mcp|list|revoke|off|revoke-all
   mxtp board status|reply|signal|resume|withdraw|context|previews|actions|remote-actions|sync
   mxtp agents list|show|connect|discovered|import-discovered|probe|sync|migrate|migrate-undo|export|push|remove
   mxtp routines list|show|sync|remove
@@ -2740,10 +2740,15 @@ func readSecretFromReader(r io.Reader) (SecretString, error) {
 
 // --- Local subcommands wired to internal/cookies, internal/board, internal/overlay, internal/relay ---
 
+var cookiesValueFlags = []string{
+	"--browser", "--port", "--url", "--cdp-port", "--state-file",
+	"--listen", "--auth-token-file", "--hub-host",
+}
+
 func isLocalCookieSubcmd(args []string) bool {
 	if len(args) > 0 {
 		switch args[0] {
-		case "enable", "disable", "status", "doctor", "sync", "discover", "launch":
+		case "enable", "disable", "status", "doctor", "sync", "discover", "launch", "browser-mcp":
 			return true
 		default:
 			return false
@@ -2753,6 +2758,10 @@ func isLocalCookieSubcmd(args []string) bool {
 }
 
 func runLocalCookiesCLI(ctx context.Context, paths Paths, args []string, stdout io.Writer) error {
+	return runLocalCookiesCLIWithIO(ctx, paths, args, strings.NewReader(""), stdout, io.Discard)
+}
+
+func runLocalCookiesCLIWithIO(ctx context.Context, paths Paths, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	sub := "status"
 	rest := []string{}
 	if len(args) > 0 {
@@ -3103,67 +3112,9 @@ func runLocalCookiesCLI(ctx context.Context, paths Paths, args []string, stdout 
 		}
 		return nil
 	case "launch":
-		var preferred *cookies.Browser
-		var explicitPort uint16
-		var startURL string
-		var asJSON bool
-		for i := 0; i < len(rest); i++ {
-			arg := rest[i]
-			nextVal := func(flag string) (string, error) {
-				i++
-				if i >= len(rest) {
-					return "", fmt.Errorf("%s needs a value", flag)
-				}
-				return rest[i], nil
-			}
-			switch {
-			case arg == "--json":
-				asJSON = true
-			case arg == "--browser":
-				raw, err := nextVal("--browser")
-				if err != nil {
-					return err
-				}
-				b, ok := cookies.BrowserFromSlug(strings.ToLower(strings.TrimSpace(raw)))
-				if !ok {
-					return fmt.Errorf("%q isn't a browser mxtp knows", raw)
-				}
-				preferred = &b
-			case strings.HasPrefix(arg, "--browser="):
-				raw := strings.TrimPrefix(arg, "--browser=")
-				b, ok := cookies.BrowserFromSlug(strings.ToLower(strings.TrimSpace(raw)))
-				if !ok {
-					return fmt.Errorf("%q isn't a browser mxtp knows", raw)
-				}
-				preferred = &b
-			case arg == "--port":
-				raw, err := nextVal("--port")
-				if err != nil {
-					return err
-				}
-				p, pErr := strconv.ParseUint(raw, 10, 16)
-				if pErr != nil || p == 0 {
-					return fmt.Errorf("--port takes a port number, not %q", raw)
-				}
-				explicitPort = uint16(p)
-			case strings.HasPrefix(arg, "--port="):
-				raw := strings.TrimPrefix(arg, "--port=")
-				p, pErr := strconv.ParseUint(raw, 10, 16)
-				if pErr != nil || p == 0 {
-					return fmt.Errorf("--port takes a port number, not %q", raw)
-				}
-				explicitPort = uint16(p)
-			case arg == "--url":
-				raw, err := nextVal("--url")
-				if err != nil {
-					return err
-				}
-				startURL = raw
-			case strings.HasPrefix(arg, "--url="):
-				startURL = strings.TrimPrefix(arg, "--url=")
-			default:
-				return fmt.Errorf("%s isn't an option here", arg)
-			}
+		parsed, err := parseCookiesLaunchArgs(rest)
+		if err != nil {
+			return err
 		}
 		cfg, cfgErr := LoadConfig(paths.Config)
 		port := cookies.DefaultCDPPort
@@ -3172,22 +3123,24 @@ func runLocalCookiesCLI(ctx context.Context, paths Paths, args []string, stdout 
 			port = cfg.Cookies.EffectiveCDPPort()
 			configuredBrowsers = cfg.Cookies.Browsers
 		}
-		if explicitPort > 0 {
-			port = explicitPort
+		if parsed.port > 0 {
+			port = parsed.port
 		}
 		opened, err := cookies.LaunchSinkBrowser(ctx, cookies.LaunchOptions{
 			Home:       paths.Home,
 			ProfileDir: cookies.SinkProfileDir(filepath.Dir(paths.State)),
 			Port:       port,
 			OS:         cookies.CurrentOS(),
-			Preferred:  preferred,
+			Preferred:  parsed.preferred,
 			Configured: configuredBrowsers,
-			URL:        startURL,
+			URL:        parsed.startURL,
+			Headless:   parsed.headless,
+			NoSandbox:  parsed.noSandbox,
 		})
 		if err != nil {
 			return err
 		}
-		if asJSON {
+		if parsed.asJSON {
 			return writePrettyJSON(stdout, opened)
 		}
 		if opened.AlreadyRunning {
@@ -3211,9 +3164,202 @@ func runLocalCookiesCLI(ctx context.Context, paths Paths, args []string, stdout 
 			}
 		}
 		return nil
+	case "browser-mcp":
+		mcpCfg, err := parseBrowserMCPConfig(paths, rest)
+		if err != nil {
+			return err
+		}
+		srv, err := cookies.NewBrowserMCPServer(mcpCfg)
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if closeErr := srv.Close(); closeErr != nil {
+				_ = closeErr
+			}
+		}()
+		if strings.TrimSpace(mcpCfg.ListenAddr) != "" {
+			writeFmt(stderr, "mxtp cookies browser-mcp: listening on %s (CDP 127.0.0.1:%d)\n", mcpCfg.ListenAddr, mcpCfg.CDPPort)
+			return srv.ServeHTTP(ctx)
+		}
+		return srv.ServeStdio(ctx, stdin, stdout)
 	default:
 		return fmt.Errorf("unknown cookies subcommand %q", sub)
 	}
+}
+
+type cookiesLaunchFlags struct {
+	preferred *cookies.Browser
+	port      uint16
+	startURL  string
+	headless  bool
+	noSandbox bool
+	asJSON    bool
+}
+
+func parseCookiesLaunchArgs(rest []string) (cookiesLaunchFlags, error) {
+	var out cookiesLaunchFlags
+	for i := 0; i < len(rest); i++ {
+		arg := rest[i]
+		nextVal := func(flag string) (string, error) {
+			i++
+			if i >= len(rest) {
+				return "", fmt.Errorf("%s needs a value", flag)
+			}
+			return rest[i], nil
+		}
+		switch {
+		case arg == "--json":
+			out.asJSON = true
+		case arg == "--headless":
+			out.headless = true
+		case arg == "--no-sandbox":
+			out.noSandbox = true
+		case arg == "--browser":
+			raw, err := nextVal("--browser")
+			if err != nil {
+				return out, err
+			}
+			b, ok := cookies.BrowserFromSlug(strings.ToLower(strings.TrimSpace(raw)))
+			if !ok {
+				return out, fmt.Errorf("%q isn't a browser mxtp knows", raw)
+			}
+			out.preferred = &b
+		case strings.HasPrefix(arg, "--browser="):
+			raw := strings.TrimPrefix(arg, "--browser=")
+			b, ok := cookies.BrowserFromSlug(strings.ToLower(strings.TrimSpace(raw)))
+			if !ok {
+				return out, fmt.Errorf("%q isn't a browser mxtp knows", raw)
+			}
+			out.preferred = &b
+		case arg == "--port":
+			raw, err := nextVal("--port")
+			if err != nil {
+				return out, err
+			}
+			p, pErr := strconv.ParseUint(raw, 10, 16)
+			if pErr != nil || p == 0 {
+				return out, fmt.Errorf("--port takes a port number, not %q", raw)
+			}
+			out.port = uint16(p)
+		case strings.HasPrefix(arg, "--port="):
+			raw := strings.TrimPrefix(arg, "--port=")
+			p, pErr := strconv.ParseUint(raw, 10, 16)
+			if pErr != nil || p == 0 {
+				return out, fmt.Errorf("--port takes a port number, not %q", raw)
+			}
+			out.port = uint16(p)
+		case arg == "--url":
+			raw, err := nextVal("--url")
+			if err != nil {
+				return out, err
+			}
+			out.startURL = raw
+		case strings.HasPrefix(arg, "--url="):
+			out.startURL = strings.TrimPrefix(arg, "--url=")
+		default:
+			return out, fmt.Errorf("%s isn't an option here", arg)
+		}
+	}
+	return out, nil
+}
+
+func parseBrowserMCPConfig(paths Paths, rest []string) (cookies.BrowserMCPConfig, error) {
+	var explicitPort uint16
+	var stateFile string
+	var listenAddr string
+	var authTokenFile string
+	var hubHost string
+
+	for i := 0; i < len(rest); i++ {
+		arg := rest[i]
+		nextVal := func(flag string) (string, error) {
+			i++
+			if i >= len(rest) {
+				return "", fmt.Errorf("%s needs a value", flag)
+			}
+			return rest[i], nil
+		}
+		switch {
+		case arg == "--cdp-port":
+			raw, err := nextVal("--cdp-port")
+			if err != nil {
+				return cookies.BrowserMCPConfig{}, err
+			}
+			p, pErr := strconv.ParseUint(raw, 10, 16)
+			if pErr != nil || p == 0 {
+				return cookies.BrowserMCPConfig{}, fmt.Errorf("--cdp-port takes a port number, not %q", raw)
+			}
+			explicitPort = uint16(p)
+		case strings.HasPrefix(arg, "--cdp-port="):
+			raw := strings.TrimPrefix(arg, "--cdp-port=")
+			p, pErr := strconv.ParseUint(raw, 10, 16)
+			if pErr != nil || p == 0 {
+				return cookies.BrowserMCPConfig{}, fmt.Errorf("--cdp-port takes a port number, not %q", raw)
+			}
+			explicitPort = uint16(p)
+		case arg == "--state-file":
+			raw, err := nextVal("--state-file")
+			if err != nil {
+				return cookies.BrowserMCPConfig{}, err
+			}
+			stateFile = raw
+		case strings.HasPrefix(arg, "--state-file="):
+			stateFile = strings.TrimPrefix(arg, "--state-file=")
+		case arg == "--listen":
+			raw, err := nextVal("--listen")
+			if err != nil {
+				return cookies.BrowserMCPConfig{}, err
+			}
+			listenAddr = raw
+		case strings.HasPrefix(arg, "--listen="):
+			listenAddr = strings.TrimPrefix(arg, "--listen=")
+		case arg == "--auth-token-file":
+			raw, err := nextVal("--auth-token-file")
+			if err != nil {
+				return cookies.BrowserMCPConfig{}, err
+			}
+			authTokenFile = raw
+		case strings.HasPrefix(arg, "--auth-token-file="):
+			authTokenFile = strings.TrimPrefix(arg, "--auth-token-file=")
+		case arg == "--hub-host":
+			raw, err := nextVal("--hub-host")
+			if err != nil {
+				return cookies.BrowserMCPConfig{}, err
+			}
+			hubHost = raw
+		case strings.HasPrefix(arg, "--hub-host="):
+			hubHost = strings.TrimPrefix(arg, "--hub-host=")
+		default:
+			return cookies.BrowserMCPConfig{}, fmt.Errorf("%s isn't an option here", arg)
+		}
+	}
+
+	cfg, cfgErr := LoadConfig(paths.Config)
+	port := cookies.DefaultCDPPort
+	if cfgErr == nil {
+		port = cfg.Cookies.EffectiveCDPPort()
+		if strings.TrimSpace(hubHost) == "" {
+			if derived, ok := cookies.HubHost(cfg.Hub); ok {
+				hubHost = derived
+			}
+		}
+	}
+	if explicitPort > 0 {
+		port = explicitPort
+	}
+	if strings.TrimSpace(stateFile) == "" {
+		stateFile = paths.CookiesState
+	}
+
+	return cookies.BrowserMCPConfig{
+		CDPPort:       port,
+		StateFile:     stateFile,
+		ListenAddr:    listenAddr,
+		AuthTokenFile: authTokenFile,
+		HubHost:       hubHost,
+		OS:            cookies.CurrentOS(),
+	}, nil
 }
 
 func runLocalBoardCLI(ctx context.Context, paths Paths, args []string, stdout, stderr io.Writer) error {

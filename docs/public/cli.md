@@ -187,7 +187,8 @@ mxtp cookies status [--json]                # source consent, hub role, CDP port
 mxtp cookies discover [--json]              # list local browser domains read-only (zero decryption)
 mxtp cookies doctor                         # browsers, decryption, DevTools port (counts only)
 mxtp cookies sync [--force]                 # run one sync now (--force pulls a full sink snapshot)
-mxtp cookies launch [--browser B] [--port N] [--url U]  # open a dedicated Chromium browser for sink injection
+mxtp cookies launch [--browser B] [--port N] [--url U] [--headless] [--no-sandbox] [--json]  # open a dedicated Chromium/Ardia sink browser (--no-sandbox is opt-in for Linux containers)
+mxtp cookies browser-mcp [--cdp-port N] [--state-file PATH] [--listen ADDR] [--auth-token-file PATH] [--hub-host HOST]  # run the cookie-blind, zero-JS browser MCP server (stdio or HTTP)
 ```
 
 These manage the hub's side and use your CLI token. They show metadata only, never values, and can only take away:

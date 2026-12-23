@@ -5208,3 +5208,50 @@ machine fault at all: a global skill whose only project has its own skill of tha
   adapters for multi-provider agent discovery, backup, migration, portable export, and
   opt-in managed Markdown push without compromising core purity, secret isolation, or
   non-executable file invariants.
+
+## 00XX · 2026-12-22 · Headless cookie sink and cookie-blind browser MCP
+
+- **Context.** Headless agent hosts and containers need to launch Mixtape's cookie-sink
+  Chromium browser (including Ardia) without a display server and expose signed-in browsing
+  to AI agents without handing agents raw CDP access (which would allow arbitrary
+  `Runtime.evaluate` JavaScript execution, `Network.getCookies` / `Storage.getCookies`
+  cookie exfiltration, navigation to off-allowlist or internal addresses, or access to the
+  Mixtape Hub).
+- **Decision.**
+  - **Ardia + headless sink launching (`internal/cookies/launch.go`, `internal/client/admin.go`):**
+    - Add `BrowserArdia` to `linuxChromiumBins` (`ardia`), `macosChromiumApps`
+      (`Ardia.app/Contents/MacOS/Ardia`), and the tail of `chromiumSearchOrder` (after
+      Chrome, Chromium, Brave, Edge so default preference is preserved unless `--browser ardia`
+      or configured).
+    - Add `Headless` and `NoSandbox` options to `LaunchOptions` and `--headless` /
+      `--no-sandbox` flags to `mxtp cookies launch`. `--headless` passes `--headless=new`,
+      `--disable-gpu`, and `--disable-dev-shm-usage`. `--no-sandbox` is strictly opt-in for
+      Linux containers and is never passed by default.
+  - **Pure-Go cookie-blind browser MCP server (`internal/cookies/browser_mcp.go`, `mxtp cookies browser-mcp`):**
+    - Serve a closed 8-tool MCP surface (`browser_navigate`, `browser_snapshot`,
+      `browser_click`, `browser_fill`, `browser_press_key`, `browser_scroll`,
+      `browser_screenshot`, `browser_status`) over stdio (default) or HTTP (`--listen`).
+    - Enforce a closed CDP method allowlist strictly within `Target`, `Page` (excluding
+      `Page.getResourceContent`), `Accessibility`, `DOM`, and `Input` over UID-checked
+      loopback CDP (`ConnectCDP` / `CheckCDPOwner`). `Runtime.*`, `Network.*`, `Storage.*`,
+      `Debugger.*`, and `Page.getResourceContent` are structurally forbidden.
+    - Enforce the live Mixtape allowlist directly from `<stateDir>/cookies.json` via
+      symlink-refused `os.Lstat` (mtime + size + inode) on every tool call so revocations
+      take effect immediately without restart. Require `https://` without userinfo, refuse
+      non-public/blocked IP literals and DNS resolutions (loopback, RFC1918, ULA,
+      link-local, Tailscale `100.64.0.0/10` and `fd7a:115c:a1e0::/48`, unspecified
+      `0.0.0.0/8` / `::`, multicast), and unconditionally block the Mixtape Hub host.
+    - Check the real tab URL via `Page.getFrameTree` / `Target.getTargetInfo` before every
+      action and immediately after navigation, clicks, or `Enter`: any off-allowlist
+      redirect or live domain revocation resets the tab to `about:blank` and fails closed.
+    - Redact password inputs (`[redacted]`) via AX properties and DOM `type="password"`
+      checks, scrub returned text/titles via `internal/core/secret`, never echo filled
+      text back, and strip query/fragment strings from returned URLs.
+    - Fail closed on HTTP transport: non-loopback `--listen` requires `--auth-token-file`
+      (regular, symlink-free, mode `0600` max, bounded read, constant-time Bearer compare),
+      any non-empty `Origin` header returns `403 Forbidden`, and request bodies are capped
+      at 1 MiB with explicit server timeouts.
+- **Consequences.** Agents on headless hosts and isolated containers can interact with
+  owner-allowlisted signed-in sites through a small, auditable pure-Go MCP server while
+  cookies remain blind, arbitrary JS execution stays impossible, and hub revocations cut
+  off active tabs immediately.

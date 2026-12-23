@@ -50,13 +50,29 @@ mxtp cookies enable --source --browser chrome:Default
 Once the machine's role on the hub is **Receives sign-ins** or **Both**, click **Open synced browser** in **Mixtape Desktop** (from `/cookies` or **This machine**), or start a dedicated Chromium browser with its local DevTools port on from a terminal:
 
 ```sh
-mxtp cookies launch                         # opens Chrome/Chromium/Brave/Edge on port 9223 with its own profile
+mxtp cookies launch                                     # opens Chrome/Chromium/Brave/Edge/Ardia on port 9223 with its own profile
 mxtp cookies launch --browser chromium --port 9300
+mxtp cookies launch --browser ardia --headless          # headless sink (--headless=new --disable-gpu --disable-dev-shm-usage)
+mxtp cookies launch --headless --no-sandbox             # explicit opt-in --no-sandbox for Linux containers only
 ```
 
-`mxtp cookies launch` (or **Open synced browser** in the Mixtape desktop app) starts an installed Chromium browser bound to `127.0.0.1` with a dedicated `--user-data-dir` under Mixtape's state folder (required by Chrome/Chromium 136+, which ignores `--remote-debugging-port` on the default profile) and injects kept cookies immediately. Fresh browser launches always run a full reconciliation so session cookies and anything lost while the browser was closed are restored right away. While the browser stays open, `mxtp` verifies injected cookies against Chrome's live cookie jar (metadata only — never reading values back) and automatically heals missing non-expired, non-device-bound cookies if Chrome drops them after a crash or clear. To save a custom default DevTools port in `client.toml`, you can run `mxtp cookies enable --sink --cdp-port 9300`.
+`mxtp cookies launch` (or **Open synced browser** in the Mixtape desktop app) starts an installed Chromium-family browser (Chrome, Chromium, Brave, Edge, or Ardia) bound to `127.0.0.1` with a dedicated `--user-data-dir` under Mixtape's state folder (required by Chrome/Chromium 136+, which ignores `--remote-debugging-port` on the default profile) and injects kept cookies immediately. Pass `--headless` on servers or containers without a display; `--no-sandbox` is never enabled by default and is available only as an explicit opt-in for Linux containers. Fresh browser launches always run a full reconciliation so session cookies and anything lost while the browser was closed are restored right away. While the browser stays open, `mxtp` verifies injected cookies against Chrome's live cookie jar (metadata only — never reading values back) and automatically heals missing non-expired, non-device-bound cookies if Chrome drops them after a crash or clear. To save a custom default DevTools port in `client.toml`, you can run `mxtp cookies enable --sink --cdp-port 9300`.
 
 Before sending any cookie, `mxtp` checks that the browser listening on `127.0.0.1:<port>` runs as your own OS user. It never connects to any other address.
+
+### Cookie-blind browser MCP (`mxtp cookies browser-mcp`)
+
+To give an AI agent access to your signed-in sink browser without handing it raw DevTools, arbitrary JavaScript execution, or raw cookies, run Mixtape's pure-Go cookie-blind browser MCP server:
+
+```sh
+mxtp cookies browser-mcp                                # stdio JSON-RPC 2.0 MCP server (default)
+mxtp cookies browser-mcp --listen 127.0.0.1:9225        # loopback HTTP JSON-RPC 2.0 MCP server
+mxtp cookies browser-mcp --listen 0.0.0.0:9225 --auth-token-file /run/secrets/browser-mcp.token
+```
+
+- **Cookie-blind & zero JS execution:** Exposes 8 minimal tools (`browser_navigate`, `browser_snapshot`, `browser_click`, `browser_fill`, `browser_press_key`, `browser_scroll`, `browser_screenshot`, `browser_status`) strictly over UID-checked loopback CDP `Target`, `Page`, `Accessibility`, `DOM`, and `Input`. It never invokes `Runtime.*`, `Network.*`, `Storage.*`, `Debugger.*`, or `Page.getResourceContent`.
+- **Live allowlist & redirect guard:** Checks `<stateDir>/cookies.json` on every tool call so revoking a site on the hub cuts off the active tab immediately (resetting it to `about:blank`). Only `https://` URLs on currently allowlisted domains with public IPs are allowed; the Mixtape Hub host, embedded URL credentials, non-`https://` schemes, and private/loopback/link-local/Tailscale IPs are always refused.
+- **Redacted outputs & fail-closed HTTP:** Password inputs are redacted as `[redacted]`, secrets in page text and titles are masked, filled text is never echoed back, query/fragment strings are stripped from returned URLs, HTTP requests with an `Origin` header receive `403 Forbidden`, and binding `--listen` to any non-loopback address requires a regular, symlink-free `0600` `--auth-token-file` verified in constant time.
 
 Local cookie settings live in `[cookies]` in `~/.config/mixtape/client.toml` (`source`, `cdp-port`, `browsers`). You can also toggle local Source consent, open a synced browser, and trigger an immediate cookie sync directly from the **Browser sign-ins** card in the Mixtape desktop companion app. Withdraw local source consent with `mxtp cookies disable --source` (or flip the switch off in the desktop app). To stop a sink, set its role to **Off** on the hub (or run `mxtp cookies disable --sink` to remove injected cookies locally while the browser is open).
 
