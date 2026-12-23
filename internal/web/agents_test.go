@@ -1301,7 +1301,8 @@ func TestHubAgentsFlow4TwoWayModeConflictsAndPlanHashPush(t *testing.T) {
 	env := newTestHub(t)
 	env.enrolAndSignIn()
 
-	// 1. Seed local-only OpenBot (must refuse two-way) and local GrokBot (eligible for two-way + push-queue).
+	// 1. Seed local-only OpenBot (supports two-way INSTRUCTIONS.md-only push; memory/* and openbot.db stay read-only)
+	// and local GrokBot (eligible for two-way + push-queue).
 	seedAgentWorkspaceCustom(t, env, coreagents.WorkspaceConfig{
 		Slug:        "local-openbot",
 		Provider:    coreagents.ProviderOpenBot,
@@ -1310,6 +1311,7 @@ func TestHubAgentsFlow4TwoWayModeConflictsAndPlanHashPush(t *testing.T) {
 		Machine:     "workstation",
 	}, map[string]string{
 		"INSTRUCTIONS.md": "# Local OpenBot\n",
+		"memory/note.md":  "# Local OpenBot Memory\n",
 	})
 	seedAgentWorkspaceCustom(t, env, coreagents.WorkspaceConfig{
 		Slug:        "grok-studio",
@@ -1351,7 +1353,9 @@ func TestHubAgentsFlow4TwoWayModeConflictsAndPlanHashPush(t *testing.T) {
 		}
 	}
 
-	// 4. Local-only OpenBot page shows backup-only explanation and refuses two-way mode upgrade.
+	// 4. Local-only OpenBot allows opt-in two-way upgrade for INSTRUCTIONS.md-only push,
+	// excludes non-INSTRUCTIONS.md files (e.g. memory/note.md) from push previews/pushes
+	// while keeping openbot.db untouched, and downgrades cleanly back to backup.
 	resp, obHTML := env.do(http.MethodGet, "/agents/local-openbot", nil, nil)
 	if resp.StatusCode != http.StatusOK || !strings.Contains(obHTML, "openbot.db") {
 		t.Fatalf("GET /agents/local-openbot missing openbot.db backup-only guidance: status=%d", resp.StatusCode)
@@ -1364,8 +1368,96 @@ func TestHubAgentsFlow4TwoWayModeConflictsAndPlanHashPush(t *testing.T) {
 		"Content-Type": "application/x-www-form-urlencoded",
 		"Origin":       env.origin,
 	})
-	if obModeResp.StatusCode != http.StatusBadRequest || !strings.Contains(obModeBody, "openbot.db") {
-		t.Fatalf("POST /agents/local-openbot/mode = %d body=%s, want 400 mentioning openbot.db", obModeResp.StatusCode, obModeBody)
+	if obModeResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /agents/local-openbot/mode = %d body=%s, want 303", obModeResp.StatusCode, obModeBody)
+	}
+	obCfgRaw, readCfgErr := os.ReadFile(filepath.Join(env.state.Sources.Knowledge, "workspaces", "local-openbot", "workspace.toml"))
+	if readCfgErr != nil {
+		t.Fatalf("read local-openbot workspace.toml: %v", readCfgErr)
+	}
+	if !strings.Contains(string(obCfgRaw), `mode = "two-way"`) {
+		t.Fatalf("local-openbot workspace.toml missing mode = \"two-way\":\n%s", string(obCfgRaw))
+	}
+
+	obPrevResp, obPrevBody := env.do(http.MethodPost, "/agents/local-openbot/push/preview", strings.NewReader(`{}`), map[string]string{
+		"Content-Type":   "application/json",
+		"Accept":         "application/json",
+		"Origin":         env.origin,
+		"X-Mixtape-CSRF": env.csrf,
+	})
+	if obPrevResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /agents/local-openbot/push/preview = %d body=%s", obPrevResp.StatusCode, obPrevBody)
+	}
+	var obPrev struct {
+		PlanHash   string   `json:"plan_hash"`
+		CanExecute bool     `json:"can_execute"`
+		Transport  string   `json:"transport"`
+		Warnings   []string `json:"warnings"`
+		Items      []struct {
+			RelPath string `json:"rel_path"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal([]byte(obPrevBody), &obPrev); err != nil {
+		t.Fatalf("unmarshal local-openbot preview: %v", err)
+	}
+	if !obPrev.CanExecute || obPrev.PlanHash == "" || obPrev.Transport != "push-queue" {
+		t.Fatalf("unexpected local-openbot preview: %+v", obPrev)
+	}
+	if len(obPrev.Items) != 1 || obPrev.Items[0].RelPath != "INSTRUCTIONS.md" {
+		t.Fatalf("local-openbot preview items = %+v, want only INSTRUCTIONS.md (memory/note.md excluded)", obPrev.Items)
+	}
+	if !strings.Contains(strings.Join(obPrev.Warnings, "\n"), "memory/note.md") || !strings.Contains(strings.Join(obPrev.Warnings, "\n"), "openbot.db") {
+		t.Fatalf("local-openbot preview warnings = %v, want warning mentioning memory/note.md and openbot.db", obPrev.Warnings)
+	}
+
+	obExecBody, obMarshalErr := json.Marshal(map[string]string{"plan_hash": obPrev.PlanHash})
+	if obMarshalErr != nil {
+		t.Fatalf("marshal local-openbot push body: %v", obMarshalErr)
+	}
+	obExecResp, obExecRespBody := env.do(http.MethodPost, "/agents/local-openbot/push", bytes.NewReader(obExecBody), map[string]string{
+		"Content-Type":   "application/json",
+		"Accept":         "application/json",
+		"Origin":         env.origin,
+		"X-Mixtape-CSRF": env.csrf,
+	})
+	if obExecResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /agents/local-openbot/push = %d body=%s", obExecResp.StatusCode, obExecRespBody)
+	}
+	var obExec struct {
+		Queued bool   `json:"queued"`
+		PushID string `json:"push_id"`
+		Pushed int    `json:"pushed"`
+	}
+	if err := json.Unmarshal([]byte(obExecRespBody), &obExec); err != nil {
+		t.Fatalf("unmarshal local-openbot push result: %v", err)
+	}
+	if !obExec.Queued || obExec.Pushed != 1 || obExec.PushID == "" {
+		t.Fatalf("unexpected local-openbot push result: %+v", obExec)
+	}
+	queuedRaw, readQueueErr := os.ReadFile(filepath.Join(env.stateDir, "agents", "push-queue", obExec.PushID+".json"))
+	if readQueueErr != nil {
+		t.Fatalf("read local-openbot queued push payload: %v", readQueueErr)
+	}
+	if !strings.Contains(string(queuedRaw), `"INSTRUCTIONS.md"`) || strings.Contains(string(queuedRaw), `"memory/note.md"`) || strings.Contains(string(queuedRaw), "openbot.db") {
+		t.Fatalf("local-openbot queued push payload leaked non-INSTRUCTIONS file: %s", string(queuedRaw))
+	}
+
+	obDownResp, obDownBody := env.do(http.MethodPost, "/agents/local-openbot/mode", strings.NewReader(url.Values{
+		"csrf": {env.csrf},
+		"mode": {"backup"},
+	}.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+	})
+	if obDownResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("reset local-openbot to backup = %d body=%s, want 303", obDownResp.StatusCode, obDownBody)
+	}
+	obCfgAfter, readAfterErr := os.ReadFile(filepath.Join(env.state.Sources.Knowledge, "workspaces", "local-openbot", "workspace.toml"))
+	if readAfterErr != nil {
+		t.Fatalf("read local-openbot workspace.toml after reset: %v", readAfterErr)
+	}
+	if !strings.Contains(string(obCfgAfter), `mode = "backup"`) {
+		t.Fatalf("local-openbot workspace.toml after reset missing mode = \"backup\":\n%s", string(obCfgAfter))
 	}
 
 	// 5. Upgrade GrokBot backup -> two-way requires confirm=1.

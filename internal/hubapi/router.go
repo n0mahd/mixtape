@@ -79,6 +79,7 @@ func RegisterRoutes(mux *http.ServeMux, s *State) {
 	mux.HandleFunc("POST /api/admin/agents/{slug}/migrate/undo", s.HandleAdminAgentMigrateUndo)
 	mux.HandleFunc("GET /api/admin/agents/{slug}/bundle.zip", s.HandleAdminAgentBundleZip)
 	mux.HandleFunc("POST /api/admin/agents/{slug}/mode", s.HandleAdminAgentMode)
+	mux.HandleFunc("PUT /api/admin/agents/{slug}/skills", s.HandleAdminAgentSkills)
 	mux.HandleFunc("POST /api/admin/agents/{slug}/conflicts/resolve", s.HandleAdminAgentResolveConflict)
 	mux.HandleFunc("POST /api/admin/agents/{slug}/push/preview", s.HandleAdminAgentPushPreview)
 	mux.HandleFunc("POST /api/admin/agents/{slug}/push", s.HandleAdminAgentPush)

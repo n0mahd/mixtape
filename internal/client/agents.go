@@ -18,6 +18,7 @@ import (
 
 	"github.com/n0mahd/mixtape/internal/agents"
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
+	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/core/secret"
 	"github.com/n0mahd/mixtape/internal/safefs"
@@ -194,21 +195,33 @@ func RunLocalAgentsSync(ctx context.Context, paths Paths, httpClient *HubHTTPCli
 	if pushErr != nil {
 		return fmt.Errorf("agent pending pushes: %w", pushErr)
 	}
+	skillsSynced, skillSyncErr := syncAgentNativeSkills(ctx, paths, cfg, pushSlugFilter, sqlite3Flag)
+	if skillSyncErr != nil {
+		return fmt.Errorf("agent native skills sync: %w", skillSyncErr)
+	}
 
 	if asJSON {
-		if len(results) == 1 && pushedApplied == 0 {
+		if len(results) == 1 && pushedApplied == 0 && skillsSynced == 0 {
 			return writePrettyJSON(stdout, results[0])
 		}
 		if len(results) == 1 {
-			return writePrettyJSON(stdout, map[string]any{
+			outMap := map[string]any{
 				"result":         results[0],
 				"pushes_applied": pushedApplied,
-			})
+			}
+			if skillsSynced > 0 {
+				outMap["skills_synced"] = skillsSynced
+			}
+			return writePrettyJSON(stdout, outMap)
 		}
-		return writePrettyJSON(stdout, map[string]any{
+		outMap := map[string]any{
 			"results":        results,
 			"pushes_applied": pushedApplied,
-		})
+		}
+		if skillsSynced > 0 {
+			outMap["skills_synced"] = skillsSynced
+		}
+		return writePrettyJSON(stdout, outMap)
 	}
 	for _, res := range results {
 		writeFmt(stdout, "Synced %s: written=%d skipped=%d conflicted=%d removed=%d\n",
@@ -219,6 +232,9 @@ func RunLocalAgentsSync(ctx context.Context, paths Paths, httpClient *HubHTTPCli
 	}
 	if pushedApplied > 0 {
 		writeFmt(stdout, "Applied %d queued two-way agent push(es).\n", pushedApplied)
+	}
+	if skillsSynced > 0 {
+		writeFmt(stdout, "Synced %d native agent skill change(s).\n", skillsSynced)
 	}
 	return nil
 }
@@ -841,7 +857,7 @@ func applyOnePendingAgentPush(
 		return ackFailure("refused push: local client.toml does not enable allow_push for this workspace")
 	}
 
-	// Never mutate OpenBot local SQLite databases (openbot.db).
+	// Validate provider match across client.toml entry and push payload.
 	entryProv := coreagents.ProviderOpenBot
 	if strings.TrimSpace(entry.Provider) != "" {
 		parsed, pErr := coreagents.ParseProviderKind(entry.Provider)
@@ -850,10 +866,7 @@ func applyOnePendingAgentPush(
 		}
 		entryProv = parsed
 	}
-	if push.Provider == coreagents.ProviderOpenBot || entryProv == coreagents.ProviderOpenBot {
-		return ackFailure("refused push: local OpenBot workspaces are backup-only and never modified")
-	}
-	if push.Provider != entryProv || (push.Provider != coreagents.ProviderGrokBot && push.Provider != coreagents.ProviderMuse) {
+	if push.Provider != entryProv || !push.Provider.Valid() {
 		return ackFailure("refused push: local provider does not match push target")
 	}
 
@@ -872,7 +885,7 @@ func applyOnePendingAgentPush(
 		return ackFailure("refused push: synced workspace provider does not match push target")
 	}
 
-	// Independent secret + path validation across every file BEFORE touching disk.
+	// Independent secret + path + OpenBot allowlist validation across every file BEFORE touching disk.
 	if len(push.Files) == 0 {
 		if ackErr := httpClient.AckAgentPush(ctx, cfg.Hub, cfg.Token, push.PushID, true, "", nil); ackErr != nil {
 			return false
@@ -886,13 +899,17 @@ func applyOnePendingAgentPush(
 		if pErr := coreagents.ValidateIndexedMarkdownPath(rf.RelPath); pErr != nil {
 			return ackFailure("refused push: invalid target file path")
 		}
+		if push.Provider == coreagents.ProviderOpenBot && rf.RelPath != coreagents.InstructionsFile {
+			return ackFailure("refused push: local OpenBot push only permits INSTRUCTIONS.md; memory, routines, channels, mcp-servers, and openbot.db are read-only backup")
+		}
 		if _, hasSecret := secret.FirstLine(rf.Content); hasSecret {
 			return ackFailure("refused push: secret-shaped content detected before write")
 		}
 	}
 
 	dataDir, ok := entry.DataDirPath(paths.Home)
-	if !ok {
+	wsDir, _ := entry.WorkspaceDirPath(paths.Home)
+	if !ok && (push.Provider != coreagents.ProviderOpenBot || wsDir == "") {
 		return ackFailure("refused push: local agent directory is unavailable")
 	}
 	backupBase := paths.Replaced
@@ -914,7 +931,7 @@ func applyOnePendingAgentPush(
 		}
 		applyErr = prov.Push(ctx, wsCfg, nil, push.Files)
 	case coreagents.ProviderMuse:
-		shareDir, _ := entry.WorkspaceDirPath(paths.Home)
+		shareDir := wsDir
 		if shareDir == "" {
 			shareDir = discoverLocalMuseShareSkillsDir(paths.Home)
 		}
@@ -926,7 +943,15 @@ func applyOnePendingAgentPush(
 		}
 		applyErr = prov.Push(ctx, wsCfg, nil, push.Files)
 	case coreagents.ProviderOpenBot:
-		return ackFailure("refused push: local OpenBot workspaces are backup-only and never modified")
+		if strings.TrimSpace(wsCfg.ExternalID) == "" && strings.TrimSpace(entry.ExternalID) != "" {
+			wsCfg.ExternalID = strings.TrimSpace(entry.ExternalID)
+		}
+		prov := &agents.OpenBotProvider{
+			DataDir:      dataDir,
+			WorkspaceDir: wsDir,
+			BackupDir:    backupDir,
+		}
+		applyErr = prov.Push(ctx, wsCfg, nil, push.Files)
 	default:
 		return ackFailure("refused push: unsupported local push provider")
 	}
@@ -980,6 +1005,151 @@ func loadSyncedWorkspaceConfig(paths Paths, slug kernel.Slug) (coreagents.Worksp
 		return coreagents.WorkspaceConfig{}, true, parseErr
 	}
 	return cfg, true, nil
+}
+
+// buildSyncedLocalSkillCatalog builds a map of validated skill slug -> local
+// synced source directory from Mixtape's local synced knowledge/skills/ and
+// public-skills/ mirrors (knowledge takes precedence on collision, matching ReadDesired).
+func buildSyncedLocalSkillCatalog(paths Paths) map[kernel.Slug]string {
+	if strings.TrimSpace(paths.Sources) == "" {
+		return nil
+	}
+	var (
+		problems []string
+		typed    []catalog.ReportedProblem
+	)
+	out := make(map[kernel.Slug]string)
+
+	knowledgeDir := filepath.Join(paths.Sources, "knowledge")
+	if store.IsRealDir(filepath.Join(knowledgeDir, "skills")) {
+		for name, dir := range skillsIn(filepath.Join(knowledgeDir, "skills"), knowledgeDir, &problems, &typed) {
+			if sk, err := kernel.NewSlug(name); err == nil {
+				out[sk] = dir
+			}
+		}
+	}
+	publicDir := filepath.Join(paths.Sources, "public-skills")
+	if store.IsRealDir(publicDir) {
+		for name, dir := range skillsIn(publicDir, publicDir, &problems, &typed) {
+			if sk, err := kernel.NewSlug(name); err == nil {
+				if _, exists := out[sk]; !exists {
+					out[sk] = dir
+				}
+			}
+		}
+	}
+	return out
+}
+
+// syncAgentNativeSkills materializes and prunes per-agent native skills across
+// OpenBot, GrokBot, and Muse for every connected workspace that satisfies dual
+// consent: explicit client.toml [[agents]] allow_push = true AND local synced
+// workspace.toml mode = "two-way".
+func syncAgentNativeSkills(
+	ctx context.Context,
+	paths Paths,
+	cfg Config,
+	slugFilter string,
+	sqlite3Bin string,
+) (int, error) {
+	if !hasOptInPushEntries(cfg.Agents) {
+		return 0, nil
+	}
+	skillCatalog := buildSyncedLocalSkillCatalog(paths)
+	changed := 0
+	var errs []error
+
+	for _, entry := range cfg.Agents {
+		if ctx.Err() != nil {
+			errs = append(errs, ctx.Err())
+			return changed, errors.Join(errs...)
+		}
+		if !entry.AllowPush {
+			continue
+		}
+		slug, slugErr := kernel.NewSlug(strings.TrimSpace(entry.Slug))
+		if slugErr != nil {
+			continue
+		}
+		if slugFilter != "" && string(slug) != slugFilter {
+			continue
+		}
+
+		wsCfg, wsPresent, wsErr := loadSyncedWorkspaceConfig(paths, slug)
+		if wsErr != nil {
+			errs = append(errs, fmt.Errorf("agent %s: %w", slug, wsErr))
+			continue
+		}
+		if !wsPresent || wsCfg.Paused || wsCfg.Mode != coreagents.SyncModeTwoWay {
+			continue
+		}
+
+		entryProv := coreagents.ProviderOpenBot
+		if strings.TrimSpace(entry.Provider) != "" {
+			parsed, pErr := coreagents.ParseProviderKind(entry.Provider)
+			if pErr != nil {
+				errs = append(errs, fmt.Errorf("agent %s: %w", slug, pErr))
+				continue
+			}
+			entryProv = parsed
+		}
+		if entryProv != wsCfg.Provider {
+			continue
+		}
+
+		var providerRoot string
+		switch wsCfg.Provider {
+		case coreagents.ProviderOpenBot:
+			dataDir, okData := entry.DataDirPath(paths.Home)
+			wsDir, _ := entry.WorkspaceDirPath(paths.Home)
+			if !okData && wsDir == "" {
+				continue
+			}
+			extID := strings.TrimSpace(wsCfg.ExternalID)
+			if extID == "" {
+				extID = strings.TrimSpace(entry.ExternalID)
+			}
+			resolvedWS, dbProvName, resErr := agents.ResolveOpenBotAgentWorkspace(ctx, agents.OpenBotCollectOptions{
+				DataDir:      dataDir,
+				WorkspaceDir: wsDir,
+				ExternalID:   extID,
+				DisplayName:  wsCfg.DisplayName,
+				Slug:         string(wsCfg.Slug),
+				SQLite3Bin:   sqlite3Bin,
+			})
+			if resErr != nil {
+				errs = append(errs, fmt.Errorf("agent %s: %w", slug, resErr))
+				continue
+			}
+			if resolvedWS == "" {
+				continue
+			}
+			providerRoot = resolvedWS
+			if strings.TrimSpace(wsCfg.ProviderName) == "" && dbProvName != "" {
+				wsCfg.ProviderName = dbProvName
+			}
+		case coreagents.ProviderGrokBot, coreagents.ProviderMuse:
+			dataDir, okData := entry.DataDirPath(paths.Home)
+			if !okData || dataDir == "" {
+				continue
+			}
+			providerRoot = dataDir
+		default:
+			continue
+		}
+
+		res, syncErr := agents.SyncAgentNativeSkills(ctx, agents.NativeSkillSyncOptions{
+			Workspace:    wsCfg,
+			ProviderRoot: providerRoot,
+			SkillCatalog: skillCatalog,
+		})
+		if syncErr != nil {
+			errs = append(errs, fmt.Errorf("agent %s: %w", slug, syncErr))
+			continue
+		}
+		changed += len(res.Written) + len(res.Pruned)
+	}
+	return changed, errors.Join(errs...)
 }
 
 // sanitizeLocalPushAckError maps local push errors to calm, secret-free,
@@ -1075,6 +1245,14 @@ func runAgentSyncLoopWith(ctx context.Context, paths Paths, httpClient *HubHTTPC
 		}
 		if hasOptInPushEntries(freshCfg.Agents) && ctx.Err() == nil {
 			if applied, pushErr := runPendingAgentPushes(ctx, paths, freshCfg, httpClient, ""); pushErr == nil && applied > 0 {
+				ranAny = true
+			}
+			if synced, skillErr := syncAgentNativeSkills(ctx, paths, freshCfg, "", ""); skillErr != nil {
+				writeFmt(os.Stderr, "agent native skills sync error: %v\n", skillErr)
+				if synced > 0 {
+					ranAny = true
+				}
+			} else if synced > 0 {
 				ranAny = true
 			}
 		}

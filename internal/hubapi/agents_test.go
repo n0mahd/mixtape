@@ -2271,3 +2271,277 @@ func TestAPIAgentsSyncAutoHealPrunesCrossAgentFiles(t *testing.T) {
 		t.Fatalf("expected routines/alpha-check.md preserved on already-scoped workspace, statErr=%v", statErr)
 	}
 }
+
+func TestAdminAgentSkillsPutAuthValidationAndCommit(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+
+	// Connect a workspace first.
+	createReq := newReq(http.MethodPost, "/api/admin/agents", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"slug":     "skill-agent",
+		"provider": "openbot",
+		"machine":  "workstation",
+	})))
+	createReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	if rec := th.do(createReq); rec.Code != http.StatusOK {
+		t.Fatalf("connect skill-agent status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 1. Unauthenticated malformed JSON -> 401 (auth checked BEFORE decoding body).
+	unauthReq := newReq(http.MethodPut, "/api/admin/agents/skill-agent/skills", bytes.NewReader([]byte(`{not-json`)))
+	if rec := th.do(unauthReq); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated malformed request, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Owner session without CSRF -> 403.
+	noCSRF := newReq(http.MethodPut, "/api/admin/agents/skill-agent/skills", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"skills": []string{"alpha"},
+	})))
+	noCSRF.Header.Set("Cookie", th.session)
+	noCSRF.Header.Set("Origin", testOrigin)
+	if rec := th.do(noCSRF); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for owner session without CSRF, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Validation checks via CLI admin token: missing skills key, bad slug, >MaxSkills, unknown workspace.
+	missingField := newReq(http.MethodPut, "/api/admin/agents/skill-agent/skills", bytes.NewReader([]byte(`{}`)))
+	missingField.Header.Set("Authorization", "Bearer "+th.cliToken)
+	if rec := th.do(missingField); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for missing skills field, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	badSlug := newReq(http.MethodPut, "/api/admin/agents/skill-agent/skills", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"skills": []string{"Bad_Slug"},
+	})))
+	badSlug.Header.Set("Authorization", "Bearer "+th.cliToken)
+	if rec := th.do(badSlug); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid skill slug, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	tooMany := make([]string, coreagents.MaxSkills+1)
+	for i := range tooMany {
+		tooMany[i] = "skill-" + strconv.Itoa(i)
+	}
+	overCap := newReq(http.MethodPut, "/api/admin/agents/skill-agent/skills", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"skills": tooMany,
+	})))
+	overCap.Header.Set("Authorization", "Bearer "+th.cliToken)
+	if rec := th.do(overCap); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >MaxSkills, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	missingWS := newReq(http.MethodPut, "/api/admin/agents/does-not-exist/skills", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"skills": []string{"alpha"},
+	})))
+	missingWS.Header.Set("Authorization", "Bearer "+th.cliToken)
+	if rec := th.do(missingWS); rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown workspace, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Valid CLI PUT deduplicates, sorts, writes workspace.toml, and commits with Mixtape-Change: agent-skills.
+	putCLI := newReq(http.MethodPut, "/api/admin/agents/skill-agent/skills", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"skills": []string{"zeta-skill", "alpha-skill", "zeta-skill"},
+	})))
+	putCLI.Header.Set("Authorization", "Bearer "+th.cliToken)
+	recCLI := th.do(putCLI)
+	if recCLI.Code != http.StatusOK {
+		t.Fatalf("PUT skills (CLI) status=%d body=%s", recCLI.Code, recCLI.Body.String())
+	}
+	var respCLI map[string]any
+	if err := json.Unmarshal(recCLI.Body.Bytes(), &respCLI); err != nil {
+		t.Fatalf("unmarshal CLI skills resp: %v", err)
+	}
+	gotSkills := mustSlice(t, respCLI["skills"], "skills")
+	if len(gotSkills) != 2 || gotSkills[0] != "alpha-skill" || gotSkills[1] != "zeta-skill" {
+		t.Fatalf("expected deduplicated sorted skills [alpha-skill zeta-skill], got %+v", gotSkills)
+	}
+	rawCfg, err := os.ReadFile(filepath.Join(th.knowledge, "workspaces", "skill-agent", "workspace.toml")) //nolint:gosec // test file
+	if err != nil {
+		t.Fatalf("read workspace.toml: %v", err)
+	}
+	if !strings.Contains(string(rawCfg), `skills = ["alpha-skill", "zeta-skill"]`) {
+		t.Fatalf("workspace.toml missing canonical skills array:\n%s", string(rawCfg))
+	}
+	commitMsg := runGitTest(t, th.knowledge, "log", "-1", "--format=%B")
+	if !strings.Contains(commitMsg, "Mixtape-Change: agent-skills") {
+		t.Fatalf("expected Mixtape-Change: agent-skills trailer in commit message:\n%s", commitMsg)
+	}
+	if !strings.Contains(commitMsg, "Mixtape-Agent: skill-agent") {
+		t.Fatalf("expected Mixtape-Agent: skill-agent trailer in commit message:\n%s", commitMsg)
+	}
+	if !strings.Contains(commitMsg, "Mixtape-Cli-Token: ") {
+		t.Fatalf("expected Mixtape-Cli-Token: audit trailer in CLI commit message:\n%s", commitMsg)
+	}
+
+	// 5. Owner browser session (+ CSRF + same-origin) updates skills cleanly (and clearing with [] works).
+	maskedCSRF := webauth.MaskCSRF(th.csrf)
+	putOwner := newReq(http.MethodPut, "/api/admin/agents/skill-agent/skills", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"skills": []string{},
+	})))
+	putOwner.Header.Set("Cookie", th.session)
+	putOwner.Header.Set("Origin", testOrigin)
+	putOwner.Header.Set("X-Mixtape-CSRF", maskedCSRF)
+	recOwner := th.do(putOwner)
+	if recOwner.Code != http.StatusOK {
+		t.Fatalf("PUT skills (owner clear) status=%d body=%s", recOwner.Code, recOwner.Body.String())
+	}
+	ownerCommitMsg := runGitTest(t, th.knowledge, "log", "-1", "--format=%B")
+	if !strings.Contains(ownerCommitMsg, "Mixtape-Change: agent-skills") || strings.Contains(ownerCommitMsg, "Mixtape-Cli-Token:") {
+		t.Fatalf("unexpected owner commit trailers:\n%s", ownerCommitMsg)
+	}
+	var respOwner map[string]any
+	if uErr := json.Unmarshal(recOwner.Body.Bytes(), &respOwner); uErr != nil {
+		t.Fatalf("unmarshal owner skills resp: %v", uErr)
+	}
+	if len(mustSlice(t, respOwner["skills"], "skills")) != 0 {
+		t.Fatalf("expected empty skills after clear, got %+v", respOwner["skills"])
+	}
+	rawCfgCleared, err := os.ReadFile(filepath.Join(th.knowledge, "workspaces", "skill-agent", "workspace.toml")) //nolint:gosec // test file
+	if err != nil {
+		t.Fatalf("read cleared workspace.toml: %v", err)
+	}
+	if strings.Contains(string(rawCfgCleared), "skills =") {
+		t.Fatalf("expected skills key omitted when cleared:\n%s", string(rawCfgCleared))
+	}
+}
+
+func TestLocalOpenBotTwoWayInstructionsAllowlist(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+
+	paired, err := th.state.Writer.Clients.Pair("machine-ob", "dev", "")
+	if err != nil {
+		t.Fatalf("pair machine-ob: %v", err)
+	}
+
+	// Connect a local OpenBot workspace (no Endpoint).
+	createReq := newReq(http.MethodPost, "/api/admin/agents", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"slug":        "ob-local",
+		"provider":    "openbot",
+		"machine":     "machine-ob",
+		"external_id": "ag-local-1",
+	})))
+	createReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	if rec := th.do(createReq); rec.Code != http.StatusOK {
+		t.Fatalf("connect ob-local status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Seed baseline via POST /api/agents/sync.
+	syncReq := newReq(http.MethodPost, "/api/agents/sync", bytes.NewReader(mustMarshalJSON(t, AgentSyncRequest{
+		Slug: "ob-local",
+		Snapshot: coreagents.RemoteSnapshot{
+			Provider:          coreagents.ProviderOpenBot,
+			ExternalID:        "ag-local-1",
+			FetchedAt:         1700000100,
+			CompleteInventory: true,
+			Files: []coreagents.RemoteFile{
+				{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "# Base Instructions\n"},
+				{RelPath: "memory/ops.md", Kind: coreagents.FileKindMemory, Content: "# Base Memory\n"},
+				{RelPath: "routines/daily.md", Kind: coreagents.FileKindRoutine, Content: "# Base Routine\n"},
+			},
+		},
+	})))
+	syncReq.Header.Set("Authorization", "Bearer "+paired.Token)
+	if rec := th.do(syncReq); rec.Code != http.StatusOK {
+		t.Fatalf("seed sync status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 1. Trust asymmetry still holds: CLI token cannot upgrade local OpenBot to two-way.
+	cliUp := newReq(http.MethodPost, "/api/admin/agents/ob-local/mode", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"mode":    "two-way",
+		"confirm": true,
+	})))
+	cliUp.Header.Set("Authorization", "Bearer "+th.cliToken)
+	if rec := th.do(cliUp); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for CLI upgrade on local OpenBot, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Owner passkey session + CSRF + confirm=true CAN upgrade local OpenBot to two-way!
+	maskedCSRF := webauth.MaskCSRF(th.csrf)
+	ownerUp := newReq(http.MethodPost, "/api/admin/agents/ob-local/mode", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"mode":    "two-way",
+		"confirm": true,
+	})))
+	ownerUp.Header.Set("Cookie", th.session)
+	ownerUp.Header.Set("Origin", testOrigin)
+	ownerUp.Header.Set("X-Mixtape-CSRF", maskedCSRF)
+	if rec := th.do(ownerUp); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for owner passkey upgrade on local OpenBot, got %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Edit INSTRUCTIONS.md, memory/ops.md, and routines/daily.md locally in Knowledge.
+	wsDir := filepath.Join(th.knowledge, "workspaces", "ob-local")
+	if err := os.WriteFile(filepath.Join(wsDir, "INSTRUCTIONS.md"), []byte("# Updated Instructions\n"), 0o600); err != nil {
+		t.Fatalf("edit INSTRUCTIONS.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "memory", "ops.md"), []byte("# Local Memory Drift\n"), 0o600); err != nil {
+		t.Fatalf("edit memory/ops.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "routines", "daily.md"), []byte("# Local Routine Drift\n"), 0o600); err != nil {
+		t.Fatalf("edit routines/daily.md: %v", err)
+	}
+	runGitTest(t, th.knowledge, "add", "workspaces/ob-local")
+	runGitTest(t, th.knowledge, "commit", "-q", "-m", "Edit local OpenBot files")
+
+	// 4. Push preview includes ONLY INSTRUCTIONS.md (refusing memory/ops.md and routines/daily.md as read-only backup).
+	prevReq := newReq(http.MethodPost, "/api/admin/agents/ob-local/push/preview", nil)
+	prevReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	prevRec := th.do(prevReq)
+	if prevRec.Code != http.StatusOK {
+		t.Fatalf("push/preview status=%d body=%s", prevRec.Code, prevRec.Body.String())
+	}
+	var prev map[string]any
+	if err := json.Unmarshal(prevRec.Body.Bytes(), &prev); err != nil {
+		t.Fatalf("unmarshal preview: %v", err)
+	}
+	if prev["can_execute"] != true {
+		t.Fatalf("expected can_execute=true for local OpenBot INSTRUCTIONS.md push, got %+v", prev)
+	}
+	items := mustSlice(t, prev["items"], "items")
+	if len(items) != 1 {
+		t.Fatalf("expected exactly 1 pushable item (INSTRUCTIONS.md), got %+v", items)
+	}
+	item0, ok0 := items[0].(map[string]any)
+	if !ok0 || item0["rel_path"] != "INSTRUCTIONS.md" {
+		t.Fatalf("expected INSTRUCTIONS.md only, got %+v", items[0])
+	}
+	planHash := mustString(t, prev["plan_hash"], "plan_hash")
+
+	// 5. Push execute queues ONLY INSTRUCTIONS.md for machine-ob.
+	execReq := newReq(http.MethodPost, "/api/admin/agents/ob-local/push", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"plan_hash": planHash,
+	})))
+	execReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	execRec := th.do(execReq)
+	if execRec.Code != http.StatusOK {
+		t.Fatalf("push execute status=%d body=%s", execRec.Code, execRec.Body.String())
+	}
+
+	pollReq := newReq(http.MethodGet, "/api/agents/pending-pushes", nil)
+	pollReq.Header.Set("Authorization", "Bearer "+paired.Token)
+	pollRec := th.do(pollReq)
+	if pollRec.Code != http.StatusOK {
+		t.Fatalf("pending-pushes status=%d body=%s", pollRec.Code, pollRec.Body.String())
+	}
+	var pollResp struct {
+		Pushes []QueuedAgentPush `json:"pushes"`
+	}
+	if err := json.Unmarshal(pollRec.Body.Bytes(), &pollResp); err != nil {
+		t.Fatalf("unmarshal pending-pushes: %v", err)
+	}
+	if len(pollResp.Pushes) != 1 || len(pollResp.Pushes[0].Files) != 1 || pollResp.Pushes[0].Files[0].RelPath != "INSTRUCTIONS.md" {
+		t.Fatalf("expected 1 queued push with ONLY INSTRUCTIONS.md, got %+v", pollResp.Pushes)
+	}
+
+	// 6. Direct saveQueuedAgentPush defense-in-depth MUST refuse non-INSTRUCTIONS.md files for local OpenBot.
+	now := int64(nowUnix()) //nolint:gosec // current Unix timestamp fits int64
+	if err := th.state.saveQueuedAgentPush(QueuedAgentPush{
+		ID:        "abcdefabcdefabcdefabcdefabcdef01",
+		Slug:      "ob-local",
+		Provider:  coreagents.ProviderOpenBot,
+		Machine:   "machine-ob",
+		CreatedAt: now,
+		ExpiresAt: now + agentPushQueueTTLSecs,
+		Files:     []coreagents.RemoteFile{{RelPath: "memory/ops.md", Kind: coreagents.FileKindMemory, Content: "# Denied\n"}},
+	}, now); err == nil {
+		t.Fatalf("expected saveQueuedAgentPush to refuse memory/ops.md on local OpenBot")
+	}
+}
