@@ -4,10 +4,11 @@ import "strings"
 
 // CookieHint is a setup/readiness hint shown under a machine or shared hints on cookies.html.
 type CookieHint struct {
-	Warn          bool
-	Text          string
-	DesktopAction string
-	Command       string
+	Warn             bool
+	Text             string
+	DesktopAction    string
+	Command          string
+	SecondaryCommand string
 }
 
 // CookieRoleOption is one button in the 4-way machine role segmented control on cookies.html.

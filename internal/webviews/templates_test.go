@@ -311,10 +311,19 @@ func sampleCookiesPage() CookiesPage {
 					ConsentSource: true,
 					SinkLine:      "Synced 2m ago",
 					Browsers:      []Choice{{Value: "chrome", Label: "Chrome", Checked: true}, {Value: "firefox", Label: "Firefox"}},
-					Hint:          &CookieHint{Text: "Ready to sync", DesktopAction: "Open This machine", Command: "mxtp cookies sync"},
+					Hint: &CookieHint{
+						Text:             "Ready to sync",
+						DesktopAction:    "Open This machine",
+						Command:          "mxtp cookies launch",
+						SecondaryCommand: "mxtp cookies launch --headless",
+					},
 				},
 			},
-			SharedHints: []CookieHint{{Text: "Run sync from CLI", Command: "mxtp cookies sync"}},
+			SharedHints: []CookieHint{{
+				Text:             "Ready to receive on server-a. Open a synced browser in Mixtape Desktop → This machine on desktop, or run it headless on servers.",
+				Command:          "mxtp cookies launch",
+				SecondaryCommand: "mxtp cookies launch --headless",
+			}},
 			Rows: []CookieDomainRow{
 				{
 					ID:      "dom-github-com",
@@ -1913,6 +1922,37 @@ func TestOutsideLinksSingleEncodeQueryParams(t *testing.T) {
 		!strings.Contains(subOut, `href="/import/subagent/compare?key=claude-code%3A~%2F.claude%2Fagents%2Freview.md"`) &&
 		!strings.Contains(subOut, `href="/import/subagent/compare?key=claude-code%3A%7E%2F.claude%2Fagents%2Freview.md"`) {
 		t.Fatalf("subagents.html missing single-encoded compare href")
+	}
+}
+
+func TestCookiesTemplateHeadlessCLIDisclosureAndCSP(t *testing.T) {
+	eng, err := NewEngine()
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	for _, signedIn := range []bool{true, false} {
+		page := sampleCookiesPage()
+		page.Page.SignedIn = signedIn
+		out, rErr := eng.RenderString("cookies.html", page)
+		if rErr != nil {
+			t.Fatalf("render cookies.html (signedIn=%v): %v", signedIn, rErr)
+		}
+		for _, want := range []string{
+			`<details class="cli-disclosure">`,
+			`<code class="mono">mxtp cookies launch</code>`,
+			`<span class="cli-disclosure-label">Headless:</span>`,
+			`<code class="mono">mxtp cookies launch --headless</code>`,
+			`data-copy="mxtp cookies launch --headless"`,
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("cookies.html (signedIn=%v) missing %q", signedIn, want)
+			}
+		}
+		for _, forbidden := range []string{"<script>", `style="`, "onclick=", "onerror="} {
+			if strings.Contains(strings.ToLower(out), forbidden) {
+				t.Fatalf("cookies.html (signedIn=%v) contains forbidden CSP token %q", signedIn, forbidden)
+			}
+		}
 	}
 }
 
