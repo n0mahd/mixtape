@@ -10,6 +10,7 @@
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
+import zlib from "node:zlib";
 import { test, expect } from "../lib/owner.mjs";
 import { noSideScroll } from "../lib/day.mjs";
 import { pairCode } from "../lib/distribute.mjs";
@@ -649,4 +650,304 @@ test("Agent Workspaces Phase 2 (Flows 1A–4): discovery import, direct sign-in,
   } finally {
     await mockRemote.close();
   }
+});
+
+function makeValidPNG(width, height, rgbFn) {
+  const crcTable = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    crcTable[n] = c >>> 0;
+  }
+  function crc32(buf) {
+    let c = 0xffffffff;
+    for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  }
+  function chunk(type, data) {
+    const typeBuf = Buffer.from(type, "ascii");
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(Buffer.concat([typeBuf, data])), 0);
+    return Buffer.concat([len, typeBuf, data, crc]);
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth
+  ihdr[9] = 2; // RGB
+  const rawRows = [];
+  for (let y = 0; y < height; y++) {
+    const row = Buffer.alloc(1 + width * 3);
+    row[0] = 0;
+    for (let x = 0; x < width; x++) {
+      const [r, g, b] = rgbFn(x, y);
+      row[1 + x * 3] = r;
+      row[2 + x * 3] = g;
+      row[3 + x * 3] = b;
+    }
+    rawRows.push(row);
+  }
+  const idat = zlib.deflateSync(Buffer.concat(rawRows));
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk("IHDR", ihdr),
+    chunk("IDAT", idat),
+    chunk("IEND", Buffer.alloc(0)),
+  ]);
+}
+
+test("Agent Workspaces T-151b: per-agent avatars, distinct provider logos & accurate 6 MCP servers", async ({
+  owner,
+  world,
+}, testInfo) => {
+  const projectName = testInfo.project.name;
+  const cspViolations = [];
+  owner.on("console", (msg) => {
+    const txt = msg.text();
+    if (/content security policy/i.test(txt)) cspViolations.push(txt);
+  });
+
+  const sixRowMCP = [
+    "# MCP Servers",
+    "",
+    "_Read-only metadata inventory. Credentials (`headers_json`, `env_json`) are never read or backed up._",
+    "",
+    "| Name | Transport | Endpoint / Command | Enabled | Status |",
+    "|---|---|---|---|---|",
+    "| github | http | https://mcp.example.test/github | true | connected |",
+    "| linear | http | https://mcp.example.test/linear | true | connected |",
+    "| postgres | stdio | mcp-postgres | true | connected |",
+    "| slack | http | https://mcp.example.test/slack | false | paused |",
+    "| sentry | http | https://mcp.example.test/sentry | true | connected |",
+    "| figma | http | https://mcp.example.test/figma | true | connected |",
+    "",
+  ].join("\n");
+
+  const customPNG = makeValidPNG(36, 36, (x, y) => {
+    const dx = x - 18;
+    const dy = y - 18;
+    const dist = Math.sqrt(dx * dx + dy * dy);
+    if (dist < 10) return [245, 240, 232];
+    if (dist < 13) return [26, 111, 130];
+    return [24, 62, 78];
+  });
+
+  const workspaces = [
+    {
+      slug: "openbot-espresso",
+      toml: [
+        'provider = "openbot"',
+        'mode = "backup"',
+        'display_name = "OpenBot · Espresso"',
+        'machine = "workstation"',
+        'avatar_color = "#8b5e3c"',
+        'avatar_variant = "v-11223344"',
+        "",
+      ].join("\n"),
+      files: {
+        "INSTRUCTIONS.md": "# OpenBot · Espresso\n\nPrimary studio operations agent.\n",
+        "mcp-servers.md": sixRowMCP,
+      },
+    },
+    {
+      slug: "openbot-silver",
+      toml: [
+        'provider = "openbot"',
+        'mode = "backup"',
+        'display_name = "OpenBot · Silver"',
+        'machine = "workstation"',
+        'avatar_color = "#a3a3a3"',
+        'avatar_variant = "v-55667788"',
+        "",
+      ].join("\n"),
+      files: {
+        "INSTRUCTIONS.md": "# OpenBot · Silver\n\nQuiet overnight triage assistant.\n",
+      },
+    },
+    {
+      slug: "openbot-custom",
+      toml: [
+        'provider = "openbot"',
+        'mode = "backup"',
+        'display_name = "OpenBot · Custom PNG"',
+        'machine = "workstation"',
+        'avatar_file = "avatar.png"',
+        "",
+      ].join("\n"),
+      files: {
+        "INSTRUCTIONS.md": "# OpenBot · Custom PNG\n\nCustom raster avatar workspace.\n",
+        "avatar.png": customPNG,
+      },
+    },
+    {
+      slug: "grok-workflow",
+      toml: [
+        'provider = "grokbot"',
+        'mode = "backup"',
+        'display_name = "GrokBot · Workflow"',
+        'machine = "workstation"',
+        "",
+      ].join("\n"),
+      files: {
+        "INSTRUCTIONS.md": "# GrokBot · Workflow\n\nRelease verification agent.\n",
+      },
+    },
+    {
+      slug: "muse-studio",
+      toml: [
+        'provider = "muse"',
+        'mode = "backup"',
+        'display_name = "Muse · Research"',
+        'machine = "workstation"',
+        "",
+      ].join("\n"),
+      files: {
+        "INSTRUCTIONS.md": "# Muse · Research\n\nEditorial research workspace.\n",
+      },
+    },
+  ];
+
+  for (const ws of workspaces) {
+    const dir = path.join(world.knowledge, "workspaces", ws.slug);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "workspace.toml"), ws.toml, "utf8");
+    for (const [rel, content] of Object.entries(ws.files)) {
+      const dst = path.join(dir, rel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.writeFileSync(dst, content);
+    }
+  }
+  git(world, world.knowledge, "add", "workspaces");
+  git(world, world.knowledge, "commit", "-m", "Seed T-151b avatar, provider logo, and 6-row MCP table workspaces");
+
+  // Pair machine & report a discovered Muse agent so discovery card shows distinct provider logo too.
+  const m = machine(world, "workstation");
+  const { code } = await pairCode(owner);
+  const pairRes = await m.mxtp("pair", world.url, code, "--machine", "workstation");
+  expect(pairRes.code, pairRes.out).toBe(0);
+  const machineToken = readClientToken(m.home);
+
+  const hbRes = await fetch(`${world.url}/api/report`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${machineToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      at: Math.floor(Date.now() / 1000),
+      harnesses: [],
+      problems: [],
+      agents_discovered: [
+        {
+          provider: "muse",
+          external_id: "muse-disc-1",
+          display_name: "Muse Notes",
+          suggested_slug: "muse-notes",
+          role: "Research helper",
+          machine: "workstation",
+          notes_count: 5,
+          skills_count: 2,
+          routines_count: 1,
+          mcp_count: 2,
+        },
+      ],
+    }),
+  });
+  expect(hbRes.status, await hbRes.clone().text()).toBe(204);
+
+  // Sync openbot-espresso via POST /api/agents/sync so Hub invalidates its snapshot synchronously
+  // and exercises real avatar_color / avatar_variant + 6-row MCP table ingestion end to end.
+  const syncRes = await fetch(`${world.url}/api/agents/sync`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${machineToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      slug: "openbot-espresso",
+      snapshot: {
+        provider: "openbot",
+        external_id: "openbot-espresso-01",
+        avatar_color: "#8b5e3c",
+        avatar_variant: "v-11223344",
+        complete_inventory: true,
+        files: [
+          {
+            rel_path: "INSTRUCTIONS.md",
+            kind: "instruction",
+            content: "# OpenBot · Espresso\n\nPrimary studio operations agent.\n",
+          },
+          {
+            rel_path: "mcp-servers.md",
+            kind: "mcp",
+            content: sixRowMCP,
+          },
+        ],
+      },
+    }),
+  });
+  expect(syncRes.status, await syncRes.clone().text()).toBe(200);
+
+  // 1. Verify /agents list: avatars load cleanly, 6 MCP servers accurate, distinct provider logos.
+  await owner.goto("/agents");
+  await expect(owner.locator("#agents-list")).toBeVisible();
+  await expect(owner.locator("#agents-list")).toContainText("6 MCP servers");
+
+  const avatarImgs = owner.locator("#agents-list img.agent-avatar-img");
+  await expect(avatarImgs).toHaveCount(3);
+  for (let i = 0; i < 3; i++) {
+    const ok = await avatarImgs.nth(i).evaluate((img) => img.complete && img.naturalWidth > 0);
+    expect(ok, `avatar img ${i} should render cleanly`).toBe(true);
+  }
+
+  // Verify HTTP headers directly on authenticated avatar endpoint.
+  const svgResp = await owner.request.get("/agents/openbot-espresso/avatar");
+  expect(svgResp.status()).toBe(200);
+  expect(svgResp.headers()["content-type"]).toContain("image/svg+xml");
+  expect(svgResp.headers()["content-security-policy"]).toBe("default-src 'none'; sandbox");
+  expect(svgResp.headers()["x-content-type-options"]).toBe("nosniff");
+  expect(svgResp.headers()["cache-control"]).toBe("private, max-age=300");
+
+  const pngResp = await owner.request.get("/agents/openbot-custom/avatar");
+  expect(pngResp.status()).toBe(200);
+  expect(pngResp.headers()["content-type"]).toBe("image/png");
+  expect(pngResp.headers()["x-content-type-options"]).toBe("nosniff");
+  expect(pngResp.headers()["cache-control"]).toBe("private, max-age=300");
+
+  const missResp = await owner.request.get("/agents/grok-workflow/avatar");
+  expect(missResp.status()).toBe(404);
+
+  // Verify distinct provider logos on fallback rows.
+  const grokSVG = await owner.locator('#agents-list a.agent-row[href="/agents/grok-workflow"] .agent-row-icon svg').innerHTML();
+  const museSVG = await owner.locator('#agents-list a.agent-row[href="/agents/muse-studio"] .agent-row-icon svg').innerHTML();
+  expect(grokSVG).not.toBe(museSVG);
+
+  await checkViewAndCapture(owner, projectName, "t151b-01-agents-list");
+
+  // 2. Verify Sign-in modal renders 3 distinct original provider logos for OpenBot, GrokBot, Muse.
+  await owner.locator("[data-open-signin]").first().click();
+  const signInModal = owner.locator("[data-signin-modal]");
+  await expect(signInModal).toBeVisible();
+  const openbotModalSVG = await signInModal.locator('[data-signin-platform="openbot"] svg').innerHTML();
+  const grokbotModalSVG = await signInModal.locator('[data-signin-platform="grokbot"] svg').innerHTML();
+  const museModalSVG = await signInModal.locator('[data-signin-platform="muse"] svg').innerHTML();
+  expect(new Set([openbotModalSVG, grokbotModalSVG, museModalSVG]).size).toBe(3);
+
+  await checkViewAndCapture(owner, projectName, "t151b-02-signin-modal");
+  await signInModal.locator("[data-modal-close]").click();
+
+  // 3. Open /agents/openbot-espresso and verify header avatar & accurate 6 MCP servers.
+  await owner.locator('#agents-list a.agent-row[href="/agents/openbot-espresso"]').click();
+  await expect(owner).toHaveURL(/\/agents\/openbot-espresso$/);
+  const headerAvatar = owner.locator(".masthead .agent-detail-avatar img.agent-avatar-img");
+  await expect(headerAvatar).toBeVisible();
+  expect(await headerAvatar.evaluate((img) => img.complete && img.naturalWidth > 0)).toBe(true);
+  await expect(owner.locator(".agent-deck")).toContainText("6 MCP servers");
+  await expect(owner.locator(".agent-tabs a", { hasText: "MCP" })).toContainText("6");
+
+  await checkViewAndCapture(owner, projectName, "t151b-03-agent-detail-avatar");
+
+  expect(cspViolations, "zero CSP violations").toEqual([]);
 });

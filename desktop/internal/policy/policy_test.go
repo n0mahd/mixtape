@@ -555,6 +555,7 @@ func TestIsLocalFirstPathMatrix(t *testing.T) {
 		"/agents/connect",
 		"/agents/new",
 		"/agents/openbot/remove",
+		"/agents/openbot/avatar",
 		"/agents/openbot/extra",
 		"/routines/settings",
 		"/routines/new",

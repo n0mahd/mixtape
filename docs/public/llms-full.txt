@@ -1842,7 +1842,7 @@ Disconnecting a workspace from `/agents/<slug>` removes `<knowledge>/workspaces/
 
 Once connected and synced, every workspace appears in three places:
 
-- **Agents page (`/agents` and `/agents/<slug>`):** Shows each workspace's provider, backup mode, live sync badge (`Synced`, `Pending`, `Error`, or `Conflict`), last sync timestamp, file/memory/channel counts, and sanitized Markdown previews for every backed-up file.
+- **Agents page (`/agents` and `/agents/<slug>`):** Shows each workspace's per-agent avatar (synced custom raster `avatar.(png|jpg|webp)` or deterministic color avatar served via authenticated `GET/HEAD /agents/<slug>/avatar`, falling back cleanly to a distinct OpenBot, GrokBot, or Muse provider mark), backup mode, live sync badge (`Synced`, `Pending`, `Error`, or `Conflict`), last sync timestamp, accurate file/memory/skill/routine/MCP server counts, and sanitized Markdown previews for every backed-up file.
 - **Grouped scope picker on [Instructions](/instructions/) and [Memory](/memory/):** The scope switcher groups scopes cleanly into **Global**, **Projects**, and **Agents** (`?scope=agent:<slug>`), so you can inspect an agent's instruction files or memory notes right where you already work.
 - **Offline Mixtape Desktop:** Because backed-up workspace files live in your signed knowledge repo, **Mixtape Desktop** renders `/agents`, `/agents/<slug>`, and `Agents` scopes on `/instructions` and `/memory` instantaneously offline from local synced copies (`localui`), and switches smoothly to your live Hub when you click **Manage on Hub**, **Open on Hub**, or **Connect agent on Hub**.
 
@@ -1854,6 +1854,7 @@ Depending on the provider and what the external agent maintains on disk or in it
 - **Memory & channels:** `MEMORY.md`, `memory/*.md`, `channels/*.md`
 - **Routines:** `routines/*.md` (`workspaces/<slug>/routines/*.md`) — agent and channel routines with their schedules, triggers, status, and sanitized prompts/instructions (also browsable in the unified [Routines](/routines/) view alongside T3 Code scheduled tasks)
 - **Skills & MCP inventory:** `skills.md` / `skills/*.md` and a sanitized `mcp-servers.md` (or `mcp.md`) rendering `Name`, `Transport`, sanitized `Endpoint / Command` (with userinfo/query/fragment stripped and zero credentials), `Enabled`, and `Status`
+- **Optional per-agent avatar:** Validated `avatar_color` (`#rrggbb`), derived non-reversible `avatar_variant` (never raw `avatarSeed`), and optional verified raster `avatar.png` / `avatar.jpg` / `avatar.webp` (`<= 128 KiB`, symlink-refused; SVGs from disk are never stored or served, and generated color SVGs are served with `Content-Security-Policy: default-src 'none'; sandbox` and `X-Content-Type-Options: nosniff`)
 
 **What is NEVER synced or committed:**
 

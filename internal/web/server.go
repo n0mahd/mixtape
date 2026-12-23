@@ -500,6 +500,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 		s.writeForbiddenOrJSON(w, r, http.StatusMethodNotAllowed, "Use POST to import remote agents.")
 	})
 	mux.HandleFunc("GET /agents/{slug}", s.handleAgentDetail)
+	mux.HandleFunc("GET /agents/{slug}/avatar", s.handleAgentAvatar)
+	mux.HandleFunc("HEAD /agents/{slug}/avatar", s.handleAgentAvatar)
 	mux.HandleFunc("GET /agents/{slug}/bundle.zip", s.handleAgentBundleZip)
 	mux.HandleFunc("GET /agents/{slug}/migrate", func(w http.ResponseWriter, r *http.Request) {
 		slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
@@ -579,6 +581,8 @@ type securityOverride struct {
 	framesSelf          bool
 	formActionOrigin    string
 	immutable           bool
+	csp                 string
+	cacheControl        string
 }
 
 type secRespWriter struct {
@@ -615,9 +619,17 @@ func (w *secRespWriter) applyHeaders() {
 		EmitHSTS:            w.emitHSTS,
 		FramesSelf:          w.override.framesSelf,
 		FormActionOrigin:    w.override.formActionOrigin,
-		Immutable:           w.isStatic || w.override.immutable,
+		Immutable:           w.isStatic || w.override.immutable || w.override.cacheControl != "",
 		ArtifactPassthrough: w.override.artifactPassthrough,
 	})
+	if !w.override.artifactPassthrough {
+		if w.override.csp != "" {
+			w.Header().Set("Content-Security-Policy", w.override.csp)
+		}
+		if w.override.cacheControl != "" {
+			w.Header().Set("Cache-Control", w.override.cacheControl)
+		}
+	}
 }
 
 func (w *secRespWriter) WriteHeader(code int) {
@@ -662,6 +674,18 @@ func markFramesSelf(w http.ResponseWriter) {
 func markFormActionOrigin(w http.ResponseWriter, origin string) {
 	if sw := unwrapSecWriter(w); sw != nil {
 		sw.override.formActionOrigin = origin
+	}
+}
+
+func markCustomCSP(w http.ResponseWriter, csp string) {
+	if sw := unwrapSecWriter(w); sw != nil {
+		sw.override.csp = csp
+	}
+}
+
+func markCustomCacheControl(w http.ResponseWriter, cacheControl string) {
+	if sw := unwrapSecWriter(w); sw != nil {
+		sw.override.cacheControl = cacheControl
 	}
 }
 

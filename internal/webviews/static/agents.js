@@ -48,7 +48,20 @@
       svg.appendChild(child);
     }
 
-    if (name === "agent") {
+    if (name === "openbot") {
+      add("path", { d: "M18.36 5.64a9 9 0 1 0 2.64 6.36" });
+      add("circle", { cx: "19", cy: "5", r: "1.6", fill: "currentColor", stroke: "none" });
+      add("rect", { x: "7.5", y: "9", width: "9", height: "6", rx: "3" });
+      add("circle", { cx: "10.4", cy: "12", r: "1", fill: "currentColor", stroke: "none" });
+      add("circle", { cx: "13.6", cy: "12", r: "1", fill: "currentColor", stroke: "none" });
+    } else if (name === "grokbot") {
+      add("path", { d: "M12 2.5 21.5 12 12 21.5 2.5 12 12 2.5Z" });
+      add("path", { d: "M13.5 6.8 8.8 12.6h4.4l-2.7 4.6 4.7-5.8h-4.4l2.7-4.6Z", fill: "currentColor", stroke: "none" });
+    } else if (name === "muse") {
+      add("path", { d: "M12 2.4 12.9 4.5 15 5.4 12.9 6.3 12 8.4 11.1 6.3 9 5.4 11.1 4.5 12 2.4Z", fill: "currentColor", stroke: "none" });
+      add("path", { d: "M4.5 20v-6.5a3.75 3.75 0 0 1 7.5 0V20" });
+      add("path", { d: "M12 13.5a3.75 3.75 0 0 1 7.5 0V20" });
+    } else if (name === "agent") {
       add("path", { d: "M12 2.5 20 7v10l-8 4.5L4 17V7l8-4.5Z" });
       add("path", { d: "M12 8.2 13.4 10.6 15.8 12l-2.4 1.4L12 15.8l-1.4-2.4L8.2 12l2.4-1.4L12 8.2Z" });
     } else if (name === "globe") {
@@ -276,8 +289,8 @@
           card.setAttribute("aria-pressed", signInState.provider === p.id ? "true" : "false");
           card.setAttribute("data-signin-platform", p.id);
           var head = el("span", "choice-card-head");
-          var ico = el("span", "choice-card-ico");
-          ico.appendChild(svgIcon("agent", 15));
+          var ico = el("span", "choice-card-ico agent-prov-ico-" + p.id);
+          ico.appendChild(svgIcon(p.id, 16));
           head.appendChild(ico);
           head.appendChild(el("span", "", p.name));
           card.appendChild(head);
@@ -778,9 +791,9 @@
       destWrap.appendChild(el("div", "agent-modal-label", "Choose destination"));
       var grid = el("div", "card-grid-2");
       var dests = [
-        { id: "grokbot", title: "GrokBot", desc: "Copy into a GrokBot workspace", icon: "agent" },
-        { id: "muse", title: "Muse", desc: "Copy into a Muse workspace", icon: "agent" },
-        { id: "openbot", title: "Another OpenBot", desc: "Clone into a new OpenBot workspace", icon: "agent" },
+        { id: "grokbot", title: "GrokBot", desc: "Copy into a GrokBot workspace", icon: "grokbot" },
+        { id: "muse", title: "Muse", desc: "Copy into a Muse workspace", icon: "muse" },
+        { id: "openbot", title: "Another OpenBot", desc: "Clone into a new OpenBot workspace", icon: "openbot" },
         { id: "mixtape-global", title: "Mixtape Global", desc: "Share with Claude, Codex & Antigravity", icon: "globe" }
       ];
       for (var d = 0; d < dests.length; d++) {
@@ -790,8 +803,8 @@
           card.setAttribute("aria-pressed", migState.destination === opt.id ? "true" : "false");
           card.setAttribute("data-migrate-dest", opt.id);
           var head = el("span", "choice-card-head");
-          var ico = el("span", "choice-card-ico");
-          ico.appendChild(svgIcon(opt.icon, 15));
+          var ico = el("span", "choice-card-ico" + (opt.icon !== "globe" ? " agent-prov-ico-" + opt.icon : ""));
+          ico.appendChild(svgIcon(opt.icon, 16));
           head.appendChild(ico);
           head.appendChild(el("span", "", opt.title));
           card.appendChild(head);

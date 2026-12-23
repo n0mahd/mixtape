@@ -474,6 +474,8 @@ func (s *Server) buildLocalHandler() http.Handler {
 	mux.HandleFunc("HEAD /agents", s.handleAgents)
 	mux.HandleFunc("GET /agents/{slug}", s.handleAgentDetail)
 	mux.HandleFunc("HEAD /agents/{slug}", s.handleAgentDetail)
+	mux.HandleFunc("GET /agents/{slug}/avatar", s.handleAgentAvatar)
+	mux.HandleFunc("HEAD /agents/{slug}/avatar", s.handleAgentAvatar)
 
 	mux.HandleFunc("GET /routines", s.handleRoutines)
 	mux.HandleFunc("HEAD /routines", s.handleRoutines)
@@ -765,6 +767,34 @@ func (s *Server) handleAgentDetail(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.renderHTML(w, r, http.StatusOK, "agent_detail.html", view)
+}
+
+func (s *Server) handleAgentAvatar(w http.ResponseWriter, r *http.Request) {
+	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+	if err != nil {
+		writePlain(w, r, http.StatusNotFound, "Avatar not found.\n")
+		return
+	}
+	snap := s.cache.Get()
+	ws, found := webviews.FindWorkspaceBySlug(snap.Catalog.Workspaces, slug)
+	if !found {
+		writePlain(w, r, http.StatusNotFound, "Avatar not found.\n")
+		return
+	}
+	data, contentType, _, rErr := webviews.ReadAgentAvatar(snap.KnowledgeDir, ws)
+	if rErr != nil {
+		writePlain(w, r, http.StatusNotFound, "Avatar not found.\n")
+		return
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		writeQuiet(w, data)
+	}
 }
 
 func (s *Server) handleRoutines(w http.ResponseWriter, r *http.Request) {
