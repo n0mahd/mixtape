@@ -89,7 +89,7 @@ async function assertTopStripNoOverlap(page, label) {
     const strip = document.querySelector(".board-top-strip");
     if (!strip) return ["missing .board-top-strip"];
     const els = Array.from(
-      strip.querySelectorAll(".board-seg-well, .board-filter-select, .board-queue-nav > button, .board-activity-btn"),
+      strip.querySelectorAll(".board-seg-well, .board-filter-select, .board-queue-nav > button, .board-filter-toggle, .board-activity-btn"),
     ).filter((el) => {
       const style = window.getComputedStyle(el);
       if (style.display === "none" || style.visibility === "hidden") return false;
@@ -634,10 +634,14 @@ test("Live Work Board: Full-Page Thread Reader, sanitized Markdown, auto-advance
   await earlierFold.locator("summary").click();
   await expect(earlierFold).toContainText("Compare WAL sync batching strategies");
 
-  // Inline sandboxed HTML Render iframe + Expand Lightbox.
+  // Inline sandboxed HTML Render iframe (desktop) / compact launch card (phone) + Expand Lightbox.
   const iframe = card1.locator('iframe.board-preview-frame[src="/board/preview/studio-mac/att_wal_latency.html"]');
-  await expect(iframe).toBeVisible();
   await expect(iframe).toHaveAttribute("sandbox", "allow-scripts allow-forms");
+  if (testInfo.project.name === "desktop") {
+    await expect(iframe).toBeVisible();
+  } else {
+    await expect(card1.locator(".board-embed.is-html .board-embed-body")).toBeHidden();
+  }
   await card1.locator("[data-open-lightbox]").first().click();
   const lightbox = owner.locator("#board-lightbox");
   await expect(lightbox).toBeVisible();
@@ -645,23 +649,24 @@ test("Live Work Board: Full-Page Thread Reader, sanitized Markdown, auto-advance
   await lightbox.locator("[data-close-lightbox]").click();
   await expect(lightbox).toBeHidden();
 
-  // Verify vertical scroll inside .board-card-body while .board-reply-dock stays pinned at bottom!
-  const scrollCheck = await card1.evaluate((el) => {
-    const body = el.querySelector(".board-card-body");
+  // Verify vertical scroll inside .board-card-body (desktop) or .board-card-scroll (phone)
+  // while .board-reply-dock stays pinned at bottom!
+  const scrollCheck = await card1.evaluate((el, isDesktop) => {
+    const scroller = isDesktop ? el.querySelector(".board-card-body") : el.querySelector(".board-card-scroll");
     const dock = el.querySelector(".board-reply-dock");
     const dockBefore = dock.getBoundingClientRect();
-    const canScroll = body.scrollHeight > body.clientHeight;
-    body.scrollTop = body.scrollHeight;
-    const scrolled = body.scrollTop;
+    const canScroll = scroller.scrollHeight > scroller.clientHeight;
+    scroller.scrollTop = scroller.scrollHeight;
+    const scrolled = scroller.scrollTop;
     const dockAfter = dock.getBoundingClientRect();
-    body.scrollTop = 0;
+    scroller.scrollTop = 0;
     return {
       canScroll,
       scrolled,
       dockTopDelta: Math.abs(dockAfter.top - dockBefore.top),
       dockBottomDelta: Math.abs(dockAfter.bottom - dockBefore.bottom),
     };
-  });
+  }, testInfo.project.name === "desktop");
   expect(scrollCheck.canScroll, "card body should be vertically scrollable").toBe(true);
   expect(scrollCheck.scrolled, "card body should scroll vertically").toBeGreaterThan(20);
   expect(scrollCheck.dockTopDelta, "reply dock must remain pinned during body scroll").toBeLessThanOrEqual(1);
@@ -1264,4 +1269,390 @@ test("Board reply textareas never mutate inline style attributes (zero style-src
       await wkBrowser.close();
     }
   }
+});
+
+test("Mobile 390x844 Board layout: collapsible filters, scrollable card header, wide HTML launch card, full-bleed lightbox, and zero overflow", async ({
+  owner,
+  browser,
+  world,
+}, testInfo) => {
+  const proofDir = process.env.MIXTAPE_BOARD_PROOF_DIR || EVIDENCE_DIR;
+  fs.mkdirSync(proofDir, { recursive: true });
+
+  const studio = await pairMachine(owner, world, "studio-mob");
+  const build = await pairMachine(owner, world, "build-mob");
+  const now = Math.floor(Date.now() / 1000);
+
+  const wideHtmlPreview = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 18px; background: #141318; color: #EDEAE4; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  .wide-report { width: 900px; min-width: 900px; border: 1px solid #2F2E37; border-radius: 8px; padding: 16px; background: #1A1920; }
+  .wide-row { display: grid; grid-template-columns: repeat(5, 160px); gap: 12px; margin-top: 12px; }
+  .wide-cell { padding: 10px 12px; border-radius: 6px; background: #23222B; font-family: ui-monospace, Menlo, monospace; font-size: 13px; }
+</style>
+</head>
+<body>
+  <div class="wide-report">
+    <h2>Wide 900px HTML Render Benchmark Matrix</h2>
+    <div class="wide-row">
+      <div class="wide-cell">Node A: 11ms</div>
+      <div class="wide-cell">Node B: 14ms</div>
+      <div class="wide-cell">Node C: 12ms</div>
+      <div class="wide-cell">Node D: 13ms</div>
+      <div class="wide-cell">Node E: 9ms</div>
+    </div>
+  </div>
+</body>
+</html>`;
+  const widePreviewHash = sha256Hex(wideHtmlPreview);
+
+  const mobContextObj = {
+    thread_id: "thread-mobile-wide-01",
+    total_turns: 3,
+    truncated: false,
+    messages: [
+      {
+        id: "mob-1",
+        role: "user",
+        text: "Verify the mobile reader layout with a wide HTML report, wide Markdown table, and long single-line command.",
+        created_at: "10m ago",
+      },
+      {
+        id: "mob-2",
+        role: "assistant",
+        text: [
+          "### Mobile Layout & Wide Embed Verification",
+          "",
+          "This thread includes a **900px wide HTML Render report**, a wide comparison table, and a long code block to verify zero horizontal overflow on `390px` screens.",
+          "",
+          "| Surface | Viewport | Top Strip Height | Card Scroll | Lightbox Framing | Overflow Status | Notes |",
+          "| --- | --- | --- | --- | --- | --- | --- |",
+          "| iOS WKWebView | 390x844 | Compact 2-row | Header scrolls with body | Full-bleed 100vw x 100dvh | Zero side scroll | Safe-area top and bottom padding |",
+          "| Android Chrome | 412x915 | Compact 2-row | Header scrolls with body | Full-bleed 100vw x 100dvh | Zero side scroll | Pinned reply dock stays reachable |",
+          "| Desktop Hub | 1440x900 | Single row | Pinned header + body scroll | Centered modal dialog | Zero side scroll | Inline HTML preview preserved |",
+          "",
+          "```bash",
+          "mxtp board verify --viewport=390x844 --assert-no-horizontal-overflow --check-wide-html-render-lightbox --check-pinned-reply-dock --project=mixtape-mobile-verification-suite",
+          "```",
+          "",
+          "### Reading Space Details",
+          "- Collapsing project and machine filters behind a single **Filters** toggle reclaims vertical reading space on narrow phones.",
+          "- Scrolling `.board-card-scroll` lets the card header scroll out of view while keeping the reply dock pinned at the bottom.",
+          "- Wide HTML Render attachments render as a single-row launch card on mobile instead of a nested scroll-trapping iframe.",
+          "- Tapping anywhere on the launch card header or `Expand ⤢` opens the full-bleed dark-safe lightbox sheet.",
+          "- Additional trailing paragraph to ensure the card body extends well beyond the viewport height on 844px mobile screens so scrolling moves the header completely out of view.",
+        ].join("\n"),
+        created_at: "1m ago",
+      },
+    ],
+  };
+  const mobContextRaw = JSON.stringify(mobContextObj);
+  const mobContextSHA = sha256Hex(mobContextRaw);
+
+  const mobReport = {
+    schema_version: 1,
+    machine_id: "studio-mob",
+    machine_name: "studio-mob",
+    collected_at: now,
+    remote_actions_enabled: true,
+    projects: [
+      { project_id: "p-mob-a", title: "mixtape", repo_name: "mixtape", has_board_md: true },
+      { project_id: "p-mob-b", title: "ios-companion", repo_name: "ios-companion", has_board_md: true },
+    ],
+    threads: [
+      {
+        thread_id: "thread-mobile-wide-01",
+        project_id: "p-mob-a",
+        title: "Verify mobile board card scrolling, wide HTML render launch card, and full-bleed lightbox?",
+        status: "waiting_on_you",
+        branch: "fix/t155-mobile-board-layout-and-embeds",
+        updated_at: "1m ago",
+        subagent_counts: { running: 0, completed: 2, failed: 0, total: 2 },
+        pull_requests: [
+          {
+            repository: "n0mahd/mixtape",
+            number: 264,
+            url: "https://github.com/n0mahd/mixtape/pull/264",
+            title: "fix(board): mobile layout and HTML render embeds",
+            state: "open",
+            is_draft: true,
+            checks_state: "passing",
+          },
+        ],
+        blockers: [],
+        previews: [],
+        context_ref: {
+          sha256: mobContextSHA,
+          message_count: mobContextObj.messages.length,
+          byte_len: Buffer.byteLength(mobContextRaw, "utf8"),
+        },
+      },
+    ],
+    waiting_on_you: [
+      {
+        id: "need-mob-wide-1",
+        machine_id: "studio-mob",
+        machine_name: "studio-mob",
+        project_title: "mixtape",
+        thread_id: "thread-mobile-wide-01",
+        headline: "Verify mobile board card scrolling, wide HTML render launch card, and full-bleed lightbox?",
+        context_snippet: "Wide HTML render and table test.",
+        kind: "assistant_question",
+        choices: ["Looks great", "Needs tweak"],
+        can_reply_via_cli: true,
+        previews: [
+          {
+            attachment_id: "att_wide_mobile_report",
+            kind: "html_render",
+            title: "Wide 900px HTML Render Latency & Mobile Layout Verification Matrix",
+            mime_type: "text/html",
+            height: 340,
+            sha256: widePreviewHash,
+            size_bytes: Buffer.byteLength(wideHtmlPreview, "utf8"),
+          },
+        ],
+        context_ref: {
+          sha256: mobContextSHA,
+          message_count: mobContextObj.messages.length,
+          byte_len: Buffer.byteLength(mobContextRaw, "utf8"),
+        },
+        updated_at: "1m ago",
+        source_priority: 5,
+      },
+      {
+        id: "need-mob-second-2",
+        machine_id: "studio-mob",
+        machine_name: "studio-mob",
+        project_title: "ios-companion",
+        thread_id: "thread-mobile-second-02",
+        headline: "Confirm iOS companion safe-area inset?",
+        context_snippet: "Second item so queue pager renders.",
+        kind: "assistant_question",
+        choices: ["Approve"],
+        can_reply_via_cli: true,
+        previews: [],
+        updated_at: "2m ago",
+        source_priority: 15,
+      },
+    ],
+    workstreams: [],
+    recent_done: [],
+    active_locks: [
+      {
+        project_id: "p-mob-a",
+        resource: "mac-build",
+        owner: "worker-mac",
+        task_id: "T-155",
+        task_title: "verifying iOS simulator build",
+        expires_at: new Date((now + 10 * 60) * 1000).toISOString(),
+      },
+    ],
+  };
+
+  const buildMobReport = {
+    schema_version: 1,
+    machine_id: "build-mob",
+    machine_name: "build-mob",
+    collected_at: now,
+    remote_actions_enabled: false,
+    projects: [{ project_id: "p-mob-b", title: "ios-companion", repo_name: "ios-companion", has_board_md: true }],
+    threads: [],
+    waiting_on_you: [],
+    workstreams: [],
+    recent_done: [],
+  };
+
+  expect((await owner.request.post("/api/board/report", {
+    headers: { Authorization: `Bearer ${studio.token}` },
+    data: mobReport,
+  })).status()).toBe(200);
+  expect((await owner.request.put("/api/board/previews/att_wide_mobile_report.html", {
+    headers: { Authorization: `Bearer ${studio.token}`, "Content-Type": "application/octet-stream" },
+    data: Buffer.from(wideHtmlPreview, "utf8"),
+  })).status()).toBe(200);
+  expect((await owner.request.put(`/api/board/contexts/${mobContextSHA}`, {
+    headers: { Authorization: `Bearer ${studio.token}`, "Content-Type": "application/json" },
+    data: Buffer.from(mobContextRaw, "utf8"),
+  })).status()).toBe(200);
+  expect((await owner.request.post("/api/board/report", {
+    headers: { Authorization: `Bearer ${build.token}` },
+    data: buildMobReport,
+  })).status()).toBe(200);
+
+  if (testInfo.project.name === "desktop") {
+    const prevSize = owner.viewportSize();
+    try {
+      await owner.setViewportSize({ width: 1440, height: 900 });
+      await owner.emulateMedia({ colorScheme: "dark" });
+      await owner.goto("/board");
+      await owner.evaluate(() => document.fonts.ready);
+      await owner.waitForTimeout(150);
+      await expect(owner.locator("[data-mobile-filter-toggle]")).toBeHidden();
+      await expect(owner.locator("#board-filter-form")).toBeVisible();
+      await expect(owner.locator('article[data-need-id="need-mob-wide-1"] iframe.board-preview-frame')).toBeVisible();
+      await owner.screenshot({ path: path.join(proofDir, "board-desktop-needs-dark.png"), fullPage: false });
+    } finally {
+      if (prevSize) await owner.setViewportSize(prevSize);
+      await owner.emulateMedia({ colorScheme: null });
+    }
+  }
+
+  await withContext(
+    browser,
+    {
+      ...devices["Pixel 7"],
+      baseURL: world.url,
+      viewport: { width: 390, height: 844 },
+      storageState: await owner.context().storageState(),
+    },
+    async ({ page: mobile }) => {
+      const mobileProblems = watchConsole(mobile);
+      await mobile.emulateMedia({ colorScheme: "dark" });
+      await mobile.goto("/board");
+      await mobile.evaluate(() => document.fonts.ready);
+      await mobile.waitForTimeout(150);
+
+      const card = mobile.locator('article[data-need-card][data-need-id="need-mob-wide-1"]');
+      await expect(card).toBeVisible();
+
+      // 1. Zero horizontal document overflow with wide 900px HTML render + wide table + long code block.
+      const overflowInitial = await mobile.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+      }));
+      expect(overflowInitial.scrollWidth, "mobile initial scrollWidth must not exceed innerWidth").toBeLessThanOrEqual(
+        overflowInitial.innerWidth,
+      );
+
+      // 2. Top strip has .board-filter-form collapsed by default; tapping [data-mobile-filter-toggle] expands cleanly without overlap.
+      const filterForm = mobile.locator("#board-filter-form");
+      const filterToggle = mobile.locator("[data-mobile-filter-toggle]");
+      await expect(filterToggle).toBeVisible();
+      await expect(filterToggle).toHaveAttribute("aria-expanded", "false");
+      await expect(filterForm).toBeHidden();
+      await assertTopStripNoOverlap(mobile, "mobile filters collapsed");
+
+      await mobile.screenshot({ path: path.join(proofDir, "board-mobile-needs-dark.png"), fullPage: false });
+
+      await filterToggle.click();
+      await expect(filterToggle).toHaveAttribute("aria-expanded", "true");
+      await expect(filterForm).toBeVisible();
+      await assertTopStripNoOverlap(mobile, "mobile filters open");
+      await mobile.screenshot({ path: path.join(proofDir, "board-mobile-filters-open-dark.png"), fullPage: false });
+
+      // Collapse filters again for reading & scroll checks.
+      await filterToggle.click();
+      await expect(filterToggle).toHaveAttribute("aria-expanded", "false");
+      await expect(filterForm).toBeHidden();
+
+      // 3. Scroll .board-card-scroll: .board-card-head scrolls upward out of view while .board-reply-dock stays pinned.
+      const scrollMetrics = await card.evaluate((el) => {
+        const scroller = el.querySelector(".board-card-scroll");
+        const head = el.querySelector(".board-card-head");
+        const dock = el.querySelector(".board-reply-dock");
+        const cardRect = el.getBoundingClientRect();
+        const headBefore = head.getBoundingClientRect();
+        const dockBefore = dock.getBoundingClientRect();
+        scroller.scrollTop = scroller.scrollHeight;
+        const scrolled = scroller.scrollTop;
+        const headAfter = head.getBoundingClientRect();
+        const dockAfter = dock.getBoundingClientRect();
+        return {
+          scrolled,
+          cardTop: cardRect.top,
+          headBeforeTop: headBefore.top,
+          headAfterTop: headAfter.top,
+          headAfterBottom: headAfter.bottom,
+          dockTopDelta: Math.abs(dockAfter.top - dockBefore.top),
+          dockBottomDelta: Math.abs(dockAfter.bottom - dockBefore.bottom),
+        };
+      });
+      expect(scrollMetrics.scrolled, ".board-card-scroll must scroll vertically").toBeGreaterThan(80);
+      expect(scrollMetrics.headAfterTop, ".board-card-head must scroll upward out of view").toBeLessThan(
+        scrollMetrics.cardTop - 20,
+      );
+      expect(scrollMetrics.dockTopDelta, ".board-reply-dock top must stay pinned").toBeLessThanOrEqual(1);
+      expect(scrollMetrics.dockBottomDelta, ".board-reply-dock bottom must stay pinned").toBeLessThanOrEqual(1);
+
+      await mobile.screenshot({ path: path.join(proofDir, "board-mobile-needs-scrolled-dark.png"), fullPage: false });
+
+      // 4. On mobile, .board-embed.is-html .board-embed-body is hidden, .board-embed-head keeps Expand on the same row,
+      //    and tapping the launch card header opens the full-bleed dialog.board-lightbox.
+      const htmlEmbed = card.locator(".board-embed.is-html").first();
+      await expect(htmlEmbed).toBeVisible();
+      await expect(htmlEmbed.locator(".board-embed-body")).toBeHidden();
+
+      const embedLayout = await htmlEmbed.evaluate((el) => {
+        const head = el.querySelector(".board-embed-head");
+        const label = el.querySelector(".board-embed-label");
+        const btn = el.querySelector("[data-open-lightbox]");
+        const h = head.getBoundingClientRect();
+        const l = label.getBoundingClientRect();
+        const b = btn.getBoundingClientRect();
+        return {
+          headRight: h.right,
+          labelRight: l.right,
+          btnLeft: b.left,
+          btnRight: b.right,
+          btnTop: b.top,
+          btnBottom: b.bottom,
+          labelTop: l.top,
+          labelBottom: l.bottom,
+        };
+      });
+      expect(embedLayout.btnLeft, "Expand button must sit to the right of embed label (same row)").toBeGreaterThanOrEqual(
+        embedLayout.labelRight - 1,
+      );
+      expect(embedLayout.btnTop, "Expand button must not wrap onto a second row below label").toBeLessThan(
+        embedLayout.labelBottom,
+      );
+      expect(embedLayout.btnRight, "Expand button must stay within embed header").toBeLessThanOrEqual(
+        embedLayout.headRight + 1,
+      );
+
+      // Tap the launch card title (delegated head tap) to open full-bleed Lightbox.
+      await htmlEmbed.locator(".board-embed-title").click();
+      const lightbox = mobile.locator("#board-lightbox");
+      await expect(lightbox).toBeVisible();
+      await expect(lightbox.locator(".board-lb-body.is-html")).toBeVisible();
+      await expect(lightbox.locator("iframe.board-lb-iframe")).toHaveAttribute("sandbox", "allow-scripts allow-forms");
+      await mobile.waitForTimeout(150);
+
+      const lbMetrics = await mobile.evaluate(() => {
+        const dlg = document.getElementById("board-lightbox");
+        const r = dlg.getBoundingClientRect();
+        return {
+          width: r.width,
+          height: r.height,
+          scrollWidth: document.documentElement.scrollWidth,
+          innerWidth: window.innerWidth,
+        };
+      });
+      expect(lbMetrics.width, "mobile lightbox must be full-bleed width").toBeGreaterThanOrEqual(388);
+      expect(lbMetrics.height, "mobile lightbox must be full-bleed height").toBeGreaterThanOrEqual(800);
+      expect(lbMetrics.scrollWidth, "mobile lightbox must have zero horizontal overflow").toBeLessThanOrEqual(
+        lbMetrics.innerWidth,
+      );
+
+      await mobile.screenshot({ path: path.join(proofDir, "board-mobile-lightbox-dark.png"), fullPage: false });
+
+      await lightbox.locator("[data-close-lightbox]").click();
+      await expect(lightbox).toBeHidden();
+
+      // Light mode capture at top of card
+      await card.evaluate((el) => {
+        const scroller = el.querySelector(".board-card-scroll");
+        if (scroller) scroller.scrollTop = 0;
+      });
+      await mobile.emulateMedia({ colorScheme: "light" });
+      await mobile.waitForTimeout(150);
+      await mobile.screenshot({ path: path.join(proofDir, "board-mobile-needs-light.png"), fullPage: false });
+
+      expect(mobileProblems, "zero console/page errors on mobile board").toEqual([]);
+    },
+  );
 });

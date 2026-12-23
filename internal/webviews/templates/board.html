@@ -21,7 +21,7 @@
     </div>
 
     {{if or .ShowProjectFilter .ShowMachineFilter}}
-    <form class="board-filter-form" method="get" action="/board" data-board-filters>
+    <form id="board-filter-form" class="board-filter-form" method="get" action="/board" data-board-filters>
       <input type="hidden" name="tab" value="{{.ActiveTab}}" data-filter-tab-input>
       {{if .ShowProjectFilter}}
       <label class="sr" for="board-filter-project">Project</label>
@@ -52,13 +52,22 @@
         <div class="board-queue-popover" data-queue-popover role="menu" aria-label="Jump to waiting thread" hidden></div>
       </div>
 
-      {{if .ShowActivity}}
-      <button type="button" class="board-activity-btn" id="activity-trigger" data-activity-trigger aria-expanded="false" aria-controls="activity-drawer">
-        {{if .HasBusyLocks}}<span class="board-activity-busy-dot" aria-hidden="true"></span>{{end}}
-        <span>Activity</span>
-        {{if .HasBusyLocks}}<span class="board-activity-busy-sep" aria-hidden="true">·</span><span class="board-activity-busy-text">{{.ActivityBusyLabel}}</span>{{end}}
-      </button>
-      {{end}}
+      <div class="board-top-actions" data-top-actions>
+        {{if or .ShowProjectFilter .ShowMachineFilter}}
+        <button type="button" class="board-tactile-btn board-filter-toggle" data-mobile-filter-toggle aria-expanded="false" aria-controls="board-filter-form">
+          <span>Filters</span>
+          <span class="board-filter-active-dot" data-filter-active-badge{{if not .HasActiveFilters}} hidden{{end}} aria-hidden="true"></span>
+        </button>
+        {{end}}
+
+        {{if .ShowActivity}}
+        <button type="button" class="board-activity-btn" id="activity-trigger" data-activity-trigger aria-expanded="false" aria-controls="activity-drawer">
+          {{if .HasBusyLocks}}<span class="board-activity-busy-dot" aria-hidden="true"></span>{{end}}
+          <span>Activity</span>
+          {{if .HasBusyLocks}}<span class="board-activity-busy-sep" aria-hidden="true">·</span><span class="board-activity-busy-text">{{.ActivityBusyLabel}}</span>{{end}}
+        </button>
+        {{end}}
+      </div>
     </div>
   </header>
 
@@ -76,6 +85,7 @@
           {{range $idx, $item := .Needs}}
           <article class="board-card" data-need-card data-need-id="{{$item.ID}}" data-project="{{$item.ProjectSlug}}" data-feature="{{$item.FeatureSlug}}" data-machine="{{$item.MachineID}}" data-machine-name="{{$item.MachineName}}" data-kind="{{$item.KindLabel}}" data-updated="{{$item.UpdatedLabel}}" data-headline="{{$item.Headline}}"{{if not $item.Hydrated}} data-need-lazy="1"{{end}}{{if ne $item.ID $.ActiveNeedID}} hidden{{end}}>
             {{if $item.Hydrated}}
+            <div class="board-card-scroll">
             <header class="board-card-head">
               <div class="board-card-meta-row">
                 {{if $item.FeatureTitle}}<span class="board-feature-chip">{{$item.FeatureTitle}}</span>{{end}}
@@ -116,7 +126,7 @@
               {{end}}
 
               {{range $item.Previews}}
-              <div class="board-embed" data-preview-card>
+              <div class="board-embed{{if .IsHTML}} is-html{{end}}" data-preview-card>
                 <div class="board-embed-head">
                   <div class="board-embed-label">
                     <span class="board-embed-tag">{{.KindLabel}}</span>
@@ -133,6 +143,7 @@
                 </div>
               </div>
               {{end}}
+            </div>
             </div>
 
             <footer class="board-reply-dock">
@@ -421,6 +432,7 @@
         {{range .ReadyToDeploy}}
         {{if eq .ReaderKey $.OpenReaderKey}}
         <article class="board-card board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}">
+          <div class="board-card-scroll">
           <header class="board-card-head">
             <div class="board-card-meta-row">
               <button type="button" class="board-tactile-btn board-back-btn" data-close-reader>← Running</button>
@@ -467,7 +479,7 @@
             <p class="board-meta-quiet">Merged and waiting to go out in the next update.</p>
             {{end}}
             {{range .Previews}}
-            <div class="board-embed" data-preview-card>
+            <div class="board-embed{{if .IsHTML}} is-html{{end}}" data-preview-card>
               <div class="board-embed-head">
                 <div class="board-embed-label">
                   <span class="board-embed-tag">{{.KindLabel}}</span>
@@ -484,6 +496,7 @@
               </div>
             </div>
             {{end}}
+          </div>
           </div>
           {{if .ThreadID}}
           <footer class="board-reply-dock">
@@ -523,6 +536,7 @@
         {{range .WorkingRows}}
         {{if eq .ReaderKey $.OpenReaderKey}}
         <article class="board-card board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}">
+          <div class="board-card-scroll">
           <header class="board-card-head">
             <div class="board-card-meta-row">
               <button type="button" class="board-tactile-btn board-back-btn" data-close-reader>← Running</button>
@@ -571,7 +585,7 @@
             <p class="board-meta-quiet">Currently in progress.</p>
             {{end}}
             {{range .Previews}}
-            <div class="board-embed" data-preview-card>
+            <div class="board-embed{{if .IsHTML}} is-html{{end}}" data-preview-card>
               <div class="board-embed-head">
                 <div class="board-embed-label">
                   <span class="board-embed-tag">{{.KindLabel}}</span>
@@ -588,6 +602,7 @@
               </div>
             </div>
             {{end}}
+          </div>
           </div>
           {{if .ThreadID}}
           <footer class="board-reply-dock">
@@ -627,6 +642,7 @@
         {{range .UpNext}}
         {{if eq .ReaderKey $.OpenReaderKey}}
         <article class="board-card is-compact-sheet board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}">
+          <div class="board-card-scroll">
           <header class="board-card-head">
             <div class="board-card-meta-row">
               <button type="button" class="board-tactile-btn board-back-btn" data-close-reader>← Running</button>
@@ -642,6 +658,7 @@
             <p class="board-meta-quiet">Queued to start as soon as an open slot is ready.</p>
             {{end}}
           </div>
+          </div>
         </article>
         {{end}}
         {{end}}
@@ -649,6 +666,7 @@
         {{range .RunningThreads}}
         {{if eq .ReaderKey $.OpenReaderKey}}
         <article class="board-card board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}">
+          <div class="board-card-scroll">
           <header class="board-card-head">
             <div class="board-card-meta-row">
               <button type="button" class="board-tactile-btn board-back-btn" data-close-reader>← Running</button>
@@ -688,7 +706,7 @@
             <p class="board-meta-quiet">No updates captured for this thread yet.</p>
             {{end}}
             {{range .Previews}}
-            <div class="board-embed" data-preview-card>
+            <div class="board-embed{{if .IsHTML}} is-html{{end}}" data-preview-card>
               <div class="board-embed-head">
                 <div class="board-embed-label">
                   <span class="board-embed-tag">{{.KindLabel}}</span>
@@ -705,6 +723,7 @@
               </div>
             </div>
             {{end}}
+          </div>
           </div>
           {{if .ThreadID}}
           <footer class="board-reply-dock">
@@ -843,6 +862,7 @@
         {{range .Done}}
         {{if eq .ReaderKey $.OpenReaderKey}}
         <article class="board-card is-compact-sheet board-reader-sheet" data-done-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}">
+          <div class="board-card-scroll">
           <header class="board-card-head">
             <div class="board-card-meta-row">
               <button type="button" class="board-tactile-btn board-back-btn" data-close-done-reader>← Done</button>
@@ -871,6 +891,7 @@
               {{if $.MultiMachine}}<span>{{.MachineName}}</span>{{end}}
             </div>
             {{end}}
+          </div>
           </div>
         </article>
         {{end}}
