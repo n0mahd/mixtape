@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/n0mahd/mixtape/internal/agents"
@@ -281,6 +282,138 @@ func syncOneAgentEntry(
 	return httpClient.SyncAgentWorkspace(ctx, cfg.Hub, cfg.Token, entry.Slug, snap)
 }
 
+type openBotFileStamp struct {
+	exists  bool
+	size    int64
+	modNano int64
+}
+
+type openBotDiscoveryStamp struct {
+	dir             string
+	db              openBotFileStamp
+	wal             openBotFileStamp
+	workspaceDir    openBotFileStamp
+	agentsSkillsDir openBotFileStamp
+	claudeSkillsDir openBotFileStamp
+}
+
+type openBotDiscoveryCacheEntry struct {
+	stamp openBotDiscoveryStamp
+	items []coreagents.DiscoveredAgent
+}
+
+var (
+	openBotDiscoveryCacheMu sync.Mutex
+	openBotDiscoveryCache   *openBotDiscoveryCacheEntry
+	// discoverOpenBotAgentsFn is overridden only in unit tests to verify stamp cache hits.
+	discoverOpenBotAgentsFn = agents.DiscoverOpenBotAgents
+)
+
+func readOpenBotDiscoveryStamp(obDir string) (openBotDiscoveryStamp, bool) {
+	cleanDir := filepath.Clean(obDir)
+	statRegular := func(path string) (openBotFileStamp, bool) {
+		info, err := os.Lstat(path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return openBotFileStamp{}, true
+			}
+			return openBotFileStamp{}, false
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return openBotFileStamp{}, false
+		}
+		return openBotFileStamp{
+			exists:  true,
+			size:    info.Size(),
+			modNano: info.ModTime().UnixNano(),
+		}, true
+	}
+	statDir := func(path string) (openBotFileStamp, bool) {
+		info, err := os.Lstat(path)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return openBotFileStamp{}, true
+			}
+			return openBotFileStamp{}, false
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+			return openBotFileStamp{}, false
+		}
+		return openBotFileStamp{
+			exists:  true,
+			modNano: info.ModTime().UnixNano(),
+		}, true
+	}
+
+	dbStamp, dbOK := statRegular(filepath.Join(cleanDir, "openbot.db"))
+	if !dbOK || !dbStamp.exists {
+		return openBotDiscoveryStamp{}, false
+	}
+	walStamp, walOK := statRegular(filepath.Join(cleanDir, "openbot.db-wal"))
+	if !walOK {
+		return openBotDiscoveryStamp{}, false
+	}
+
+	wsCandidate := filepath.Join(cleanDir, "workspace")
+	wsStamp, wsOK := statDir(wsCandidate)
+	if !wsOK {
+		return openBotDiscoveryStamp{}, false
+	}
+	wsDir := cleanDir
+	if wsStamp.exists {
+		wsDir = wsCandidate
+	}
+	agentsSkillsStamp, agentsOK := statDir(filepath.Join(wsDir, ".agents", "skills"))
+	if !agentsOK {
+		return openBotDiscoveryStamp{}, false
+	}
+	claudeSkillsStamp, claudeOK := statDir(filepath.Join(wsDir, ".claude", "skills"))
+	if !claudeOK {
+		return openBotDiscoveryStamp{}, false
+	}
+
+	return openBotDiscoveryStamp{
+		dir:             cleanDir,
+		db:              dbStamp,
+		wal:             walStamp,
+		workspaceDir:    wsStamp,
+		agentsSkillsDir: agentsSkillsStamp,
+		claudeSkillsDir: claudeSkillsStamp,
+	}, true
+}
+
+func discoverOpenBotAgentsCached(ctx context.Context, obDir string) ([]coreagents.DiscoveredAgent, error) {
+	stamp, stampOK := readOpenBotDiscoveryStamp(obDir)
+	if stampOK {
+		openBotDiscoveryCacheMu.Lock()
+		if openBotDiscoveryCache != nil && openBotDiscoveryCache.stamp == stamp {
+			cached := slices.Clone(openBotDiscoveryCache.items)
+			openBotDiscoveryCacheMu.Unlock()
+			return cached, nil
+		}
+		openBotDiscoveryCacheMu.Unlock()
+	}
+
+	items, err := discoverOpenBotAgentsFn(ctx, agents.OpenBotCollectOptions{
+		DataDir: obDir,
+		Timeout: 2 * time.Second,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if stampOK {
+		if stampAfter, afterOK := readOpenBotDiscoveryStamp(obDir); afterOK && stampAfter == stamp {
+			openBotDiscoveryCacheMu.Lock()
+			openBotDiscoveryCache = &openBotDiscoveryCacheEntry{
+				stamp: stamp,
+				items: slices.Clone(items),
+			}
+			openBotDiscoveryCacheMu.Unlock()
+		}
+	}
+	return items, nil
+}
+
 // BuildDiscoveredAgents probes local OpenBot, Grok Build, and Muse default
 // directories (symlink-refused, cheap, bounded, and sanitized) for inclusion
 // in heartbeat reports. Missing, busy, or unreadable local directories are
@@ -307,10 +440,7 @@ func BuildDiscoveredAgents(home string, cfg Config) []coreagents.DiscoveredAgent
 	}
 
 	if obDir := discoverLocalOpenBotDataDir(home); obDir != "" {
-		if items, err := agents.DiscoverOpenBotAgents(ctx, agents.OpenBotCollectOptions{
-			DataDir: obDir,
-			Timeout: 2 * time.Second,
-		}); err == nil {
+		if items, err := discoverOpenBotAgentsCached(ctx, obDir); err == nil {
 			appendWithMachine(items)
 		}
 	}
@@ -518,15 +648,15 @@ func discoverLocalOpenBotDataDir(home string) string {
 		)
 	}
 
-	// 4. Home-relative standard locations (including container roots where openbot.db sits in $HOME).
+	// 4. Home-relative standard locations (never bare $HOME).
 	if strings.TrimSpace(home) != "" {
 		candidates = append(candidates,
 			filepath.Join(home, ".config", "OpenBot"),
 			filepath.Join(home, ".config", "openbot"),
 			filepath.Join(home, "Library", "Application Support", "OpenBot"),
 			filepath.Join(home, ".local", "share", "OpenBot"),
+			filepath.Join(home, ".local", "share", "openbot"),
 			filepath.Join(home, ".openbot"),
-			home,
 		)
 	}
 

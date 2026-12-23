@@ -62,7 +62,7 @@ var (
 	_ coreagents.Provider   = (*OpenBotProvider)(nil)
 	_ coreagents.Discoverer = (*OpenBotProvider)(nil)
 
-	// findSQLite3BinaryFn is overridden only in unit tests to assert zero CLI fallback.
+	// findSQLite3BinaryFn is overridden only in unit tests to simulate hosts with or without sqlite3.
 	findSQLite3BinaryFn = FindSQLite3Binary
 )
 
@@ -71,11 +71,14 @@ type OpenBotCollectOptions struct {
 	// DataDir is the OpenBot data directory holding openbot.db (and optionally workspace/).
 	DataDir string
 	// WorkspaceDir optionally points to the OpenBot workspace directory holding AGENTS.md
-	// and .agents/skills or .claude/skills. When empty, checks <DataDir>/workspace and <DataDir>.
+	// and .agents/skills or .claude/skills. When empty, checks <DataDir>/workspace and
+	// falls back to <DataDir> only when <DataDir> does not look like a user home directory.
 	WorkspaceDir string
 	// ExternalID optionally filters collected agent/memory rows to one OpenBot agent ID.
 	ExternalID string
-	// SQLite3Bin optionally overrides the sqlite3 executable path.
+	// SQLite3Bin optionally overrides the sqlite3 executable path. When empty, the sqlite3
+	// CLI is preferred when installed on disk and the pure-Go SQLite + WAL reader is used
+	// automatically when sqlite3 is absent.
 	SQLite3Bin string
 	// Timeout overrides DefaultSQLiteTimeout when > 0.
 	Timeout time.Duration
@@ -137,7 +140,10 @@ func (p *OpenBotProvider) Discover(ctx context.Context, cfg coreagents.Workspace
 
 // DiscoverOpenBotAgents performs a fast, read-only, symlink-refused metadata
 // and COUNT(*) discovery pass against openbot.db without reading memory bodies,
-// prompt bodies, MCP credentials, or webhook tables.
+// prompt bodies, MCP credentials, or webhook tables. When opts.SQLite3Bin is
+// empty, it prefers the sqlite3 CLI when installed on disk (keeping daemon heap
+// usage bounded on large databases) and seamlessly falls back to Mixtape's
+// pure-Go read-only SQLite + WAL reader when sqlite3 is absent.
 func DiscoverOpenBotAgents(ctx context.Context, opts OpenBotCollectOptions) ([]coreagents.DiscoveredAgent, error) {
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -186,13 +192,10 @@ func DiscoverOpenBotAgents(ctx context.Context, opts OpenBotCollectOptions) ([]c
 			return nil, fmt.Errorf("sqlite3 binary %q is not an executable regular file", opts.SQLite3Bin)
 		}
 		rows, hasAgents, qErr = queryOpenBotDiscoveryCLI(ctx, opts.SQLite3Bin, dataRoot, dbPath, timeout)
+	} else if sqlite3Bin := findSQLite3BinaryFn(); sqlite3Bin != "" {
+		rows, hasAgents, qErr = queryOpenBotDiscoveryCLI(ctx, sqlite3Bin, dataRoot, dbPath, timeout)
 	} else {
 		rows, hasAgents, qErr = queryOpenBotDiscoveryPureGo(ctx, dbPath)
-		if qErr != nil && shouldFallbackToSQLite3CLI(qErr) {
-			if sqlite3Bin := findSQLite3BinaryFn(); sqlite3Bin != "" {
-				rows, hasAgents, qErr = queryOpenBotDiscoveryCLI(ctx, sqlite3Bin, dataRoot, dbPath, timeout)
-			}
-		}
 	}
 	if qErr != nil {
 		return nil, qErr
@@ -601,7 +604,9 @@ func FindSQLite3Binary() string {
 // CollectOpenBotSnapshot performs a read-only, symlink-hardened collection of an
 // OpenBot data directory (`openbot.db`) and optional workspace (`AGENTS.md`,
 // `.agents/skills`, `.claude/skills`), mapping them into bounded, deterministic,
-// secret-redacted Markdown files.
+// secret-redacted Markdown files. When opts.SQLite3Bin is empty, it prefers the
+// sqlite3 CLI when installed on disk and seamlessly falls back to Mixtape's
+// pure-Go read-only SQLite + WAL reader when sqlite3 is absent.
 //
 // CRITICAL SECURITY INVARIANT: `headers_json` and `env_json` on
 // `projection_mcp_servers`, webhook tables (`projection_routine_webhooks`,
@@ -669,13 +674,10 @@ func CollectOpenBotSnapshot(ctx context.Context, opts OpenBotCollectOptions) (co
 				return coreagents.RemoteSnapshot{}, fmt.Errorf("sqlite3 binary %q is not an executable regular file", opts.SQLite3Bin)
 			}
 			rows, hasTables, qErr = queryOpenBotSnapshotCLI(ctx, opts.SQLite3Bin, dataRoot, dbPath, timeout)
+		} else if sqlite3Bin := findSQLite3BinaryFn(); sqlite3Bin != "" {
+			rows, hasTables, qErr = queryOpenBotSnapshotCLI(ctx, sqlite3Bin, dataRoot, dbPath, timeout)
 		} else {
 			rows, hasTables, qErr = queryOpenBotSnapshotPureGo(ctx, dbPath)
-			if qErr != nil && shouldFallbackToSQLite3CLI(qErr) {
-				if sqlite3Bin := findSQLite3BinaryFn(); sqlite3Bin != "" {
-					rows, hasTables, qErr = queryOpenBotSnapshotCLI(ctx, sqlite3Bin, dataRoot, dbPath, timeout)
-				}
-			}
 		}
 		if qErr != nil {
 			return coreagents.RemoteSnapshot{}, qErr
@@ -1173,22 +1175,130 @@ func openPureGoOpenBotTables(db *cookies.DB, wanted map[string]bool) (map[string
 	return out, nil
 }
 
+func stripSQLComments(sql string) string {
+	if !strings.Contains(sql, "--") && !strings.Contains(sql, "/*") {
+		return sql
+	}
+	var b strings.Builder
+	b.Grow(len(sql))
+	var quote byte
+	for i := 0; i < len(sql); {
+		ch := sql[i]
+		if quote != 0 {
+			b.WriteByte(ch)
+			if quote == '[' {
+				if ch == ']' {
+					quote = 0
+				}
+				i++
+				continue
+			}
+			if ch == quote {
+				if i+1 < len(sql) && sql[i+1] == quote {
+					b.WriteByte(sql[i+1])
+					i += 2
+					continue
+				}
+				quote = 0
+			}
+			i++
+			continue
+		}
+		if ch == '-' && i+1 < len(sql) && sql[i+1] == '-' {
+			i += 2
+			for i < len(sql) && sql[i] != '\n' {
+				i++
+			}
+			if i < len(sql) && sql[i] == '\n' {
+				i++
+			}
+			b.WriteByte(' ')
+			continue
+		}
+		if ch == '/' && i+1 < len(sql) && sql[i+1] == '*' {
+			i += 2
+			for i < len(sql) {
+				if sql[i] == '*' && i+1 < len(sql) && sql[i+1] == '/' {
+					i += 2
+					break
+				}
+				i++
+			}
+			b.WriteByte(' ')
+			continue
+		}
+		if ch == '\'' || ch == '"' || ch == '`' || ch == '[' {
+			quote = ch
+		}
+		b.WriteByte(ch)
+		i++
+	}
+	return b.String()
+}
+
+func findBalancedSQLParens(sql string) (int, int) {
+	openIdx := -1
+	depth := 0
+	var quote byte
+	for i := 0; i < len(sql); {
+		ch := sql[i]
+		if quote != 0 {
+			if quote == '[' {
+				if ch == ']' {
+					quote = 0
+				}
+				i++
+				continue
+			}
+			if ch == quote {
+				if i+1 < len(sql) && sql[i+1] == quote {
+					i += 2
+					continue
+				}
+				quote = 0
+			}
+			i++
+			continue
+		}
+		switch ch {
+		case '\'', '"', '`', '[':
+			quote = ch
+		case '(':
+			if openIdx < 0 {
+				openIdx = i
+				depth = 1
+			} else {
+				depth++
+			}
+		case ')':
+			if openIdx >= 0 {
+				depth--
+				if depth == 0 {
+					return openIdx, i
+				}
+			}
+		}
+		i++
+	}
+	return -1, -1
+}
+
 func parseOpenBotCreateTableColumns(sql string) ([]string, int, bool) {
-	openIdx := strings.IndexByte(sql, '(')
-	closeIdx := strings.LastIndexByte(sql, ')')
+	cleaned := stripSQLComments(sql)
+	openIdx, closeIdx := findBalancedSQLParens(cleaned)
 	if openIdx < 0 || closeIdx < 0 {
 		return nil, -1, false
 	}
 	if closeIdx <= openIdx {
 		return nil, -1, true
 	}
-	tail := strings.ToUpper(strings.Join(strings.Fields(sql[closeIdx+1:]), " "))
+	tail := strings.ToUpper(strings.Join(strings.Fields(cleaned[closeIdx+1:]), " "))
 	if strings.Contains(tail, "WITHOUT ROWID") {
 		return nil, -1, false
 	}
 	var cols []string
 	rowidCol := -1
-	for _, rawDef := range splitSQLTopLevel(sql[openIdx+1 : closeIdx]) {
+	for _, rawDef := range splitSQLTopLevel(cleaned[openIdx+1 : closeIdx]) {
 		def := strings.TrimSpace(rawDef)
 		if def == "" {
 			continue
@@ -1235,19 +1345,31 @@ func hasSQLConstraintPrefix(upper string) bool {
 func splitSQLTopLevel(s string) []string {
 	var out []string
 	depth := 0
-	var quote rune
+	var quote byte
 	start := 0
-	for i, c := range s {
+	for i := 0; i < len(s); {
+		ch := s[i]
 		if quote != 0 {
-			closes := (quote == '[' && c == ']') || (quote != '[' && c == quote)
-			if closes {
+			if quote == '[' {
+				if ch == ']' {
+					quote = 0
+				}
+				i++
+				continue
+			}
+			if ch == quote {
+				if i+1 < len(s) && s[i+1] == quote {
+					i += 2
+					continue
+				}
 				quote = 0
 			}
+			i++
 			continue
 		}
-		switch c {
+		switch ch {
 		case '\'', '"', '`', '[':
-			quote = c
+			quote = ch
 		case '(':
 			depth++
 		case ')':
@@ -1258,6 +1380,7 @@ func splitSQLTopLevel(s string) []string {
 				start = i + 1
 			}
 		}
+		i++
 	}
 	out = append(out, s[start:])
 	return out
@@ -1268,26 +1391,33 @@ func firstSQLWord(def string) (string, string) {
 	if d == "" {
 		return "", ""
 	}
-	var closeByte byte
-	switch d[0] {
-	case '"':
-		closeByte = '"'
-	case '`':
-		closeByte = '`'
-	case '[':
-		closeByte = ']'
-	case '\'':
-		closeByte = '\''
+	open := d[0]
+	if open == '"' || open == '`' || open == '\'' || open == '[' {
+		end := len(d)
+		for i := 1; i < len(d); {
+			if open == '[' {
+				if d[i] == ']' {
+					end = i + 1
+					break
+				}
+				i++
+				continue
+			}
+			if d[i] == open {
+				if i+1 < len(d) && d[i+1] == open {
+					i += 2
+					continue
+				}
+				end = i + 1
+				break
+			}
+			i++
+		}
+		return d[:end], d[end:]
 	}
 	end := len(d)
-	if closeByte != 0 {
-		if idx := strings.IndexByte(d[1:], closeByte); idx >= 0 {
-			end = idx + 2
-		}
-	} else {
-		if idx := strings.IndexFunc(d, unicode.IsSpace); idx >= 0 {
-			end = idx
-		}
+	if idx := strings.IndexFunc(d, unicode.IsSpace); idx >= 0 {
+		end = idx
 	}
 	return d[:end], d[end:]
 }
@@ -1296,22 +1426,18 @@ func unquoteSQLIdent(name string) string {
 	n := strings.TrimSpace(name)
 	if len(n) >= 2 {
 		first, last := n[0], n[len(n)-1]
-		if (first == '"' && last == '"') ||
-			(first == '`' && last == '`') ||
-			(first == '\'' && last == '\'') ||
-			(first == '[' && last == ']') {
+		switch {
+		case first == '"' && last == '"':
+			n = strings.ReplaceAll(n[1:len(n)-1], `""`, `"`)
+		case first == '`' && last == '`':
+			n = strings.ReplaceAll(n[1:len(n)-1], "``", "`")
+		case first == '\'' && last == '\'':
+			n = strings.ReplaceAll(n[1:len(n)-1], "''", "'")
+		case first == '[' && last == ']':
 			n = n[1 : len(n)-1]
 		}
 	}
 	return strings.ToLower(n)
-}
-
-func shouldFallbackToSQLite3CLI(err error) bool {
-	var sqlErr *cookies.SQLError
-	if !errors.As(err, &sqlErr) {
-		return false
-	}
-	return sqlErr.Kind == cookies.SQLErrWithoutRowid || sqlErr.Kind == cookies.SQLErrBusy
 }
 
 func sqliteValueToString(v cookies.Value) string {
@@ -1365,11 +1491,7 @@ func compareSQLiteValues(a, b cookies.Value) int {
 			return cmp.Compare(a.RealVal, b.RealVal)
 		}
 		return cmp.Compare(a.RealVal, float64(b.IntVal))
-	case cookies.ValueText:
-		sa, _ := a.Text()
-		sb, _ := b.Text()
-		return cmp.Compare(sa, sb)
-	case cookies.ValueBlob:
+	case cookies.ValueText, cookies.ValueBlob:
 		return bytes.Compare(a.Bytes(), b.Bytes())
 	default:
 		return 0
@@ -2063,6 +2185,26 @@ func parseOpenBotRows(rows []map[string]any, filterExtID string) (
 	return agents, memories, channels, mcps, routines, truncated
 }
 
+func looksLikeUserHomeDir(cleanDir string) bool {
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		cleanHome := filepath.Clean(home)
+		if cleanDir == cleanHome {
+			return true
+		}
+		if dirInfo, err1 := os.Lstat(cleanDir); err1 == nil {
+			if homeInfo, err2 := os.Lstat(cleanHome); err2 == nil && os.SameFile(dirInfo, homeInfo) {
+				return true
+			}
+		}
+	}
+	if _, errCfg := os.Lstat(filepath.Join(cleanDir, ".config")); errCfg == nil {
+		if _, errClaude := os.Lstat(filepath.Join(cleanDir, ".claude")); errClaude == nil {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveOpenBotWorkspaceDir(cleanDataDir, explicitWorkspace string) (string, bool) {
 	if trimmed := strings.TrimSpace(explicitWorkspace); trimmed != "" {
 		return filepath.Clean(trimmed), true
@@ -2070,6 +2212,9 @@ func resolveOpenBotWorkspaceDir(cleanDataDir, explicitWorkspace string) (string,
 	candidate := filepath.Join(cleanDataDir, "workspace")
 	if _, err := os.Lstat(candidate); err == nil {
 		return candidate, false
+	}
+	if looksLikeUserHomeDir(cleanDataDir) {
+		return "", false
 	}
 	return cleanDataDir, false
 }
@@ -2406,10 +2551,7 @@ func renderRoutineMD(row openbotRoutineRow) string {
 	}
 
 	if checkScript := strings.TrimSpace(row.checkScript); checkScript != "" {
-		fence := "```"
-		if strings.Contains(checkScript, "```") {
-			fence = "~~~~"
-		}
+		fence := markdownBacktickFence(checkScript)
 		b.WriteString("\n## Check Script\n\n")
 		b.WriteString(fence + "sh\n")
 		b.WriteString(checkScript)
@@ -2417,6 +2559,22 @@ func renderRoutineMD(row openbotRoutineRow) string {
 	}
 
 	return strings.TrimRight(b.String(), "\n") + "\n"
+}
+
+func markdownBacktickFence(body string) string {
+	maxRun := 0
+	curRun := 0
+	for i := 0; i < len(body); i++ {
+		if body[i] == '`' {
+			curRun++
+			if curRun > maxRun {
+				maxRun = curRun
+			}
+		} else {
+			curRun = 0
+		}
+	}
+	return strings.Repeat("`", max(3, maxRun+1))
 }
 
 func latestAgentRev(rows []openbotAgentRow) string {
