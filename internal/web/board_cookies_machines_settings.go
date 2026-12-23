@@ -1453,28 +1453,32 @@ func (s *Server) handleCookiesPageInner(w http.ResponseWriter, r *http.Request) 
 					sk = &sinkHintKey{kind: "not_listening", port: port}
 					if isThisDesktop {
 						hint = &webviews.CookieHint{
-							Text:          fmt.Sprintf("No synced browser open on this machine (port %d).", port),
-							DesktopAction: "Open synced browser",
-							Command:       "mxtp cookies launch",
+							Text:             fmt.Sprintf("No synced browser listening on this machine (port %d).", port),
+							DesktopAction:    "Open synced browser",
+							Command:          "mxtp cookies launch",
+							SecondaryCommand: "mxtp cookies launch --headless",
 						}
 					} else {
 						hint = &webviews.CookieHint{
-							Text:    fmt.Sprintf("No synced browser open on %s (port %d). Open Mixtape Desktop on %s → This machine → Open synced browser.", displayName, port, displayName),
-							Command: "mxtp cookies launch",
+							Text:             fmt.Sprintf("No synced browser listening on %s (port %d). Open it in Mixtape Desktop → This machine on desktop, or run it headless on servers.", displayName, port),
+							Command:          "mxtp cookies launch",
+							SecondaryCommand: "mxtp cookies launch --headless",
 						}
 					}
 				case rCfg.Sink == nil:
 					sk = &sinkHintKey{kind: "ready"}
 					if isThisDesktop {
 						hint = &webviews.CookieHint{
-							Text:          "Ready to receive once a synced browser is open on this machine.",
-							DesktopAction: "Open synced browser",
-							Command:       "mxtp cookies launch",
+							Text:             "Ready to receive once a synced browser is running on this machine.",
+							DesktopAction:    "Open synced browser",
+							Command:          "mxtp cookies launch",
+							SecondaryCommand: "mxtp cookies launch --headless",
 						}
 					} else {
 						hint = &webviews.CookieHint{
-							Text:    fmt.Sprintf("Ready to receive on %s. Open Mixtape Desktop on %s → This machine → Open synced browser.", displayName, displayName),
-							Command: "mxtp cookies launch",
+							Text:             fmt.Sprintf("Ready to receive on %s. Open a synced browser in Mixtape Desktop → This machine on desktop, or run it headless on servers.", displayName),
+							Command:          "mxtp cookies launch",
+							SecondaryCommand: "mxtp cookies launch --headless",
 						}
 					}
 				}
@@ -1550,19 +1554,20 @@ func (s *Server) handleCookiesPageInner(w http.ResponseWriter, r *http.Request) 
 			names = append(names, machRows[idxRow].Name)
 			machRows[idxRow].Hint = nil
 			if k.kind == "not_listening" {
-				machRows[idxRow].SinkLine = "Browser not open"
+				machRows[idxRow].SinkLine = "Browser not listening"
 			}
 		}
 		list := strings.Join(names, ", ")
 		var text string
 		if k.kind == "not_listening" {
-			text = fmt.Sprintf("No synced browser open on %s (port %d). Open Mixtape Desktop on those machines → This machine → Open synced browser.", list, k.port)
+			text = fmt.Sprintf("No synced browser listening on %s (port %d). Open it in Mixtape Desktop → This machine on desktop, or run it headless on servers.", list, k.port)
 		} else {
-			text = fmt.Sprintf("Ready to receive on %s. Open Mixtape Desktop on those machines → This machine → Open synced browser.", list)
+			text = fmt.Sprintf("Ready to receive on %s. Open a synced browser in Mixtape Desktop → This machine on desktop, or run it headless on servers.", list)
 		}
 		sharedHints = append(sharedHints, webviews.CookieHint{
-			Text:    text,
-			Command: "mxtp cookies launch",
+			Text:             text,
+			Command:          "mxtp cookies launch",
+			SecondaryCommand: "mxtp cookies launch --headless",
 		})
 	}
 
@@ -1797,17 +1802,32 @@ func cookieShowChoices(show string, blocklist bool, kept, notSynced, revoked, al
 	return shows, show
 }
 
+func cookieSinkBrowserLabel(b cookies.Browser) string {
+	if name := strings.TrimSpace(b.Name()); name != "" {
+		return name
+	}
+	return strings.TrimSpace(string(b))
+}
+
 func cookieSinkLine(sink *cookies.SinkStatus) string {
 	if sink == nil {
 		return ""
 	}
 	if !sink.Open {
-		return "Browser not open"
+		return "Browser not listening"
 	}
+	label := cookieSinkBrowserLabel(sink.Browser)
 	if sink.InjectedAt != nil && *sink.InjectedAt > 0 {
-		return fmt.Sprintf("Injected %s · %s", formatRelTime(uint64(*sink.InjectedAt)), sink.Browser.Name())
+		base := "Injected " + formatRelTime(uint64(*sink.InjectedAt))
+		if label != "" {
+			return base + " · " + label
+		}
+		return base
 	}
-	return "Waiting to inject · " + sink.Browser.Name()
+	if label != "" {
+		return "Waiting to inject · " + label
+	}
+	return "Waiting to inject"
 }
 
 func cookieSourceHint(src cookies.SourceStatus) *webviews.CookieHint {

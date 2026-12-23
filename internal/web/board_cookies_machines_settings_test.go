@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/n0mahd/mixtape/internal/core/cookies"
 	"github.com/n0mahd/mixtape/internal/hubapi"
@@ -460,4 +461,176 @@ func TestExtractBacktickCommandScansAllSpans(t *testing.T) {
 			t.Fatalf("unexpected clean text: %q", clean)
 		}
 	})
+}
+
+func TestCookieSinkLineFormatting(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now().Add(-2 * time.Minute).Unix()
+	cases := []struct {
+		name      string
+		sink      *cookies.SinkStatus
+		wantExact string
+		wantHas   []string
+		wantNot   []string
+	}{
+		{
+			name:      "nil sink",
+			sink:      nil,
+			wantExact: "",
+		},
+		{
+			name:      "closed sink",
+			sink:      &cookies.SinkStatus{Browser: cookies.BrowserArdia, Open: false},
+			wantExact: "Browser not listening",
+		},
+		{
+			name:      "open ardia waiting",
+			sink:      &cookies.SinkStatus{Browser: cookies.BrowserArdia, Open: true},
+			wantExact: "Waiting to inject · Ardia",
+		},
+		{
+			name:    "open ardia injected",
+			sink:    &cookies.SinkStatus{Browser: cookies.BrowserArdia, Open: true, InjectedAt: &now},
+			wantHas: []string{"Injected ", " · Ardia"},
+		},
+		{
+			name:      "open unknown headless label",
+			sink:      &cookies.SinkStatus{Browser: cookies.Browser("headless-chromium"), Open: true},
+			wantExact: "Waiting to inject · headless-chromium",
+		},
+		{
+			name:      "open empty browser waiting",
+			sink:      &cookies.SinkStatus{Browser: cookies.Browser(""), Open: true},
+			wantExact: "Waiting to inject",
+		},
+		{
+			name:    "open empty browser injected has no dangling separator",
+			sink:    &cookies.SinkStatus{Browser: cookies.Browser(""), Open: true, InjectedAt: &now},
+			wantHas: []string{"Injected "},
+			wantNot: []string{" · "},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := cookieSinkLine(tc.sink)
+			if tc.wantExact != "" || tc.sink == nil {
+				if got != tc.wantExact {
+					t.Fatalf("cookieSinkLine() = %q, want %q", got, tc.wantExact)
+				}
+				return
+			}
+			for _, sub := range tc.wantHas {
+				if !strings.Contains(got, sub) {
+					t.Fatalf("cookieSinkLine() = %q, missing %q", got, sub)
+				}
+			}
+			for _, bad := range tc.wantNot {
+				if strings.Contains(got, bad) {
+					t.Fatalf("cookieSinkLine() = %q, unexpectedly contains %q", got, bad)
+				}
+			}
+		})
+	}
+}
+
+func TestCookiesHeadlessRemoteSinkHintsAndSharedConsolidation(t *testing.T) {
+	_, st, origin, cookie := newWhiteBoxTestServer(t)
+	ch, err := hubapi.OpenCookieHub(st.Writer.StateDir, origin, st.UIEvents)
+	if err != nil {
+		t.Fatalf("OpenCookieHub: %v", err)
+	}
+	st.Cookies = ch
+	ws := st.Writer.Settings()
+	ws.Cookies = true
+	if sErr := st.Writer.SaveSettings(ws); sErr != nil {
+		t.Fatalf("SaveSettings: %v", sErr)
+	}
+	if oErr := ch.On(); oErr != nil {
+		t.Fatalf("Cookies.On: %v", oErr)
+	}
+
+	readySink, err := st.Writer.Clients.Pair("server-a", "dev", "")
+	if err != nil {
+		t.Fatalf("Pair server-a: %v", err)
+	}
+	closedSink1, err := st.Writer.Clients.Pair("server-b", "dev", "")
+	if err != nil {
+		t.Fatalf("Pair server-b: %v", err)
+	}
+	openArdiaSink, err := st.Writer.Clients.Pair("server-c", "dev", "")
+	if err != nil {
+		t.Fatalf("Pair server-c: %v", err)
+	}
+	for _, id := range []string{readySink.ID, closedSink1.ID, openArdiaSink.ID} {
+		if rErr := ch.SetRole(id, cookies.RoleSink, nil); rErr != nil {
+			t.Fatalf("SetRole %s: %v", id, rErr)
+		}
+	}
+	port := uint16(9223)
+	if _, sErr := ch.Sync(closedSink1.ID, true, cookies.SyncRequest{
+		Protocol: cookies.Protocol,
+		Sink:     &cookies.SinkStatus{Browser: cookies.BrowserChromium, Open: false, CDPPort: &port},
+	}); sErr != nil {
+		t.Fatalf("Sync closedSink1: %v", sErr)
+	}
+	if _, sErr := ch.Sync(openArdiaSink.ID, true, cookies.SyncRequest{
+		Protocol: cookies.Protocol,
+		Sink:     &cookies.SinkStatus{Browser: cookies.BrowserArdia, Open: true},
+	}); sErr != nil {
+		t.Fatalf("Sync openArdiaSink: %v", sErr)
+	}
+
+	resp := doWhiteBoxGet(t, origin, "/cookies", cookie, "")
+	if resp.status != http.StatusOK {
+		t.Fatalf("GET /cookies status=%d", resp.status)
+	}
+	for _, want := range []string{
+		"Ready to receive on server-a. Open a synced browser in Mixtape Desktop → This machine on desktop, or run it headless on servers.",
+		"No synced browser listening on server-b (port 9223). Open it in Mixtape Desktop → This machine on desktop, or run it headless on servers.",
+		"Waiting to inject · Ardia",
+		`<code class="mono">mxtp cookies launch</code>`,
+		`<code class="mono">mxtp cookies launch --headless</code>`,
+		`data-copy="mxtp cookies launch --headless"`,
+	} {
+		if !strings.Contains(resp.body, want) {
+			t.Fatalf("GET /cookies missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"<script>", "style=\"", "onclick=", "onerror="} {
+		if strings.Contains(strings.ToLower(resp.body), forbidden) {
+			t.Fatalf("GET /cookies violated strict CSP hygiene with %q", forbidden)
+		}
+	}
+
+	// Add a second closed sink on port 9223 to verify consolidated shared hint copy.
+	closedSink2, err := st.Writer.Clients.Pair("server-d", "dev", "")
+	if err != nil {
+		t.Fatalf("Pair server-d: %v", err)
+	}
+	if rErr := ch.SetRole(closedSink2.ID, cookies.RoleSink, nil); rErr != nil {
+		t.Fatalf("SetRole server-d: %v", rErr)
+	}
+	if _, sErr := ch.Sync(closedSink2.ID, true, cookies.SyncRequest{
+		Protocol: cookies.Protocol,
+		Sink:     &cookies.SinkStatus{Browser: cookies.BrowserChromium, Open: false, CDPPort: &port},
+	}); sErr != nil {
+		t.Fatalf("Sync closedSink2: %v", sErr)
+	}
+
+	resp2 := doWhiteBoxGet(t, origin, "/cookies", cookie, "")
+	if resp2.status != http.StatusOK {
+		t.Fatalf("GET /cookies (shared) status=%d", resp2.status)
+	}
+	for _, want := range []string{
+		"Browser not listening",
+		"No synced browser listening on server-b, server-d (port 9223). Open it in Mixtape Desktop → This machine on desktop, or run it headless on servers.",
+		`data-copy="mxtp cookies launch --headless"`,
+	} {
+		if !strings.Contains(resp2.body, want) {
+			t.Fatalf("GET /cookies (shared) missing %q", want)
+		}
+	}
 }
