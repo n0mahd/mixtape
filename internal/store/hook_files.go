@@ -42,7 +42,9 @@ func HookHarnesses() []kernel.HarnessKind {
 // HookFields holds the editable fields of a hook.toml manifest.
 type HookFields struct {
 	Description string
+	Mode        catalog.HookMode
 	Event       catalog.HookEvent
+	Events      []catalog.HookEvent
 	Matcher     *string
 	Run         string
 	Timeout     *uint32
@@ -56,7 +58,9 @@ type HookFields struct {
 func HookFieldsOf(m catalog.HookManifest) HookFields {
 	return HookFields{
 		Description: m.Description,
+		Mode:        m.Mode,
 		Event:       m.Event,
+		Events:      slices.Clone(m.Events),
 		Matcher:     m.Matcher,
 		Run:         m.Run,
 		Timeout:     m.Timeout,
@@ -106,7 +110,7 @@ func ParseHookManifest(text string) (catalog.HookManifest, error) {
 		return catalog.HookManifest{}, err
 	}
 	out := catalog.HookManifest{Enabled: true}
-	var hasDesc, hasEvent, hasRun, onlyRetiredHarnesses bool
+	var hasDesc, hasEvent, hasEvents, hasRun, onlyRetiredHarnesses bool
 	for _, k := range doc.keys {
 		v := doc.vals[k]
 		switch k {
@@ -117,6 +121,16 @@ func ParseHookManifest(text string) (catalog.HookManifest, error) {
 			}
 			out.Description = s
 			hasDesc = true
+		case "mode":
+			s, ok := v.asString()
+			if !ok {
+				return catalog.HookManifest{}, errors.New("`mode` must be a string")
+			}
+			mode, modeErr := catalog.ParseHookMode(s)
+			if modeErr != nil {
+				return catalog.HookManifest{}, modeErr
+			}
+			out.Mode = mode
 		case "event":
 			s, ok := v.asString()
 			if !ok {
@@ -128,6 +142,25 @@ func ParseHookManifest(text string) (catalog.HookManifest, error) {
 			}
 			out.Event = ev
 			hasEvent = true
+		case "events":
+			arr, ok := v.asArray()
+			if !ok {
+				return catalog.HookManifest{}, errors.New("`events` must be an array")
+			}
+			evs := make([]catalog.HookEvent, 0, len(arr))
+			for _, elem := range arr {
+				s, okS := elem.asString()
+				if !okS {
+					return catalog.HookManifest{}, errors.New("`events` entries must be strings")
+				}
+				ev, evErr := catalog.ParseHookEvent(s)
+				if evErr != nil {
+					return catalog.HookManifest{}, evErr
+				}
+				evs = append(evs, ev)
+			}
+			out.Events = evs
+			hasEvents = true
 		case "matcher":
 			s, ok := v.asString()
 			if !ok {
@@ -205,11 +238,36 @@ func ParseHookManifest(text string) (catalog.HookManifest, error) {
 	if !hasDesc {
 		return catalog.HookManifest{}, errors.New("missing field `description`")
 	}
-	if !hasEvent {
-		return catalog.HookManifest{}, errors.New("missing field `event`")
-	}
 	if !hasRun {
 		return catalog.HookManifest{}, errors.New("missing field `run`")
+	}
+	if out.IsCustom() {
+		if hasEvent {
+			return catalog.HookManifest{}, errors.New("custom hook cannot set `event`; use `events` instead")
+		}
+		if !hasEvents || len(out.Events) == 0 {
+			return catalog.HookManifest{}, errors.New("custom hook requires non-empty `events`")
+		}
+		seen := make(map[catalog.HookEvent]struct{}, len(out.Events))
+		for _, ev := range out.Events {
+			if _, dup := seen[ev]; dup {
+				return catalog.HookManifest{}, fmt.Errorf("duplicate event %q in `events`", ev.ID())
+			}
+			seen[ev] = struct{}{}
+		}
+		if out.Replaces != nil {
+			return catalog.HookManifest{}, errors.New("custom hook cannot set `replaces`")
+		}
+		if out.Matcher != nil && strings.TrimSpace(*out.Matcher) != "" && !out.HasToolEvent() {
+			return catalog.HookManifest{}, errors.New("`matcher` on a custom hook requires at least one tool event (`pre-tool-use` or `post-tool-use`) in `events`")
+		}
+	} else {
+		if hasEvents {
+			return catalog.HookManifest{}, errors.New(`events requires mode = "custom"`)
+		}
+		if !hasEvent {
+			return catalog.HookManifest{}, errors.New("missing field `event`")
+		}
 	}
 	if onlyRetiredHarnesses {
 		out.Enabled = false
@@ -220,6 +278,13 @@ func ParseHookManifest(text string) (catalog.HookManifest, error) {
 // HookManifestText validates fields and renders canonical hook.toml text, verifying
 // exact round-trip parsing.
 func HookManifestText(fields HookFields) (string, error) {
+	if fields.Mode != "" {
+		if _, err := catalog.ParseHookMode(string(fields.Mode)); err != nil {
+			return "", &userError{msg: err.Error()}
+		}
+	}
+	isCustom := fields.Mode == catalog.HookModeCustom
+
 	desc := strings.TrimSpace(fields.Description)
 	if desc == "" {
 		return "", &userError{msg: "Add a one-line description of what the hook does."}
@@ -227,18 +292,63 @@ func HookManifestText(fields HookFields) (string, error) {
 	if err := checkOneLine("description", desc, MaxHookDescription); err != nil {
 		return "", err
 	}
+
+	var canonicalEvents []catalog.HookEvent
 	var matcher *string
-	if fields.Matcher != nil {
-		if m := strings.TrimSpace(*fields.Matcher); m != "" {
-			if !fields.Event.TakesMatcher() {
-				return "", &userError{msg: fmt.Sprintf("Only the tool events take a matcher; %q runs without one.", fields.Event.Label())}
+	if isCustom {
+		if len(fields.Events) == 0 {
+			return "", &userError{msg: "Choose at least one event for a custom hook."}
+		}
+		seen := make(map[catalog.HookEvent]struct{}, len(fields.Events))
+		for _, ev := range fields.Events {
+			if _, err := catalog.ParseHookEvent(string(ev)); err != nil {
+				return "", &userError{msg: err.Error()}
 			}
-			if err := checkOneLine("matcher", m, 200); err != nil {
-				return "", err
+			if _, dup := seen[ev]; dup {
+				return "", &userError{msg: fmt.Sprintf("Event %q is listed more than once.", ev.ID())}
 			}
-			matcher = &m
+			seen[ev] = struct{}{}
+		}
+		hasToolEvent := false
+		for _, ev := range catalog.AllHookEvents() {
+			if _, ok := seen[ev]; ok {
+				canonicalEvents = append(canonicalEvents, ev)
+				if ev.TakesMatcher() {
+					hasToolEvent = true
+				}
+			}
+		}
+		if fields.Replaces != nil {
+			return "", &userError{msg: "Custom hooks can't replace a single hand-made command entry."}
+		}
+		if fields.Matcher != nil {
+			if m := strings.TrimSpace(*fields.Matcher); m != "" {
+				if !hasToolEvent {
+					return "", &userError{msg: "A matcher only applies when a custom hook includes a tool event (before or after a tool runs)."}
+				}
+				if err := checkOneLine("matcher", m, 200); err != nil {
+					return "", err
+				}
+				matcher = &m
+			}
+		}
+	} else {
+		if len(fields.Events) > 0 {
+			return "", &userError{msg: `events requires mode = "custom"`}
+		}
+		if fields.Matcher != nil {
+			if m := strings.TrimSpace(*fields.Matcher); m != "" {
+				if !fields.Event.TakesMatcher() {
+					return "", &userError{msg: fmt.Sprintf("Only the tool events take a matcher; %q runs without one.", fields.Event.Label())}
+				}
+				if err := checkOneLine("matcher", m, 200); err != nil {
+					return "", err
+				}
+				matcher = &m
+			}
 		}
 	}
+
 	if err := CheckHookRun(fields.Run); err != nil {
 		return "", err
 	}
@@ -258,7 +368,16 @@ func HookManifestText(fields HookFields) (string, error) {
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "description = %s\n", formatTOMLBasicString(desc))
-	fmt.Fprintf(&b, "event = %q\n", fields.Event.ID())
+	if isCustom {
+		fmt.Fprintf(&b, "mode = %q\n", catalog.HookModeCustom.ID())
+		evIDs := make([]string, len(canonicalEvents))
+		for i, ev := range canonicalEvents {
+			evIDs[i] = formatTOMLBasicString(ev.ID())
+		}
+		fmt.Fprintf(&b, "events = [%s]\n", strings.Join(evIDs, ", "))
+	} else {
+		fmt.Fprintf(&b, "event = %q\n", fields.Event.ID())
+	}
 	if matcher != nil {
 		fmt.Fprintf(&b, "matcher = %s\n", formatTOMLBasicString(*matcher))
 	}
@@ -273,7 +392,7 @@ func HookManifestText(fields HookFields) (string, error) {
 		}
 		fmt.Fprintf(&b, "harnesses = [%s]\n", strings.Join(ids, ", "))
 	}
-	if fields.Replaces != nil {
+	if !isCustom && fields.Replaces != nil {
 		fmt.Fprintf(&b, "replaces = %s\n", formatTOMLBasicString(*fields.Replaces))
 	}
 	if len(fields.Machines) > 0 {
@@ -292,8 +411,14 @@ func HookManifestText(fields HookFields) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if back.Description != desc || back.Event != fields.Event || back.Run != fields.Run || back.Enabled != fields.Enabled {
-		return "", &userError{msg: "The manifest wouldn't read back as written."}
+	if isCustom {
+		if back.Description != desc || back.Mode != catalog.HookModeCustom || !slices.Equal(back.Events, canonicalEvents) || back.Run != fields.Run || back.Enabled != fields.Enabled {
+			return "", &userError{msg: "The manifest wouldn't read back as written."}
+		}
+	} else {
+		if back.Description != desc || back.EffectiveMode() != catalog.HookModeStandard || back.Event != fields.Event || back.Run != fields.Run || back.Enabled != fields.Enabled {
+			return "", &userError{msg: "The manifest wouldn't read back as written."}
+		}
 	}
 	return text, nil
 }

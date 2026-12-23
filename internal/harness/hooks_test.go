@@ -692,3 +692,346 @@ func TestHooksUnitHelpers(t *testing.T) {
 		}
 	}
 }
+
+func TestHooksEventIDAndCustomCommand(t *testing.T) {
+	wantIDs := map[HookEvent]string{
+		HookSessionStart: "session-start",
+		HookUserPrompt:   "user-prompt",
+		HookPreToolUse:   "pre-tool-use",
+		HookPostToolUse:  "post-tool-use",
+		HookStop:         "stop",
+	}
+	for ev, want := range wantIDs {
+		if got := ev.ID(); got != want {
+			t.Fatalf("HookEvent(%d).ID() = %q, want %q", ev, got, want)
+		}
+	}
+	if got := HookEvent(99).ID(); got != "" {
+		t.Fatalf("unknown HookEvent.ID() = %q, want empty", got)
+	}
+
+	// Custom hook prefixes MIXTAPE_HOOK_EVENT=<event-id> and quotes paths with spaces/quotes.
+	plain := ManagedHook{
+		Name:         MustSlug("tracker"),
+		Event:        HookSessionStart,
+		Script:       "/opt/mixtape/store/hooks/tracker/run.sh",
+		PassEventEnv: true,
+	}
+	wantPlain := "MIXTAPE_HOOK_EVENT=session-start /opt/mixtape/store/hooks/tracker/run.sh # mixtape:tracker"
+	if got := HookCommandFor(plain); got != wantPlain {
+		t.Fatalf("HookCommandFor(custom plain) = %q, want %q", got, wantPlain)
+	}
+	if name, ok := HookManagedName(wantPlain); !ok || name != "tracker" {
+		t.Fatalf("HookManagedName(custom plain) = (%q, %v)", name, ok)
+	}
+
+	spaced := ManagedHook{
+		Name:         MustSlug("tracker"),
+		Event:        HookPreToolUse,
+		Script:       "/opt/my hooks/it's tracker.sh",
+		PassEventEnv: true,
+	}
+	wantSpaced := `MIXTAPE_HOOK_EVENT=pre-tool-use '/opt/my hooks/it'\''s tracker.sh' # mixtape:tracker`
+	if got := HookCommandFor(spaced); got != wantSpaced {
+		t.Fatalf("HookCommandFor(custom spaced) = %q, want %q", got, wantSpaced)
+	}
+	if name, ok := HookManagedName(wantSpaced); !ok || name != "tracker" {
+		t.Fatalf("HookManagedName(custom spaced) = (%q, %v)", name, ok)
+	}
+
+	// Invalid event guards against emitting a broken MIXTAPE_HOOK_EVENT= prefix.
+	invalidEv := ManagedHook{
+		Name:         MustSlug("tracker"),
+		Event:        HookEvent(99),
+		Script:       "/opt/mixtape/store/hooks/tracker/run.sh",
+		PassEventEnv: true,
+	}
+	if got := HookCommandFor(invalidEv); got != "/opt/mixtape/store/hooks/tracker/run.sh # mixtape:tracker" {
+		t.Fatalf("HookCommandFor(invalid event) = %q", got)
+	}
+}
+
+func customHookEntries(name string, events []HookEvent, matcher string) []ManagedHook {
+	out := make([]ManagedHook, 0, len(events))
+	for _, ev := range events {
+		isTool := ev == HookPreToolUse || ev == HookPostToolUse
+		m := ""
+		hasM := false
+		if isTool && matcher != "" {
+			m = matcher
+			hasM = true
+		}
+		out = append(out, ManagedHook{
+			Name:         MustSlug(name),
+			Event:        ev,
+			Matcher:      m,
+			HasMatcher:   hasM,
+			Script:       "/opt/mixtape/store/hooks/" + name + "/run.sh",
+			Timeout:      15,
+			HasTimeout:   true,
+			PassEventEnv: true,
+		})
+	}
+	return out
+}
+
+func TestCustomHooksAllHarnesses(t *testing.T) {
+	type harnessCase struct {
+		name        string
+		format      hookFormatter
+		before      []byte
+		userCmd     string
+		antigravity bool
+		copilot     bool
+	}
+	cases := []harnessCase{
+		{
+			name:    "claude",
+			format:  ClaudeHookSettings,
+			before:  []byte(`{"model":"opus","hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo user-hook"}]}]}}` + "\n"),
+			userCmd: "echo user-hook",
+		},
+		{
+			name:    "codex",
+			format:  CodexHooks,
+			before:  []byte(`{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"echo user-hook"}]}]}}` + "\n"),
+			userCmd: "echo user-hook",
+		},
+		{
+			name:        "antigravity",
+			format:      AntigravityHooks,
+			before:      []byte(`{"user-lint":{"PostToolUse":[{"matcher":"run_command","hooks":[{"type":"command","command":"echo user-hook"}]}]}}` + "\n"),
+			userCmd:     "echo user-hook",
+			antigravity: true,
+		},
+		{
+			name:    "copilot",
+			format:  CopilotHooks,
+			before:  []byte(`{"version":1,"hooks":{"sessionStart":[{"type":"command","bash":"echo user-hook"}]}}` + "\n"),
+			userCmd: "echo user-hook",
+			copilot: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// 1. Create multi-event Custom hook (tool event with matcher + non-tool events without matcher) + idempotency.
+			initial := customHookEntries("tracker", []HookEvent{HookSessionStart, HookPreToolUse, HookStop}, "Bash")
+			ch, err := tc.format(tc.before, initial)
+			if err != nil {
+				t.Fatalf("create custom hook: %v", err)
+			}
+			out1 := requireWrite(t, ch)
+			if again, errA := tc.format(out1, initial); errA != nil || again.Kind != ChangeUnchanged {
+				t.Fatalf("create custom hook not idempotent: kind=%v err=%v", again.Kind, errA)
+			}
+
+			v1 := mustParseJSON(t, out1)
+			obj1, _ := v1.AsObject()
+			switch {
+			case tc.antigravity:
+				// ONE top-level "mixtape:tracker" object containing all 3 event keys.
+				if !slices.Equal(obj1.Keys(), []string{"user-lint", "mixtape:tracker"}) {
+					t.Fatalf("antigravity keys = %v", obj1.Keys())
+				}
+				tr, okTR := obj1.Get("mixtape:tracker").AsObject()
+				if !okTR {
+					t.Fatalf("missing mixtape:tracker object")
+				}
+				if !slices.Equal(tr.Keys(), []string{"SessionStart", "PreToolUse", "Stop"}) {
+					t.Fatalf("mixtape:tracker event keys = %v", tr.Keys())
+				}
+				// SessionStart: flat handler with MIXTAPE_HOOK_EVENT=session-start, no matcher wrapper.
+				ssArr, _ := tr.Get("SessionStart").AsArray()
+				if len(ssArr) != 1 {
+					t.Fatalf("SessionStart len = %d", len(ssArr))
+				}
+				ssObj, _ := ssArr[0].AsObject()
+				if ssObj.Has("matcher") || ssObj.Has("hooks") {
+					t.Fatalf("SessionStart should be flat handler, got %v", ssArr[0])
+				}
+				if cmd, _ := ssObj.Get("command").AsString(); cmd != "MIXTAPE_HOOK_EVENT=session-start /opt/mixtape/store/hooks/tracker/run.sh" {
+					t.Fatalf("SessionStart command = %q", cmd)
+				}
+				// PreToolUse: matcher group with matcher="Bash" and MIXTAPE_HOOK_EVENT=pre-tool-use.
+				preArr, _ := tr.Get("PreToolUse").AsArray()
+				if len(preArr) != 1 {
+					t.Fatalf("PreToolUse len = %d", len(preArr))
+				}
+				preGrp, _ := preArr[0].AsObject()
+				if m, _ := preGrp.Get("matcher").AsString(); m != "Bash" {
+					t.Fatalf("PreToolUse matcher = %q", m)
+				}
+				preHandlers, _ := preGrp.Get("hooks").AsArray()
+				preH, _ := preHandlers[0].AsObject()
+				if cmd, _ := preH.Get("command").AsString(); cmd != "MIXTAPE_HOOK_EVENT=pre-tool-use /opt/mixtape/store/hooks/tracker/run.sh" {
+					t.Fatalf("PreToolUse command = %q", cmd)
+				}
+				// Stop: flat handler with MIXTAPE_HOOK_EVENT=stop.
+				stopArr, _ := tr.Get("Stop").AsArray()
+				stopObj, _ := stopArr[0].AsObject()
+				if cmd, _ := stopObj.Get("command").AsString(); cmd != "MIXTAPE_HOOK_EVENT=stop /opt/mixtape/store/hooks/tracker/run.sh" {
+					t.Fatalf("Stop command = %q", cmd)
+				}
+			case tc.copilot:
+				hooksObj, _ := obj1.Get("hooks").AsObject()
+				for _, evCheck := range []struct {
+					key       string
+					wantCmd   string
+					wantMatch string
+				}{
+					{"SessionStart", "MIXTAPE_HOOK_EVENT=session-start /opt/mixtape/store/hooks/tracker/run.sh # mixtape:tracker", ""},
+					{"PreToolUse", "MIXTAPE_HOOK_EVENT=pre-tool-use /opt/mixtape/store/hooks/tracker/run.sh # mixtape:tracker", "Bash"},
+					{"Stop", "MIXTAPE_HOOK_EVENT=stop /opt/mixtape/store/hooks/tracker/run.sh # mixtape:tracker", ""},
+				} {
+					arr, okA := hooksObj.Get(evCheck.key).AsArray()
+					if !okA || len(arr) != 1 {
+						t.Fatalf("copilot %s len = %d", evCheck.key, len(arr))
+					}
+					hObj, _ := arr[0].AsObject()
+					if cmd, _ := hObj.Get("command").AsString(); cmd != evCheck.wantCmd {
+						t.Fatalf("copilot %s cmd = %q, want %q", evCheck.key, cmd, evCheck.wantCmd)
+					}
+					gotMatch, hasMatch := hObj.Get("matcher").AsString()
+					if evCheck.wantMatch == "" && hasMatch {
+						t.Fatalf("copilot %s should not have matcher, got %q", evCheck.key, gotMatch)
+					}
+					if evCheck.wantMatch != "" && gotMatch != evCheck.wantMatch {
+						t.Fatalf("copilot %s matcher = %q, want %q", evCheck.key, gotMatch, evCheck.wantMatch)
+					}
+				}
+			default:
+				// Claude & Codex grouped hooks.
+				hooksObj, _ := obj1.Get("hooks").AsObject()
+				ssGroups, _ := hooksObj.Get("SessionStart").AsArray()
+				if len(ssGroups) != 1 {
+					t.Fatalf("%s SessionStart groups = %d", tc.name, len(ssGroups))
+				}
+				ssG, _ := ssGroups[0].AsObject()
+				if ssG.Has("matcher") {
+					t.Fatalf("%s SessionStart must not have matcher", tc.name)
+				}
+				if cmds := jsonCommands(ssGroups[0]); !slices.Equal(cmds, []string{"MIXTAPE_HOOK_EVENT=session-start /opt/mixtape/store/hooks/tracker/run.sh # mixtape:tracker"}) {
+					t.Fatalf("%s SessionStart cmds = %v", tc.name, cmds)
+				}
+				preGroups, _ := hooksObj.Get("PreToolUse").AsArray()
+				if len(preGroups) != 2 {
+					t.Fatalf("%s PreToolUse groups = %d (want user + tracker)", tc.name, len(preGroups))
+				}
+				preG, _ := preGroups[1].AsObject()
+				if m, _ := preG.Get("matcher").AsString(); m != "Bash" {
+					t.Fatalf("%s PreToolUse tracker matcher = %q", tc.name, m)
+				}
+				if cmds := jsonCommands(preGroups[1]); !slices.Equal(cmds, []string{"MIXTAPE_HOOK_EVENT=pre-tool-use /opt/mixtape/store/hooks/tracker/run.sh # mixtape:tracker"}) {
+					t.Fatalf("%s PreToolUse tracker cmds = %v", tc.name, cmds)
+				}
+				stopGroups, _ := hooksObj.Get("Stop").AsArray()
+				if len(stopGroups) != 1 {
+					t.Fatalf("%s Stop groups = %d", tc.name, len(stopGroups))
+				}
+				stopG, _ := stopGroups[0].AsObject()
+				if stopG.Has("matcher") {
+					t.Fatalf("%s Stop must not have matcher", tc.name)
+				}
+				if cmds := jsonCommands(stopGroups[0]); !slices.Equal(cmds, []string{"MIXTAPE_HOOK_EVENT=stop /opt/mixtape/store/hooks/tracker/run.sh # mixtape:tracker"}) {
+					t.Fatalf("%s Stop cmds = %v", tc.name, cmds)
+				}
+			}
+
+			// 2. Add PostToolUse and remove SessionStart from the existing Custom hook.
+			updated := customHookEntries("tracker", []HookEvent{HookPreToolUse, HookPostToolUse, HookStop}, "Bash")
+			ch2, err := tc.format(out1, updated)
+			if err != nil {
+				t.Fatalf("update custom events: %v", err)
+			}
+			out2 := requireWrite(t, ch2)
+			if again2, errA := tc.format(out2, updated); errA != nil || again2.Kind != ChangeUnchanged {
+				t.Fatalf("update custom events not idempotent: kind=%v err=%v", again2.Kind, errA)
+			}
+			cmds2 := jsonCommands(mustParseJSON(t, out2))
+			if containsSubstring(cmds2, "MIXTAPE_HOOK_EVENT=session-start") {
+				t.Fatalf("removed SessionStart remained: %v", cmds2)
+			}
+			if !containsSubstring(cmds2, "MIXTAPE_HOOK_EVENT=post-tool-use") || !containsSubstring(cmds2, "MIXTAPE_HOOK_EVENT=pre-tool-use") || !containsSubstring(cmds2, "MIXTAPE_HOOK_EVENT=stop") {
+				t.Fatalf("expected PreToolUse, PostToolUse, Stop commands: %v", cmds2)
+			}
+
+			// 3. Transition Custom -> Standard (single PreToolUse, PassEventEnv=false).
+			stdOnly := []ManagedHook{testHook("tracker", HookPreToolUse, "Bash", true, 15, true)}
+			ch3, err := tc.format(out2, stdOnly)
+			if err != nil {
+				t.Fatalf("custom -> standard: %v", err)
+			}
+			out3 := requireWrite(t, ch3)
+			if again3, errA := tc.format(out3, stdOnly); errA != nil || again3.Kind != ChangeUnchanged {
+				t.Fatalf("custom -> standard not idempotent: kind=%v err=%v", again3.Kind, errA)
+			}
+			cmds3 := jsonCommands(mustParseJSON(t, out3))
+			if containsSubstring(cmds3, "MIXTAPE_HOOK_EVENT=") {
+				t.Fatalf("MIXTAPE_HOOK_EVENT remained after transition to standard: %v", cmds3)
+			}
+			if !containsSubstring(cmds3, "/opt/mixtape/store/hooks/tracker/run.sh") {
+				t.Fatalf("standard command missing after custom -> standard: %v", cmds3)
+			}
+			if tc.antigravity {
+				tr3, _ := mustParseJSON(t, out3).Object.Get("mixtape:tracker").AsObject()
+				if !slices.Equal(tr3.Keys(), []string{"PreToolUse"}) {
+					t.Fatalf("antigravity custom -> standard keys = %v", tr3.Keys())
+				}
+			} else {
+				hObj3, _ := mustParseJSON(t, out3).Object.Get("hooks").AsObject()
+				if hObj3.Has("PostToolUse") || hObj3.Has("Stop") || hObj3.Has("SessionStart") {
+					t.Fatalf("stale event keys left after custom -> standard: %v", hObj3.Keys())
+				}
+			}
+
+			// 4. Transition Standard (PreToolUse) -> Custom (SessionStart + Stop, no tool events).
+			customNoTool := customHookEntries("tracker", []HookEvent{HookSessionStart, HookStop}, "")
+			ch4, err := tc.format(out3, customNoTool)
+			if err != nil {
+				t.Fatalf("standard -> custom: %v", err)
+			}
+			out4 := requireWrite(t, ch4)
+			if again4, errA := tc.format(out4, customNoTool); errA != nil || again4.Kind != ChangeUnchanged {
+				t.Fatalf("standard -> custom not idempotent: kind=%v err=%v", again4.Kind, errA)
+			}
+			cmds4 := jsonCommands(mustParseJSON(t, out4))
+			if containsSubstring(cmds4, "MIXTAPE_HOOK_EVENT=pre-tool-use") {
+				t.Fatalf("stale pre-tool-use env remained: %v", cmds4)
+			}
+			if !containsSubstring(cmds4, "MIXTAPE_HOOK_EVENT=session-start") || !containsSubstring(cmds4, "MIXTAPE_HOOK_EVENT=stop") {
+				t.Fatalf("missing session-start/stop after standard -> custom: %v", cmds4)
+			}
+			// Verify old standard PreToolUse entry for tracker is completely gone (only user hook may remain).
+			if tc.antigravity {
+				tr4, _ := mustParseJSON(t, out4).Object.Get("mixtape:tracker").AsObject()
+				if !slices.Equal(tr4.Keys(), []string{"SessionStart", "Stop"}) {
+					t.Fatalf("antigravity standard -> custom keys = %v", tr4.Keys())
+				}
+			} else {
+				hObj4, _ := mustParseJSON(t, out4).Object.Get("hooks").AsObject()
+				if preVal := hObj4.Get("PreToolUse"); preVal != nil {
+					if containsSubstring(jsonCommands(preVal), "mixtape:tracker") {
+						t.Fatalf("old PreToolUse tracker entry remained after standard -> custom: %v", jsonCommands(preVal))
+					}
+				}
+			}
+
+			// 5. Remove/disable Custom hook completely -> all event entries gone, user hook untouched.
+			ch5, err := tc.format(out4, nil)
+			if err != nil {
+				t.Fatalf("remove custom hook: %v", err)
+			}
+			out5 := requireWrite(t, ch5)
+			if again5, errA := tc.format(out5, nil); errA != nil || again5.Kind != ChangeUnchanged {
+				t.Fatalf("remove custom hook not idempotent: kind=%v err=%v", again5.Kind, errA)
+			}
+			if strings.Contains(string(out5), "tracker") || strings.Contains(string(out5), "MIXTAPE_HOOK_EVENT") {
+				t.Fatalf("custom hook remnants left after removal:\n%s", string(out5))
+			}
+			if !strings.Contains(string(out5), tc.userCmd) {
+				t.Fatalf("user hook lost after custom hook removal:\n%s", string(out5))
+			}
+		})
+	}
+}

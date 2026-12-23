@@ -991,6 +991,9 @@ func alreadyInMixtapeHook(cat *catalog.StoreCatalog, kKind kernel.HarnessKind, c
 		if h.Scope.Kind != kernel.ScopeKindGlobal {
 			continue
 		}
+		if h.Manifest.IsCustom() {
+			continue
+		}
 		if h.Manifest.Replaces == nil || *h.Manifest.Replaces != fh.Command {
 			continue
 		}

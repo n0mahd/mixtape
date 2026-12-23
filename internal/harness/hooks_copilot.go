@@ -78,11 +78,17 @@ func CopilotHooks(current []byte, desired []ManagedHook) (Change, error) {
 		events.Delete(k)
 	}
 
+	placed := make(map[eventNamePair]struct{}, len(desired))
 	for _, hook := range desired {
 		ev, ok := CopilotEvent(hook.Event)
 		if !ok {
 			continue
 		}
+		pair := eventNamePair{event: ev, name: hook.Name.String()}
+		if _, dup := placed[pair]; dup {
+			continue
+		}
+		placed[pair] = struct{}{}
 		evVal := events.Get(ev)
 		if evVal == nil {
 			events.Set(ev, JSONArrayVal([]*JSONValue{copilotHookHandler(hook)}))

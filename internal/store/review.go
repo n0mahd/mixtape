@@ -811,7 +811,7 @@ func buildHookChange(repo *git.Repo, base, head, name string) (HookChange, bool)
 	var whenText, runFile string
 	if utf8.Valid(tomlBytes) {
 		if m, parseErr := ParseHookManifest(string(tomlBytes)); parseErr == nil {
-			whenText = WhenEvent(m.Event, m.Matcher)
+			whenText = WhenManifest(m)
 			runFile = m.Run
 		} else {
 			whenText = "Its hook.toml isn't valid, so machines will skip it"
@@ -1198,6 +1198,26 @@ func WhenEvent(ev catalog.HookEvent, matcher *string) string {
 		return base + " (" + *matcher + ")"
 	}
 	return base
+}
+
+// WhenManifest describes when a Mixtape hook fires in standard or custom mode.
+func WhenManifest(m catalog.HookManifest) string {
+	if !m.IsCustom() {
+		return WhenEvent(m.Event, m.Matcher)
+	}
+	events := m.EffectiveEvents()
+	if len(events) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(events))
+	for _, ev := range events {
+		var matcher *string
+		if ev.TakesMatcher() {
+			matcher = m.Matcher
+		}
+		parts = append(parts, WhenEvent(ev, matcher))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // FrontmatterHooks extracts the raw `hooks:` block from YAML frontmatter if present.

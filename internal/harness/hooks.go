@@ -8,17 +8,22 @@ import (
 // HookMarker is the trailing shell comment Mixtape appends to managed hook commands.
 const HookMarker = " # mixtape:"
 
+// HookEventEnvVar is the environment variable passed to custom hooks to identify
+// the canonical Mixtape event that triggered the script.
+const HookEventEnvVar = "MIXTAPE_HOOK_EVENT"
+
 // ManagedHook represents one Mixtape hook resolved for a machine.
 type ManagedHook struct {
-	Name        Slug
-	Event       HookEvent
-	Matcher     string
-	HasMatcher  bool
-	Script      string
-	Timeout     uint32
-	HasTimeout  bool
-	Replaces    string
-	HasReplaces bool
+	Name         Slug
+	Event        HookEvent
+	Matcher      string
+	HasMatcher   bool
+	Script       string
+	Timeout      uint32
+	HasTimeout   bool
+	Replaces     string
+	HasReplaces  bool
+	PassEventEnv bool
 }
 
 // NormalizeTimeoutSecs normalizes a hook timeout in seconds to the positive uint32 range
@@ -30,10 +35,21 @@ func NormalizeTimeoutSecs(secs uint64) (uint32, bool) {
 	return uint32(secs), true
 }
 
+func hookScriptCommand(hook ManagedHook) string {
+	quoted := shellQuoteHook(hook.Script)
+	if hook.PassEventEnv {
+		if evID := hook.Event.ID(); evID != "" {
+			return HookEventEnvVar + "=" + evID + " " + quoted
+		}
+	}
+	return quoted
+}
+
 // HookCommandFor formats the command line Mixtape writes for a hook:
-// shell-quoted script path followed by " # mixtape:<name>".
+// optional MIXTAPE_HOOK_EVENT=<event-id> prefix (for custom hooks),
+// shell-quoted script path, followed by " # mixtape:<name>".
 func HookCommandFor(hook ManagedHook) string {
-	return shellQuoteHook(hook.Script) + HookMarker + hook.Name.String()
+	return hookScriptCommand(hook) + HookMarker + hook.Name.String()
 }
 
 // HookManagedName extracts the Mixtape hook slug from a managed command string.
