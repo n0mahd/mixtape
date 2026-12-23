@@ -1841,3 +1841,124 @@ INSERT INTO projection_agents VALUES ('ag-1', '{"display_name":"Cached Bot"}', '
 		t.Fatalf("expected cache hit after re-caching: calls=%d got5=%+v got6=%+v", calls, got5, got6)
 	}
 }
+
+func TestClientOpenBotSyncWiresDisplayNameAndSlugForAutoHeal(t *testing.T) {
+	sqlite3Bin := agents.FindSQLite3Binary()
+	if sqlite3Bin == "" {
+		t.Skip("sqlite3 binary not available on this host")
+	}
+
+	home := t.TempDir()
+	obDir := filepath.Join(home, ".config", "OpenBot")
+	if err := os.MkdirAll(filepath.Join(obDir, "avatars", "agents"), 0o750); err != nil {
+		t.Fatalf("mkdir OpenBot dirs: %v", err)
+	}
+
+	const (
+		agentAID = "agent-22ad25e0-6b93-4f29-a833-b9f0dcfcb936"
+		agentBID = "agent-99bc14f1-7a82-4e18-b722-c8e1edadc825"
+	)
+	dbPath := filepath.Join(obDir, "openbot.db")
+	sql := `
+CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, agent_json TEXT, updated_at TEXT);
+CREATE TABLE projection_agent_memories (memory_id TEXT PRIMARY KEY, agent_id TEXT, title TEXT, text TEXT, updated_at TEXT, archived_at TEXT);
+CREATE TABLE projection_agent_routines (routine_id TEXT PRIMARY KEY, agent_id TEXT, name TEXT, instruction TEXT, active INTEGER, updated_at TEXT);
+INSERT INTO projection_agents VALUES ('` + agentAID + `', '{"id":"` + agentAID + `","display_name":"Alpha Ops","avatarColor":"#111111"}', '2026-12-22T10:00:00Z');
+INSERT INTO projection_agents VALUES ('` + agentBID + `', '{"id":"` + agentBID + `","display_name":"Beta Growth","avatarColor":"#22C55E","avatarSeed":"beta-seed-1"}', '2026-12-22T10:00:00Z');
+INSERT INTO projection_agent_memories VALUES ('m-a1', '` + agentAID + `', 'Alpha Note', 'Alpha only.', '2026-12-22T10:01:00Z', NULL);
+INSERT INTO projection_agent_memories VALUES ('m-b1', '` + agentBID + `', 'Beta Note', 'Beta only.', '2026-12-22T10:01:00Z', NULL);
+INSERT INTO projection_agent_routines VALUES ('r-a1', '` + agentAID + `', 'Alpha Routine', 'Alpha check.', 1, '2026-12-22T10:01:00Z');
+INSERT INTO projection_agent_routines VALUES ('r-b1', '` + agentBID + `', 'Beta Routine', 'Beta check.', 1, '2026-12-22T10:01:00Z');
+`
+	//nolint:gosec // G204: test-only sqlite3 seed.
+	cmd := exec.CommandContext(context.Background(), sqlite3Bin, dbPath)
+	cmd.Stdin = strings.NewReader(sql)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("sqlite3 seed: %v\n%s", err, string(out))
+	}
+
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d}
+	if err := os.WriteFile(filepath.Join(obDir, "avatars", "agents", agentBID+".png"), pngBytes, 0o600); err != nil {
+		t.Fatalf("write avatar png: %v", err)
+	}
+
+	// Synced Knowledge workspace intentionally has empty external_id to trigger auto-heal.
+	sourcesDir := filepath.Join(home, "sources")
+	wsDir := filepath.Join(sourcesDir, "knowledge", "workspaces", "beta-growth")
+	if err := os.MkdirAll(wsDir, 0o750); err != nil {
+		t.Fatalf("mkdir wsDir: %v", err)
+	}
+	wsToml := "provider = \"openbot\"\nmode = \"backup\"\ndisplay_name = \"Beta Growth\"\nmachine = \"dev-box\"\n"
+	if err := os.WriteFile(filepath.Join(wsDir, "workspace.toml"), []byte(wsToml), 0o600); err != nil {
+		t.Fatalf("write workspace.toml: %v", err)
+	}
+
+	var (
+		mu       sync.Mutex
+		captured coreagents.RemoteSnapshot
+		gotSlug  string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/agents/sync" {
+			http.NotFound(w, r)
+			return
+		}
+		var payload struct {
+			Slug     string                    `json:"slug"`
+			Snapshot coreagents.RemoteSnapshot `json:"snapshot"`
+		}
+		if decErr := json.NewDecoder(r.Body).Decode(&payload); decErr != nil {
+			http.Error(w, decErr.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		gotSlug = payload.Slug
+		captured = payload.Snapshot
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if _, wErr := w.Write([]byte(`{"ok":true,"slug":"beta-growth","committed":true,"written":3}`)); wErr != nil {
+			t.Errorf("write sync response: %v", wErr)
+		}
+	}))
+	defer srv.Close()
+
+	cfgPath := filepath.Join(home, "client.toml")
+	cfg := Config{
+		Hub:      srv.URL,
+		ClientID: "cid-autoheal",
+		Token:    NewSecretString("tok-autoheal"),
+		Machine:  "dev-box",
+	}
+	if err := cfg.Save(cfgPath); err != nil {
+		t.Fatalf("Save client.toml: %v", err)
+	}
+
+	paths := Paths{
+		Home:    home,
+		Config:  cfgPath,
+		Sources: sourcesDir,
+	}
+	t.Setenv("OPENBOT_DATA_DIR", obDir)
+
+	var stdout, stderr bytes.Buffer
+	if err := RunLocalAgentsSync(context.Background(), paths, NewHubHTTPClientWith(srv.Client()), []string{"--slug", "beta-growth", "--sqlite3", sqlite3Bin}, &stdout, &stderr); err != nil {
+		t.Fatalf("RunLocalAgentsSync: %v (stderr=%s)", err, stderr.String())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotSlug != "beta-growth" {
+		t.Fatalf("gotSlug = %q, want beta-growth", gotSlug)
+	}
+	if captured.ExternalID != agentBID || captured.ResolvedExternalID != agentBID {
+		t.Fatalf("expected auto-resolved %q, got ExternalID=%q ResolvedExternalID=%q", agentBID, captured.ExternalID, captured.ResolvedExternalID)
+	}
+	if captured.AvatarColor != "#22c55e" || captured.AvatarVariant == "" || captured.Avatar == nil || captured.Avatar.MIME != coreagents.AvatarMIMEPNG {
+		t.Fatalf("unexpected avatar fields on synced snapshot: color=%q variant=%q avatar=%+v", captured.AvatarColor, captured.AvatarVariant, captured.Avatar)
+	}
+	for _, f := range captured.Files {
+		if strings.Contains(f.Content, "Alpha only.") || strings.Contains(f.Content, "Alpha check.") {
+			t.Fatalf("Alpha agent content leaked into Beta Growth snapshot file %s:\n%s", f.RelPath, f.Content)
+		}
+	}
+}

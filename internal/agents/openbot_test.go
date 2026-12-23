@@ -3,7 +3,9 @@
 package agents
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -2004,5 +2006,342 @@ func TestRenderRoutineMDDynamicBacktickFence(t *testing.T) {
 				t.Fatalf("expected fence %q in rendered markdown:\n%s", tc.wantFence, md)
 			}
 		})
+	}
+}
+
+func TestOpenBotMultiAgentIsolationAndAutoResolve(t *testing.T) {
+	sqlite3Bin := requireSQLite3(t)
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, openbotDBFilename)
+
+	const (
+		agentAID = "agent-22ad25e0-6b93-4f29-a833-b9f0dcfcb936"
+		agentBID = "agent-99bc14f1-7a82-4e18-b722-c8e1edadc825"
+	)
+
+	var seed strings.Builder
+	seed.WriteString(`
+CREATE TABLE projection_agents (
+  agent_id TEXT PRIMARY KEY,
+  model TEXT,
+  updated_at TEXT,
+  agent_json TEXT
+);
+CREATE TABLE projection_agent_memories (
+  memory_id TEXT PRIMARY KEY,
+  agent_id TEXT,
+  title TEXT,
+  text TEXT,
+  updated_at TEXT,
+  archived_at TEXT
+);
+CREATE TABLE projection_agent_routines (
+  routine_id TEXT PRIMARY KEY,
+  agent_id TEXT,
+  name TEXT,
+  instruction TEXT,
+  active INTEGER,
+  updated_at TEXT
+);
+`)
+	fmt.Fprintf(&seed, `INSERT INTO projection_agents VALUES ('%s', 'claude-sonnet-4-6', '2026-12-22T10:00:00Z', '{"id":"%s","display_name":"Alpha Ops","role":"Ops"}');`+"\n", agentAID, agentAID)
+	fmt.Fprintf(&seed, `INSERT INTO projection_agents VALUES ('%s', 'gpt-5', '2026-12-22T10:00:00Z', '{"id":"%s","display_name":"Beta Growth","role":"Growth"}');`+"\n", agentBID, agentBID)
+
+	// Agent A: 6 memories, 1 routine.
+	for i := range 6 {
+		fmt.Fprintf(&seed, "INSERT INTO projection_agent_memories VALUES ('mem-a-%02d', '%s', 'Alpha Note %02d', 'Alpha-only memory body %02d.', '2026-12-22T10:%02d:00Z', NULL);\n", i+1, agentAID, i+1, i+1, i+1)
+	}
+	fmt.Fprintf(&seed, "INSERT INTO projection_agent_routines VALUES ('rt-a-01', '%s', 'Alpha Routine 01', 'Alpha-only routine prompt.', 1, '2026-12-22T10:01:00Z');\n", agentAID)
+
+	// Agent B: 12 memories, 17 routines.
+	for i := range 12 {
+		fmt.Fprintf(&seed, "INSERT INTO projection_agent_memories VALUES ('mem-b-%02d', '%s', 'Beta Note %02d', 'Beta-only memory body %02d.', '2026-12-22T11:%02d:00Z', NULL);\n", i+1, agentBID, i+1, i+1, i+1)
+	}
+	for i := range 17 {
+		fmt.Fprintf(&seed, "INSERT INTO projection_agent_routines VALUES ('rt-b-%02d', '%s', 'Beta Routine %02d', 'Beta-only routine prompt %02d.', 1, '2026-12-22T11:%02d:00Z');\n", i+1, agentBID, i+1, i+1, i+1)
+	}
+	execSQLiteSeed(t, sqlite3Bin, dbPath, seed.String())
+
+	countKinds := func(files []coreagents.RemoteFile) (mems, routines int) {
+		for _, f := range files {
+			switch f.Kind {
+			case coreagents.FileKindMemory:
+				mems++
+			case coreagents.FileKindRoutine:
+				routines++
+			case coreagents.FileKindInstruction, coreagents.FileKindChannel, coreagents.FileKindMCP, coreagents.FileKindSkills, coreagents.FileKindMeta:
+			}
+		}
+		return mems, routines
+	}
+	assertNoBleed := func(t *testing.T, snap coreagents.RemoteSnapshot, forbidden string) {
+		t.Helper()
+		for _, f := range snap.Files {
+			if strings.Contains(f.Content, forbidden) || strings.Contains(f.RelPath, strings.ToLower(forbidden)) {
+				t.Fatalf("cross-agent bleed (%q) in %s:\n%s", forbidden, f.RelPath, f.Content)
+			}
+		}
+	}
+
+	runAssertions := func(t *testing.T, label string, optsBase OpenBotCollectOptions) {
+		t.Helper()
+
+		// 1. Discovery preserves both agent-<uuid> IDs and exact counts.
+		discovered, err := DiscoverOpenBotAgents(context.Background(), optsBase)
+		if err != nil {
+			t.Fatalf("%s DiscoverOpenBotAgents: %v", label, err)
+		}
+		if len(discovered) != 2 {
+			t.Fatalf("%s expected 2 discovered agents, got %d: %+v", label, len(discovered), discovered)
+		}
+		byExt := make(map[string]coreagents.DiscoveredAgent, 2)
+		for _, d := range discovered {
+			byExt[d.ExternalID] = d
+		}
+		if a := byExt[agentAID]; a.NotesCount != 6 || a.RoutinesCount != 1 {
+			t.Fatalf("%s Agent A counts = (notes=%d routines=%d), want (6, 1): %+v", label, a.NotesCount, a.RoutinesCount, a)
+		}
+		if b := byExt[agentBID]; b.NotesCount != 12 || b.RoutinesCount != 17 {
+			t.Fatalf("%s Agent B counts = (notes=%d routines=%d), want (12, 17): %+v", label, b.NotesCount, b.RoutinesCount, b)
+		}
+
+		// 2. Explicit ExternalID isolation for both agents.
+		optsA := optsBase
+		optsA.ExternalID = agentAID
+		snapA, err := CollectOpenBotSnapshot(context.Background(), optsA)
+		if err != nil {
+			t.Fatalf("%s Collect(A explicit): %v", label, err)
+		}
+		if m, r := countKinds(snapA.Files); m != 6 || r != 1 || snapA.ExternalID != agentAID {
+			t.Fatalf("%s Agent A explicit = (ext=%q mem=%d rt=%d), want (%q, 6, 1)", label, snapA.ExternalID, m, r, agentAID)
+		}
+		assertNoBleed(t, snapA, "Beta-only")
+
+		optsB := optsBase
+		optsB.ExternalID = agentBID
+		snapB, err := CollectOpenBotSnapshot(context.Background(), optsB)
+		if err != nil {
+			t.Fatalf("%s Collect(B explicit): %v", label, err)
+		}
+		if m, r := countKinds(snapB.Files); m != 12 || r != 17 || snapB.ExternalID != agentBID {
+			t.Fatalf("%s Agent B explicit = (ext=%q mem=%d rt=%d), want (%q, 12, 17)", label, snapB.ExternalID, m, r, agentBID)
+		}
+		assertNoBleed(t, snapB, "Alpha-only")
+
+		// 3. Auto-resolve from DisplayName (case-insensitive) when ExternalID is empty.
+		optsAutoA := optsBase
+		optsAutoA.DisplayName = "  alpha   ops "
+		snapAutoA, err := CollectOpenBotSnapshot(context.Background(), optsAutoA)
+		if err != nil {
+			t.Fatalf("%s Collect(A auto DisplayName): %v", label, err)
+		}
+		if m, r := countKinds(snapAutoA.Files); m != 6 || r != 1 || snapAutoA.ResolvedExternalID != agentAID || snapAutoA.ExternalID != agentAID {
+			t.Fatalf("%s Agent A auto = (ext=%q resolved=%q mem=%d rt=%d), want (%q, 6, 1)",
+				label, snapAutoA.ExternalID, snapAutoA.ResolvedExternalID, m, r, agentAID)
+		}
+		assertNoBleed(t, snapAutoA, "Beta-only")
+
+		// 4. Auto-resolve from Slug (case-insensitive) when ExternalID is empty.
+		optsAutoB := optsBase
+		optsAutoB.Slug = "BETA-GROWTH"
+		snapAutoB, err := CollectOpenBotSnapshot(context.Background(), optsAutoB)
+		if err != nil {
+			t.Fatalf("%s Collect(B auto Slug): %v", label, err)
+		}
+		if m, r := countKinds(snapAutoB.Files); m != 12 || r != 17 || snapAutoB.ResolvedExternalID != agentBID || snapAutoB.ExternalID != agentBID {
+			t.Fatalf("%s Agent B auto = (ext=%q resolved=%q mem=%d rt=%d), want (%q, 12, 17)",
+				label, snapAutoB.ExternalID, snapAutoB.ResolvedExternalID, m, r, agentBID)
+		}
+		assertNoBleed(t, snapAutoB, "Alpha-only")
+
+		// 5. Unmatched DisplayName/Slug falls back cleanly with empty ResolvedExternalID.
+		optsMiss := optsBase
+		optsMiss.DisplayName = "Nonexistent Agent"
+		snapMiss, err := CollectOpenBotSnapshot(context.Background(), optsMiss)
+		if err != nil {
+			t.Fatalf("%s Collect(unmatched): %v", label, err)
+		}
+		if snapMiss.ResolvedExternalID != "" {
+			t.Fatalf("%s unmatched should not set ResolvedExternalID, got %q", label, snapMiss.ResolvedExternalID)
+		}
+	}
+
+	t.Run("sqlite3_cli", func(t *testing.T) {
+		runAssertions(t, "cli", OpenBotCollectOptions{DataDir: dataDir, SQLite3Bin: sqlite3Bin})
+	})
+	t.Run("pure_go_sqlite", func(t *testing.T) {
+		forcePureGoSQLiteForTest(t)
+		runAssertions(t, "pure-go", OpenBotCollectOptions{DataDir: dataDir})
+	})
+
+	// Ambiguous duplicate display names must NOT guess an agent_id.
+	ambigDir := t.TempDir()
+	execSQLiteSeed(t, sqlite3Bin, filepath.Join(ambigDir, openbotDBFilename), `
+CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, agent_json TEXT, updated_at TEXT);
+INSERT INTO projection_agents VALUES ('agent-11111111-1111-1111-1111-111111111111', '{"display_name":"Twin Bot"}', '2026-12-22T10:00:00Z');
+INSERT INTO projection_agents VALUES ('agent-22222222-2222-2222-2222-222222222222', '{"display_name":"Twin Bot"}', '2026-12-22T10:00:00Z');
+`)
+	ambigSnap, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir:     ambigDir,
+		DisplayName: "Twin Bot",
+		SQLite3Bin:  sqlite3Bin,
+	})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot(ambiguous): %v", err)
+	}
+	if ambigSnap.ResolvedExternalID != "" {
+		t.Fatalf("ambiguous DisplayName must not resolve, got %q", ambigSnap.ResolvedExternalID)
+	}
+}
+
+func TestOpenBotAvatarMetadataAndRasterCollection(t *testing.T) {
+	sqlite3Bin := requireSQLite3(t)
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, openbotDBFilename)
+
+	const (
+		agentID = "agent-22ad25e0-6b93-4f29-a833-b9f0dcfcb936"
+		rawSeed = "TOP_SECRET_AVATAR_SEED_9f8e7d6c5b4a"
+	)
+
+	execSQLiteSeed(t, sqlite3Bin, dbPath, fmt.Sprintf(`
+CREATE TABLE projection_agents (
+  agent_id TEXT PRIMARY KEY,
+  agent_json TEXT,
+  updated_at TEXT
+);
+INSERT INTO projection_agents VALUES (
+  '%s',
+  '{"id":"%s","display_name":"Avatar Bot","avatarColor":"#3B82F6","avatarHue":210,"avatarSeed":"%s","avatarUrl":"openbot-avatar://agent/%s"}',
+  '2026-12-22T10:00:00Z'
+);
+`, agentID, agentID, rawSeed, agentID))
+
+	wantVariant := coreagents.DeriveAvatarVariant(rawSeed, "210", agentID)
+
+	// 1. Discovery extracts normalized color and deterministic safe variant (never raw seed).
+	discovered, err := DiscoverOpenBotAgents(context.Background(), OpenBotCollectOptions{
+		DataDir:    dataDir,
+		SQLite3Bin: sqlite3Bin,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverOpenBotAgents: %v", err)
+	}
+	if len(discovered) != 1 || discovered[0].AvatarColor != "#3b82f6" || discovered[0].AvatarVariant != wantVariant {
+		t.Fatalf("unexpected discovered avatar metadata: %+v (want color=#3b82f6 variant=%q)", discovered, wantVariant)
+	}
+	if strings.Contains(discovered[0].AvatarVariant, "SECRET") || strings.Contains(discovered[0].AvatarVariant, "9f8e") {
+		t.Fatalf("raw avatarSeed leaked into AvatarVariant: %q", discovered[0].AvatarVariant)
+	}
+
+	// 2. Valid PNG in <dataDir>/avatars/agents/<agentID>.png is collected into snap.Avatar (not Files).
+	avatarsDir := filepath.Join(dataDir, "avatars", "agents")
+	if mkErr := os.MkdirAll(avatarsDir, 0o750); mkErr != nil {
+		t.Fatalf("mkdir avatarsDir: %v", mkErr)
+	}
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R'}
+	pngPath := filepath.Join(avatarsDir, agentID+".png")
+	if wErr := os.WriteFile(pngPath, pngBytes, 0o600); wErr != nil {
+		t.Fatalf("write png: %v", wErr)
+	}
+
+	snap, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir:    dataDir,
+		ExternalID: agentID,
+		SQLite3Bin: sqlite3Bin,
+	})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot(png): %v", err)
+	}
+	if snap.AvatarColor != "#3b82f6" || snap.AvatarVariant != wantVariant {
+		t.Fatalf("snapshot avatar metadata = (%q, %q), want (#3b82f6, %q)", snap.AvatarColor, snap.AvatarVariant, wantVariant)
+	}
+	if snap.Avatar == nil || snap.Avatar.MIME != coreagents.AvatarMIMEPNG {
+		t.Fatalf("expected PNG Avatar payload, got %+v", snap.Avatar)
+	}
+	gotBytes, err := base64.StdEncoding.DecodeString(snap.Avatar.Data)
+	if err != nil || !bytes.Equal(gotBytes, pngBytes) {
+		t.Fatalf("decoded avatar bytes mismatch: err=%v len=%d", err, len(gotBytes))
+	}
+	for _, f := range snap.Files {
+		if strings.Contains(f.RelPath, "avatar") || strings.Contains(f.Content, rawSeed) {
+			t.Fatalf("avatar binary or rawSeed leaked into UTF-8 Files: %+v", f)
+		}
+	}
+
+	// 3. Adversarial: SVG disguised as .png is strictly refused.
+	if wErr := os.WriteFile(pngPath, []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`), 0o600); wErr != nil {
+		t.Fatalf("write svg-as-png: %v", wErr)
+	}
+	snapSVG, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir:    dataDir,
+		ExternalID: agentID,
+		SQLite3Bin: sqlite3Bin,
+	})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot(svg): %v", err)
+	}
+	if snapSVG.Avatar != nil {
+		t.Fatalf("expected SVG disguised as PNG to be refused, got %+v", snapSVG.Avatar)
+	}
+
+	// 4. Adversarial: Oversized (> 128 KiB) PNG is strictly refused.
+	oversized := append(append([]byte(nil), pngBytes...), make([]byte, coreagents.MaxAvatarBytes)...)
+	if wErr := os.WriteFile(pngPath, oversized, 0o600); wErr != nil {
+		t.Fatalf("write oversized png: %v", wErr)
+	}
+	snapBig, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir:    dataDir,
+		ExternalID: agentID,
+		SQLite3Bin: sqlite3Bin,
+	})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot(oversized): %v", err)
+	}
+	if snapBig.Avatar != nil {
+		t.Fatalf("expected oversized PNG to be refused, got %+v", snapBig.Avatar)
+	}
+
+	// 5. Adversarial: Symlinked avatar file pointing outside dataDir is strictly refused.
+	if rmErr := os.Remove(pngPath); rmErr != nil {
+		t.Fatalf("remove pngPath: %v", rmErr)
+	}
+	outsidePNG := filepath.Join(t.TempDir(), "outside.png")
+	if wErr := os.WriteFile(outsidePNG, pngBytes, 0o600); wErr != nil {
+		t.Fatalf("write outside png: %v", wErr)
+	}
+	if symErr := os.Symlink(outsidePNG, pngPath); symErr != nil {
+		t.Fatalf("symlink png: %v", symErr)
+	}
+	snapSym, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir:    dataDir,
+		ExternalID: agentID,
+		SQLite3Bin: sqlite3Bin,
+	})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot(symlink): %v", err)
+	}
+	if snapSym.Avatar != nil {
+		t.Fatalf("expected symlinked avatar file to be refused, got %+v", snapSym.Avatar)
+	}
+
+	// 6. Valid WebP is collected cleanly once symlink is removed.
+	if rmErr := os.Remove(pngPath); rmErr != nil {
+		t.Fatalf("remove symlink: %v", rmErr)
+	}
+	webpBytes := []byte{'R', 'I', 'F', 'F', 0x24, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' '}
+	if wErr := os.WriteFile(filepath.Join(avatarsDir, agentID+".webp"), webpBytes, 0o600); wErr != nil {
+		t.Fatalf("write webp: %v", wErr)
+	}
+	snapWebP, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir:    dataDir,
+		ExternalID: agentID,
+		SQLite3Bin: sqlite3Bin,
+	})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot(webp): %v", err)
+	}
+	if snapWebP.Avatar == nil || snapWebP.Avatar.MIME != coreagents.AvatarMIMEWebP {
+		t.Fatalf("expected WebP Avatar payload, got %+v", snapWebP.Avatar)
 	}
 }

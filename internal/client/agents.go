@@ -177,7 +177,7 @@ func RunLocalAgentsSync(ctx context.Context, paths Paths, httpClient *HubHTTPCli
 
 	results := make([]AgentSyncResult, 0, len(targets))
 	for _, target := range targets {
-		res, syncErr := syncOneAgentEntry(ctx, paths.Home, cfg, httpClient, target, sqlite3Flag)
+		res, syncErr := syncOneAgentEntryWithPaths(ctx, paths, cfg, httpClient, target, sqlite3Flag)
 		if syncErr != nil {
 			return fmt.Errorf("agent %s: %w", target.Slug, syncErr)
 		}
@@ -231,6 +231,18 @@ func syncOneAgentEntry(
 	entry AgentSyncEntry,
 	sqlite3Bin string,
 ) (AgentSyncResult, error) {
+	return syncOneAgentEntryWithPaths(ctx, Paths{Home: home}, cfg, httpClient, entry, sqlite3Bin)
+}
+
+func syncOneAgentEntryWithPaths(
+	ctx context.Context,
+	paths Paths,
+	cfg Config,
+	httpClient *HubHTTPClient,
+	entry AgentSyncEntry,
+	sqlite3Bin string,
+) (AgentSyncResult, error) {
+	home := paths.Home
 	prov := coreagents.ProviderOpenBot
 	if strings.TrimSpace(entry.Provider) != "" {
 		parsed, err := coreagents.ParseProviderKind(entry.Provider)
@@ -254,10 +266,22 @@ func syncOneAgentEntry(
 	)
 	switch prov {
 	case coreagents.ProviderOpenBot:
+		extID := entry.ExternalID
+		displayName := ""
+		if validSlug, sErr := kernel.NewSlug(strings.TrimSpace(entry.Slug)); sErr == nil {
+			if wsCfg, present, wsErr := loadSyncedWorkspaceConfig(paths, validSlug); wsErr == nil && present {
+				displayName = wsCfg.DisplayName
+				if extID == "" {
+					extID = wsCfg.ExternalID
+				}
+			}
+		}
 		snap, err = agents.CollectOpenBotSnapshot(ctx, agents.OpenBotCollectOptions{
 			DataDir:      dataDir,
 			WorkspaceDir: wsDir,
-			ExternalID:   entry.ExternalID,
+			ExternalID:   extID,
+			DisplayName:  displayName,
+			Slug:         entry.Slug,
 			SQLite3Bin:   sqlite3Bin,
 		})
 	case coreagents.ProviderGrokBot:
@@ -1044,7 +1068,7 @@ func runAgentSyncLoopWith(ctx context.Context, paths Paths, httpClient *HubHTTPC
 			}
 			interval := time.Duration(entry.EffectiveIntervalSecs()) * time.Second
 			nextRun[entry.Slug] = now.Add(interval)
-			if _, syncErr := syncOneAgentEntry(ctx, paths.Home, freshCfg, httpClient, entry, ""); syncErr != nil {
+			if _, syncErr := syncOneAgentEntryWithPaths(ctx, paths, freshCfg, httpClient, entry, ""); syncErr != nil {
 				_ = syncErr
 			}
 			ranAny = true
@@ -1321,6 +1345,12 @@ func (r *adminRunner) runAgents(ctx context.Context, a parsedAdminArgs, verb str
 			}
 			if ep, okStr := m["endpoint"].(string); okStr && ep != "" {
 				entry["endpoint"] = ep
+			}
+			if ac, okStr := m["avatar_color"].(string); okStr && ac != "" {
+				entry["avatar_color"] = ac
+			}
+			if av, okStr := m["avatar_variant"].(string); okStr && av != "" {
+				entry["avatar_variant"] = av
 			}
 			toConnect = append(toConnect, entry)
 		}

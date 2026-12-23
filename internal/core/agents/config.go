@@ -140,6 +140,29 @@ func ParseWorkspaceConfig(slug kernel.Slug, raw string) (WorkspaceConfig, error)
 				return WorkspaceConfig{}, errors.New("`migrated_to` must be a string")
 			}
 			cfg.MigratedTo = s
+		case "avatar_color":
+			s, ok := entry.val.asString()
+			if !ok {
+				return WorkspaceConfig{}, errors.New("`avatar_color` must be a string")
+			}
+			if s != "" {
+				if err := ValidateAvatarColor(s); err != nil {
+					return WorkspaceConfig{}, err
+				}
+				cfg.AvatarColor = strings.ToLower(s)
+			}
+		case "avatar_variant":
+			s, ok := entry.val.asString()
+			if !ok {
+				return WorkspaceConfig{}, errors.New("`avatar_variant` must be a string")
+			}
+			cfg.AvatarVariant = s
+		case "avatar_file":
+			s, ok := entry.val.asString()
+			if !ok {
+				return WorkspaceConfig{}, errors.New("`avatar_file` must be a string")
+			}
+			cfg.AvatarFile = s
 		case "skills":
 			arr, ok := entry.val.asStringSlice()
 			if !ok {
@@ -223,6 +246,15 @@ func FormatWorkspaceConfig(cfg WorkspaceConfig) (string, error) {
 	if cfg.MigratedTo != "" {
 		writeKV("migrated_to", formatTOMLString(cfg.MigratedTo))
 	}
+	if cfg.AvatarColor != "" {
+		writeKV("avatar_color", formatTOMLString(strings.ToLower(cfg.AvatarColor)))
+	}
+	if cfg.AvatarVariant != "" {
+		writeKV("avatar_variant", formatTOMLString(cfg.AvatarVariant))
+	}
+	if cfg.AvatarFile != "" {
+		writeKV("avatar_file", formatTOMLString(cfg.AvatarFile))
+	}
 	if len(cfg.Skills) > 0 {
 		sorted := slices.Clone(cfg.Skills)
 		slices.SortFunc(sorted, func(a, b kernel.Slug) int {
@@ -249,21 +281,55 @@ func FormatWorkspaceConfig(cfg WorkspaceConfig) (string, error) {
 }
 
 // firstConfigSecretLine runs secret.FirstLine across raw while masking the
-// key name on valid `secret_key = "<valid-keystore-name>"` lines so keystore
-// references like `secret_key = "openbot-agent-1"` are not misclassified as
-// raw secret assignments, while any actual token/secret value or comment is caught.
+// key name on valid `secret_key = "<valid-keystore-name>"` lines and valid
+// `external_id = "<prefixed-uuid>"` lines so keystore references and
+// structured provider IDs like `agent-22ad25e0-6b93-4f29-a833-b9f0dcfcb936`
+// are not misclassified as raw secrets, while any actual token/secret value or
+// inline comment is caught.
 func firstConfigSecretLine(raw string) (int, bool) {
 	lines := strings.Split(raw, "\n")
 	masked := make([]string, len(lines))
 	for i, line := range lines {
 		clean := strings.TrimSuffix(line, "\r")
-		if isSafeSecretKeyAssignment(clean) {
+		if isSafeSecretKeyAssignment(clean) || isSafeExternalIDAssignment(clean) {
 			masked[i] = ""
 			continue
 		}
 		masked[i] = clean
 	}
 	return secret.FirstLine(strings.Join(masked, "\n"))
+}
+
+func isSafeExternalIDAssignment(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	rest, ok := strings.CutPrefix(trimmed, "external_id")
+	if !ok {
+		return false
+	}
+	rest = strings.TrimLeft(rest, " \t")
+	rest, ok = strings.CutPrefix(rest, "=")
+	if !ok {
+		return false
+	}
+	rest = strings.TrimLeft(rest, " \t")
+	if len(rest) < 2 {
+		return false
+	}
+	quote := rest[0]
+	if quote != '"' && quote != '\'' {
+		return false
+	}
+	end := strings.IndexByte(rest[1:], quote)
+	if end < 0 {
+		return false
+	}
+	val := rest[1 : 1+end]
+	tail := strings.TrimLeft(rest[2+end:], " \t")
+	if tail != "" {
+		// Reject trailing comments or garbage on the exempt line so secrets hidden in comments are still scanned.
+		return false
+	}
+	return IsPrefixedUUIDExternalID(val)
 }
 
 func isSafeSecretKeyAssignment(line string) bool {

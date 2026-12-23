@@ -1932,3 +1932,156 @@ func TestBatchConnectConflictRejectedUnderLock(t *testing.T) {
 		t.Fatalf("existing workspace.toml was overwritten: err=%v body=%q", err, string(afterToml))
 	}
 }
+
+func TestAPIAgentsSyncAutoHealAndAvatars(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+	paired, err := th.state.Writer.Clients.Pair("openbot-box", "dev", "")
+	if err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+
+	// 1. Connect an OpenBot workspace WITHOUT external_id (simulating an older imported workspace).
+	createReq := newReq(http.MethodPost, "/api/admin/agents", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"slug":         "alpha-ops",
+		"provider":     "openbot",
+		"display_name": "Alpha Ops",
+		"machine":      "openbot-box",
+	})))
+	createReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	if rec := th.do(createReq); rec.Code != http.StatusOK {
+		t.Fatalf("create alpha-ops: %d %s", rec.Code, rec.Body.String())
+	}
+
+	const agentUUID = "agent-22ad25e0-6b93-4f29-a833-b9f0dcfcb936"
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d}
+	webpBytes := []byte{'R', 'I', 'F', 'F', 0x24, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' '}
+
+	postSync := func(snap coreagents.RemoteSnapshot) (int, AgentSyncResponse, string) {
+		t.Helper()
+		req := newReq(http.MethodPost, "/api/agents/sync", bytes.NewReader(mustMarshalJSON(t, AgentSyncRequest{
+			Slug:     "alpha-ops",
+			Snapshot: snap,
+		})))
+		req.Header.Set("Authorization", "Bearer "+paired.Token)
+		rec := th.do(req)
+		var resp AgentSyncResponse
+		if rec.Code == http.StatusOK {
+			if decErr := json.Unmarshal(rec.Body.Bytes(), &resp); decErr != nil {
+				t.Fatalf("decode sync response: %v", decErr)
+			}
+		}
+		return rec.Code, resp, rec.Body.String()
+	}
+
+	// 2. First sync auto-heals empty external_id + writes avatar metadata & avatar.png in the same commit.
+	firstSnap := coreagents.RemoteSnapshot{
+		Provider:           coreagents.ProviderOpenBot,
+		ExternalID:         agentUUID,
+		ResolvedExternalID: agentUUID,
+		AvatarColor:        "#3B82F6",
+		AvatarVariant:      "v-a1b2c3d4",
+		Avatar: &coreagents.AgentAvatarPayload{
+			MIME: coreagents.AvatarMIMEPNG,
+			Data: base64.StdEncoding.EncodeToString(pngBytes),
+		},
+		CompleteInventory: true,
+		Files: []coreagents.RemoteFile{
+			{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "# Alpha Ops\n"},
+		},
+	}
+	code, resp, body := postSync(firstSnap)
+	if code != http.StatusOK || !resp.Committed || resp.Written != 1 {
+		t.Fatalf("first sync = (%d, %+v, %s), want 200 committed written=1", code, resp, body)
+	}
+
+	wsDir := filepath.Join(th.knowledge, "workspaces", "alpha-ops")
+	rawCfg, err := os.ReadFile(filepath.Join(wsDir, "workspace.toml")) //nolint:gosec // test reads temp workspace
+	if err != nil {
+		t.Fatalf("read healed workspace.toml: %v", err)
+	}
+	healedCfg, err := coreagents.ParseWorkspaceConfig(kernel.Slug("alpha-ops"), string(rawCfg))
+	if err != nil {
+		t.Fatalf("ParseWorkspaceConfig(healed): %v\n%s", err, string(rawCfg))
+	}
+	if healedCfg.ExternalID != agentUUID || healedCfg.AvatarColor != "#3b82f6" || healedCfg.AvatarVariant != "v-a1b2c3d4" || healedCfg.AvatarFile != "avatar.png" {
+		t.Fatalf("healed config mismatch: %+v", healedCfg)
+	}
+	gotPNG, err := os.ReadFile(filepath.Join(wsDir, "avatar.png")) //nolint:gosec // test reads temp workspace
+	if err != nil || !bytes.Equal(gotPNG, pngBytes) {
+		t.Fatalf("avatar.png mismatch: err=%v bytes=%x", err, gotPNG)
+	}
+
+	// 3. Identical re-sync must be a clean no-op (Committed == false).
+	code, resp, body = postSync(firstSnap)
+	if code != http.StatusOK || resp.Committed {
+		t.Fatalf("identical re-sync = (%d, %+v, %s), want 200 committed=false", code, resp, body)
+	}
+
+	// 4. Switching avatar format from PNG to WebP writes avatar.webp and removes stale avatar.png.
+	webpSnap := firstSnap
+	webpSnap.Avatar = &coreagents.AgentAvatarPayload{
+		MIME: coreagents.AvatarMIMEWebP,
+		Data: base64.StdEncoding.EncodeToString(webpBytes),
+	}
+	code, resp, body = postSync(webpSnap)
+	if code != http.StatusOK || !resp.Committed {
+		t.Fatalf("webp switch sync = (%d, %+v, %s), want 200 committed=true", code, resp, body)
+	}
+	if _, statErr := os.Lstat(filepath.Join(wsDir, "avatar.png")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected stale avatar.png removed, statErr=%v", statErr)
+	}
+	gotWebP, err := os.ReadFile(filepath.Join(wsDir, "avatar.webp")) //nolint:gosec // test reads temp workspace
+	if err != nil || !bytes.Equal(gotWebP, webpBytes) {
+		t.Fatalf("avatar.webp mismatch: err=%v", err)
+	}
+
+	// 5. Removing custom avatar on complete sync deletes avatar.webp and clears avatar_file in workspace.toml.
+	noAvatarSnap := firstSnap
+	noAvatarSnap.Avatar = nil
+	code, resp, body = postSync(noAvatarSnap)
+	if code != http.StatusOK || !resp.Committed {
+		t.Fatalf("avatar removal sync = (%d, %+v, %s), want 200 committed=true", code, resp, body)
+	}
+	if _, statErr := os.Lstat(filepath.Join(wsDir, "avatar.webp")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected avatar.webp removed, statErr=%v", statErr)
+	}
+	rawCfgAfter, err := os.ReadFile(filepath.Join(wsDir, "workspace.toml")) //nolint:gosec // test reads temp workspace
+	if err != nil {
+		t.Fatalf("read workspace.toml after avatar removal: %v", err)
+	}
+	clearedCfg, err := coreagents.ParseWorkspaceConfig(kernel.Slug("alpha-ops"), string(rawCfgAfter))
+	if err != nil || clearedCfg.AvatarFile != "" || clearedCfg.ExternalID != agentUUID {
+		t.Fatalf("expected avatar_file cleared and external_id preserved: err=%v cfg=%+v", err, clearedCfg)
+	}
+
+	// 6. Adversarial payloads are rejected with 400 Bad Request.
+	for _, tc := range []struct {
+		name   string
+		avatar *coreagents.AgentAvatarPayload
+	}{
+		{"svg_as_png", &coreagents.AgentAvatarPayload{MIME: coreagents.AvatarMIMEPNG, Data: base64.StdEncoding.EncodeToString([]byte(`<svg></svg>`))}},
+		{"mime_mismatch", &coreagents.AgentAvatarPayload{MIME: coreagents.AvatarMIMEPNG, Data: base64.StdEncoding.EncodeToString(webpBytes)}},
+		{"oversized", &coreagents.AgentAvatarPayload{MIME: coreagents.AvatarMIMEPNG, Data: base64.StdEncoding.EncodeToString(append(append([]byte(nil), pngBytes...), make([]byte, coreagents.MaxAvatarBytes)...))}},
+	} {
+		badSnap := firstSnap
+		badSnap.Avatar = tc.avatar
+		badCode, _, badBody := postSync(badSnap)
+		if badCode != http.StatusBadRequest {
+			t.Errorf("adversarial %s: expected 400, got %d body=%s", tc.name, badCode, badBody)
+		}
+	}
+
+	// 7. Symlinked avatar.png inside workspace directory is refused with 409 Conflict.
+	outsideTarget := filepath.Join(t.TempDir(), "outside.png")
+	if wErr := os.WriteFile(outsideTarget, pngBytes, 0o600); wErr != nil {
+		t.Fatalf("write outsideTarget: %v", wErr)
+	}
+	symPath := filepath.Join(wsDir, "avatar.png")
+	if symErr := os.Symlink(outsideTarget, symPath); symErr != nil {
+		t.Fatalf("symlink avatar.png: %v", symErr)
+	}
+	symCode, _, symBody := postSync(firstSnap)
+	if symCode != http.StatusConflict {
+		t.Fatalf("expected 409 Conflict for symlinked avatar.png, got %d body=%s", symCode, symBody)
+	}
+}

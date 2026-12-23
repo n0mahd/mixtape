@@ -40,6 +40,9 @@ type DiscoveredAgent struct {
 	MCPCount      int          `json:"mcp_count,omitempty"`
 	CanPush       bool         `json:"can_push,omitempty"`
 	DetectedAt    int64        `json:"detected_at,omitempty"`
+	AvatarColor   string       `json:"avatar_color,omitempty"`
+	AvatarVariant string       `json:"avatar_variant,omitempty"`
+	AvatarFile    string       `json:"avatar_file,omitempty"`
 }
 
 // SanitizeDiscoveredAgents enforces strict bounds, strips control characters,
@@ -73,7 +76,7 @@ func SanitizeDiscoveredAgents(raw []DiscoveredAgent) []DiscoveredAgent {
 
 		var suggested kernel.Slug
 		if s := strings.TrimSpace(string(item.SuggestedSlug)); s != "" {
-			if parsed, err := kernel.NewSlug(s); err == nil && !isSecretString(string(parsed)) {
+			if parsed, err := kernel.NewSlug(s); err == nil && (IsPrefixedUUIDExternalID(string(parsed)) || !isSecretString(string(parsed))) {
 				suggested = parsed
 			}
 		}
@@ -84,6 +87,16 @@ func SanitizeDiscoveredAgents(raw []DiscoveredAgent) []DiscoveredAgent {
 		detectedAt := item.DetectedAt
 		if detectedAt < 0 {
 			detectedAt = 0
+		}
+
+		avatarColor, _ := NormalizeAvatarColor(item.AvatarColor)
+		avatarVariant := strings.TrimSpace(item.AvatarVariant)
+		if avatarVariant != "" && ValidateAvatarVariant(avatarVariant) != nil {
+			avatarVariant = ""
+		}
+		avatarFile := strings.TrimSpace(item.AvatarFile)
+		if avatarFile != "" && ValidateAvatarFile(avatarFile) != nil {
+			avatarFile = ""
 		}
 
 		cleaned = append(cleaned, DiscoveredAgent{
@@ -100,6 +113,9 @@ func SanitizeDiscoveredAgents(raw []DiscoveredAgent) []DiscoveredAgent {
 			MCPCount:      clampDiscoveredCount(item.MCPCount),
 			CanPush:       item.CanPush,
 			DetectedAt:    detectedAt,
+			AvatarColor:   avatarColor,
+			AvatarVariant: avatarVariant,
+			AvatarFile:    avatarFile,
 		})
 	}
 
@@ -152,6 +168,15 @@ func SanitizeDiscoveredAgents(raw []DiscoveredAgent) []DiscoveredAgent {
 				existing.MCPCount = item.MCPCount
 			}
 			existing.CanPush = existing.CanPush || item.CanPush
+			if existing.AvatarColor == "" && item.AvatarColor != "" {
+				existing.AvatarColor = item.AvatarColor
+			}
+			if existing.AvatarVariant == "" && item.AvatarVariant != "" {
+				existing.AvatarVariant = item.AvatarVariant
+			}
+			if existing.AvatarFile == "" && item.AvatarFile != "" {
+				existing.AvatarFile = item.AvatarFile
+			}
 			out[idx] = existing
 			continue
 		}
@@ -210,7 +235,7 @@ func slugTaken(slug kernel.Slug, existing map[kernel.Slug]struct{}) bool {
 
 func slugifyWorkspaceName(raw string) string {
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || isSecretString(trimmed) {
+	if trimmed == "" || (!IsPrefixedUUIDExternalID(trimmed) && isSecretString(trimmed)) {
 		return ""
 	}
 	var b strings.Builder
@@ -303,6 +328,10 @@ func sanitizeDiscoveredExternalID(raw string) string {
 	if !utf8.ValidString(raw) {
 		raw = strings.ToValidUTF8(raw, "")
 	}
+	trimmed := strings.TrimSpace(raw)
+	if IsPrefixedUUIDExternalID(trimmed) {
+		return trimmed
+	}
 	if isSecretString(raw) {
 		return ""
 	}
@@ -318,7 +347,7 @@ func sanitizeDiscoveredExternalID(raw string) string {
 		b.WriteByte(c)
 	}
 	out := strings.TrimSpace(b.String())
-	if out == "" || strings.Contains(out, "..") || validateExternalID(out) != nil || isSecretString(out) {
+	if out == "" || strings.Contains(out, "..") || validateExternalID(out) != nil || (!IsPrefixedUUIDExternalID(out) && isSecretString(out)) {
 		return ""
 	}
 	return out

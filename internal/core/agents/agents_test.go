@@ -1,6 +1,8 @@
 package agents_test
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"reflect"
 	"strconv"
@@ -1760,5 +1762,290 @@ func TestApplyConflictResolutionLocalDeleteRejectsKeepLocal(t *testing.T) {
 	nextPlan := agents.Reconcile(resolved, localFiles, remoteSnap, agents.SyncModeTwoWay)
 	if len(nextPlan.Actions) != 1 || nextPlan.Actions[0].Kind != agents.ActionWriteLocal {
 		t.Fatalf("expected ActionWriteLocal after KeepRemote on local-delete conflict, got %+v", nextPlan.Actions)
+	}
+}
+
+func TestIsPrefixedUUIDExternalIDAndSecretRejection(t *testing.T) {
+	validIDs := []string{
+		"agent-22ad25e0-6b93-4f29-a833-b9f0dcfcb936",
+		"openbot-22ad25e0-6b93-4f29-a833-b9f0dcfcb936",
+		"a-22ad25e0-6b93-4f29-a833-b9f0dcfcb936",
+		"abcdefghijklmnop-22AD25E0-6B93-4F29-A833-B9F0DCFCB936",
+		"my_agent_01-22ad25e0-6b93-4f29-a833-b9f0dcfcb936",
+		"bot-v2-22ad25e0-6b93-4f29-a833-b9f0dcfcb936",
+	}
+	for _, id := range validIDs {
+		if !agents.IsPrefixedUUIDExternalID(id) {
+			t.Errorf("IsPrefixedUUIDExternalID(%q) = false, want true", id)
+		}
+		if err := agents.ValidateExternalID(id); err != nil {
+			t.Errorf("ValidateExternalID(%q) unexpected error: %v", id, err)
+		}
+	}
+
+	const uuid = "22ad25e0-6b93-4f29-a833-b9f0dcfcb936"
+	rejectedIDs := []string{
+		"",
+		uuid,
+		"Agent-" + uuid,
+		"1agent-" + uuid,
+		"abcdefghijklmnopq-" + uuid, // 17-char prefix exceeds 16
+		"agent-22ad25e0-6b93-4f29-a833-b9f0dcfcb93z",
+		"agent-22ad25e0-6b93-4f29-a833-b9f0dcfcb93",
+		// Explicit known secret prefixes
+		"sk-" + uuid,
+		"pk-" + uuid,
+		"rk-" + uuid,
+		"ghp-" + uuid,
+		"gho-" + uuid,
+		"ghu-" + uuid,
+		"ghs-" + uuid,
+		"ghr-" + uuid,
+		"atg-" + uuid,
+		"atg_live-" + uuid,
+		"mxtp-" + uuid,
+		"xox-" + uuid,
+		"xoxb-" + uuid,
+		"pat-" + uuid,
+		"glpat-" + uuid,
+		"akia-" + uuid,
+		"asia-" + uuid,
+		"aiza-" + uuid,
+		"npm-" + uuid,
+		"pypi-" + uuid,
+		"hf-" + uuid,
+		"key-" + uuid,
+		"tok-" + uuid,
+		"token-" + uuid,
+		"secret-" + uuid,
+		"pass-" + uuid,
+		"pwd-" + uuid,
+		"auth-" + uuid,
+		"bearer-" + uuid,
+		"agent-sk-" + uuid,
+		"agent-sk-proj-" + uuid,
+		"agent-" + "sk-proj-" + "1234567890abcdef1234567890abcdef",
+		"atg_" + "1234567890abcdef1234567890abcdef123456",
+	}
+	for _, id := range rejectedIDs {
+		if agents.IsPrefixedUUIDExternalID(id) {
+			t.Errorf("IsPrefixedUUIDExternalID(%q) = true, want false", id)
+		}
+	}
+
+	// Config round-trip with OpenBot high-entropy agent-<uuid>.
+	slug := mustSlug(t, "openbot-ops")
+	cfg := agents.WorkspaceConfig{
+		Slug:        slug,
+		Provider:    agents.ProviderOpenBot,
+		DisplayName: "OpenBot Ops",
+		Mode:        agents.SyncModeBackup,
+		ExternalID:  "agent-22ad25e0-6b93-4f29-a833-b9f0dcfcb936",
+	}
+	formatted, err := agents.FormatWorkspaceConfig(cfg)
+	if err != nil {
+		t.Fatalf("FormatWorkspaceConfig(agent-uuid): %v", err)
+	}
+	parsed, err := agents.ParseWorkspaceConfig(slug, formatted)
+	if err != nil {
+		t.Fatalf("ParseWorkspaceConfig(agent-uuid): %v\n%s", err, formatted)
+	}
+	if parsed.ExternalID != cfg.ExternalID {
+		t.Fatalf("parsed ExternalID = %q, want %q", parsed.ExternalID, cfg.ExternalID)
+	}
+
+	// Adversarial config lines MUST still be refused (zero false negatives).
+	//nolint:gosec // G101: synthetic test-only secret shapes.
+	adversarialConfigs := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "sk prefix UUID",
+			raw:  "provider = \"openbot\"\nexternal_id = \"sk-" + uuid + "\"\n",
+		},
+		{
+			name: "atg token",
+			raw:  "provider = \"openbot\"\nexternal_id = \"atg_" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6\"\n",
+		},
+		{
+			name: "agent-sk-proj secret",
+			raw:  "provider = \"openbot\"\nexternal_id = \"agent-" + "sk-proj-" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4\"\n",
+		},
+		{
+			name: "inline comment hiding secret after valid agent-uuid",
+			raw:  "provider = \"openbot\"\nexternal_id = \"agent-" + uuid + "\" # sk-" + "live-" + "SUPERSECRETTOKEN1234567890\n",
+		},
+	}
+	for _, tc := range adversarialConfigs {
+		if _, pErr := agents.ParseWorkspaceConfig(slug, tc.raw); pErr == nil {
+			t.Errorf("ParseWorkspaceConfig(%s) unexpectedly succeeded", tc.name)
+		}
+	}
+
+	// Discovery sanitization preserves agent-<uuid> while dropping adversarial secret strings.
+	discovered := agents.SanitizeDiscoveredAgents([]agents.DiscoveredAgent{
+		{
+			Provider:    agents.ProviderOpenBot,
+			ExternalID:  "agent-" + uuid,
+			DisplayName: "OpenBot Alpha",
+		},
+		{
+			Provider:    agents.ProviderOpenBot,
+			ExternalID:  "sk-" + uuid,
+			DisplayName: "Leaked SK",
+		},
+		{
+			Provider:    agents.ProviderOpenBot,
+			ExternalID:  "agent-" + "sk-proj-" + "a1b2c3d4e5f6g7h8i9j0k1l2m3n4",
+			DisplayName: "Leaked Agent SK",
+		},
+	})
+	byName := make(map[string]agents.DiscoveredAgent, len(discovered))
+	for _, d := range discovered {
+		byName[d.DisplayName] = d
+	}
+	if byName["OpenBot Alpha"].ExternalID != "agent-"+uuid {
+		t.Fatalf("SanitizeDiscoveredAgents dropped valid agent-<uuid>: %+v", byName["OpenBot Alpha"])
+	}
+	if byName["Leaked SK"].ExternalID != "" {
+		t.Fatalf("SanitizeDiscoveredAgents kept sk-<uuid>: %+v", byName["Leaked SK"])
+	}
+	if byName["Leaked Agent SK"].ExternalID != "" {
+		t.Fatalf("SanitizeDiscoveredAgents kept agent-sk-proj token: %+v", byName["Leaked Agent SK"])
+	}
+}
+
+func TestAvatarMetadataAndPayloadValidation(t *testing.T) {
+	// 1. AvatarColor normalization and validation.
+	if norm, ok := agents.NormalizeAvatarColor("#3B82F6"); !ok || norm != "#3b82f6" {
+		t.Fatalf("NormalizeAvatarColor(#3B82F6) = (%q, %v), want (#3b82f6, true)", norm, ok)
+	}
+	for _, badColor := range []string{"", "#fff", "3b82f6", "#gggggg", "#11223344", "rgb(1,2,3)", "javascript:alert(1)"} {
+		if err := agents.ValidateAvatarColor(badColor); err == nil {
+			t.Errorf("ValidateAvatarColor(%q) succeeded, want error", badColor)
+		}
+	}
+
+	// 2. AvatarVariant derivation (deterministic, safe, never leaks raw seed/UUID).
+	const rawSeed = "seed-secret-22ad25e0-6b93-4f29-a833-b9f0dcfcb936"
+	v1 := agents.DeriveAvatarVariant(rawSeed, "210", "agent-22ad25e0-6b93-4f29-a833-b9f0dcfcb936")
+	v2 := agents.DeriveAvatarVariant(rawSeed, "210", "agent-22ad25e0-6b93-4f29-a833-b9f0dcfcb936")
+	if v1 == "" || v1 != v2 || !strings.HasPrefix(v1, "v-") || len(v1) != 10 {
+		t.Fatalf("DeriveAvatarVariant = (%q, %q), want deterministic v-<8hex>", v1, v2)
+	}
+	if strings.Contains(v1, "22ad25e0") || strings.Contains(v1, "seed") {
+		t.Fatalf("DeriveAvatarVariant leaked raw input: %q", v1)
+	}
+	if err := agents.ValidateAvatarVariant(v1); err != nil {
+		t.Fatalf("ValidateAvatarVariant(%q): %v", v1, err)
+	}
+	for _, badVar := range []string{"", "-abc", "UPPER", "has space", "has_underscore", strings.Repeat("a", 33)} {
+		if err := agents.ValidateAvatarVariant(badVar); err == nil {
+			t.Errorf("ValidateAvatarVariant(%q) succeeded, want error", badVar)
+		}
+	}
+
+	// 3. AvatarFile strict allowlist.
+	for _, okFile := range []string{agents.AvatarFilePNG, agents.AvatarFileJPG, agents.AvatarFileWebP} {
+		if err := agents.ValidateAvatarFile(okFile); err != nil {
+			t.Errorf("ValidateAvatarFile(%q) failed: %v", okFile, err)
+		}
+	}
+	for _, badFile := range []string{"", "avatar.svg", "avatar.jpeg", "../avatar.png", "sub/avatar.png", "Avatar.PNG"} {
+		if err := agents.ValidateAvatarFile(badFile); err == nil {
+			t.Errorf("ValidateAvatarFile(%q) succeeded, want error", badFile)
+		}
+	}
+
+	// 4. WorkspaceConfig round-trip with avatar fields (normalizes uppercase hex color).
+	slug := mustSlug(t, "avatar-bot")
+	rawTOML := "provider = \"openbot\"\nmode = \"backup\"\navatar_color = \"#3B82F6\"\navatar_variant = \"" + v1 + "\"\navatar_file = \"avatar.png\"\n"
+	parsed, err := agents.ParseWorkspaceConfig(slug, rawTOML)
+	if err != nil {
+		t.Fatalf("ParseWorkspaceConfig(avatar fields): %v", err)
+	}
+	if parsed.AvatarColor != "#3b82f6" || parsed.AvatarVariant != v1 || parsed.AvatarFile != "avatar.png" {
+		t.Fatalf("parsed avatar fields mismatch: %+v", parsed)
+	}
+	formatted, err := agents.FormatWorkspaceConfig(parsed)
+	if err != nil {
+		t.Fatalf("FormatWorkspaceConfig(avatar fields): %v", err)
+	}
+	if !strings.Contains(formatted, `avatar_color = "#3b82f6"`) || !strings.Contains(formatted, `avatar_file = "avatar.png"`) {
+		t.Fatalf("unexpected formatted workspace.toml:\n%s", formatted)
+	}
+
+	// 5. AgentAvatarPayload magic-byte, MIME match, and 128 KiB cap enforcement.
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d}
+	jpgBytes := []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10}
+	webpBytes := []byte{'R', 'I', 'F', 'F', 0x24, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' '}
+
+	for _, tc := range []struct {
+		mime     string
+		data     []byte
+		wantFile string
+	}{
+		{agents.AvatarMIMEPNG, pngBytes, agents.AvatarFilePNG},
+		{agents.AvatarMIMEJPEG, jpgBytes, agents.AvatarFileJPG},
+		{agents.AvatarMIMEWebP, webpBytes, agents.AvatarFileWebP},
+	} {
+		p := &agents.AgentAvatarPayload{
+			MIME: tc.mime,
+			Data: base64.StdEncoding.EncodeToString(tc.data),
+		}
+		gotBytes, gotFile, dErr := p.DecodeAndValidate()
+		if dErr != nil || gotFile != tc.wantFile || !bytes.Equal(gotBytes, tc.data) {
+			t.Fatalf("DecodeAndValidate(%s) = (%d bytes, %q, %v), want %q", tc.mime, len(gotBytes), gotFile, dErr, tc.wantFile)
+		}
+	}
+
+	// Reject SVG disguised as PNG, MIME mismatch, oversized > 128 KiB, and SVG MIME.
+	oversizedPNG := append(append([]byte(nil), pngBytes...), make([]byte, agents.MaxAvatarBytes)...)
+	badPayloads := []struct {
+		name string
+		p    agents.AgentAvatarPayload
+	}{
+		{"svg_as_png", agents.AgentAvatarPayload{MIME: agents.AvatarMIMEPNG, Data: base64.StdEncoding.EncodeToString([]byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`))}},
+		{"svg_mime", agents.AgentAvatarPayload{MIME: "image/svg+xml", Data: base64.StdEncoding.EncodeToString([]byte(`<svg></svg>`))}},
+		{"html_as_webp", agents.AgentAvatarPayload{MIME: agents.AvatarMIMEWebP, Data: base64.StdEncoding.EncodeToString([]byte(`<html><script>alert(1)</script></html>`))}},
+		{"mime_mismatch", agents.AgentAvatarPayload{MIME: agents.AvatarMIMEPNG, Data: base64.StdEncoding.EncodeToString(jpgBytes)}},
+		{"oversized_128kib", agents.AgentAvatarPayload{MIME: agents.AvatarMIMEPNG, Data: base64.StdEncoding.EncodeToString(oversizedPNG)}},
+		{"bad_base64", agents.AgentAvatarPayload{MIME: agents.AvatarMIMEPNG, Data: "not-valid-base64!!!"}},
+	}
+	for _, tc := range badPayloads {
+		if _, _, bErr := tc.p.DecodeAndValidate(); bErr == nil {
+			t.Errorf("DecodeAndValidate(%s) succeeded, want error", tc.name)
+		}
+	}
+
+	// 6. SanitizeDiscoveredAgents preserves valid avatar fields and strips invalid ones.
+	disc := agents.SanitizeDiscoveredAgents([]agents.DiscoveredAgent{
+		{
+			Provider:      agents.ProviderOpenBot,
+			ExternalID:    "agent-22ad25e0-6b93-4f29-a833-b9f0dcfcb936",
+			DisplayName:   "Valid Avatar",
+			AvatarColor:   "#FFAA00",
+			AvatarVariant: v1,
+			AvatarFile:    "avatar.webp",
+		},
+		{
+			Provider:      agents.ProviderOpenBot,
+			ExternalID:    "agent-99bc14f1-7a82-4e18-b722-c8e1edadc825",
+			DisplayName:   "Bad Avatar",
+			AvatarColor:   "red",
+			AvatarVariant: "../bad",
+			AvatarFile:    "avatar.svg",
+		},
+	})
+	byName := make(map[string]agents.DiscoveredAgent, len(disc))
+	for _, d := range disc {
+		byName[d.DisplayName] = d
+	}
+	if g := byName["Valid Avatar"]; g.AvatarColor != "#ffaa00" || g.AvatarVariant != v1 || g.AvatarFile != "avatar.webp" {
+		t.Fatalf("unexpected sanitized valid avatar: %+v", g)
+	}
+	if b := byName["Bad Avatar"]; b.AvatarColor != "" || b.AvatarVariant != "" || b.AvatarFile != "" {
+		t.Fatalf("expected invalid avatar fields stripped: %+v", b)
 	}
 }
