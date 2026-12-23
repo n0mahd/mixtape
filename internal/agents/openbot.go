@@ -93,10 +93,14 @@ type OpenBotCollectOptions struct {
 	Now func() time.Time
 }
 
-// OpenBotProvider implements coreagents.Provider for read-only Phase 1 OpenBot backups.
+// OpenBotProvider implements coreagents.Provider for OpenBot workspaces,
+// supporting full read-only backup pull and safe file-only two-way push
+// strictly for INSTRUCTIONS.md -> <workspacePath>/AGENTS.md (or existing
+// CLAUDE.md) without ever mutating openbot.db.
 type OpenBotProvider struct {
 	DataDir      string
 	WorkspaceDir string
+	BackupDir    string
 	SQLite3Bin   string
 	Timeout      time.Duration
 	Now          func() time.Time
@@ -107,11 +111,11 @@ func (p *OpenBotProvider) Kind() coreagents.ProviderKind {
 	return coreagents.ProviderOpenBot
 }
 
-// Capabilities declares Phase 1 OpenBot collection as pull-only (backup-only).
+// Capabilities declares OpenBot pull and safe file-only INSTRUCTIONS.md push.
 func (p *OpenBotProvider) Capabilities() coreagents.ProviderCapabilities {
 	return coreagents.ProviderCapabilities{
 		CanPull: true,
-		CanPush: false,
+		CanPush: true,
 	}
 }
 
@@ -129,9 +133,297 @@ func (p *OpenBotProvider) Fetch(ctx context.Context, cfg coreagents.WorkspaceCon
 	})
 }
 
-// Push always refuses writes in Phase 1 because OpenBot sync is strictly backup-only.
-func (p *OpenBotProvider) Push(_ context.Context, _ coreagents.WorkspaceConfig, _ *kernel.SecretString, _ []coreagents.RemoteFile) error {
-	return errors.New("openbot provider is backup-only and does not support pushing local edits")
+// Push writes opt-in local Knowledge edits strictly for INSTRUCTIONS.md to the
+// OpenBot agent's real workspace instruction file (CLAUDE.md only if CLAUDE.md
+// already exists and AGENTS.md does not; otherwise AGENTS.md), enforcing
+// secret.FirstLine, symlink refusal, 0600 pre-overwrite backups, and strict
+// openbot.db immutability. All other paths (memory/*, routines/*, channels/*,
+// mcp-servers.md, skills.md, openbot.db) remain strictly read-only backup and
+// are refused.
+func (p *OpenBotProvider) Push(ctx context.Context, cfg coreagents.WorkspaceConfig, _ *kernel.SecretString, files []coreagents.RemoteFile) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	// Validate every requested file up front before opening or touching disk.
+	var (
+		hasInstructions bool
+		instrContent    string
+	)
+	for _, rf := range files {
+		if vErr := validatePushFileContent(rf); vErr != nil {
+			return vErr
+		}
+		if rf.RelPath != coreagents.InstructionsFile {
+			return fmt.Errorf("openbot local push only permits %s (refused %q; memory, routines, channels, mcp-servers, and openbot.db are read-only backup)", coreagents.InstructionsFile, rf.RelPath)
+		}
+		if hasInstructions {
+			return fmt.Errorf("openbot push contains duplicate target path %q", rf.RelPath)
+		}
+		hasInstructions = true
+		instrContent = rf.Content
+	}
+	if !hasInstructions {
+		return nil
+	}
+
+	wsDir, _, wsErr := ResolveOpenBotAgentWorkspace(ctx, OpenBotCollectOptions{
+		DataDir:      p.DataDir,
+		WorkspaceDir: p.WorkspaceDir,
+		ExternalID:   cfg.ExternalID,
+		DisplayName:  cfg.DisplayName,
+		Slug:         string(cfg.Slug),
+		SQLite3Bin:   p.SQLite3Bin,
+		Timeout:      p.Timeout,
+	})
+	if wsErr != nil {
+		return wsErr
+	}
+	if looksLikeUserHomeDir(wsDir) {
+		return errors.New("refusing openbot push targeting user home directory")
+	}
+
+	wsRoot, openErr := safefs.OpenRootNoSymlinkAncestors(wsDir)
+	if openErr != nil {
+		return fmt.Errorf("cannot open openbot workspace directory %s: %w", wsDir, openErr)
+	}
+	defer closeQuiet(wsRoot)
+
+	targetRel, targetErr := selectOpenBotInstructionTarget(wsRoot)
+	if targetErr != nil {
+		return targetErr
+	}
+
+	nowFn := p.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	return pushManagedMarkdownFile(wsRoot, p.BackupDir, "openbot", nowFn().Unix(), targetRel, instrContent)
+}
+
+// selectOpenBotInstructionTarget mirrors OpenBot's AGENT_INSTRUCTION_FILE_NAMES =
+// ["AGENTS.md", "CLAUDE.md"] precedence: write to CLAUDE.md only when CLAUDE.md
+// already exists and AGENTS.md does not; otherwise write AGENTS.md. Symlinks
+// and non-regular files at either target are refused.
+func selectOpenBotInstructionTarget(wsRoot *safefs.Root) (string, error) {
+	if info, err := wsRoot.Lstat("AGENTS.md"); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%w: refusing symlinked target AGENTS.md", safefs.ErrSymlink)
+		}
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("%w: refusing non-regular target AGENTS.md", safefs.ErrNotRegular)
+		}
+		return "AGENTS.md", nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("inspect target AGENTS.md: %w", err)
+	}
+
+	if info, err := wsRoot.Lstat("CLAUDE.md"); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%w: refusing symlinked target CLAUDE.md", safefs.ErrSymlink)
+		}
+		if !info.Mode().IsRegular() {
+			return "", fmt.Errorf("%w: refusing non-regular target CLAUDE.md", safefs.ErrNotRegular)
+		}
+		return "CLAUDE.md", nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("inspect target CLAUDE.md: %w", err)
+	}
+
+	return "AGENTS.md", nil
+}
+
+// ResolveOpenBotAgentWorkspace resolves the real <workspacePath> and upstream
+// model provider name (e.g. "claude" vs "codex") for an OpenBot agent without
+// ever mutating openbot.db. Explicit opts.WorkspaceDir takes precedence; when
+// omitted, read-only projection_agents metadata is inspected first and falls
+// back to <DataDir>/workspace (or <DataDir> when not a user home directory).
+func ResolveOpenBotAgentWorkspace(ctx context.Context, opts OpenBotCollectOptions) (workspaceDir string, providerName string, err error) {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", "", ctxErr
+	}
+
+	var cleanWorkspace string
+	if trimmedWS := strings.TrimSpace(opts.WorkspaceDir); trimmedWS != "" {
+		cleanWorkspace, err = cleanLocalAgentDir("openbot workspace", trimmedWS)
+		if err != nil {
+			return "", "", err
+		}
+	}
+
+	var cleanDataDir string
+	if trimmedData := strings.TrimSpace(opts.DataDir); trimmedData != "" {
+		cleanDataDir, err = cleanLocalAgentDir("openbot", trimmedData)
+		if err != nil {
+			return "", "", err
+		}
+	}
+
+	var matchedAgent *openbotAgentRow
+	var allAgents []openbotAgentRow
+	if cleanDataDir != "" {
+		dataRoot, openErr := safefs.OpenRootNoSymlinkAncestors(cleanDataDir)
+		if openErr != nil {
+			if cleanWorkspace == "" {
+				return "", "", fmt.Errorf("cannot open openbot data directory %s: %w", cleanDataDir, openErr)
+			}
+		} else {
+			defer closeQuiet(dataRoot)
+			dbPath, dbExists, dbErr := validateOpenBotDB(dataRoot, cleanDataDir)
+			if dbErr != nil {
+				if cleanWorkspace == "" {
+					return "", "", dbErr
+				}
+			} else if dbExists {
+				timeout := opts.Timeout
+				if timeout <= 0 {
+					timeout = DefaultSQLiteTimeout
+				}
+				var (
+					rows      []map[string]any
+					hasAgents bool
+					qErr      error
+				)
+				if opts.SQLite3Bin != "" {
+					if !isExecutableFile(opts.SQLite3Bin) {
+						return "", "", fmt.Errorf("sqlite3 binary %q is not an executable regular file", opts.SQLite3Bin)
+					}
+					rows, hasAgents, qErr = queryOpenBotDiscoveryCLI(ctx, opts.SQLite3Bin, dataRoot, dbPath, timeout)
+				} else if sqlite3Bin := findSQLite3BinaryFn(); sqlite3Bin != "" {
+					rows, hasAgents, qErr = queryOpenBotDiscoveryCLI(ctx, sqlite3Bin, dataRoot, dbPath, timeout)
+				} else {
+					rows, hasAgents, qErr = queryOpenBotDiscoveryPureGo(ctx, dbPath)
+				}
+				if qErr != nil && cleanWorkspace == "" {
+					return "", "", qErr
+				}
+				if qErr == nil && hasAgents {
+					allAgents, matchedAgent = matchOpenBotAgentFromMetaRows(
+						rows,
+						strings.TrimSpace(opts.ExternalID),
+						strings.TrimSpace(opts.DisplayName),
+						strings.TrimSpace(opts.Slug),
+					)
+				}
+			}
+		}
+	}
+
+	if matchedAgent != nil {
+		providerName = matchedAgent.provider
+	}
+
+	if cleanWorkspace != "" {
+		return cleanWorkspace, providerName, nil
+	}
+
+	if matchedAgent != nil && matchedAgent.workspacePath != "" {
+		resolved, ok := resolveAgentWorkspacePathCandidate(cleanDataDir, matchedAgent.workspacePath)
+		if !ok {
+			return "", providerName, errors.New("openbot agent workspace_path is invalid")
+		}
+		return resolved, providerName, nil
+	}
+
+	if len(allAgents) > 1 {
+		for _, ag := range allAgents {
+			if ag.workspacePath != "" {
+				return "", providerName, errors.New("cannot unambiguously resolve openbot workspace path among multiple agents")
+			}
+		}
+	}
+
+	if cleanDataDir == "" {
+		return "", providerName, errors.New("openbot data directory or workspace directory is required")
+	}
+	fallback, _ := resolveOpenBotWorkspaceDir(cleanDataDir, "")
+	if fallback == "" {
+		return "", providerName, errors.New("openbot workspace directory could not be resolved safely")
+	}
+	return fallback, providerName, nil
+}
+
+func matchOpenBotAgentFromMetaRows(rows []map[string]any, filterExtID, matchDisplayName, matchSlug string) ([]openbotAgentRow, *openbotAgentRow) {
+	var all []openbotAgentRow
+	for _, row := range rows {
+		if mapStr(row, "_k") != "agent_meta" {
+			continue
+		}
+		fallback := parseOpenBotAgentJSONAllowlist(mapStr(row, "agent_json"))
+		item := openbotAgentRow{
+			id:            firstNonEmpty(mapStr(row, "agent_id"), mapStr(row, "id"), fallback.ID),
+			slug:          firstNonEmpty(mapStr(row, "slug"), fallback.Slug),
+			name:          firstNonEmpty(mapStr(row, "display_name"), mapStr(row, "name"), fallback.DisplayName, fallback.Name, mapStr(row, "slug"), fallback.Slug, mapStr(row, "agent_id"), mapStr(row, "id"), fallback.ID),
+			provider:      firstNonEmpty(mapStr(row, "provider"), fallback.Provider),
+			workspacePath: sanitizeOpenBotWorkspacePath(firstNonEmpty(mapStr(row, "workspace_path"), mapStr(row, "workspace_dir"), fallback.WorkspacePath)),
+		}
+		all = append(all, item)
+	}
+	if len(all) == 0 {
+		return nil, nil
+	}
+	if filterExtID != "" {
+		var matched []openbotAgentRow
+		for _, ag := range all {
+			if ag.id == filterExtID || ag.slug == filterExtID {
+				matched = append(matched, ag)
+			}
+		}
+		if len(matched) == 1 {
+			cp := matched[0]
+			return all, &cp
+		}
+		return all, nil
+	}
+	if matchDisplayName != "" || matchSlug != "" {
+		if matched, ok := resolveSingleOpenBotAgent(all, matchDisplayName, matchSlug); ok {
+			cp := matched
+			return all, &cp
+		}
+	}
+	if len(all) == 1 {
+		cp := all[0]
+		return all, &cp
+	}
+	return all, nil
+}
+
+func sanitizeOpenBotWorkspacePath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" || len(s) > 1024 || strings.ContainsRune(s, 0) {
+		return ""
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return ""
+		}
+	}
+	return s
+}
+
+func resolveAgentWorkspacePathCandidate(cleanDataDir, rawWS string) (string, bool) {
+	cleaned := sanitizeOpenBotWorkspacePath(rawWS)
+	if cleaned == "" {
+		return "", false
+	}
+	if filepath.IsAbs(cleaned) {
+		abs := filepath.Clean(cleaned)
+		if strings.HasPrefix(abs, "-") || looksLikeUserHomeDir(abs) {
+			return "", false
+		}
+		return abs, true
+	}
+	if cleanDataDir == "" {
+		return "", false
+	}
+	if strings.Contains(filepath.ToSlash(cleaned), "..") {
+		return "", false
+	}
+	joined := filepath.Clean(filepath.Join(cleanDataDir, cleaned))
+	if strings.HasPrefix(joined, "-") || looksLikeUserHomeDir(joined) {
+		return "", false
+	}
+	return joined, true
 }
 
 // Discover enumerates available OpenBot agents with metadata and aggregate
@@ -378,19 +670,20 @@ func buildOpenBotDiscoverySQL(schema openbotSchema) string {
 // falling back to projection_agents.agent_json; credential/secret/token keys
 // are silently dropped at decode time.
 type openbotAgentJSONAllowlist struct {
-	ID          string `json:"id"`
-	Slug        string `json:"slug"`
-	Name        string `json:"name"`
-	DisplayName string `json:"display_name"`
-	Role        string `json:"role"`
-	Description string `json:"description"`
-	Model       string `json:"model"`
-	Provider    string `json:"provider"`
-	Status      string `json:"status"`
-	AvatarColor string `json:"avatarColor"`
-	AvatarHue   string `json:"avatarHue"`
-	AvatarSeed  string `json:"avatarSeed"`
-	AvatarURL   string `json:"avatarUrl"`
+	ID            string `json:"id"`
+	Slug          string `json:"slug"`
+	Name          string `json:"name"`
+	DisplayName   string `json:"display_name"`
+	Role          string `json:"role"`
+	Description   string `json:"description"`
+	Model         string `json:"model"`
+	Provider      string `json:"provider"`
+	Status        string `json:"status"`
+	WorkspacePath string `json:"workspacePath"`
+	AvatarColor   string `json:"avatarColor"`
+	AvatarHue     string `json:"avatarHue"`
+	AvatarSeed    string `json:"avatarSeed"`
+	AvatarURL     string `json:"avatarUrl"`
 }
 
 func parseOpenBotAgentJSONAllowlist(raw string) openbotAgentJSONAllowlist {
@@ -524,19 +817,20 @@ func parseOpenBotAgentJSONAllowlist(raw string) openbotAgentJSONAllowlist {
 	}
 	normColor, _ := coreagents.NormalizeAvatarColor(readFirst("avatarColor", "avatar_color"))
 	return openbotAgentJSONAllowlist{
-		ID:          readID("id", "agent_id", "agentId"),
-		Slug:        readStr("slug"),
-		Name:        readStr("name"),
-		DisplayName: readFirst("display_name", "displayName"),
-		Role:        readStr("role"),
-		Description: readFirst("description", "bio"),
-		Model:       readStr("model"),
-		Provider:    readStr("provider"),
-		Status:      readStr("status"),
-		AvatarColor: normColor,
-		AvatarHue:   readHue("avatarHue", "avatar_hue"),
-		AvatarSeed:  readSeed("avatarSeed", "avatar_seed"),
-		AvatarURL:   readLocalAvatarURL("avatarUrl", "avatar_url"),
+		ID:            readID("id", "agent_id", "agentId"),
+		Slug:          readStr("slug"),
+		Name:          readStr("name"),
+		DisplayName:   readFirst("display_name", "displayName"),
+		Role:          readStr("role"),
+		Description:   readFirst("description", "bio"),
+		Model:         readStr("model"),
+		Provider:      readStr("provider"),
+		Status:        readStr("status"),
+		WorkspacePath: sanitizeOpenBotWorkspacePath(readFirst("workspacePath", "workspace_path", "workspaceDir", "workspace_dir")),
+		AvatarColor:   normColor,
+		AvatarHue:     readHue("avatarHue", "avatar_hue"),
+		AvatarSeed:    readSeed("avatarSeed", "avatar_seed"),
+		AvatarURL:     readLocalAvatarURL("avatarUrl", "avatar_url"),
 	}
 }
 
@@ -712,7 +1006,7 @@ func parseOpenBotDiscoveryRows(rows []map[string]any, filterExtID string, skills
 			SkillsCount:   skillsCount,
 			RoutinesCount: routines,
 			MCPCount:      mcps,
-			CanPush:       false,
+			CanPush:       true,
 			DetectedAt:    detectedAt,
 			AvatarColor:   ag.avatarColor,
 			AvatarVariant: coreagents.DeriveAvatarVariant(ag.avatarSeed, ag.avatarHue, ag.id),
@@ -862,6 +1156,11 @@ func CollectOpenBotSnapshot(ctx context.Context, opts OpenBotCollectOptions) (co
 	}
 
 	wsDir, wsExplicit := resolveOpenBotWorkspaceDir(cleanDataDir, opts.WorkspaceDir)
+	if !wsExplicit && len(agentsRows) == 1 && agentsRows[0].workspacePath != "" {
+		if resolvedWS, okWS := resolveAgentWorkspacePathCandidate(cleanDataDir, agentsRows[0].workspacePath); okWS {
+			wsDir = resolvedWS
+		}
+	}
 	if wsDir != "" {
 		var wsErr error
 		workspaceMD, skills, wsIncomplete, wsErr = collectOpenBotWorkspaceFiles(wsDir, wsExplicit)
@@ -1074,6 +1373,8 @@ var (
 		{name: "model", maxChars: openbotMaxMetaColChars},
 		{name: "provider", maxChars: openbotMaxMetaColChars},
 		{name: "status", maxChars: openbotMaxMetaColChars},
+		{name: "workspace_path", maxChars: 1024},
+		{name: "workspace_dir", maxChars: 1024},
 		{name: "avatar_color", maxChars: 32},
 		{name: "avatar_hue", maxChars: 32},
 		{name: "avatar_seed", maxChars: 256},
@@ -1095,6 +1396,8 @@ var (
 		{name: "model", maxChars: openbotMaxMetaColChars},
 		{name: "provider", maxChars: openbotMaxMetaColChars},
 		{name: "status", maxChars: openbotMaxMetaColChars},
+		{name: "workspace_path", maxChars: 1024},
+		{name: "workspace_dir", maxChars: 1024},
 		{name: "avatar_color", maxChars: 32},
 		{name: "avatar_hue", maxChars: 32},
 		{name: "avatar_seed", maxChars: 256},
@@ -1881,20 +2184,21 @@ func buildOpenBotSnapshotSQL(schema openbotSchema) string {
 }
 
 type openbotAgentRow struct {
-	id           string
-	slug         string
-	name         string
-	description  string
-	role         string
-	instructions string
-	model        string
-	provider     string
-	status       string
-	updatedAt    string
-	avatarColor  string
-	avatarHue    string
-	avatarSeed   string
-	avatarURL    string
+	id            string
+	slug          string
+	name          string
+	description   string
+	role          string
+	instructions  string
+	model         string
+	provider      string
+	status        string
+	workspacePath string
+	updatedAt     string
+	avatarColor   string
+	avatarHue     string
+	avatarSeed    string
+	avatarURL     string
 }
 
 type openbotMemoryRow struct {
@@ -2272,20 +2576,21 @@ func parseOpenBotRows(rows []map[string]any, filterExtID, matchDisplayName, matc
 		avatarColor, _ := coreagents.NormalizeAvatarColor(firstNonEmpty(mapStr(row, "avatar_color"), fallback.AvatarColor))
 		avatarURL := sanitizeLocalOpenBotAvatarURL(firstNonEmpty(mapStr(row, "avatar_url"), fallback.AvatarURL))
 		item := openbotAgentRow{
-			id:           firstNonEmpty(mapStr(row, "agent_id"), mapStr(row, "id"), fallback.ID),
-			slug:         firstNonEmpty(mapStr(row, "slug"), fallback.Slug),
-			name:         firstNonEmpty(mapStr(row, "display_name"), mapStr(row, "name"), fallback.DisplayName, fallback.Name, mapStr(row, "slug"), fallback.Slug, mapStr(row, "agent_id"), mapStr(row, "id"), fallback.ID),
-			description:  firstNonEmpty(mapStr(row, "description"), fallback.Description),
-			role:         firstNonEmpty(mapStr(row, "role"), fallback.Role),
-			instructions: firstNonEmpty(mapStr(row, "system_prompt"), mapStr(row, "instructions"), parseOpenBotAgentJSONPrompt(mapStr(row, "agent_json"))),
-			model:        firstNonEmpty(mapStr(row, "model"), fallback.Model),
-			provider:     firstNonEmpty(mapStr(row, "provider"), fallback.Provider),
-			status:       firstNonEmpty(mapStr(row, "status"), fallback.Status),
-			updatedAt:    strings.TrimSpace(mapStr(row, "updated_at")),
-			avatarColor:  avatarColor,
-			avatarHue:    firstNonEmpty(mapStr(row, "avatar_hue"), fallback.AvatarHue),
-			avatarSeed:   firstNonEmpty(mapStr(row, "avatar_seed"), fallback.AvatarSeed),
-			avatarURL:    avatarURL,
+			id:            firstNonEmpty(mapStr(row, "agent_id"), mapStr(row, "id"), fallback.ID),
+			slug:          firstNonEmpty(mapStr(row, "slug"), fallback.Slug),
+			name:          firstNonEmpty(mapStr(row, "display_name"), mapStr(row, "name"), fallback.DisplayName, fallback.Name, mapStr(row, "slug"), fallback.Slug, mapStr(row, "agent_id"), mapStr(row, "id"), fallback.ID),
+			description:   firstNonEmpty(mapStr(row, "description"), fallback.Description),
+			role:          firstNonEmpty(mapStr(row, "role"), fallback.Role),
+			instructions:  firstNonEmpty(mapStr(row, "system_prompt"), mapStr(row, "instructions"), parseOpenBotAgentJSONPrompt(mapStr(row, "agent_json"))),
+			model:         firstNonEmpty(mapStr(row, "model"), fallback.Model),
+			provider:      firstNonEmpty(mapStr(row, "provider"), fallback.Provider),
+			status:        firstNonEmpty(mapStr(row, "status"), fallback.Status),
+			workspacePath: sanitizeOpenBotWorkspacePath(firstNonEmpty(mapStr(row, "workspace_path"), mapStr(row, "workspace_dir"), fallback.WorkspacePath)),
+			updatedAt:     strings.TrimSpace(mapStr(row, "updated_at")),
+			avatarColor:   avatarColor,
+			avatarHue:     firstNonEmpty(mapStr(row, "avatar_hue"), fallback.AvatarHue),
+			avatarSeed:    firstNonEmpty(mapStr(row, "avatar_seed"), fallback.AvatarSeed),
+			avatarURL:     avatarURL,
 		}
 		allAgents = append(allAgents, item)
 	}
@@ -2594,8 +2899,12 @@ func collectOpenBotWorkspaceFiles(wsDir string, explicit bool) (agentsMD string,
 	}
 	defer closeQuiet(wsRoot)
 
-	// Optional <workspace>/AGENTS.md
+	// Optional <workspace>/AGENTS.md (or fallback CLAUDE.md when AGENTS.md is absent,
+	// mirroring OpenBot's AGENT_INSTRUCTION_FILE_NAMES = ["AGENTS.md", "CLAUDE.md"]).
 	rawMD, mdErr := wsRoot.ReadFileCapped("AGENTS.md", coreagents.MaxFileBytes)
+	if errors.Is(mdErr, os.ErrNotExist) {
+		rawMD, mdErr = wsRoot.ReadFileCapped("CLAUDE.md", coreagents.MaxFileBytes)
+	}
 	switch {
 	case mdErr == nil:
 		if utf8.Valid(rawMD) && !bytes.ContainsRune(rawMD, 0) {

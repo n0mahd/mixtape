@@ -89,9 +89,6 @@ func (s *State) SetAgentSyncMode(
 	}
 
 	if targetMode == coreagents.SyncModeTwoWay && view.Config.Mode != coreagents.SyncModeTwoWay {
-		if view.Config.Provider == coreagents.ProviderOpenBot && strings.TrimSpace(view.Config.Endpoint) == "" {
-			return store.ChangeOutcome{}, coreagents.WorkspaceConfig{}, http.StatusBadRequest, errors.New("local OpenBot workspaces are backup-only because Mixtape never modifies openbot.db")
-		}
 		if !opts.Confirm {
 			return store.ChangeOutcome{}, coreagents.WorkspaceConfig{}, http.StatusBadRequest, errors.New("enabling two-way sync requires explicit confirmation (confirm=true)")
 		}
@@ -237,6 +234,188 @@ func (s *State) HandleAdminAgentMode(w http.ResponseWriter, r *http.Request) {
 	resp := s.savedResponseMap(r.Context(), outcome, []string{relConfig})
 	resp["slug"] = string(slug)
 	resp["mode"] = nextCfg.Mode.ID()
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// ---------------------------------------------------------------- Per-Agent Skills Assignment
+
+// AgentSkillsRequest is the JSON payload accepted by `PUT /api/admin/agents/{slug}/skills`.
+type AgentSkillsRequest struct {
+	Skills []string `json:"skills"`
+	CSRF   string   `json:"csrf,omitempty"`
+}
+
+// SetAgentWorkspaceSkills validates, deduplicates, sorts (bounded by
+// coreagents.MaxSkills), and commits `skills = [...]` in
+// `<knowledge>/workspaces/<slug>/workspace.toml` atomically in git with
+// `Mixtape-Change: agent-skills`.
+func (s *State) SetAgentWorkspaceSkills(
+	ctx context.Context,
+	actor Actor,
+	slug kernel.Slug,
+	rawSkills []string,
+) (store.ChangeOutcome, coreagents.WorkspaceConfig, int, error) {
+	_ = ctx
+	if s.Writer == nil {
+		return store.ChangeOutcome{}, coreagents.WorkspaceConfig{}, http.StatusForbidden, errors.New("this hub is read-only")
+	}
+	if authErr := actor.Authorise(s); authErr != nil {
+		return store.ChangeOutcome{}, coreagents.WorkspaceConfig{}, http.StatusForbidden, authErr
+	}
+	validSlug, slugErr := kernel.NewSlug(string(slug))
+	if slugErr != nil {
+		return store.ChangeOutcome{}, coreagents.WorkspaceConfig{}, http.StatusBadRequest, fmt.Errorf("invalid workspace slug %q: %w", slug, slugErr)
+	}
+	if len(rawSkills) > coreagents.MaxSkills {
+		return store.ChangeOutcome{}, coreagents.WorkspaceConfig{}, http.StatusBadRequest, fmt.Errorf("skills list exceeds maximum of %d entries", coreagents.MaxSkills)
+	}
+
+	normalized := make([]kernel.Slug, 0, len(rawSkills))
+	for _, rawSkill := range rawSkills {
+		sk, skErr := kernel.NewSlug(strings.TrimSpace(rawSkill))
+		if skErr != nil {
+			return store.ChangeOutcome{}, coreagents.WorkspaceConfig{}, http.StatusBadRequest, fmt.Errorf("invalid skill slug %q: %w", rawSkill, skErr)
+		}
+		if _, hasSecret := secret.FirstLine(string(sk)); hasSecret {
+			return store.ChangeOutcome{}, coreagents.WorkspaceConfig{}, http.StatusBadRequest, errors.New("skill slug looks like a secret")
+		}
+		normalized = append(normalized, sk)
+	}
+	slices.SortFunc(normalized, func(a, b kernel.Slug) int {
+		return cmp.Compare(string(a), string(b))
+	})
+	normalized = slices.Compact(normalized)
+	if len(normalized) == 0 {
+		normalized = nil
+	}
+
+	unlock := s.lockAgentWorkspace(validSlug)
+	defer unlock()
+
+	view, found := loadWorkspaceViewBySlug(s.Sources.Knowledge, validSlug)
+	if !found {
+		return store.ChangeOutcome{}, coreagents.WorkspaceConfig{}, http.StatusNotFound, fmt.Errorf("agent workspace %q was not found", validSlug)
+	}
+	if slices.Equal(view.Config.Skills, normalized) {
+		return store.ChangeOutcome{}, view.Config, http.StatusOK, nil
+	}
+
+	nextCfg := view.Config
+	nextCfg.Skills = normalized
+	formatted, fmtErr := coreagents.FormatWorkspaceConfig(nextCfg)
+	if fmtErr != nil {
+		return store.ChangeOutcome{}, coreagents.WorkspaceConfig{}, http.StatusBadRequest, fmtErr
+	}
+
+	relConfig := path.Join(coreagents.WorkspacesDir, string(validSlug), coreagents.WorkspaceConfigFile)
+	commitMsg := fmt.Sprintf("Update %s agent workspace skills (%d)\n\nMixtape-Change: agent-skills\nMixtape-Agent: %s", validSlug, len(normalized), validSlug)
+	repos := []store.RepoChange{{
+		Kind:    catalog.RepoKnowledge{},
+		Root:    s.Sources.Knowledge,
+		Paths:   []string{relConfig},
+		Message: commitMsg,
+	}}
+
+	outcome, changeErr := CommitAs(s, actor, repos, func() error {
+		kRoot, openErr := safefs.OpenRootNoSymlinkAncestors(s.Sources.Knowledge)
+		if openErr != nil {
+			return openErr
+		}
+		defer func() { ignoreErr(kRoot.Close()) }()
+		wsRelDir := path.Join(coreagents.WorkspacesDir, string(validSlug))
+		if mkErr := ensureSubdirsNoSymlink(kRoot, wsRelDir); mkErr != nil {
+			return mkErr
+		}
+		return safefs.WriteAtomic(kRoot.Raw(), relConfig, []byte(formatted), 0o644)
+	})
+	if changeErr != nil {
+		return store.ChangeOutcome{}, coreagents.WorkspaceConfig{}, http.StatusConflict, changeErr
+	}
+	return outcome, nextCfg, http.StatusOK, nil
+}
+
+// HandleAdminAgentSkills serves `PUT /api/admin/agents/{slug}/skills`.
+// Accepts either an owner browser session (+ CSRF + same-origin) or a CLI admin token.
+func (s *State) HandleAdminAgentSkills(w http.ResponseWriter, r *http.Request) {
+	// Authenticate BEFORE reading/decoding the request body so unauthenticated
+	// malformed requests always return 401/403 rather than 400.
+	var (
+		hasOwnerSession bool
+		cliAuth         webauth.CLIAuth
+	)
+	if s.Writer != nil && s.Writer.Auth != nil {
+		_, _, hasOwnerSession = s.Writer.Auth.SessionWithKey(r.Header)
+	}
+	if !hasOwnerSession {
+		var okCLI bool
+		cliAuth, okCLI = s.requireCLI(w, r)
+		if !okCLI {
+			return
+		}
+	}
+
+	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid workspace slug.")
+		return
+	}
+	var req AgentSkillsRequest
+	if decErr := decodeBoundedJSON(r, DefaultMaxSmallJSONBody, &req); decErr != nil {
+		writeJSONError(w, http.StatusBadRequest, "Invalid agent skills request JSON.")
+		return
+	}
+	if req.Skills == nil {
+		writeJSONError(w, http.StatusBadRequest, "Missing required skills array.")
+		return
+	}
+
+	var actor Actor
+	if hasOwnerSession {
+		csrf := strings.TrimSpace(r.Header.Get("X-Mixtape-CSRF"))
+		if csrf == "" {
+			csrf = strings.TrimSpace(req.CSRF)
+		}
+		if csrf != "" {
+			if _, _, okSess := s.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.Writer.Origin, csrf); okSess {
+				actor = OwnerActor(r.Header, csrf)
+			}
+		}
+		if actor.Kind == 0 {
+			if tok, okTok := bearerFromHeader(r.Header); okTok && tok != "" {
+				var okCLI bool
+				cliAuth, okCLI = s.requireCLI(w, r)
+				if !okCLI {
+					return
+				}
+				actor = CLIActor(cliAuth)
+			} else {
+				writeJSONError(w, http.StatusForbidden, "Valid CSRF token and same-origin request required.")
+				return
+			}
+		}
+	} else {
+		actor = CLIActor(cliAuth)
+	}
+
+	outcome, nextCfg, statusCode, skErr := s.SetAgentWorkspaceSkills(r.Context(), actor, slug, req.Skills)
+	if skErr != nil {
+		var ce *ChangeError
+		if errors.As(skErr, &ce) {
+			WriteChangeError(w, r, ce)
+			return
+		}
+		writeJSONError(w, statusCode, skErr.Error())
+		return
+	}
+
+	relConfig := path.Join(coreagents.WorkspacesDir, string(slug), coreagents.WorkspaceConfigFile)
+	resp := s.savedResponseMap(r.Context(), outcome, []string{relConfig})
+	resp["slug"] = string(slug)
+	skillsOut := make([]string, len(nextCfg.Skills))
+	for i, sk := range nextCfg.Skills {
+		skillsOut[i] = string(sk)
+	}
+	resp["skills"] = skillsOut
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -416,7 +595,7 @@ func (s *State) computeAgentPushPlanLocked(ctx context.Context, slug kernel.Slug
 		}
 	} else {
 		transport = "push-queue"
-		plan = buildLocalCollectorPushPlan(base, localFiles)
+		plan = buildLocalCollectorPushPlan(view.Config.Provider, base, localFiles)
 	}
 
 	confirm := coreagents.BuildPushConfirmation(slug, plan)
@@ -453,7 +632,15 @@ func (s *State) computeAgentPushPlanLocked(ctx context.Context, slug kernel.Slug
 	}, http.StatusOK, nil
 }
 
-func buildLocalCollectorPushPlan(base coreagents.SyncState, local map[string]coreagents.LocalFileState) coreagents.ReconcilePlan {
+func isLocalOpenBotWorkspace(cfg coreagents.WorkspaceConfig) bool {
+	return cfg.Provider == coreagents.ProviderOpenBot && strings.TrimSpace(cfg.Endpoint) == ""
+}
+
+func isLocalOpenBotPushAllowedPath(relPath string) bool {
+	return relPath == coreagents.InstructionsFile
+}
+
+func buildLocalCollectorPushPlan(provider coreagents.ProviderKind, base coreagents.SyncState, local map[string]coreagents.LocalFileState) coreagents.ReconcilePlan {
 	plan := coreagents.ReconcilePlan{Mode: coreagents.SyncModeTwoWay}
 	conflictPaths := make(map[string]coreagents.Conflict, len(base.Conflicts))
 	for _, c := range base.Conflicts {
@@ -488,6 +675,20 @@ func buildLocalCollectorPushPlan(base coreagents.SyncState, local map[string]cor
 				FileKind:   l.Kind,
 				SHA256:     localHash,
 				SkipReason: coreagents.SkipUnchanged,
+			})
+			continue
+		}
+		if provider == coreagents.ProviderOpenBot && !isLocalOpenBotPushAllowedPath(relPath) {
+			msg := fmt.Sprintf("%s: read-only backup on local OpenBot (only %s is pushable; openbot.db is never modified)", relPath, coreagents.InstructionsFile)
+			plan.LocalDrift = append(plan.LocalDrift, relPath)
+			plan.Warnings = append(plan.Warnings, msg)
+			plan.Actions = append(plan.Actions, coreagents.ReconcileAction{
+				Kind:       coreagents.ActionSkipNoop,
+				RelPath:    relPath,
+				FileKind:   l.Kind,
+				SHA256:     localHash,
+				SkipReason: coreagents.SkipLocalDrift,
+				Warning:    msg,
 			})
 			continue
 		}
@@ -594,17 +795,13 @@ func (s *State) PreviewAgentPush(ctx context.Context, slug kernel.Slug) (AgentPu
 	if cErr != nil {
 		return AgentPushPreviewResult{}, statusCode, cErr
 	}
-	localOpenBot := computed.view.Config.Provider == coreagents.ProviderOpenBot && strings.TrimSpace(computed.view.Config.Endpoint) == ""
 	hasConflicts := computed.confirm.HasConflicts || len(computed.base.Conflicts) > 0
-	canExecute := !localOpenBot &&
-		computed.view.Config.Mode == coreagents.SyncModeTwoWay &&
+	canExecute := computed.view.Config.Mode == coreagents.SyncModeTwoWay &&
 		!hasConflicts &&
 		len(computed.confirm.SecretBlocks) == 0
 
 	reason := ""
 	switch {
-	case localOpenBot:
-		reason = "Local OpenBot workspaces are backup-only because Mixtape never modifies openbot.db."
 	case computed.view.Config.Mode != coreagents.SyncModeTwoWay:
 		reason = "Workspace is in backup mode; enable two-way sync before pushing."
 	case hasConflicts:
@@ -650,9 +847,6 @@ func (s *State) ExecuteAgentPush(ctx context.Context, slug kernel.Slug, reqHash 
 	if cErr != nil {
 		return AgentPushExecuteResult{}, statusCode, cErr
 	}
-	if computed.view.Config.Provider == coreagents.ProviderOpenBot && strings.TrimSpace(computed.view.Config.Endpoint) == "" {
-		return AgentPushExecuteResult{}, http.StatusBadRequest, errors.New("local OpenBot workspaces are backup-only because Mixtape never modifies openbot.db")
-	}
 	if computed.view.Config.Mode != coreagents.SyncModeTwoWay {
 		return AgentPushExecuteResult{}, http.StatusConflict, errors.New("workspace must be in two-way sync mode before pushing")
 	}
@@ -666,8 +860,11 @@ func (s *State) ExecuteAgentPush(ctx context.Context, slug kernel.Slug, reqHash 
 		return AgentPushExecuteResult{}, http.StatusConflict, errors.New("push plan_hash does not match current workspace state; run push/preview again")
 	}
 
-	// Independent secret.FirstLine check across every outgoing file before transmitting or enqueueing.
+	// Strict file allowlist on local OpenBot + independent secret.FirstLine check across every outgoing file.
 	for _, f := range computed.pushFiles {
+		if isLocalOpenBotWorkspace(computed.view.Config) && !isLocalOpenBotPushAllowedPath(f.RelPath) {
+			return AgentPushExecuteResult{}, http.StatusBadRequest, fmt.Errorf("push refused: local OpenBot only permits %s (refused %q; memory, routines, channels, mcp-servers, and openbot.db are read-only backup)", coreagents.InstructionsFile, f.RelPath)
+		}
 		if line, hasSecret := secret.FirstLine(f.Content); hasSecret {
 			return AgentPushExecuteResult{}, http.StatusBadRequest, fmt.Errorf("push refused: %s line %d looks like a secret", f.RelPath, line)
 		}
@@ -879,6 +1076,9 @@ func (s *State) saveQueuedAgentPush(item QueuedAgentPush, now int64) error {
 		if err := coreagents.ValidateIndexedMarkdownPath(f.RelPath); err != nil {
 			return fmt.Errorf("invalid queued file path %q: %w", f.RelPath, err)
 		}
+		if item.Provider == coreagents.ProviderOpenBot && !isLocalOpenBotPushAllowedPath(f.RelPath) {
+			return fmt.Errorf("local OpenBot push only permits %s (refused %q; memory, routines, channels, mcp-servers, and openbot.db are read-only backup)", coreagents.InstructionsFile, f.RelPath)
+		}
 		if line, hasSecret := secret.FirstLine(f.Content); hasSecret {
 			return fmt.Errorf("refused queued push file %q: line %d looks like a secret", f.RelPath, line)
 		}
@@ -1008,9 +1208,13 @@ func (s *State) HandleAPIAgentsPendingPushes(w http.ResponseWriter, r *http.Requ
 			if !strings.EqualFold(item.Machine, client.Machine) {
 				continue
 			}
-			// Defense-in-depth secret check before emitting queued payload.
+			// Defense-in-depth secret and local-OpenBot allowlist check before emitting queued payload.
 			clean := true
 			for _, pf := range item.Files {
+				if item.Provider == coreagents.ProviderOpenBot && !isLocalOpenBotPushAllowedPath(pf.RelPath) {
+					clean = false
+					break
+				}
 				if _, hasSecret := secret.FirstLine(pf.Content); hasSecret {
 					clean = false
 					break
