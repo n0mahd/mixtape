@@ -1653,7 +1653,7 @@ func BuildHooksView(in LocalInput, scope, openKey string) HooksPage {
 		if h.Manifest.Matcher != nil {
 			matcher = *h.Manifest.Matcher
 		}
-		harnessesLbl := "every agent with this event"
+		harnessesLbl := HookHarnessesDefaultLabel(h.Manifest)
 		if len(h.Manifest.Harnesses) > 0 {
 			harnessesLbl = JoinNames(h.Manifest.Harnesses)
 		}
@@ -1667,7 +1667,8 @@ func BuildHooksView(in LocalInput, scope, openKey string) HooksPage {
 			ScopeKey:      sKey,
 			ScopeLabel:    scopeLbl,
 			Description:   h.Manifest.Description,
-			Event:         h.Manifest.Event.Label(),
+			IsCustom:      h.Manifest.IsCustom(),
+			Event:         HookWhenLabel(h.Manifest),
 			Matcher:       matcher,
 			Run:           run,
 			Timeout:       timeout,

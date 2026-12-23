@@ -932,7 +932,7 @@ func countManagedHooks(home string, kind harness.Kind, hookPath string) uint32 {
 	if !ok {
 		return 0
 	}
-	var n uint32
+	names := make(map[string]struct{})
 	for _, ev := range hooksObj.Members {
 		arr, okA := ev.Value.AsArray()
 		if !okA {
@@ -947,20 +947,20 @@ func countManagedHooks(home string, kind harness.Kind, hookPath string) uint32 {
 				for _, h := range sub {
 					if hObj, okH := h.AsObject(); okH {
 						if cmd, okC := hObj.Get("command").AsString(); okC {
-							if _, managed := harness.HookManagedName(cmd); managed {
-								n++
+							if name, managed := harness.HookManagedName(cmd); managed {
+								names[name] = struct{}{}
 							}
 						}
 					}
 				}
 			} else if cmd, okC := itemObj.Get("command").AsString(); okC {
-				if _, managed := harness.HookManagedName(cmd); managed {
-					n++
+				if name, managed := harness.HookManagedName(cmd); managed {
+					names[name] = struct{}{}
 				}
 			}
 		}
 	}
-	return n
+	return uint32(len(names)) //nolint:gosec // bounded
 }
 
 func collectAntigravityHooks(hookPath string, out map[string]struct{}) {

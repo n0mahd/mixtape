@@ -82,25 +82,32 @@
       <details class="row help">
         <summary><span class="row-main"><span class="row-name">Advanced: file format (hook.toml)</span><span class="row-desc">Add a hook folder directly in your repository</span></span><span class="chev" aria-hidden="true"></span></summary>
         <div class="drawer">
-          <pre class="ink-block">hooks/no-worktrees/hook.toml
+          <pre class="ink-block"># Standard (single event) — hooks/no-worktrees/hook.toml
 description = "Keep git worktrees out of project folders"
 event = "pre-tool-use"   # session-start, user-prompt, pre-tool-use, post-tool-use, stop
 matcher = "Bash"
 run = "check.py"          # a file in this folder
 timeout = 10
-harnesses = ["claude-code"]</pre>
+harnesses = ["claude-code"]
+
+# Custom (code) — hooks/session-guard/hook.toml
+description = "Handle dynamic logic in code via MIXTAPE_HOOK_EVENT"
+mode = "custom"
+events = ["session-start", "user-prompt", "stop"]
+run = "run.sh"</pre>
         </div>
       </details>
     </div>
     {{else}}
     <ul class="rows" data-filterable>
       {{range .V.Mixtape}}
-      <li id="hook-{{.ScopeKey}}-{{.Name}}" data-row="{{.ScopeKey}}/{{.Name}}" class="{{if $.Page.SignedIn}}has-switch{{end}}{{if not .Enabled}}{{if $.Page.SignedIn}} {{end}}is-paused{{end}}" data-filter-text="{{.Name}} {{.Description}} {{.Event}} {{.ScopeLabel}} {{.Matcher}} {{.Harnesses}} {{.Run}}{{if not .Enabled}} paused{{end}}">
+      <li id="hook-{{.ScopeKey}}-{{.Name}}" data-row="{{.ScopeKey}}/{{.Name}}" class="{{if $.Page.SignedIn}}has-switch{{end}}{{if not .Enabled}}{{if $.Page.SignedIn}} {{end}}is-paused{{end}}" data-filter-text="{{.Name}} {{.Description}} {{.Event}} {{.ScopeLabel}} {{.Matcher}} {{.Harnesses}} {{.Run}}{{if .IsCustom}} custom{{end}}{{if not .Enabled}} paused{{end}}">
         <details class="row"{{if $.V.IsOpen .ScopeKey .Name}} open{{end}}>
           <summary>
             <span class="row-main">
               <span class="row-title-line">
                 <span class="row-name">{{.Name}}</span>
+                {{if .IsCustom}}<span class="badge badge-muted">Custom</span>{{end}}
                 {{if not .Enabled}}<span class="badge badge-muted">Paused</span>{{end}}
               </span>
             </span>
@@ -115,8 +122,8 @@ harnesses = ["claude-code"]</pre>
             <dl class="facts">
               <dt>When</dt><dd>{{.Event}}</dd>
               <dt>Scope</dt><dd>{{.ScopeLabel}}</dd>
-              <dt>Tools</dt><dd>{{.Matcher}}</dd>
-              <dt>Runs</dt><dd class="mono">{{.Run}} · {{.Timeout}}</dd>
+              {{if .Matcher}}<dt>Tools</dt><dd class="mono">{{.Matcher}}</dd>{{end}}
+              <dt>Runs</dt><dd class="mono">{{.Run}}{{if .Timeout}} · {{.Timeout}}{{end}}</dd>
               <dt>Agents</dt><dd>{{.Harnesses}}</dd>
               {{if .Machines}}<dt>Machines</dt><dd>{{.Machines}}</dd>{{end}}
               {{if .Also}}<dt>Also names</dt><dd class="mono">{{breakable .Also}}</dd>{{end}}

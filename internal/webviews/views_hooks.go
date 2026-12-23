@@ -1,6 +1,49 @@
 package webviews
 
-import "html/template"
+import (
+	"html/template"
+	"strings"
+
+	"github.com/n0mahd/mixtape/internal/core/catalog"
+)
+
+// HookWhenLabel returns the plain-English event summary for a hook manifest.
+func HookWhenLabel(m catalog.HookManifest) string {
+	evs := m.EffectiveEvents()
+	if len(evs) == 0 {
+		return ""
+	}
+	labels := make([]string, 0, len(evs))
+	for _, ev := range evs {
+		if l := ev.Label(); l != "" {
+			labels = append(labels, l)
+		}
+	}
+	return strings.Join(labels, ", ")
+}
+
+// HookWhenIDs returns the comma-separated canonical event IDs for a hook manifest.
+func HookWhenIDs(m catalog.HookManifest) string {
+	evs := m.EffectiveEvents()
+	if len(evs) == 0 {
+		return ""
+	}
+	ids := make([]string, 0, len(evs))
+	for _, ev := range evs {
+		if id := ev.ID(); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return strings.Join(ids, ", ")
+}
+
+// HookHarnessesDefaultLabel returns the default Agents label when harnesses is unrestricted.
+func HookHarnessesDefaultLabel(m catalog.HookManifest) string {
+	if len(m.EffectiveEvents()) > 1 {
+		return "every agent with these events"
+	}
+	return "every agent with this event"
+}
 
 // MixtapeHookRow is one Mixtape-managed hook row on hooks.html.
 type MixtapeHookRow struct {
@@ -8,6 +51,7 @@ type MixtapeHookRow struct {
 	ScopeKey        string
 	ScopeLabel      string
 	Description     string
+	IsCustom        bool
 	Event           string
 	Matcher         string
 	Run             string
@@ -153,8 +197,11 @@ type HookForm struct {
 	Description    string
 	MaxDescription int
 	Enabled        bool
+	HookMode       string
 	Events         []HookEventOption
+	CustomEvents   []HookEventOption
 	Matcher        string
+	MatcherError   bool
 	Timeout        string
 	MaxTimeout     int
 	Mode           string

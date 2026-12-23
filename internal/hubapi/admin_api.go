@@ -850,7 +850,9 @@ func (s *State) HandleAdminHookGet(w http.ResponseWriter, r *http.Request) {
 }
 
 type adminHookPutReq struct {
-	Event       string   `json:"event"`
+	Mode        string   `json:"mode,omitempty"`
+	Event       string   `json:"event,omitempty"`
+	Events      []string `json:"events,omitempty"`
 	Description string   `json:"description"`
 	Matcher     *string  `json:"matcher,omitempty"`
 	Timeout     *uint32  `json:"timeout,omitempty"`
@@ -881,10 +883,46 @@ func (s *State) HandleAdminHookPut(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "Invalid hook payload.")
 		return
 	}
-	ev, err := catalog.ParseHookEvent(strings.TrimSpace(req.Event))
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "Invalid hook event.")
-		return
+	mode := catalog.HookModeStandard
+	if trimmedMode := strings.TrimSpace(req.Mode); trimmedMode != "" {
+		parsedMode, mErr := catalog.ParseHookMode(trimmedMode)
+		if mErr != nil {
+			writeJSONError(w, http.StatusBadRequest, mErr.Error())
+			return
+		}
+		mode = parsedMode
+	}
+	var ev catalog.HookEvent
+	var events []catalog.HookEvent
+	if mode == catalog.HookModeCustom {
+		if strings.TrimSpace(req.Event) != "" {
+			writeJSONError(w, http.StatusBadRequest, "custom hook cannot set `event`; use `events` instead")
+			return
+		}
+		if len(req.Events) == 0 {
+			writeJSONError(w, http.StatusBadRequest, "custom hook requires non-empty `events`")
+			return
+		}
+		events = make([]catalog.HookEvent, 0, len(req.Events))
+		for _, rawEv := range req.Events {
+			parsedEv, evErr := catalog.ParseHookEvent(strings.TrimSpace(rawEv))
+			if evErr != nil {
+				writeJSONError(w, http.StatusBadRequest, "Invalid hook event.")
+				return
+			}
+			events = append(events, parsedEv)
+		}
+	} else {
+		if len(req.Events) > 0 {
+			writeJSONError(w, http.StatusBadRequest, `events requires mode = "custom"`)
+			return
+		}
+		parsedEv, evErr := catalog.ParseHookEvent(strings.TrimSpace(req.Event))
+		if evErr != nil {
+			writeJSONError(w, http.StatusBadRequest, "Invalid hook event.")
+			return
+		}
+		ev = parsedEv
 	}
 	if serr := store.CheckHookScript(req.Script); serr != nil {
 		writeJSONError(w, http.StatusBadRequest, serr.Error())
@@ -909,7 +947,9 @@ func (s *State) HandleAdminHookPut(w http.ResponseWriter, r *http.Request) {
 	}
 	manifestText, err := store.HookManifestText(store.HookFields{
 		Description: req.Description,
+		Mode:        mode,
 		Event:       ev,
+		Events:      events,
 		Matcher:     req.Matcher,
 		Run:         store.HookScriptName,
 		Timeout:     req.Timeout,

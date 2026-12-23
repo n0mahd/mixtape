@@ -1881,7 +1881,11 @@ a.button-ink, a.button-plain { text-decoration: none; }
   font-family: var(--mono); font-size: 13px; font-weight: 400; line-height: 1.6; tab-size: 2;
 }
 .script-text:focus { border-color: var(--accent); outline: none; }
-.hook-form:not(:has(input[name="event"][value$="tool-use"]:checked)) .matcher-field { display: none; }
+.hook-event-checks { display: flex; flex-wrap: wrap; gap: 6px 18px; }
+.hook-form:has(input[name="hook_mode"][value="custom"]:checked) .hook-standard-events { display: none; }
+.hook-form:has(input[name="hook_mode"][value="standard"]:checked) .hook-custom-events { display: none; }
+.hook-form:has(input[name="hook_mode"][value="standard"]:checked):not(:has(input[name="event"][value$="tool-use"]:checked)) .matcher-field { display: none; }
+.hook-form:has(input[name="hook_mode"][value="custom"]:checked):not(:has(input[name="events"][value$="tool-use"]:checked)) .matcher-field:not([data-matcher-error="1"]) { display: none; }
 .hook-form:has(input[name="mode"][value="all"]:checked) .agent-picks { display: none; }
 .ok-line { display: flex; align-items: flex-start; gap: 6px; margin: 0; font-size: 13px; color: var(--ink-soft); }
 .ok-line svg { flex: none; margin-top: 1px; color: var(--accent); }

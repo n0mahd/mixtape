@@ -238,8 +238,8 @@ func ReadDesired(knowledgeDir, publicDir string) Desired {
 			if !hk.Manifest.Enabled {
 				continue
 			}
-			ev, ok := mapCatalogHookEvent(hk.Manifest.Event)
-			if !ok {
+			effectiveEvents := hk.Manifest.EffectiveEvents()
+			if len(effectiveEvents) == 0 {
 				continue
 			}
 			slug, slugErr := harness.NewSlug(hk.Name.String())
@@ -314,31 +314,39 @@ func ReadDesired(knowledgeDir, publicDir string) Desired {
 				out.Typed = append(out.Typed, catalog.ReportedProblem{Kind: catalog.ProblemHookSkipped{Name: hookName}, Text: msg})
 				continue
 			}
-			mh := harness.ManagedHook{
-				Name:   slug,
-				Event:  ev,
-				Script: script,
-			}
-			if hk.Manifest.Matcher != nil && *hk.Manifest.Matcher != "" {
-				mh.Matcher = *hk.Manifest.Matcher
-				mh.HasMatcher = true
-			}
-			if hk.Manifest.Timeout != nil && *hk.Manifest.Timeout > 0 {
-				if secs, okT := harness.NormalizeTimeoutSecs(uint64(*hk.Manifest.Timeout)); okT {
-					mh.Timeout = secs
-					mh.HasTimeout = true
+			isCustom := hk.Manifest.IsCustom()
+			for _, catEv := range effectiveEvents {
+				ev, ok := mapCatalogHookEvent(catEv)
+				if !ok {
+					continue
 				}
+				mh := harness.ManagedHook{
+					Name:         slug,
+					Event:        ev,
+					Script:       script,
+					PassEventEnv: isCustom,
+				}
+				if catEv.TakesMatcher() && hk.Manifest.Matcher != nil && *hk.Manifest.Matcher != "" {
+					mh.Matcher = *hk.Manifest.Matcher
+					mh.HasMatcher = true
+				}
+				if hk.Manifest.Timeout != nil && *hk.Manifest.Timeout > 0 {
+					if secs, okT := harness.NormalizeTimeoutSecs(uint64(*hk.Manifest.Timeout)); okT {
+						mh.Timeout = secs
+						mh.HasTimeout = true
+					}
+				}
+				if !isCustom && hk.Manifest.Replaces != nil && *hk.Manifest.Replaces != "" {
+					mh.Replaces = *hk.Manifest.Replaces
+					mh.HasReplaces = true
+				}
+				out.Hooks = append(out.Hooks, HookSpec{
+					Hook:      mh,
+					Harnesses: slices.Clone(hk.Manifest.Harnesses),
+					Machines:  slices.Clone(hk.Manifest.Machines),
+					Needs:     needs,
+				})
 			}
-			if hk.Manifest.Replaces != nil && *hk.Manifest.Replaces != "" {
-				mh.Replaces = *hk.Manifest.Replaces
-				mh.HasReplaces = true
-			}
-			out.Hooks = append(out.Hooks, HookSpec{
-				Hook:      mh,
-				Harnesses: slices.Clone(hk.Manifest.Harnesses),
-				Machines:  slices.Clone(hk.Manifest.Machines),
-				Needs:     needs,
-			})
 		}
 
 		out.Commands = readDesiredDefs(filepath.Join(knowledgeDir, "commands"), harness.DefKindCommand)
@@ -553,20 +561,28 @@ func (d *Desired) KeepWhatRunsHere(home, machine string) []string {
 	d.Skills = keptSkills
 
 	keptHooks := make([]HookSpec, 0, len(d.Hooks))
+	reportedSkippedHooks := make(map[string]struct{})
 	for _, hk := range d.Hooks {
 		if len(hk.Machines) > 0 && !containsFold(hk.Machines, machine) {
 			continue
 		}
+		name := hk.Hook.Name.String()
 		if why := hookMissingHere(home, hk); why != "" {
-			msg := fmt.Sprintf("hook %s skipped here: %s", hk.Hook.Name.String(), why)
-			skipped = append(skipped, msg)
-			d.Typed = append(d.Typed, catalog.ReportedProblem{Kind: catalog.ProblemHookSkipped{Name: hk.Hook.Name.String()}, Text: msg})
+			if _, seen := reportedSkippedHooks[name]; !seen {
+				reportedSkippedHooks[name] = struct{}{}
+				msg := fmt.Sprintf("hook %s skipped here: %s", name, why)
+				skipped = append(skipped, msg)
+				d.Typed = append(d.Typed, catalog.ReportedProblem{Kind: catalog.ProblemHookSkipped{Name: name}, Text: msg})
+			}
 			continue
 		}
 		if missing := missingRequires(home, hk.Requires); len(missing) > 0 {
-			msg := fmt.Sprintf("hook %s skipped here: requires %s", hk.Hook.Name.String(), strings.Join(missing, ", "))
-			skipped = append(skipped, msg)
-			d.Typed = append(d.Typed, catalog.ReportedProblem{Kind: catalog.ProblemHookSkipped{Name: hk.Hook.Name.String()}, Text: msg})
+			if _, seen := reportedSkippedHooks[name]; !seen {
+				reportedSkippedHooks[name] = struct{}{}
+				msg := fmt.Sprintf("hook %s skipped here: requires %s", name, strings.Join(missing, ", "))
+				skipped = append(skipped, msg)
+				d.Typed = append(d.Typed, catalog.ReportedProblem{Kind: catalog.ProblemHookSkipped{Name: name}, Text: msg})
+			}
 			continue
 		}
 		keptHooks = append(keptHooks, hk)

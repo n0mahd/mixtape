@@ -3,6 +3,7 @@
     <span class="row-main">
       <span class="row-title-line">
         <span class="row-name mono-name">{{.R.Title}}</span>
+        {{if .H.IsCustom}}<span class="badge badge-muted">Custom</span>{{end}}
         {{if .H.IsEdit}}<span class="badge badge-warn proposal-scope">Edit</span>{{else}}<span class="badge badge-ok proposal-scope">New</span>{{end}}
       </span>
       {{if .R.Description}}<span class="row-desc">{{.R.Description}}</span>{{end}}

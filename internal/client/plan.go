@@ -609,9 +609,11 @@ func planHooksAndClaudeSettings(home string, present []harness.Layout, desired D
 				continue
 			}
 			hk := spec.Hook
-			if m, ok := spec.MatcherByHarness[coreKind]; ok && m != "" {
-				hk.Matcher = m
-				hk.HasMatcher = true
+			if (hk.Event == harness.HookPreToolUse || hk.Event == harness.HookPostToolUse) && len(spec.MatcherByHarness) > 0 {
+				if m, ok := spec.MatcherByHarness[coreKind]; ok && m != "" {
+					hk.Matcher = m
+					hk.HasMatcher = true
+				}
 			}
 			out = append(out, hk)
 		}
@@ -627,7 +629,7 @@ func planHooksAndClaudeSettings(home string, present []harness.Layout, desired D
 			viaClaude := hooksForKind(harness.HarnessClaudeCode)
 			hooksFor = slices.DeleteFunc(hooksFor, func(h harness.ManagedHook) bool {
 				return slices.ContainsFunc(viaClaude, func(c harness.ManagedHook) bool {
-					return c.Name == h.Name
+					return c.Name == h.Name && c.Event == h.Event
 				})
 			})
 		}

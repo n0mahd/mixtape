@@ -60,7 +60,7 @@ For terminal commands or scripts, after mxtp login <hub-url> once (--json to par
     mxtp skills list --json                # also: mxtp skills outside|import|propose [--allow-tool]
     mxtp skills add ./my-skill             # or: mxtp skills add owner/repo --name pdf
     mxtp skills toggle pdf --agent codex --off    # or: mxtp skills machines pdf --off laptop
-    mxtp hooks disable block-force-push    # pause/enable hooks without deleting
+    mxtp hooks list|show|enable|disable|remove # Standard & Custom (code) hooks (MIXTAPE_HOOK_EVENT)
     mxtp memory set deploy-notes --file notes.md
     mxtp instructions set global --file AGENTS.md
     mxtp mcp secrets set search-api-key    # stdin or hidden prompt

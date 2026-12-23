@@ -20,6 +20,7 @@ type ProposalDiffBlock struct {
 // HookProposalDetails holds hook-specific fields inside a ProposalRow.
 type HookProposalDetails struct {
 	IsEdit     bool
+	IsCustom   bool
 	Provenance string
 	Event      string
 	EventID    string

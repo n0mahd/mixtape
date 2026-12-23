@@ -56,7 +56,7 @@
   {{end}}
   {{end}}
 
-<form class="hook-form" method="post" action="{{.F.Action}}"{{if .SendOnSave}} data-send-on-save{{end}}>
+<form class="hook-form" method="post" action="{{.F.Action}}" data-hook-form{{if .F.New}} data-hook-new="1"{{end}} data-hook-mode="{{if eq .F.HookMode "custom"}}custom{{else}}standard{{end}}"{{if .SendOnSave}} data-send-on-save{{end}}>
   <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
   <input type="hidden" name="base" value="{{.F.Base}}">
   <p class="marginalia warn-note" data-error role="alert"{{if not .F.Error}} hidden{{end}}>{{.F.Error}}</p>
@@ -104,14 +104,28 @@
   <section class="section" aria-labelledby="hook-when">
     <div class="section-head"><h2 id="hook-when">When it runs</h2></div>
     <div class="form-body">
-      <fieldset class="field plain-set">
+      <fieldset class="field plain-set hook-mode-set">
+        <legend>Mode</legend>
+        <span class="tabs">
+          <label class="tab"><input type="radio" name="hook_mode" value="standard"{{if ne .F.HookMode "custom"}} checked{{end}}><span>Standard</span></label>
+          <label class="tab"><input type="radio" name="hook_mode" value="custom"{{if eq .F.HookMode "custom"}} checked{{end}}><span>Custom (code)</span></label>
+        </span>
+      </fieldset>
+      <fieldset class="field plain-set hook-standard-events">
         <legend>Event</legend>
         <span class="tabs">
           {{range .F.Events}}<label class="tab"><input type="radio" name="event" value="{{.ID}}"{{if .Checked}} checked{{end}} required><span>{{.Label}}</span></label>{{end}}
         </span>
       </fieldset>
+      <fieldset class="field plain-set hook-custom-events">
+        <legend>Events</legend>
+        <div class="hook-event-checks">
+          {{range .F.CustomEvents}}<label class="choice"><input type="checkbox" name="events" value="{{.ID}}"{{if .Checked}} checked{{end}}><span>{{.Label}}</span></label>{{end}}
+        </div>
+        <span class="field-hint">Pick any 1 to 5 events — tool events are optional. Mixtape passes <span class="mono">MIXTAPE_HOOK_EVENT</span> to your script across every harness, and a silent exit (<span class="mono">exit 0</span>, no output) adds zero token overhead.</span>
+      </fieldset>
       <div class="field-row">
-        <div class="field-group matcher-field">
+        <div class="field-group matcher-field"{{if .F.MatcherError}} data-matcher-error="1"{{end}}>
           <label class="field" for="hook-matcher">Tools
             <input id="hook-matcher" class="search mono" name="matcher" value="{{.F.Matcher}}" maxlength="200" placeholder="Bash" autocomplete="off" autocapitalize="off" spellcheck="false" aria-describedby="hook-matcher-hint">
           </label>

@@ -23,6 +23,10 @@ hooks/
 
 ### `hook.toml` format
 
+Hooks support two modes: **Standard** (default, one static event) and **Custom (code)** (one script whose code handles dynamic logic across any 1 to 5 lifecycle events — tool events are optional).
+
+**Standard mode** (default):
+
 ```toml
 event = "pre-tool-use"
 description = "Refuse git push --force"
@@ -32,6 +36,21 @@ harnesses = ["claude-code", "codex", "antigravity"]  # optional; omit for all su
 machines = ["laptop", "desktop"]                    # optional; restrict to named machines
 enabled = false                                     # optional; defaults to true when omitted (pauses hook without deleting it)
 ```
+
+**Custom (code) mode:**
+
+```toml
+description = "Handle dynamic session logic in code"
+mode = "custom"
+events = ["session-start", "user-prompt", "stop"]   # 1 to 5 unique events; tool events are optional
+run = "run.sh"
+timeout = 10
+```
+
+- When `mode = "custom"` is set, use `events = [...]` instead of `event`.
+- Mixtape sets `MIXTAPE_HOOK_EVENT` to the canonical event ID (`session-start`, `user-prompt`, `pre-tool-use`, `post-tool-use`, or `stop`) before running your script across every supporting harness, so a single script can branch with `case "${MIXTAPE_HOOK_EVENT:-}" in ... esac`.
+- A silent exit (`exit 0` with no output) adds zero token overhead.
+- `matcher` is optional and only applies when `pre-tool-use` or `post-tool-use` is included in `events` (Mixtape attaches the matcher strictly to tool events and omits it on `session-start`, `user-prompt`, and `stop`).
 
 ### Supported events
 
@@ -50,8 +69,8 @@ OpenCode, Pi, and Amp use TypeScript/JavaScript plugins rather than JSON hook en
 
 ## Editing and pausing hooks
 
-- **In the hub UI:** open **Hooks** to create, edit, import, pause/enable, or delete hooks. On **New hook** (`/hooks/new`), expand **Import from JSON or command** to paste a hook snippet from Claude Code, Codex, Copilot CLI, Antigravity (including top-level event keys such as `pre_run_command`), or a raw shell command / `#!` script — Mixtape parses it, runs its secret detector and content scanner, fills every form field for review (with a 1-click **Load into form** picker when a paste contains multiple hooks), and commits only when you click **Create**. Every hook row has an **On / Off** toggle switch to pause a hook without deleting it: pausing sets `enabled = false` in `hook.toml` (omitted when enabled), shows a **Paused** badge on the row, and causes `mxtp` to remove the hook from each harness's config while leaving the hook folder and script intact in git. Every save validates the manifest, checks the carried script for secrets, ensures the script has a shebang (`#!`) and stays under 64 KiB, sets executable permissions (`0755`), and commits in one git commit.
-- **Through the built-in MCP server:** agents can call `list_hooks` and `read_hook` (both include `enabled`), can stage a new Global hook or a proposed edit to an existing Global hook via `propose_hook`, and when calling `bring_in` on hub-local outside hooks (`hook:*`) or hook script repairs (`hook-script:*`), Mixtape stages them as non-executable hook proposals for owner passkey review rather than committing live executable hooks directly.
+- **In the hub UI:** open **Hooks** to create, edit, import, pause/enable, or delete hooks. On **New hook** (`/hooks/new`), choose **Standard** (one event) or **Custom (code)** (pick any 1–5 events, optional tool matcher, and starter `MIXTAPE_HOOK_EVENT` shell script), or expand **Import from JSON or command** to paste a hook snippet from Claude Code, Codex, Copilot CLI, Antigravity (including top-level event keys such as `pre_run_command`), or a raw shell command / `#!` script — Mixtape parses it, runs its secret detector and content scanner, fills every form field for review (with a 1-click **Load into form** picker when a paste contains multiple hooks), and commits only when you click **Create**. Custom hooks wear a subtle **Custom** badge on `/hooks`, pending proposals, and offline Mixtape Desktop. Every hook row has an **On / Off** toggle switch to pause a hook without deleting it: pausing sets `enabled = false` in `hook.toml` (omitted when enabled), shows a **Paused** badge on the row, and causes `mxtp` to remove the hook from each harness's config while leaving the hook folder and script intact in git. Every save validates the manifest, checks the carried script for secrets, ensures the script has a shebang (`#!`) and stays under 64 KiB, sets executable permissions (`0755`), and commits in one git commit.
+- **Through the built-in MCP server:** agents can call `list_hooks` and `read_hook` (both include `mode`, `enabled`, and `event` or `events`), can stage a new Global hook (Standard or Custom) or a proposed edit to an existing Global hook via `propose_hook`, and when calling `bring_in` on hub-local outside hooks (`hook:*`) or hook script repairs (`hook-script:*`), Mixtape stages them as non-executable hook proposals for owner passkey review rather than committing live executable hooks directly.
 
 ## Staged hook proposals (`propose_hook`)
 

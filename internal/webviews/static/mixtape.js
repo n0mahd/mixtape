@@ -4095,4 +4095,67 @@
     if (event.persisted) clearCache();
   });
 })();
+
+// Progressive enhancement for hook Standard / Custom (code) mode toggle under strict CSP.
+(function () {
+  var STD_STARTER = "#!/bin/sh\nset -eu\n\n";
+  var CUSTOM_STARTER =
+    "#!/bin/sh\nset -eu\n\n" +
+    "case \"${MIXTAPE_HOOK_EVENT:-}\" in\n" +
+    "  session-start)\n" +
+    "    # Silent exit 0 adds zero token overhead\n" +
+    "    ;;\n" +
+    "  user-prompt)\n" +
+    "    ;;\n" +
+    "  pre-tool-use)\n" +
+    "    ;;\n" +
+    "  post-tool-use)\n" +
+    "    ;;\n" +
+    "  stop)\n" +
+    "    ;;\n" +
+    "esac\n" +
+    "exit 0\n";
+
+  document.addEventListener("change", function (event) {
+    var target = event.target;
+    if (!target || target.tagName !== "INPUT") return;
+    var form = target.closest ? target.closest("form[data-hook-form]") : null;
+    if (!form) return;
+
+    if (target.name === "hook_mode") {
+      var mode = target.value === "custom" ? "custom" : "standard";
+      form.setAttribute("data-hook-mode", mode);
+      if (form.hasAttribute("data-hook-new")) {
+        var scriptEl = form.querySelector("#hook-script-text");
+        if (scriptEl) {
+          if (mode === "custom") {
+            if (scriptEl.value.trim() === "" || scriptEl.value === STD_STARTER) {
+              scriptEl.setAttribute("data-prev-starter", scriptEl.value);
+              scriptEl.value = CUSTOM_STARTER;
+            }
+          } else if (scriptEl.value === CUSTOM_STARTER && scriptEl.hasAttribute("data-prev-starter")) {
+            scriptEl.value = scriptEl.getAttribute("data-prev-starter") || "";
+            scriptEl.removeAttribute("data-prev-starter");
+          }
+        }
+      }
+      var mf = form.querySelector(".matcher-field[data-matcher-error]");
+      if (mf && mode === "standard") {
+        mf.removeAttribute("data-matcher-error");
+      }
+    } else if (target.name === "events" && target.checked && target.value.slice(-8) === "tool-use") {
+      var mf2 = form.querySelector(".matcher-field[data-matcher-error]");
+      if (mf2) mf2.removeAttribute("data-matcher-error");
+    }
+  });
+
+  document.addEventListener("input", function (event) {
+    var target = event.target;
+    if (!target || target.id !== "hook-matcher") return;
+    if (target.value.trim() === "") {
+      var mf = target.closest ? target.closest(".matcher-field[data-matcher-error]") : null;
+      if (mf) mf.removeAttribute("data-matcher-error");
+    }
+  });
+})();
 })();
