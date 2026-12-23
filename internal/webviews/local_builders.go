@@ -1169,7 +1169,7 @@ func BuildInstructionsView(in LocalInput, scope string) InstructionsPage {
 						ModeLabel:   "Synced backup (read-only)",
 						Sync:        badge,
 						DetailHref:  "/agents/" + string(agentSlug),
-						Icon:        IconPersistentAgent,
+						Icon:        AgentProviderIcon(ws.Config.Provider),
 						Files:       previews,
 					},
 				},
@@ -1393,7 +1393,7 @@ func BuildMemoryView(in LocalInput, query MemoryQuery) MemoryPage {
 						ModeLabel:   "Synced backup (read-only)",
 						Sync:        badge,
 						DetailHref:  "/agents/" + string(agentSlug),
-						Icon:        IconPersistentAgent,
+						Icon:        AgentProviderIcon(ws.Config.Provider),
 						Total:       len(memFiles),
 						Notes:       notes,
 					},
@@ -2367,6 +2367,7 @@ func BuildAgentsView(in LocalInput) AgentsPage {
 		case "error", "conflict":
 			attentionCount++
 		}
+		avatarHref, hasAvatar := AgentAvatarHref(ws.Config)
 		rows = append(rows, AgentRow{
 			Slug:          string(ws.Config.Slug),
 			DisplayName:   ws.Config.EffectiveDisplayName(),
@@ -2391,7 +2392,9 @@ func BuildAgentsView(in LocalInput) AgentsPage {
 			InventoryText: FormatAgentInventoryCounts(hasInstr, notes, skills, routines, mcp),
 			ErrorText:     errTxt,
 			Href:          "/agents/" + string(ws.Config.Slug),
-			Icon:          IconPersistentAgent,
+			HasAvatar:     hasAvatar,
+			AvatarHref:    avatarHref,
+			Icon:          AgentProviderIcon(ws.Config.Provider),
 		})
 	}
 
@@ -2410,6 +2413,57 @@ func BuildAgentsView(in LocalInput) AgentsPage {
 			SubagentIcon:   SectionIcon("Subagents"),
 		},
 	}
+}
+
+// ReadAgentAvatar resolves the authenticated per-agent avatar bytes and exact
+// Content-Type for ws:
+//   - When ws.Config.AvatarFile != "" (validated avatar.png/avatar.jpg/avatar.webp):
+//     opens the workspace dir via safefs.OpenRootNoSymlinkAncestors, reads capped
+//     to coreagents.MaxAvatarBytes, and validates strict raster bytes via
+//     coreagents.DetectRasterAvatarMIME (never serving SVG or symlinks from disk).
+//   - Else when ws.Config.AvatarColor != "" (strictly validated #rrggbb):
+//     renders a deterministic original image/svg+xml avatar using ONLY the
+//     validated hex color and bounded integer indices derived from AvatarVariant.
+//   - Else: returns os.ErrNotExist.
+func ReadAgentAvatar(knowledgeDir string, ws *coreagents.WorkspaceView) (data []byte, contentType string, isSVG bool, err error) {
+	if ws == nil {
+		return nil, "", false, os.ErrNotExist
+	}
+	if ws.Config.AvatarFile != "" {
+		if err = coreagents.ValidateAvatarFile(ws.Config.AvatarFile); err != nil {
+			return nil, "", false, err
+		}
+		if knowledgeDir == "" {
+			return nil, "", false, os.ErrNotExist
+		}
+		wsDir := filepath.Join(knowledgeDir, coreagents.WorkspacesDir, string(ws.Config.Slug))
+		wsRoot, openErr := safefs.OpenRootNoSymlinkAncestors(wsDir)
+		if openErr != nil {
+			return nil, "", false, openErr
+		}
+		defer func() {
+			if closeErr := wsRoot.Close(); closeErr != nil && err == nil {
+				err = closeErr
+			}
+		}()
+		raw, readErr := wsRoot.ReadFileCapped(ws.Config.AvatarFile, coreagents.MaxAvatarBytes)
+		if readErr != nil {
+			return nil, "", false, readErr
+		}
+		mime, mimeErr := coreagents.DetectRasterAvatarMIME(raw)
+		if mimeErr != nil {
+			return nil, "", false, mimeErr
+		}
+		return raw, mime, false, nil
+	}
+	if ws.Config.AvatarColor != "" {
+		svgBytes, ok := RenderAgentAvatarSVG(ws.Config.AvatarColor, ws.Config.AvatarVariant)
+		if !ok {
+			return nil, "", false, errors.New("invalid avatar color")
+		}
+		return svgBytes, "image/svg+xml; charset=utf-8", true, nil
+	}
+	return nil, "", false, os.ErrNotExist
 }
 
 // ReadAgentWorkspaceMarkdown safely reads an indexed Markdown file inside
@@ -2577,6 +2631,8 @@ func BuildAgentDetailViewWithTab(in LocalInput, slug kernel.Slug, tabParam, file
 		sublineParts = append(sublineParts, ws.Config.ProviderName)
 	}
 
+	avatarHref, hasAvatar := AgentAvatarHref(ws.Config)
+
 	return AgentDetailPage{
 		Page: page,
 		V: AgentDetailView{
@@ -2627,7 +2683,9 @@ func BuildAgentDetailViewWithTab(in LocalInput, slug kernel.Slug, tabParam, file
 			RemoveAction:        "/agents/" + string(slug) + "/remove",
 			InstructionsHref:    "/instructions?scope=" + url.QueryEscape("agent:"+string(slug)),
 			MemoryHref:          "/memory?scope=" + url.QueryEscape("agent:"+string(slug)),
-			Icon:                IconPersistentAgent,
+			HasAvatar:           hasAvatar,
+			AvatarHref:          avatarHref,
+			Icon:                AgentProviderIcon(ws.Config.Provider),
 		},
 	}, true
 }

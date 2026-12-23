@@ -52,9 +52,7 @@
     {{range .V.Discovered}}
     <details class="discovery-card" id="{{.ID}}"{{if .Open}} open{{end}} data-discovery-card>
       <summary class="discovery-top">
-        <span class="discovery-icon" aria-hidden="true">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="2"/><path d="M16.24 7.76a6 6 0 0 1 0 8.49m-8.48-.01a6 6 0 0 1 0-8.49m11.31-2.82a10 10 0 0 1 0 14.14m-14.14 0a10 10 0 0 1 0-14.14"/></svg>
-        </span>
+        <span class="discovery-icon agent-prov-ico-{{.ProviderID}}" aria-hidden="true">{{.Icon}}</span>
         <span class="discovery-copy">
           <span class="discovery-title">
             <span>Found {{.ProviderName}} on</span>
@@ -185,6 +183,22 @@
       <fieldset class="agent-fieldset">
         <legend class="agent-legend">Choose a platform</legend>
         <div class="agent-provider-grid">
+          {{if .V.SignIn.Providers}}
+          {{range .V.SignIn.Providers}}
+          <label class="agent-provider-opt">
+            <input type="radio" name="provider" value="{{.ID}}"{{if .Checked}} checked{{end}}>
+            <span class="agent-provider-card">
+              <span class="agent-provider-head">
+                <span class="agent-provider-title-wrap">
+                  {{if .Icon}}<span class="agent-provider-ico agent-prov-ico-{{.ID}}" aria-hidden="true">{{.Icon}}</span>{{end}}
+                  <span class="agent-provider-name">{{.Name}}</span>
+                </span>
+              </span>
+              <span class="agent-provider-desc">{{.Desc}}</span>
+            </span>
+          </label>
+          {{end}}
+          {{else}}
           <label class="agent-provider-opt">
             <input type="radio" name="provider" value="openbot"{{if eq .V.SignIn.Provider "openbot"}} checked{{end}}>
             <span class="agent-provider-card"><span class="agent-provider-name">OpenBot</span><span class="agent-provider-desc">Self-hosted agents on your network</span></span>
@@ -197,6 +211,7 @@
             <input type="radio" name="provider" value="muse"{{if eq .V.SignIn.Provider "muse"}} checked{{end}}>
             <span class="agent-provider-card"><span class="agent-provider-name">Muse</span><span class="agent-provider-desc">Creative &amp; research workspaces</span></span>
           </label>
+          {{end}}
         </div>
       </fieldset>
       <div class="agent-field-grid">
@@ -258,7 +273,10 @@
             <input type="radio" name="provider" value="{{.ID}}"{{if .Checked}} checked{{end}}>
             <span class="agent-provider-card">
               <span class="agent-provider-head">
-                <span class="agent-provider-name">{{.Name}}</span>
+                <span class="agent-provider-title-wrap">
+                  {{if .Icon}}<span class="agent-provider-ico agent-prov-ico-{{.ID}}" aria-hidden="true">{{.Icon}}</span>{{end}}
+                  <span class="agent-provider-name">{{.Name}}</span>
+                </span>
                 <span class="badge{{if .Ready}} agent-badge-ok{{else}} badge-muted{{end}}">{{if .Ready}}Ready{{else}}Backup{{end}}</span>
               </span>
               <span class="agent-provider-desc">{{.Desc}}</span>
@@ -402,7 +420,7 @@
       <li>
         <div class="agent-row-wrap{{if .JustImported}} just-added{{end}}">
           <a class="row agent-row" href="{{route $.Page.Base .Href}}">
-            <span class="agent-row-icon" aria-hidden="true">{{.Icon}}</span>
+            <span class="agent-row-icon{{if .HasAvatar}} has-avatar{{else}} agent-prov-ico-{{.ProviderID}}{{end}}" aria-hidden="true">{{if .HasAvatar}}<img class="agent-avatar-img" src="{{route $.Page.Base .AvatarHref}}" alt="" width="36" height="36">{{else}}{{.Icon}}{{end}}</span>
             <span class="row-main">
               <span class="row-title-line">
                 <span class="row-name">{{.DisplayName}}</span>

@@ -4,12 +4,16 @@ package localui
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net/http"
 	"net/url"
@@ -1655,5 +1659,172 @@ type = "webhook"
 	symResp := doReq(t, client, http.MethodGet, srv.LocalURL("/routines/devbox-nightly-digest-a1b2c3"), nil, "")
 	if symResp.StatusCode == http.StatusOK || strings.Contains(symResp.Body, "OUTSIDE_LOCALUI_SECRET") {
 		t.Fatalf("localui followed symlinked PROMPT.md: status=%d", symResp.StatusCode)
+	}
+}
+
+func makeLocalTestPNG(t *testing.T, c color.RGBA) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	for y := range 8 {
+		for x := range 8 {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestLocalUIAgentAvatarsProviderLogosAndMCPCounts(t *testing.T) {
+	home := t.TempDir()
+	mustWriteFile(t, filepath.Join(home, ".config", "mixtape", "client.toml"),
+		[]byte("hub = \"https://hub.example.test\"\nmachine = \"local-avatars-box\"\n"), 0o600)
+
+	knowledgeDir := filepath.Join(home, ".local", "share", "mixtape", "sources", "knowledge")
+	pngBytes := makeLocalTestPNG(t, color.RGBA{R: 0x22, G: 0x88, B: 0xaa, A: 0xff})
+
+	// 1. Raster PNG avatar workspace + 6-row MCP table.
+	wsRaster := filepath.Join(knowledgeDir, "workspaces", "openbot-raster")
+	mustWriteFile(t, filepath.Join(wsRaster, "workspace.toml"), []byte(
+		"provider = \"openbot\"\nmode = \"backup\"\ndisplay_name = \"OpenBot Raster\"\navatar_file = \"avatar.png\"\n",
+	), 0o644)
+	mustWriteFile(t, filepath.Join(wsRaster, "avatar.png"), pngBytes, 0o644)
+	mustWriteFile(t, filepath.Join(wsRaster, "INSTRUCTIONS.md"), []byte("# Raster Ops\n"), 0o644)
+	mustWriteFile(t, filepath.Join(wsRaster, "mcp-servers.md"), []byte(
+		"# MCP Servers\n\n| Name | Transport | Endpoint / Command | Enabled | Status |\n|---|---|---|---|---|\n"+
+			"| github | http | https://mcp.example.test/github | true | connected |\n"+
+			"| linear | http | https://mcp.example.test/linear | true | connected |\n"+
+			"| postgres | stdio | mcp-postgres | true | connected |\n"+
+			"| slack | http | https://mcp.example.test/slack | false | paused |\n"+
+			"| sentry | http | https://mcp.example.test/sentry | true | connected |\n"+
+			"| figma | http | https://mcp.example.test/figma | true | connected |\n",
+	), 0o644)
+
+	// 2. Generated colored SVG avatar workspace.
+	wsColor := filepath.Join(knowledgeDir, "workspaces", "openbot-brown")
+	mustWriteFile(t, filepath.Join(wsColor, "workspace.toml"), []byte(
+		"provider = \"openbot\"\nmode = \"backup\"\ndisplay_name = \"OpenBot Espresso\"\navatar_color = \"#8b5e3c\"\navatar_variant = \"v-a1b2c3d4\"\n",
+	), 0o644)
+	mustWriteFile(t, filepath.Join(wsColor, "INSTRUCTIONS.md"), []byte("# Espresso\n"), 0o644)
+
+	// 3. Provider logo fallback workspaces (GrokBot & Muse, no avatar fields).
+	wsGrok := filepath.Join(knowledgeDir, "workspaces", "grok-workflow")
+	mustWriteFile(t, filepath.Join(wsGrok, "workspace.toml"), []byte(
+		"provider = \"grokbot\"\nmode = \"backup\"\ndisplay_name = \"Grok Workflow\"\n",
+	), 0o644)
+	wsMuse := filepath.Join(knowledgeDir, "workspaces", "muse-studio")
+	mustWriteFile(t, filepath.Join(wsMuse, "workspace.toml"), []byte(
+		"provider = \"muse\"\nmode = \"backup\"\ndisplay_name = \"Muse Studio\"\n",
+	), 0o644)
+
+	// 4. Malicious SVG disguised as avatar.png -> must be refused (404).
+	wsBadRaster := filepath.Join(knowledgeDir, "workspaces", "openbot-bad-raster")
+	mustWriteFile(t, filepath.Join(wsBadRaster, "workspace.toml"), []byte(
+		"provider = \"openbot\"\nmode = \"backup\"\ndisplay_name = \"Bad Raster\"\navatar_file = \"avatar.png\"\n",
+	), 0o644)
+	mustWriteFile(t, filepath.Join(wsBadRaster, "avatar.png"), []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`), 0o644)
+
+	// 5. Symlinked avatar.png -> must be refused (404).
+	outsidePNG := filepath.Join(t.TempDir(), "outside.png")
+	mustWriteFile(t, outsidePNG, pngBytes, 0o600)
+	wsSym := filepath.Join(knowledgeDir, "workspaces", "openbot-sym")
+	mustWriteFile(t, filepath.Join(wsSym, "workspace.toml"), []byte(
+		"provider = \"openbot\"\nmode = \"backup\"\ndisplay_name = \"Sym Avatar\"\navatar_file = \"avatar.png\"\n",
+	), 0o644)
+	if err := os.Symlink(outsidePNG, filepath.Join(wsSym, "avatar.png")); err != nil {
+		t.Fatalf("symlink avatar.png: %v", err)
+	}
+
+	srv, err := New(Config{Home: home, InitialOnline: false})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() {
+		if closeErr := srv.Close(); closeErr != nil {
+			t.Errorf("Close: %v", closeErr)
+		}
+	}()
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	// Raster avatar GET & HEAD.
+	rGet := doReq(t, client, http.MethodGet, srv.LocalURL("/agents/openbot-raster/avatar"), nil, "")
+	if rGet.StatusCode != http.StatusOK {
+		t.Fatalf("GET raster avatar = %d body=%q", rGet.StatusCode, rGet.Body)
+	}
+	if ct := rGet.Header.Get("Content-Type"); ct != "image/png" {
+		t.Fatalf("raster Content-Type = %q, want image/png", ct)
+	}
+	if cc := rGet.Header.Get("Cache-Control"); cc != "private, max-age=300" {
+		t.Fatalf("raster Cache-Control = %q, want private, max-age=300", cc)
+	}
+	if nosniff := rGet.Header.Get("X-Content-Type-Options"); nosniff != "nosniff" {
+		t.Fatalf("raster X-Content-Type-Options = %q", nosniff)
+	}
+	if rGet.Header.Get("Set-Cookie") != "" {
+		t.Fatalf("localui avatar must never emit Set-Cookie")
+	}
+	if !bytes.Equal([]byte(rGet.Body), pngBytes) {
+		t.Fatalf("raster avatar body bytes mismatch")
+	}
+	rHead := doReq(t, client, http.MethodHead, srv.LocalURL("/agents/openbot-raster/avatar"), nil, "")
+	if rHead.StatusCode != http.StatusOK || len(rHead.Body) != 0 || rHead.Header.Get("Content-Type") != "image/png" {
+		t.Fatalf("HEAD raster avatar = %d ct=%q len=%d", rHead.StatusCode, rHead.Header.Get("Content-Type"), len(rHead.Body))
+	}
+
+	// Generated colored SVG avatar GET & HEAD.
+	cGet := doReq(t, client, http.MethodGet, srv.LocalURL("/agents/openbot-brown/avatar"), nil, "")
+	if cGet.StatusCode != http.StatusOK {
+		t.Fatalf("GET color avatar = %d body=%q", cGet.StatusCode, cGet.Body)
+	}
+	if ct := cGet.Header.Get("Content-Type"); !strings.HasPrefix(ct, "image/svg+xml") {
+		t.Fatalf("color Content-Type = %q, want image/svg+xml", ct)
+	}
+	if csp := cGet.Header.Get("Content-Security-Policy"); csp != "default-src 'none'; sandbox" {
+		t.Fatalf("color CSP = %q, want default-src 'none'; sandbox", csp)
+	}
+	if cc := cGet.Header.Get("Cache-Control"); cc != "private, max-age=300" {
+		t.Fatalf("color Cache-Control = %q, want private, max-age=300", cc)
+	}
+	if !strings.Contains(cGet.Body, "#8b5e3c") || strings.Contains(cGet.Body, "v-a1b2c3d4") {
+		t.Fatalf("unexpected generated SVG body: %q", cGet.Body)
+	}
+
+	// Missing avatar, invalid raster (SVG disguised as PNG), and symlinked avatar all return 404.
+	for _, slug := range []string{"grok-workflow", "openbot-bad-raster", "openbot-sym", "nonexistent"} {
+		resp := doReq(t, client, http.MethodGet, srv.LocalURL("/agents/"+slug+"/avatar"), nil, "")
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET /agents/%s/avatar = %d, want 404", slug, resp.StatusCode)
+		}
+	}
+
+	// /agents renders local-base avatar URLs, distinct provider logos, and accurate 6 MCP servers.
+	listResp := doReq(t, client, http.MethodGet, srv.LocalURL("/agents"), nil, "")
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents = %d", listResp.StatusCode)
+	}
+	for _, want := range []string{
+		`class="agent-avatar-img" src="` + srv.LocalBase() + `/agents/openbot-raster/avatar?v=`,
+		`class="agent-avatar-img" src="` + srv.LocalBase() + `/agents/openbot-brown/avatar?v=`,
+		"6 MCP servers",
+		string(webviews.AgentProviderIcon("grokbot")),
+		string(webviews.AgentProviderIcon("muse")),
+	} {
+		if !strings.Contains(listResp.Body, want) {
+			t.Fatalf("localui /agents missing %q", want)
+		}
+	}
+	if strings.Contains(strings.ToLower(listResp.Body), `style="`) {
+		t.Fatalf("localui /agents must not emit inline style attributes")
+	}
+
+	// /agents/openbot-brown renders header avatar img with local base.
+	detResp := doReq(t, client, http.MethodGet, srv.LocalURL("/agents/openbot-brown"), nil, "")
+	if detResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents/openbot-brown = %d", detResp.StatusCode)
+	}
+	if !strings.Contains(detResp.Body, `class="agent-avatar-img" src="`+srv.LocalBase()+`/agents/openbot-brown/avatar?v=`) {
+		t.Fatalf("localui /agents/openbot-brown missing header avatar img")
 	}
 }

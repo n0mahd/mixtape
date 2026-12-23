@@ -1,4 +1,13 @@
 {{define "scripts"}}{{if not .Page.LocalMode}}<script src="{{assetURL "agents.js" .Page.Base}}" defer></script>{{end}}{{end}}
+{{define "masthead"}}
+<header class="masthead">
+  <div class="title-row">
+    {{if .Page.BackHref}}<a class="icon-button back-button" href="{{route .Page.Base .Page.BackHref}}" title="Back" aria-label="Back"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></a>{{end}}
+    {{if .Page.TitleStripe}}<span class="title-stripe stripe-{{.Page.TitleStripe}}" aria-hidden="true"></span>{{end}}<span class="agent-detail-avatar{{if .V.HasAvatar}} has-avatar{{else}} agent-prov-ico-{{.V.ProviderID}}{{end}}" aria-hidden="true">{{if .V.HasAvatar}}<img class="agent-avatar-img" src="{{route .Page.Base .V.AvatarHref}}" alt="" width="36" height="36">{{else}}{{.V.Icon}}{{end}}</span><h1{{if .Page.IsDetail}} class="detail-title"{{end}}>{{.Page.Title}}</h1>
+    {{if .Page.Totals}}<span class="title-totals" id="page-totals">{{.Page.Totals}}</span>{{end}}
+  </div>
+</header>
+{{end}}
 {{define "content"}}
 <div class="sections agent-detail-page" data-agent-detail="{{.V.Slug}}">
   <div class="agent-deck">

@@ -112,6 +112,7 @@ func (s *Server) buildAgentsListView(
 		if stPtr != nil {
 			conflictCount = len(stPtr.Conflicts)
 		}
+		avatarHref, hasAvatar := webviews.AgentAvatarHref(ws.Config)
 		rows = append(rows, webviews.AgentRow{
 			Slug:          string(ws.Config.Slug),
 			DisplayName:   ws.Config.EffectiveDisplayName(),
@@ -138,7 +139,9 @@ func (s *Server) buildAgentsListView(
 			Href:          "/agents/" + string(ws.Config.Slug),
 			MigrateHref:   "/agents/" + string(ws.Config.Slug) + "?migrate=1#migrate-agent",
 			JustImported:  justImportedSlug != "" && string(ws.Config.Slug) == justImportedSlug,
-			Icon:          webviews.IconPersistentAgent,
+			HasAvatar:     hasAvatar,
+			AvatarHref:    avatarHref,
+			Icon:          webviews.AgentProviderIcon(ws.Config.Provider),
 		})
 	}
 
@@ -159,6 +162,7 @@ func (s *Server) buildAgentsListView(
 	if signIn.Provider == "" {
 		signIn.Provider = coreagents.ProviderGrokBot.ID()
 	}
+	signIn.Providers = webviews.AgentProvidersList(signIn.Provider)
 	signIn.KeystoreKeys = keystoreKeys
 
 	discoveredRaw := s.state.DiscoveredAgents()
@@ -1049,6 +1053,7 @@ func (s *Server) renderAgentDetailWithPreview(
 	migTargets, defaultDest := webviews.AgentMigrationTargets(ws.Config.Provider)
 	isTwoWay := ws.Config.Mode == coreagents.SyncModeTwoWay
 	canTwoWay := webviews.AgentCanTwoWay(ws.Config)
+	avatarHref, hasAvatar := webviews.AgentAvatarHref(ws.Config)
 
 	s.renderPageStatus(w, status, "agent_detail.html", webviews.AgentDetailPage{
 		Page: page,
@@ -1120,9 +1125,44 @@ func (s *Server) renderAgentDetailWithPreview(
 			MigrationBanner:       migrationBanner,
 			MigrationTargetHref:   migrationTargetHref,
 			MigrationTargetName:   migrationTargetName,
-			Icon:                  webviews.IconPersistentAgent,
+			HasAvatar:             hasAvatar,
+			AvatarHref:            avatarHref,
+			Icon:                  webviews.AgentProviderIcon(ws.Config.Provider),
 		},
 	})
+}
+
+func (s *Server) handleAgentAvatar(w http.ResponseWriter, r *http.Request) {
+	webauth.MarkNoCompress(w)
+	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+	if err != nil {
+		writePlain(w, http.StatusNotFound, "Avatar not found.\n")
+		return
+	}
+	snap, err := s.state.Snapshot()
+	if err != nil {
+		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
+		return
+	}
+	ws, found := webviews.FindWorkspaceBySlug(snap.Catalog.Workspaces, slug)
+	if !found {
+		writePlain(w, http.StatusNotFound, "Avatar not found.\n")
+		return
+	}
+	data, contentType, _, rErr := webviews.ReadAgentAvatar(s.state.Sources.Knowledge, ws)
+	if rErr != nil {
+		writePlain(w, http.StatusNotFound, "Avatar not found.\n")
+		return
+	}
+	markCustomCSP(w, "default-src 'none'; sandbox")
+	markCustomCacheControl(w, "private, max-age=300")
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		ignoreErr(writeAll(w, data))
+	}
 }
 
 // ---------------------------------------------------------------- Flow 4: Two-Way Sync Mode, Conflict Resolution & PlanHash-Bound Push

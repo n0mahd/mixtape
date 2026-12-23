@@ -2,10 +2,14 @@ package webviews
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"html/template"
+	"math"
 	"net/url"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -51,6 +55,8 @@ type AgentRow struct {
 	Href          string
 	MigrateHref   string
 	JustImported  bool
+	HasAvatar     bool
+	AvatarHref    string
 	Icon          template.HTML
 }
 
@@ -82,6 +88,7 @@ type DiscoveredAgentGroup struct {
 	Count        int
 	ReadyLabel   string
 	Open         bool
+	Icon         template.HTML
 	Items        []DiscoveredAgentItem
 }
 
@@ -102,6 +109,7 @@ type AgentSignInForm struct {
 	AllowTailnet bool
 	SecretKey    string
 	Error        string
+	Providers    []AgentProviderOption
 	KeystoreKeys []string
 	Probed       []DiscoveredAgentItem
 	ProbedHost   string
@@ -115,6 +123,7 @@ type AgentProviderOption struct {
 	Desc    string
 	Ready   bool
 	Checked bool
+	Icon    template.HTML
 }
 
 // AgentConnectForm holds values and validation feedback for the guided
@@ -342,6 +351,8 @@ type AgentDetailView struct {
 	MigrationBanner       string
 	MigrationTargetHref   string
 	MigrationTargetName   string
+	HasAvatar             bool
+	AvatarHref            string
 	Icon                  template.HTML
 }
 
@@ -401,6 +412,7 @@ func AgentProvidersList(selected string) []AgentProviderOption {
 			Desc:    "Self-hosted agents on your paired machines or network.",
 			Ready:   true,
 			Checked: selected == coreagents.ProviderOpenBot.ID(),
+			Icon:    AgentProviderIcon(coreagents.ProviderOpenBot),
 		},
 		{
 			ID:      coreagents.ProviderGrokBot.ID(),
@@ -408,6 +420,7 @@ func AgentProvidersList(selected string) []AgentProviderOption {
 			Desc:    "Fast team & workflow agents over HTTPS or Tailscale.",
 			Ready:   true,
 			Checked: selected == coreagents.ProviderGrokBot.ID(),
+			Icon:    AgentProviderIcon(coreagents.ProviderGrokBot),
 		},
 		{
 			ID:      coreagents.ProviderMuse.ID(),
@@ -415,8 +428,157 @@ func AgentProvidersList(selected string) []AgentProviderOption {
 			Desc:    "Creative & research workspaces over HTTPS or Tailscale.",
 			Ready:   true,
 			Checked: selected == coreagents.ProviderMuse.ID(),
+			Icon:    AgentProviderIcon(coreagents.ProviderMuse),
 		},
 	}
+}
+
+// AgentAvatarHref returns the authenticated avatar URL with a short deterministic
+// cache-busting query (?v=<8hex>) derived from AvatarFile, AvatarColor, and
+// AvatarVariant, plus whether the workspace has a valid avatar configured.
+func AgentAvatarHref(cfg coreagents.WorkspaceConfig) (string, bool) {
+	hasFile := cfg.AvatarFile != "" && coreagents.ValidateAvatarFile(cfg.AvatarFile) == nil
+	normColor, hasColor := coreagents.NormalizeAvatarColor(cfg.AvatarColor)
+	if !hasFile && !hasColor {
+		return "", false
+	}
+	variant := ""
+	if cfg.AvatarVariant != "" && coreagents.ValidateAvatarVariant(cfg.AvatarVariant) == nil {
+		variant = cfg.AvatarVariant
+	}
+	sum := sha256.Sum256([]byte("mixtape-avatar-etag-v1\x00" + cfg.AvatarFile + "\x00" + normColor + "\x00" + variant))
+	tag := hex.EncodeToString(sum[:4])
+	return "/agents/" + url.PathEscape(string(cfg.Slug)) + "/avatar?v=" + tag, true
+}
+
+// RenderAgentAvatarSVG deterministically renders an original, minimal geometric
+// SVG avatar using ONLY a strictly validated #rrggbb hex color and bounded
+// integer indices derived from SHA-256 of avatarVariant (zero raw user strings
+// are ever interpolated into the SVG markup).
+func RenderAgentAvatarSVG(avatarColor, avatarVariant string) ([]byte, bool) {
+	normHex, ok := coreagents.NormalizeAvatarColor(avatarColor)
+	if !ok {
+		return nil, false
+	}
+	r64, errR := strconv.ParseUint(normHex[1:3], 16, 8)
+	g64, errG := strconv.ParseUint(normHex[3:5], 16, 8)
+	b64, errB := strconv.ParseUint(normHex[5:7], 16, 8)
+	if errR != nil || errG != nil || errB != nil {
+		return nil, false
+	}
+	r, g, b := uint8(r64), uint8(g64), uint8(b64)
+	bgHex := fmt.Sprintf("#%02x%02x%02x", r, g, b)
+	darkHex := fmt.Sprintf("#%02x%02x%02x", scaleChannel(r, 0.76), scaleChannel(g, 0.76), scaleChannel(b, 0.76))
+	lightHex := fmt.Sprintf("#%02x%02x%02x", blendChannel(r, 255, 0.18), blendChannel(g, 255, 0.18), blendChannel(b, 255, 0.18))
+
+	fg := "#ffffff"
+	if relativeLuminance(r, g, b) > 0.30 {
+		fg = "#19191e"
+	}
+
+	variant := ""
+	if avatarVariant != "" && coreagents.ValidateAvatarVariant(avatarVariant) == nil {
+		variant = avatarVariant
+	}
+	sum := sha256.Sum256([]byte("mixtape-agent-avatar-v1\x00" + bgHex + "\x00" + variant))
+	bgMotifIdx := sum[0] % 4
+	visorIdx := sum[1] % 4
+	eyesIdx := sum[2] % 4
+	crestIdx := sum[3] % 4
+
+	var out strings.Builder
+	out.Grow(768)
+	fmt.Fprintf(&out,
+		`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">`+
+			`<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%%" stop-color="%s"/><stop offset="52%%" stop-color="%s"/><stop offset="100%%" stop-color="%s"/></linearGradient></defs>`+
+			`<rect width="64" height="64" rx="14" fill="url(#g)"/>`+
+			`<rect x="1.5" y="1.5" width="61" height="61" rx="12.5" fill="none" stroke="%s" stroke-opacity="0.16" stroke-width="1.5"/>`,
+		lightHex, bgHex, darkHex, fg,
+	)
+
+	// Layer 1: subtle geometric background texture (bounded 0..3).
+	switch bgMotifIdx {
+	case 0:
+		fmt.Fprintf(&out, `<circle cx="32" cy="32" r="24" fill="none" stroke="%s" stroke-opacity="0.14" stroke-width="1.5"/>`, fg)
+	case 1:
+		fmt.Fprintf(&out, `<path d="M10 48 L48 10 M16 54 L54 16" fill="none" stroke="%s" stroke-opacity="0.13" stroke-width="2" stroke-linecap="round"/>`, fg)
+	case 2:
+		fmt.Fprintf(&out, `<circle cx="14" cy="14" r="3" fill="%s" fill-opacity="0.14"/><circle cx="50" cy="50" r="3" fill="%s" fill-opacity="0.14"/><circle cx="50" cy="14" r="2" fill="%s" fill-opacity="0.12"/><circle cx="14" cy="50" r="2" fill="%s" fill-opacity="0.12"/>`, fg, fg, fg, fg)
+	default:
+		fmt.Fprintf(&out, `<path d="M12 20 A22 22 0 0 1 52 20 M12 44 A22 22 0 0 0 52 44" fill="none" stroke="%s" stroke-opacity="0.14" stroke-width="1.8" stroke-linecap="round"/>`, fg)
+	}
+
+	// Layer 2: top crest / beacon accent (bounded 0..3).
+	switch crestIdx {
+	case 0:
+		fmt.Fprintf(&out, `<line x1="32" y1="13" x2="32" y2="21" stroke="%s" stroke-width="2.6" stroke-linecap="round"/><circle cx="32" cy="11.5" r="2.8" fill="%s"/>`, fg, fg)
+	case 1:
+		fmt.Fprintf(&out, `<circle cx="24" cy="14" r="2.2" fill="%s"/><circle cx="40" cy="14" r="2.2" fill="%s"/><line x1="24" y1="16" x2="26" y2="21" stroke="%s" stroke-width="2.2" stroke-linecap="round"/><line x1="40" y1="16" x2="38" y2="21" stroke="%s" stroke-width="2.2" stroke-linecap="round"/>`, fg, fg, fg, fg)
+	case 2:
+		fmt.Fprintf(&out, `<path d="M23 16 A12 12 0 0 1 41 16" fill="none" stroke="%s" stroke-width="2.4" stroke-linecap="round"/><circle cx="32" cy="11" r="2" fill="%s"/>`, fg, fg)
+	default:
+		fmt.Fprintf(&out, `<rect x="25" y="13" width="14" height="3.2" rx="1.6" fill="%s"/>`, fg)
+	}
+
+	// Layer 3: geometric visor / head frame (bounded 0..3).
+	switch visorIdx {
+	case 0:
+		fmt.Fprintf(&out, `<rect x="14" y="21" width="36" height="26" rx="10" fill="none" stroke="%s" stroke-width="2.8"/>`, fg)
+	case 1:
+		fmt.Fprintf(&out, `<path d="M20 21 H44 L50 28 V40 L44 47 H20 L14 40 V28 Z" fill="none" stroke="%s" stroke-width="2.8" stroke-linejoin="round"/>`, fg)
+	case 2:
+		fmt.Fprintf(&out, `<rect x="13" y="22" width="38" height="24" rx="12" fill="none" stroke="%s" stroke-width="2.8"/>`, fg)
+	default:
+		fmt.Fprintf(&out, `<rect x="15" y="21" width="34" height="26" rx="7" fill="none" stroke="%s" stroke-width="2.8"/>`, fg)
+	}
+
+	// Layer 4: eyes / optical sensors (bounded 0..3).
+	switch eyesIdx {
+	case 0:
+		fmt.Fprintf(&out, `<circle cx="25" cy="33" r="3.4" fill="%s"/><circle cx="39" cy="33" r="3.4" fill="%s"/><line x1="27" y1="41" x2="37" y2="41" stroke="%s" stroke-width="2.4" stroke-linecap="round"/>`, fg, fg, fg)
+	case 1:
+		fmt.Fprintf(&out, `<rect x="22" y="29" width="5.5" height="8" rx="2.75" fill="%s"/><rect x="36.5" y="29" width="5.5" height="8" rx="2.75" fill="%s"/><path d="M27.5 41.5 Q32 44.5 36.5 41.5" fill="none" stroke="%s" stroke-width="2.2" stroke-linecap="round"/>`, fg, fg, fg)
+	case 2:
+		fmt.Fprintf(&out, `<path d="M21.5 34 Q25 29.5 28.5 34" fill="none" stroke="%s" stroke-width="2.8" stroke-linecap="round"/><path d="M35.5 34 Q39 29.5 42.5 34" fill="none" stroke="%s" stroke-width="2.8" stroke-linecap="round"/><circle cx="32" cy="40.5" r="2.2" fill="%s"/>`, fg, fg, fg)
+	default:
+		fmt.Fprintf(&out, `<rect x="21" y="30.5" width="7" height="4.5" rx="2.25" fill="%s"/><rect x="36" y="30.5" width="7" height="4.5" rx="2.25" fill="%s"/><line x1="25" y1="41" x2="39" y2="41" stroke="%s" stroke-width="2.4" stroke-linecap="round"/>`, fg, fg, fg)
+	}
+
+	out.WriteString(`</svg>`)
+	return []byte(out.String()), true
+}
+
+func scaleChannel(c uint8, factor float64) uint8 {
+	v := math.Round(float64(c) * factor)
+	if v < 0 {
+		return 0
+	}
+	if v > 255 {
+		return 255
+	}
+	return uint8(v)
+}
+
+func blendChannel(c, target uint8, t float64) uint8 {
+	v := math.Round(float64(c)*(1-t) + float64(target)*t)
+	if v < 0 {
+		return 0
+	}
+	if v > 255 {
+		return 255
+	}
+	return uint8(v)
+}
+
+func relativeLuminance(r, g, b uint8) float64 {
+	linear := func(c uint8) float64 {
+		s := float64(c) / 255.0
+		if s <= 0.03928 {
+			return s / 12.92
+		}
+		return math.Pow((s+0.055)/1.055, 2.4)
+	}
+	return 0.2126*linear(r) + 0.7152*linear(g) + 0.0722*linear(b)
 }
 
 // DiscoveredAgentKey returns a stable, URL/form-safe lookup key for one
@@ -499,6 +661,7 @@ func GroupDiscoveredAgents(discovered []coreagents.DiscoveredAgent, expandAll bo
 			ProviderID:   d.Provider.ID(),
 			Machine:      mach,
 			Open:         expandAll,
+			Icon:         AgentProviderIcon(d.Provider),
 			Items:        []DiscoveredAgentItem{item},
 		})
 	}
@@ -518,30 +681,112 @@ func WorkspaceInventoryCounts(ws *coreagents.WorkspaceView) (hasInstr bool, note
 	notes = len(WorkspaceMemoryFiles(ws))
 	skills = len(ws.Config.Skills)
 	if skills == 0 && ws.SkillsDoc != nil {
-		skills = countMarkdownListItems(string(ws.SkillsDoc.Body.Raw()))
-		if skills == 0 {
+		raw := string(ws.SkillsDoc.Body.Raw())
+		skills = countMarkdownListItems(raw)
+		if skills == 0 && strings.TrimSpace(raw) != "" {
 			skills = 1
 		}
 	}
 	routines = len(ws.Routines)
 	if ws.MCPServers != nil {
-		mcp = countMarkdownListItems(string(ws.MCPServers.Body.Raw()))
-		if mcp == 0 {
+		raw := string(ws.MCPServers.Body.Raw())
+		mcp = countMarkdownListItems(raw)
+		if mcp == 0 && strings.TrimSpace(raw) != "" {
 			mcp = 1
 		}
 	}
 	return hasInstr, notes, skills, routines, mcp
 }
 
+// countMarkdownListItems counts structured inventory items inside a Markdown
+// document: pipe-delimited Markdown table data rows (skipping the header row
+// and `| --- |` separator row), bullet list items (`- `, `* `), and section
+// headings (`## `, `### `) when no table or bullet items are present. Fenced
+// code blocks are skipped.
 func countMarkdownListItems(md string) int {
-	n := 0
-	for _, line := range strings.Split(md, "\n") {
-		t := strings.TrimSpace(line)
-		if strings.HasPrefix(t, "- ") || strings.HasPrefix(t, "* ") || strings.HasPrefix(t, "## ") || strings.HasPrefix(t, "### ") {
-			n++
+	lines := strings.Split(md, "\n")
+	tableRows := 0
+	listItems := 0
+	headingItems := 0
+	inFence := false
+
+	for i := 0; i < len(lines); {
+		t := strings.TrimSpace(lines[i])
+		if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "~~~") {
+			inFence = !inFence
+			i++
+			continue
+		}
+		if inFence {
+			i++
+			continue
+		}
+		if i+1 < len(lines) && isMarkdownTableRow(t) && isMarkdownTableSeparator(strings.TrimSpace(lines[i+1])) {
+			i += 2
+			for i < len(lines) {
+				row := strings.TrimSpace(lines[i])
+				if row == "" || strings.HasPrefix(row, "```") || strings.HasPrefix(row, "~~~") {
+					break
+				}
+				if isMarkdownTableSeparator(row) {
+					i++
+					continue
+				}
+				if !isMarkdownTableRow(row) {
+					break
+				}
+				tableRows++
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(t, "- ") || strings.HasPrefix(t, "* ") {
+			listItems++
+		} else if strings.HasPrefix(t, "## ") || strings.HasPrefix(t, "### ") {
+			headingItems++
+		}
+		i++
+	}
+	if tableRows > 0 || listItems > 0 {
+		return tableRows + listItems
+	}
+	return headingItems
+}
+
+func isMarkdownTableRow(trimmed string) bool {
+	if trimmed == "" || !strings.Contains(trimmed, "|") || strings.HasPrefix(trimmed, ">") {
+		return false
+	}
+	return true
+}
+
+func isMarkdownTableSeparator(trimmed string) bool {
+	if !strings.Contains(trimmed, "|") || !strings.Contains(trimmed, "-") {
+		return false
+	}
+	inner := strings.TrimPrefix(trimmed, "|")
+	inner = strings.TrimSuffix(inner, "|")
+	if inner == "" {
+		return false
+	}
+	cells := strings.Split(inner, "|")
+	for _, cell := range cells {
+		c := strings.TrimSpace(cell)
+		if c == "" {
+			return false
+		}
+		c = strings.TrimPrefix(c, ":")
+		c = strings.TrimSuffix(c, ":")
+		if c == "" {
+			return false
+		}
+		for idx := range len(c) {
+			if c[idx] != '-' {
+				return false
+			}
 		}
 	}
-	return n
+	return true
 }
 
 // NormalizeAgentTab normalizes a `?tab=` query parameter for `/agents/{slug}`.

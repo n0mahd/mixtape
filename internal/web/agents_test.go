@@ -4,6 +4,9 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -18,6 +21,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/git"
 	"github.com/n0mahd/mixtape/internal/hubapi"
+	"github.com/n0mahd/mixtape/internal/web"
 	"github.com/n0mahd/mixtape/internal/webviews"
 )
 
@@ -1661,5 +1665,275 @@ func TestHubAgentsTwoWayPasskeyGrantVerifyTTLZeroAndAuthOrder(t *testing.T) {
 	}
 	if loc := okResp.Header.Get("Location"); !strings.Contains(loc, "/agents/grok-verify?mode_updated=two-way") {
 		t.Fatalf("unexpected redirect location: %q", loc)
+	}
+}
+
+func makeWebTestPNG(t *testing.T, c color.RGBA) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, 8, 8))
+	for y := range 8 {
+		for x := range 8 {
+			img.SetRGBA(x, y, c)
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func seedAgentWorkspaceWithConfig(t *testing.T, env *testHubEnv, cfg coreagents.WorkspaceConfig, files map[string][]byte) {
+	t.Helper()
+	wsRel := filepath.Join("workspaces", string(cfg.Slug))
+	wsDir := filepath.Join(env.state.Sources.Knowledge, wsRel)
+	if err := os.MkdirAll(wsDir, 0o750); err != nil {
+		t.Fatalf("mkdir workspace %s: %v", cfg.Slug, err)
+	}
+	rawCfg, err := coreagents.FormatWorkspaceConfig(cfg)
+	if err != nil {
+		t.Fatalf("FormatWorkspaceConfig(%s): %v", cfg.Slug, err)
+	}
+	if err = os.WriteFile(filepath.Join(wsDir, "workspace.toml"), []byte(rawCfg), 0o600); err != nil {
+		t.Fatalf("write workspace.toml: %v", err)
+	}
+	relPaths := []string{filepath.ToSlash(filepath.Join(wsRel, "workspace.toml"))}
+	for rel, content := range files {
+		dst := filepath.Join(wsDir, filepath.FromSlash(rel))
+		if mkErr := os.MkdirAll(filepath.Dir(dst), 0o750); mkErr != nil {
+			t.Fatalf("mkdir %s: %v", rel, mkErr)
+		}
+		if wErr := os.WriteFile(dst, content, 0o600); wErr != nil {
+			t.Fatalf("write %s: %v", rel, wErr)
+		}
+		relPaths = append(relPaths, filepath.ToSlash(filepath.Join(wsRel, rel)))
+	}
+	repo, err := git.Open(env.state.Sources.Knowledge)
+	if err != nil {
+		t.Fatalf("git.Open: %v", err)
+	}
+	if _, cmErr := repo.CommitPaths(relPaths, "Seed workspace "+string(cfg.Slug), ""); cmErr != nil {
+		t.Fatalf("CommitPaths: %v", cmErr)
+	}
+	if cErr := repo.Close(); cErr != nil {
+		t.Fatalf("close repo: %v", cErr)
+	}
+	env.state.Invalidate()
+}
+
+func TestHubAgentAvatarEndpointProviderLogosAndMCPCounts(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	pngBytes := makeWebTestPNG(t, color.RGBA{R: 0x1a, G: 0x6f, B: 0x82, A: 0xff})
+
+	// 1. Custom raster PNG avatar + 6-row MCP table matching renderMCPServersMD.
+	sixRowMCP := []byte(strings.Join([]string{
+		"# MCP Servers",
+		"",
+		"_Read-only metadata inventory. Credentials (`headers_json`, `env_json`) are never read or backed up._",
+		"",
+		"| Name | Transport | Endpoint / Command | Enabled | Status |",
+		"|---|---|---|---|---|",
+		"| github | http | https://mcp.example.test/github | true | connected |",
+		"| linear | http | https://mcp.example.test/linear | true | connected |",
+		"| postgres | stdio | mcp-postgres | true | connected |",
+		"| slack | http | https://mcp.example.test/slack | false | paused |",
+		"| sentry | http | https://mcp.example.test/sentry | true | connected |",
+		"| figma | http | https://mcp.example.test/figma | true | connected |",
+		"",
+	}, "\n"))
+	seedAgentWorkspaceWithConfig(t, env, coreagents.WorkspaceConfig{
+		Slug:        "openbot-png",
+		Provider:    coreagents.ProviderOpenBot,
+		DisplayName: "OpenBot Custom PNG",
+		Mode:        coreagents.SyncModeBackup,
+		Machine:     "workstation",
+		AvatarFile:  coreagents.AvatarFilePNG,
+	}, map[string][]byte{
+		"avatar.png":      pngBytes,
+		"INSTRUCTIONS.md": []byte("# Custom PNG Agent\n"),
+		"mcp-servers.md":  sixRowMCP,
+	})
+
+	// 2. Generated deterministic colored SVG avatars (#8b5e3c and #a3a3a3).
+	seedAgentWorkspaceWithConfig(t, env, coreagents.WorkspaceConfig{
+		Slug:          "openbot-espresso",
+		Provider:      coreagents.ProviderOpenBot,
+		DisplayName:   "OpenBot Espresso",
+		Mode:          coreagents.SyncModeBackup,
+		Machine:       "workstation",
+		AvatarColor:   "#8b5e3c",
+		AvatarVariant: "v-11223344",
+	}, map[string][]byte{
+		"INSTRUCTIONS.md": []byte("# Espresso Agent\n"),
+	})
+	seedAgentWorkspaceWithConfig(t, env, coreagents.WorkspaceConfig{
+		Slug:          "openbot-silver",
+		Provider:      coreagents.ProviderOpenBot,
+		DisplayName:   "OpenBot Silver",
+		Mode:          coreagents.SyncModeBackup,
+		Machine:       "workstation",
+		AvatarColor:   "#a3a3a3",
+		AvatarVariant: "v-55667788",
+	}, map[string][]byte{
+		"INSTRUCTIONS.md": []byte("# Silver Agent\n"),
+	})
+
+	// 3. No-avatar GrokBot & Muse workspaces (must 404 on /avatar and fall back to distinct provider logos).
+	seedAgentWorkspaceWithConfig(t, env, coreagents.WorkspaceConfig{
+		Slug:        "grok-triage",
+		Provider:    coreagents.ProviderGrokBot,
+		DisplayName: "Grok Triage",
+		Mode:        coreagents.SyncModeBackup,
+		Machine:     "workstation",
+	}, map[string][]byte{"INSTRUCTIONS.md": []byte("# Grok\n")})
+	seedAgentWorkspaceWithConfig(t, env, coreagents.WorkspaceConfig{
+		Slug:        "muse-editor",
+		Provider:    coreagents.ProviderMuse,
+		DisplayName: "Muse Editor",
+		Mode:        coreagents.SyncModeBackup,
+		Machine:     "workstation",
+	}, map[string][]byte{"INSTRUCTIONS.md": []byte("# Muse\n")})
+
+	// 4. Invalid raster (SVG disguised as avatar.png) -> must be refused (404).
+	seedAgentWorkspaceWithConfig(t, env, coreagents.WorkspaceConfig{
+		Slug:        "openbot-svg-spoof",
+		Provider:    coreagents.ProviderOpenBot,
+		DisplayName: "Spoof SVG",
+		Mode:        coreagents.SyncModeBackup,
+		AvatarFile:  coreagents.AvatarFilePNG,
+	}, map[string][]byte{
+		"avatar.png": []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`),
+	})
+
+	// 5. Symlinked avatar.png -> must be refused (404).
+	seedAgentWorkspaceWithConfig(t, env, coreagents.WorkspaceConfig{
+		Slug:        "openbot-symlink",
+		Provider:    coreagents.ProviderOpenBot,
+		DisplayName: "Symlink Avatar",
+		Mode:        coreagents.SyncModeBackup,
+		AvatarFile:  coreagents.AvatarFilePNG,
+	}, map[string][]byte{"INSTRUCTIONS.md": []byte("# Sym\n")})
+	outsidePNG := filepath.Join(t.TempDir(), "outside.png")
+	if err := os.WriteFile(outsidePNG, pngBytes, 0o600); err != nil {
+		t.Fatalf("write outside.png: %v", err)
+	}
+	symTarget := filepath.Join(env.state.Sources.Knowledge, "workspaces", "openbot-symlink", "avatar.png")
+	if err := os.Symlink(outsidePNG, symTarget); err != nil {
+		t.Fatalf("symlink avatar.png: %v", err)
+	}
+
+	// Verify GET & HEAD raster PNG avatar.
+	rResp, rBody := env.do(http.MethodGet, "/agents/openbot-png/avatar", nil, nil)
+	if rResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET raster avatar = %d body=%q", rResp.StatusCode, rBody)
+	}
+	if ct := rResp.Header.Get("Content-Type"); ct != "image/png" {
+		t.Fatalf("raster Content-Type = %q, want image/png", ct)
+	}
+	if nosniff := rResp.Header.Get("X-Content-Type-Options"); nosniff != "nosniff" {
+		t.Fatalf("raster X-Content-Type-Options = %q", nosniff)
+	}
+	if cc := rResp.Header.Get("Cache-Control"); cc != "private, max-age=300" {
+		t.Fatalf("raster Cache-Control = %q, want private, max-age=300", cc)
+	}
+	if !bytes.Equal([]byte(rBody), pngBytes) {
+		t.Fatalf("raster PNG bytes mismatch")
+	}
+	rHeadResp, rHeadBody := env.do(http.MethodHead, "/agents/openbot-png/avatar", nil, nil)
+	if rHeadResp.StatusCode != http.StatusOK || len(rHeadBody) != 0 || rHeadResp.Header.Get("Content-Type") != "image/png" {
+		t.Fatalf("HEAD raster avatar = %d ct=%q len=%d", rHeadResp.StatusCode, rHeadResp.Header.Get("Content-Type"), len(rHeadBody))
+	}
+
+	// Verify GET & HEAD generated colored SVG avatars (#8b5e3c and #a3a3a3).
+	for slug, wantHex := range map[string]string{
+		"openbot-espresso": "#8b5e3c",
+		"openbot-silver":   "#a3a3a3",
+	} {
+		cResp, cBody := env.do(http.MethodGet, "/agents/"+slug+"/avatar", nil, nil)
+		if cResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s avatar = %d body=%q", slug, cResp.StatusCode, cBody)
+		}
+		if ct := cResp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "image/svg+xml") {
+			t.Fatalf("%s Content-Type = %q, want image/svg+xml", slug, ct)
+		}
+		if csp := cResp.Header.Get("Content-Security-Policy"); csp != "default-src 'none'; sandbox" {
+			t.Fatalf("%s CSP = %q, want default-src 'none'; sandbox", slug, csp)
+		}
+		if nosniff := cResp.Header.Get("X-Content-Type-Options"); nosniff != "nosniff" {
+			t.Fatalf("%s X-Content-Type-Options = %q", slug, nosniff)
+		}
+		if cc := cResp.Header.Get("Cache-Control"); cc != "private, max-age=300" {
+			t.Fatalf("%s Cache-Control = %q, want private, max-age=300", slug, cc)
+		}
+		if !strings.Contains(cBody, wantHex) || strings.Contains(cBody, "v-11223344") || strings.Contains(cBody, "v-55667788") {
+			t.Fatalf("%s unexpected SVG body: %q", slug, cBody)
+		}
+		hResp, hBody := env.do(http.MethodHead, "/agents/"+slug+"/avatar", nil, nil)
+		if hResp.StatusCode != http.StatusOK || len(hBody) != 0 {
+			t.Fatalf("HEAD %s avatar = %d len=%d", slug, hResp.StatusCode, len(hBody))
+		}
+	}
+
+	// Verify 404 for missing avatar, SVG-disguised-as-PNG, symlinked avatar, and bad slugs.
+	for _, path := range []string{
+		"/agents/grok-triage/avatar",
+		"/agents/muse-editor/avatar",
+		"/agents/openbot-svg-spoof/avatar",
+		"/agents/openbot-symlink/avatar",
+		"/agents/nonexistent/avatar",
+		"/agents/INVALID_SLUG/avatar",
+	} {
+		badResp, _ := env.do(http.MethodGet, path, nil, nil)
+		if badResp.StatusCode != http.StatusNotFound {
+			t.Fatalf("GET %s = %d, want 404", path, badResp.StatusCode)
+		}
+	}
+
+	// Verify /agents renders avatar <img> tags, distinct provider logos, and accurate "6 MCP servers" with zero inline styles.
+	listResp, listBody := env.do(http.MethodGet, "/agents?connect=1&signin=1", nil, nil)
+	if listResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents = %d", listResp.StatusCode)
+	}
+	for _, want := range []string{
+		`class="agent-avatar-img" src="/agents/openbot-png/avatar?v=`,
+		`class="agent-avatar-img" src="/agents/openbot-espresso/avatar?v=`,
+		`class="agent-avatar-img" src="/agents/openbot-silver/avatar?v=`,
+		"6 MCP servers",
+		string(webviews.AgentProviderIcon(coreagents.ProviderOpenBot)),
+		string(webviews.AgentProviderIcon(coreagents.ProviderGrokBot)),
+		string(webviews.AgentProviderIcon(coreagents.ProviderMuse)),
+	} {
+		if !strings.Contains(listBody, want) {
+			t.Fatalf("GET /agents missing %q", want)
+		}
+	}
+	if strings.Contains(strings.ToLower(listBody), `style="`) {
+		t.Fatalf("GET /agents must not contain inline style attributes")
+	}
+
+	// Verify /agents/{slug} header renders avatar <img> and accurate 6 MCP servers.
+	detResp, detBody := env.do(http.MethodGet, "/agents/openbot-png", nil, nil)
+	if detResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents/openbot-png = %d", detResp.StatusCode)
+	}
+	if !strings.Contains(detBody, `class="agent-avatar-img" src="/agents/openbot-png/avatar?v=`) {
+		t.Fatalf("GET /agents/openbot-png missing header avatar img")
+	}
+	if !strings.Contains(detBody, "6 MCP servers") {
+		t.Fatalf("GET /agents/openbot-png missing '6 MCP servers'")
+	}
+
+	// Verify PasskeyOnly access control blocks unauthenticated GET /agents/{slug}/avatar.
+	pkHandler := web.NewServer(env.state, hubapi.Access{Mode: hubapi.AccessModePasskeyOnly}).Handler()
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/agents/openbot-png/avatar", nil)
+	rec := httptest.NewRecorder()
+	pkHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusSeeOther {
+		t.Fatalf("unauthenticated PasskeyOnly GET /agents/openbot-png/avatar = %d, want 303 redirect to /signin", rec.Code)
+	}
+	if bytes.Contains(rec.Body.Bytes(), pngBytes) {
+		t.Fatalf("unauthenticated PasskeyOnly response leaked PNG bytes")
 	}
 }

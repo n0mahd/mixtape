@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/core/scan"
 )
@@ -1947,6 +1948,274 @@ func TestCookiesTemplateHeadlessCLIDisclosureAndCSP(t *testing.T) {
 				t.Fatalf("cookies.html (signedIn=%v) contains forbidden CSP token %q", signedIn, forbidden)
 			}
 		}
+	}
+}
+
+func TestAgentProviderIconsDistinctAndValid(t *testing.T) {
+	t.Parallel()
+
+	openbot := string(AgentProviderIcon(coreagents.ProviderOpenBot))
+	grokbot := string(AgentProviderIcon(coreagents.ProviderGrokBot))
+	muse := string(AgentProviderIcon(coreagents.ProviderMuse))
+	fallback := string(AgentProviderIcon(coreagents.ProviderKind("unknown")))
+
+	for name, svg := range map[string]string{
+		"openbot": openbot,
+		"grokbot": grokbot,
+		"muse":    muse,
+	} {
+		if !strings.HasPrefix(svg, `<svg class="agent-icon"`) || !strings.HasSuffix(svg, "</svg>") {
+			t.Errorf("AgentProviderIcon(%s) invalid SVG: %q", name, svg)
+		}
+		if svg == string(IconPersistentAgent) {
+			t.Errorf("AgentProviderIcon(%s) must be distinct from generic IconPersistentAgent", name)
+		}
+	}
+	if openbot == grokbot || openbot == muse || grokbot == muse {
+		t.Fatalf("OpenBot, GrokBot, and Muse provider icons must all be mutually distinct")
+	}
+	if fallback != string(IconPersistentAgent) {
+		t.Errorf("unknown provider fallback = %q, want IconPersistentAgent", fallback)
+	}
+}
+
+func TestRenderAgentAvatarSVGAndHref(t *testing.T) {
+	t.Parallel()
+
+	svgBrown, ok := RenderAgentAvatarSVG("#8B5E3C", "v-11223344")
+	if !ok {
+		t.Fatal("RenderAgentAvatarSVG(#8B5E3C) returned ok=false")
+	}
+	brownStr := string(svgBrown)
+	if !strings.HasPrefix(brownStr, `<svg xmlns="http://www.w3.org/2000/svg"`) || !strings.HasSuffix(brownStr, "</svg>") {
+		t.Fatalf("unexpected SVG wrapper: %q", brownStr)
+	}
+	if !strings.Contains(brownStr, "#8b5e3c") {
+		t.Errorf("expected normalized #8b5e3c in SVG: %s", brownStr)
+	}
+	if strings.Contains(brownStr, "v-11223344") {
+		t.Errorf("SVG must never interpolate raw AvatarVariant string")
+	}
+	if strings.Contains(strings.ToLower(brownStr), "<script") {
+		t.Errorf("SVG must never contain script tags")
+	}
+
+	// Deterministic across calls and adapts contrast cleanly for lighter neutral colors (#a3a3a3).
+	svgBrown2, _ := RenderAgentAvatarSVG("#8b5e3c", "v-11223344")
+	if string(svgBrown2) != brownStr {
+		t.Errorf("RenderAgentAvatarSVG is not deterministic")
+	}
+	svgGray, ok := RenderAgentAvatarSVG("#a3a3a3", "v-deadbeef")
+	if !ok {
+		t.Fatal("RenderAgentAvatarSVG(#a3a3a3) returned ok=false")
+	}
+	if !strings.Contains(string(svgGray), "#a3a3a3") || !strings.Contains(string(svgGray), "#19191e") {
+		t.Errorf("expected high-contrast dark ink on #a3a3a3 avatar: %s", string(svgGray))
+	}
+
+	// Hostile/invalid inputs must never pass or leak into SVG.
+	for _, bad := range []string{"", "red", "#fff", "#12345g", `#000000" onload="alert(1)`} {
+		if got, okBad := RenderAgentAvatarSVG(bad, "v-12345678"); okBad || len(got) != 0 {
+			t.Errorf("RenderAgentAvatarSVG(%q) succeeded unexpectedly", bad)
+		}
+	}
+	// Even with an unvalidated/hostile variant string, nothing raw is interpolated.
+	svgHostileVar, ok := RenderAgentAvatarSVG("#8b5e3c", `<script>alert(1)</script>`)
+	if !ok {
+		t.Fatal("expected valid color with rejected variant to still render safely")
+	}
+	if strings.Contains(string(svgHostileVar), "alert(1)") || strings.Contains(string(svgHostileVar), "<script") {
+		t.Fatalf("hostile variant leaked into SVG: %s", string(svgHostileVar))
+	}
+
+	// AgentAvatarHref produces stable cache-busted URLs and changes when avatar fields change.
+	cfgBase := coreagents.WorkspaceConfig{Slug: "openbot-ops", Provider: coreagents.ProviderOpenBot}
+	if href, has := AgentAvatarHref(cfgBase); has || href != "" {
+		t.Fatalf("AgentAvatarHref(empty) = (%q, %v), want empty/false", href, has)
+	}
+	cfgColor := cfgBase
+	cfgColor.AvatarColor = "#8b5e3c"
+	cfgColor.AvatarVariant = "v-11223344"
+	href1, has1 := AgentAvatarHref(cfgColor)
+	if !has1 || !strings.HasPrefix(href1, "/agents/openbot-ops/avatar?v=") {
+		t.Fatalf("AgentAvatarHref(color) = (%q, %v)", href1, has1)
+	}
+	cfgFile := cfgColor
+	cfgFile.AvatarFile = coreagents.AvatarFilePNG
+	href2, has2 := AgentAvatarHref(cfgFile)
+	if !has2 || href2 == href1 {
+		t.Fatalf("AgentAvatarHref(file) = (%q, %v), expected distinct cache-busting tag from %q", href2, has2, href1)
+	}
+}
+
+func TestWorkspaceInventoryCountsMCPTable(t *testing.T) {
+	t.Parallel()
+
+	// Exact renderMCPServersMD output format with 6 servers.
+	sixRowTable := strings.Join([]string{
+		"# MCP Servers",
+		"",
+		"_Read-only metadata inventory. Credentials (`headers_json`, `env_json`) are never read or backed up._",
+		"",
+		"| Name | Transport | Endpoint / Command | Enabled | Status |",
+		"|---|---|---|---|---|",
+		"| github | http | https://mcp.example.test/github | true | connected |",
+		"| linear | http | https://mcp.example.test/linear | true | connected |",
+		"| postgres | stdio | mcp-postgres | true | connected |",
+		"| slack | http | https://mcp.example.test/slack | false | paused |",
+		"| sentry | http | https://mcp.example.test/sentry | true | connected |",
+		"| figma | http | https://mcp.example.test/figma | true | connected |",
+		"",
+	}, "\n")
+
+	makeWS := func(mcpBody string) *coreagents.WorkspaceView {
+		var f *coreagents.WorkspaceFile
+		if mcpBody != "" {
+			wf := coreagents.WorkspaceFile{
+				RelPath: "mcp-servers.md",
+				Name:    "mcp-servers.md",
+				Kind:    coreagents.FileKindMCP,
+				Body:    kernel.NewUntrusted(kernel.Markdown(mcpBody)),
+			}
+			f = &wf
+		}
+		return &coreagents.WorkspaceView{
+			Config:     coreagents.WorkspaceConfig{Slug: "openbot-ops", Provider: coreagents.ProviderOpenBot},
+			MCPServers: f,
+		}
+	}
+
+	cases := []struct {
+		name string
+		body string
+		want int
+	}{
+		{"six_row_openbot_table", sixRowTable, 6},
+		{"aligned_table_with_section_heading", "# MCP\n\n## Configured\n\n| Name | Transport |\n| :--- | ---: |\n| a | http |\n| b | stdio |\n| c | http |\n", 3},
+		{"bullet_list_items", "# MCP Inventory\n\n- `metrics-prom`\n- `github`\n* `sentry`\n", 3},
+		{"heading_only_items", "# MCP\n\n## metrics-prom\nPrometheus metrics.\n\n### github\nGitHub API.\n", 2},
+		{"fenced_code_ignored", "# MCP\n\n```markdown\n| Fake | Row |\n|---|---|\n| x | y |\n- fake\n```\n\n| Name | Transport |\n|---|---|\n| real | http |\n", 1},
+		{"prose_fallback_to_one", "# MCP\n\nConnected to internal gateway over Tailscale.\n", 1},
+		{"empty_table_falls_back_to_one_for_non_empty_doc", "# MCP\n\n| Name | Transport |\n|---|---|\n", 1},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, _, _, _, mcp := WorkspaceInventoryCounts(makeWS(tc.body))
+			if mcp != tc.want {
+				t.Errorf("WorkspaceInventoryCounts(%s) mcp = %d, want %d", tc.name, mcp, tc.want)
+			}
+		})
+	}
+	if got := FormatAgentInventoryCounts(true, 2, 1, 1, 6); !strings.Contains(got, "6 MCP servers") {
+		t.Errorf("FormatAgentInventoryCounts = %q, want '6 MCP servers'", got)
+	}
+}
+
+func TestAgentsTemplatesRenderAvatarImgAndProviderLogosWithoutInlineStyles(t *testing.T) {
+	t.Parallel()
+
+	eng, err := NewEngine()
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	agentsPage := AgentsPage{
+		Page: samplePage("/agents", "Agents"),
+		V: AgentsListView{
+			TotalCount:      2,
+			SyncedCount:     2,
+			DiscoveredTotal: 1,
+			Discovered: GroupDiscoveredAgents([]coreagents.DiscoveredAgent{{
+				Provider:    coreagents.ProviderMuse,
+				Machine:     "studio",
+				DisplayName: "Muse Drafts",
+				ExternalID:  "muse-1",
+			}}, true),
+			OpenConnect: true,
+			Connect: AgentConnectForm{
+				Provider:  coreagents.ProviderOpenBot.ID(),
+				Providers: AgentProvidersList(coreagents.ProviderOpenBot.ID()),
+			},
+			SignIn: AgentSignInForm{
+				Open:      true,
+				Provider:  coreagents.ProviderGrokBot.ID(),
+				Providers: AgentProvidersList(coreagents.ProviderGrokBot.ID()),
+			},
+			Rows: []AgentRow{
+				{
+					Slug:        "openbot-ops",
+					DisplayName: "OpenBot Ops",
+					Provider:    "OpenBot",
+					ProviderID:  "openbot",
+					ModeLabel:   "Backup (read-only)",
+					Sync:        AgentSyncBadge{State: "synced", LED: "live", Label: "Synced"},
+					Href:        "/agents/openbot-ops",
+					MigrateHref: "/agents/openbot-ops?migrate=1",
+					HasAvatar:   true,
+					AvatarHref:  "/agents/openbot-ops/avatar?v=11223344",
+					Icon:        AgentProviderIcon(coreagents.ProviderOpenBot),
+				},
+				{
+					Slug:        "grok-triage",
+					DisplayName: "Grok Triage",
+					Provider:    "GrokBot",
+					ProviderID:  "grokbot",
+					ModeLabel:   "Backup (read-only)",
+					Sync:        AgentSyncBadge{State: "synced", LED: "live", Label: "Synced"},
+					Href:        "/agents/grok-triage",
+					MigrateHref: "/agents/grok-triage?migrate=1",
+					HasAvatar:   false,
+					Icon:        AgentProviderIcon(coreagents.ProviderGrokBot),
+				},
+			},
+			Icon: IconPersistentAgent,
+		},
+	}
+	listHTML, err := eng.RenderString("agents.html", agentsPage)
+	if err != nil {
+		t.Fatalf("render agents.html: %v", err)
+	}
+	for _, want := range []string{
+		`<img class="agent-avatar-img" src="/agents/openbot-ops/avatar?v=11223344" alt="" width="36" height="36">`,
+		string(AgentProviderIcon(coreagents.ProviderOpenBot)),
+		string(AgentProviderIcon(coreagents.ProviderGrokBot)),
+		string(AgentProviderIcon(coreagents.ProviderMuse)),
+	} {
+		if !strings.Contains(listHTML, want) {
+			t.Errorf("agents.html missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{`style="`, "onclick=", "onerror="} {
+		if strings.Contains(strings.ToLower(listHTML), forbidden) {
+			t.Errorf("agents.html contains forbidden inline attribute %q", forbidden)
+		}
+	}
+
+	detailPage := AgentDetailPage{
+		Page: samplePage("/agents", "OpenBot Ops"),
+		V: AgentDetailView{
+			Slug:        "openbot-ops",
+			DisplayName: "OpenBot Ops",
+			Provider:    "OpenBot",
+			ProviderID:  "openbot",
+			ModeLabel:   "Backup (read-only)",
+			Sync:        AgentSyncBadge{State: "synced", LED: "live", Label: "Synced"},
+			ActiveTab:   "identity",
+			HasAvatar:   true,
+			AvatarHref:  "/agents/openbot-ops/avatar?v=11223344",
+			Icon:        AgentProviderIcon(coreagents.ProviderOpenBot),
+		},
+	}
+	detailHTML, err := eng.RenderString("agent_detail.html", detailPage)
+	if err != nil {
+		t.Fatalf("render agent_detail.html: %v", err)
+	}
+	if !strings.Contains(detailHTML, `<img class="agent-avatar-img" src="/agents/openbot-ops/avatar?v=11223344" alt="" width="36" height="36">`) {
+		t.Errorf("agent_detail.html missing header avatar img")
+	}
+	if strings.Contains(strings.ToLower(detailHTML), `style="`) {
+		t.Errorf("agent_detail.html contains forbidden inline style attribute")
 	}
 }
 
