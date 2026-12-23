@@ -24,19 +24,20 @@ This feature has no hub routes of its own; it drives Send and the client API.
 - Global skills from Knowledge and public skills (deploy, pdf-tools, review) are listed by
   every harness mxtp treats as present.
 - The global `AGENTS.md` is loaded, where the harness can say which instruction files it
-  read (and `[instructions] global-off` opt-outs + local project instruction bridges are applied by `mxtp`).
+  read. (Note: `planInstructions` and `planProjectCheckouts` in `internal/client/plan.go` do not yet apply `[instructions] global-off` or local project instruction bridges.)
 - The `no-rm` hook (pre-tool-use, Bash) is seen where Mixtape writes hooks and the harness can
-  show them offline; Claude Code also runs it.
+  show them offline; Claude Code also runs it. **Custom (code-backed) hooks (T-145a/b)** (`mode = "custom"`, `events = [...]`) inject `MIXTAPE_HOOK_EVENT=<event-id>` across every hook-capable harness with matcher gated strictly to tool events (`internal/harness/hooks.go`, `internal/client/desired.go`, `internal/client/custom_hooks_test.go`), and Antigravity hooks also sync to T3 Code isolated Antigravity profiles (`.t3/userdata/providers/antigravity/<64-hex>/config/hooks.json`).
 - The `reviewer` subagent is linked/rendered across Claude Code (`~/.claude/agents`), Grok Build (reading `~/.claude/agents` or `~/.grok/agents`), Codex (rendered `~/.codex/agents/reviewer.toml`), and OpenCode (rendered `~/.config/opencode/agents/reviewer.md`); slash commands are placed for Claude Code, Grok Build, Pi (`~/.pi/agent/prompts`), and OpenCode (`~/.config/opencode/commands`).
 - A skill switched off for some agents in `mixtape/placements.toml` is gone (or reported off)
   for those agents only, after the next Send and `mxtp run`.
 - A project checkout (`~/Projects/shop`, cloned from its remote) gets its own `stock` skill
   in every harness run inside it.
-- Offline MCP config probes (`e2e/lib/mcp-probe.mjs`) verify Claude Code plugin MCP, Codex TOML `# mixtape:` markers (surviving `codex mcp add`), Pi `mcp.json`, and Antigravity `mcp_config.json`; unified gateway mode (`mxtp mcp-proxy`) also wires Codex, Antigravity, and T3 Code.
+- Offline MCP config probes (`e2e/lib/mcp-probe.mjs`) verify Claude Code plugin MCP, Codex TOML `# mixtape:` markers (surviving `codex mcp add`), Pi `mcp.json`, and Antigravity `mcp_config.json`; unified gateway mode (`mxtp mcp-proxy`) also wires Codex, Antigravity, and T3 Code, while Claude Desktop uses `mxtp mcp-stdio` in both per-server and unified modes.
+- **Retired harness**: Gemini CLI (`"gemini"` / `"gemini-cli"`) is retired (`internal/core/kernel/harness.go`); Antigravity owns `.gemini/config`.
 
 ## How to get to it (user POV)
 
-Auto-sync Update #1 on first sign-in, or **Settings → I Sync & updates** (`/settings#updates`) → **Send update** when sync is paused / an owner-signed build waits. On the
+Auto-sync Update #1 on first sign-in, or **Settings → Sync & updates** (`/settings#updates`) → **Send update** when sync is paused / an owner-signed build waits. On the
 machine: `mxtp pair <hub> <code> --machine laptop`, then `mxtp run`. Machines shows the
 laptop "Update N, up to date" with a row per agent harness (`T3 Code`, `Herdr`, and
 `Claude Desktop` are hosts/MCP-only consumers rather than harness rows). Per-agent switches
@@ -54,7 +55,7 @@ viewport; phone skips with that reason). Probes are in `e2e/lib/harnesses.mjs`
 - Claude Code runs the `no-rm` hook cleanly
 - a skill switched off for some agents is gone for them only
 - a project checkout's own skill shows inside it
-- every harness mxtp knows is probed (keeps the probes in step with `mixtape-harness` layouts)
+- every harness mxtp knows is probed (keeps the probes in step with `internal/harness/layout.go` layouts)
 
 `e2e/journeys/harnesses/skill-plugin.spec.mjs`: a server written as
 `${HOME}/Knowledge/bin/server.js` is skipped by mxtp, and Claude Code (offline, throwaway
@@ -84,7 +85,8 @@ fresh git folder outside the repo and the real HOME.
 | Copilot CLI | skills with `enabled`, `~/.copilot/copilot-instructions.md` | `copilot skill list --json`, `copilot instruction list` |
 | Cursor, Kiro | nothing: recorded as a gap | `cursor-agent` has no offline listing; `kiro-cli` lists only after a sign-in |
 | Claude Desktop (MCP host) | wired via `mxtp mcp-stdio` in `claude_desktop_config.json` (tracked in `claude-desktop-mcp.json`) | verified by `internal/harness/` and `internal/client/mcp_proxy.go` (consumes skills/memory/instructions via MCP rather than harness folders) |
-| T3 Code (host) | `mcpServers` in `~/.t3/userdata/settings.json` (`t3-mcp.json`), regular-file themes in `~/.t3/userdata/themes/*.json` (`t3-themes.json`), optional `keybindings.json` | verified by `internal/harness/`, `internal/overlay/themes.go`, and `internal/overlay/overlay_test.go` |
+| Herdr (host) | GPUI `mods/mixtape-overlay/` mod + Mixtape Look (`mxtp themes apply herdr-desktop`, `mxtp herdr-overlay`) | verified by `internal/overlay/themes_herdr_test.go`, `internal/overlay/overlay_test.go`, and `herdr-app check`/`shot` (`herdr-overlay.md`) |
+| T3 Code (host) | `mcpServers` in `~/.t3/userdata/settings.json` (`t3-mcp.json`), regular-file themes in `~/.t3/userdata/themes/*.json` (managed via `planT3Themes`; `mxtp themes` tracks `t3-themes.json`), optional `keybindings.json`, and T3 isolated Antigravity profile hooks | verified by `internal/harness/`, `internal/client/e2e_sync_test.go`, `internal/overlay/themes.go`, and `internal/overlay/overlay_test.go` |
 
 ## Evidence
 
@@ -96,7 +98,8 @@ fresh git folder outside the repo and the real HOME.
 
 ## Gaps
 
-- Codex (`.codex/agents/*.toml`) and OpenCode (`.config/opencode/agents/*.md`) subagents are rendered by `mxtp` and tested in Rust (`tests/suite/commands.rs`), but `e2e/lib/harnesses.mjs` currently still returns `agents: null` for Codex and OpenCode.
+- Codex (`.codex/agents/*.toml`) and OpenCode (`.config/opencode/agents/*.md`) subagents are rendered by `mxtp` and tested in Go (`internal/harness/commands_test.go`), but `e2e/lib/harnesses.mjs` currently still returns `agents: null` for Codex and OpenCode.
+- Custom (code-backed) multi-event hooks (`T-145a/b`, `MIXTAPE_HOOK_EVENT`) are tested in Go (`internal/harness/hooks_test.go`, `internal/client/custom_hooks_test.go`) and not yet probed in `harnesses.spec.mjs`.
 
 - Instruction files: OpenCode, Amp and Antigravity have no offline way to say
   which they loaded. Codex shows the text, not the path.

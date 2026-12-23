@@ -4,7 +4,7 @@ Skills installed with `npx skills` (a `skills-lock.json` entry) are checked agai
 GitHub source and updated in place (documents/skills.md).
 
 ## Routes
-- `GET /skills/updates`
+- `GET /skills/updates` (alias: `GET /updates`)
 - `POST /skills/updates/check`
 - `GET /skills/updates/all`
 - `POST /skills/updates/all`
@@ -14,6 +14,7 @@ GitHub source and updated in place (documents/skills.md).
 - `GET /skills/add-github`
 - `POST /skills/add-github/discover`
 - `POST /skills/add-github/install`
+- `GET /api/admin/skills/updates`
 - `POST /api/admin/skills/github`
 - `POST /api/admin/skills/updates/check`
 - `POST /api/admin/skills/updates/apply`
@@ -21,10 +22,12 @@ GitHub source and updated in place (documents/skills.md).
 - `GET /updates/version`
 - `POST /updates/check`
 - `POST /updates/apply`
+- `POST /updates/restart`
 
 ## Sub-features
-- **Hub & `dist/` self-updater (`T-121a`)** (`GET /updates/status`, `GET /updates/version`, `POST /updates/check`, `POST /updates/apply`): quiet background release check (15s startup delay + 6h cadence, skipped when `MIXTAPE_DISABLE_UPDATE_CHECK=1`, bumps `/ui/events` when a newer version is available), strict HTTPS allowlist (`github.com/n0mahd/mixtape/releases/...`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`), fail-closed `SHA256SUMS` + `--version` probe inside a `0700` staging directory, atomic `<state_dir>/dist/mxtp-*` staging + writable Hub binary swap (`versions/<sha16>` symlink or atomic sibling rename; read-only/Docker hubs still stage `dist/` cleanly), safe in-place `CommandExt::exec` restart preserving PID under `Restart=on-failure`, and mandatory fresh-tap `CONFIRM_HUB_UPDATE` (`hub_update`) passkey grant (never callable via CLI or MCP tokens).
+- **Hub & `dist/` self-updater (`T-121a`)** (`GET /updates/status`, `GET /updates/version`, `POST /updates/check`, `POST /updates/apply`, `POST /updates/restart`): quiet background release check (15s startup delay + 6h cadence, skipped when `MIXTAPE_DISABLE_UPDATE_CHECK=1`, bumps `/ui/events` when a newer version is available), strict HTTPS allowlist (`github.com/n0mahd/mixtape/releases/...`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`), fail-closed `SHA256SUMS` + `--version` probe inside a `0700` staging directory, atomic `<state_dir>/dist/mxtp-*` staging + writable Hub binary swap (`versions/<sha16>` symlink or atomic sibling rename; read-only/Docker hubs still stage `dist/` cleanly), safe in-place `syscall.Exec` restart preserving PID under `Restart=on-failure` (`internal/hub/exec_unix.go`), and mandatory fresh-tap `webauth.ConfirmHubUpdate` (`hub_update`) passkey grant (never callable via CLI or MCP tokens).
 - **Unified bottom-left update button & popover (`T-121b`)** (`#rail-update`, `#rail-update-btn`, `#rail-update-pop` in `base.html`/`mixtape.js`/`mixtape.css`, plus Hub version & check/update controls in `/settings#updates`): 100% hidden when up to date; surfaces calm `[↑] Update` / `[↑] Updating…` / `[↻] Restart to update` / `[↻] Restarting…` in the bottom-left rail footer across expanded rail, collapsed icon-only rail (`html[data-rail-collapsed="true"]`), and phone drawer; opens an anchored popover covering Desktop, Hub (writable self-update or read-only `Stage updates`), and staged machine builds (`Send to machines` POSTing to `/send/review`) with zero GitHub/release/SHA-256 jargon and automatic post-restart reload via `GET /updates/version`.
+- **Signed-out `/skills/updates` single-encoded `next=` links (#249)**: when signed out in Tailscale mode, `GET /skills/updates` renders read-only with `Sign in to manage` / `Sign in to review` links whose `href="/signin?next=..."` query parameter is single-encoded (e.g., `%2fskills%2fprivate%2f<name>%2fupdate`, never double-encoded `%252F`; covered by `TestSignedOutSkillUpdatesSigninNextNotDoubleEncoded`).
 - **Check for updates**: one check at a time over every source; a page after a check asks
   GitHub nothing.
 - Per skill: unedited skills update; edited ones merge; a clash is shown and nothing is
@@ -32,22 +35,19 @@ GitHub source and updated in place (documents/skills.md).
 - **Update all** (`/skills/updates/all`): batch preview classifying every updatable skill
   as Clean, Merged, Conflict (enabled & unticked by default, with explicit opt-in overwrite controls:
   **Select all** / **Select none** when applicable + conflicts exist, **Select conflicts** / **Deselect conflicts**, live `N selected` counter, dynamic submit labels `Update & overwrite N conflict(s)` / `Overwrite N conflict(s)`, **Overwrite all conflicts (N)**, plus CLI parity
-  via `mxtp skills updates apply --overwrite-conflicts`), Flagged (disabled — content scanner flag, oversized `>1 MiB` `not_scanned`, added/changed executable `0755` script, or auto-starting file such as `hooks/hooks.json`/`.mcp.json`; `Flagged` always beats `Conflict`) or Error (disabled);
+  via `mxtp skills updates apply --overwrite-conflicts`), Flagged (disabled — content scanner flag or added/changed executable `0755` script; admin API also checks `>1 MiB` `not_scanned` and auto-starting files; `Flagged` always beats `Conflict`) or Error (disabled);
   applies selected skills in one atomic commit per affected repo with stale-folder checks
   under the git lock.
-- **Auto-update & held review-item pruning (T-111)** (`POST /skills/updates/auto` + 6h hub background loop): settings live in
+- **Auto-update & persisted held review hydration** (`POST /skills/updates/auto`): settings live in
   `mixtape/placements.toml` (`[updates] auto-update-all` and per-skill `auto-update`),
-  surfaced as inline **Auto-update** switches directly on `/skills/updates` as well as each
-  tracked skill's drawer and Settings. Strictly commits only unedited, clean, unflagged,
-  non-executable, non-auto-starting updates with trailer `Mixtape-Change: auto-update`; edited, clashing,
-  flagged or executable updates persist in `<state>/auto-review.json` across restarts and surface in Home's **To review**. Stale held entries (deleted, moved, or unlocked skills) are proactively cleared on skill delete/move (`skill_ops.rs`), filtered and pruned on Home render (`Updates::review_items_for`), and pruned on every auto-update tick (`Updates::prune_review_items`), removing `auto-review.json` when empty.
-- **Add from GitHub** (`/skills/add-github`): parses `owner/repo`, `https://github.com/owner/repo`, subfolder URLs (`/tree/<ref>/<folder>`), and direct `SKILL.md` links (`/blob/<ref>/<folder>/SKILL.md`), preserving any subfolder when **Branch or tag** is filled in and falling back cleanly for slash-containing branch names (`release/v1`). Discovers skills via `GitHub::list_tree`, fetches public file blobs from `raw.githubusercontent.com` verified against each file's exact `git_blob_sha` (with REST blob API fallback so large repos use 1 REST API request), refuses symlinks, submodules, unsafe slugs and oversized folders in `#refused`, runs the content scanner before adding, offers **Select all** / **Select none** + live `N selected` counter + `#add-github-filter` (when >5 discovered skills) + per-row **Open on GitHub** / **Copy URL** in Step 2 (skipping disabled "Already in Mixtape" rows; flagged skills start unticked), and installs into Global or a registered project in one atomic commit with v1.7.0 lock records.
-- Project locks are written in the same project commit; the hub's global `.skill-lock.json`
+  surfaced as **Auto-update** switches in each tracked skill's drawer and Settings (note: see Gaps for `/skills/updates` inline row switch). Persisted held entries in `<state>/auto-review.json` are filtered in memory on Home render (`home_handlers.go:readPersistedAutoReview` / `overviewHeldUpdates`) so deleted/unlocked skills do not surface in Home's **To review**.
+- **Add from GitHub** (`/skills/add-github`): parses `owner/repo`, `https://github.com/owner/repo`, subfolder URLs (`/tree/<ref>/<folder>`), and direct `SKILL.md` links (`/blob/<ref>/<folder>/SKILL.md`), preserving any subfolder when **Branch or tag** is filled in. Discovers skills via GitHub tree API, fetches file blobs via GitHub REST `/git/blobs/{sha}` verified against each file's exact `git_blob_sha`, refuses unsafe slugs and oversized folders, runs the content scanner before adding, offers **Select all** / **Select none** + live `N selected` counter + `#add-github-filter` (when >5 discovered skills) + per-row **Open on GitHub** / **Copy URL** in Step 2 (skipping disabled "Already in Mixtape" rows; flagged skills start unticked), and installs into Global or a registered project in one atomic commit with v1.7.0 lock records.
+- Single-skill project updates (and MCP/CLI `opAddSkillFromGitHub`) write project `skills-lock.json` in the same commit; the hub's global `.skill-lock.json`
   is updated atomically on disk after commit (creating parent `0700` dir, refusing symlinks)
   so updated or kept-mine global skills advance to the new tree hash and show
   `"Current, with your edits"` on subsequent checks rather than re-offering v1.
 - Rate limits say when to try again; redirects stay on the API's origin; a folder hash
-  that doesn't add up is refused. A passkey session is needed to preview or apply updates; however, `GET /skills/{home}/{name}/update` checks writability and skill existence/lock status *before* checking the session in Tailscale mode (returning `404` directly for missing/unlocked skills instead of redirecting to `/signin`), while staying fail-closed (redirecting to `/signin`) in `PasskeyOnly` mode (T-111).
+  that doesn't add up is refused. A passkey session is required to preview or apply updates (`GET /skills/{home}/{name}/update` redirects `303 /signin?next=...` when signed out).
 
 - Update all's rows each have a tick (Clean and Merged ticked by default; Conflict unticked
   by default unless opted in with **Select conflicts** / individual tick / **Overwrite all conflicts**);
@@ -69,13 +69,12 @@ Preconditions:
 - Isolated world launched (`control-mixtape launch --run-id updates-check`) and `control-mixtape doctor --run-id updates-check` passed.
 
 - **Open Add from GitHub and verify invalid URL rejection.** Run `control-mixtape browser --run-id updates-check goto /skills/add-github`, `control-mixtape browser --run-id updates-check fill --label "Repository" --value "https://gitlab.com/acme/extras"`, and `control-mixtape browser --run-id updates-check click --role button --name "Discover skills" --exact --wait-nav`. An alert reading `Only https://github.com/owner/repo URLs (or owner/repo) are supported.` appears without making any network request (then run `browser errors --clear` to clear the expected `400` console error).
-- **Verify T-111 404-before-signin.** Without a session cookie in Tailscale mode, request `GET` `/skills/missing-home/missing-skill/update` via `curl -i` and confirm HTTP `404` directly (no `303 /signin` redirect).
-- **Inspect Updates page.** Run `control-mixtape browser --run-id updates-check goto /skills/updates`, `control-mixtape browser --run-id updates-check snapshot --aria --path updates/list.aria.txt`, and `control-mixtape browser --run-id updates-check screenshot --path updates/list-desktop.png --viewport desktop`.
+- **Inspect Updates page & signed-out `next=` encoding.** Run `control-mixtape browser --run-id updates-check goto /skills/updates`, `control-mixtape browser --run-id updates-check snapshot --aria --path updates/list.aria.txt`, and `control-mixtape browser --run-id updates-check screenshot --path updates/list-desktop.png --viewport desktop`; verify `go test ./internal/web -run TestSignedOutSkillUpdatesSigninNextNotDoubleEncoded` passes.
 - **Full GitHub stand-in verification.** Run `cd e2e && npx playwright test journeys/catalog/updates.spec.mjs journeys/day-in-the-life/updates-fringe-cases.spec.mjs` to exercise Check for updates, Update all, conflict opt-in overwrite, clashes, Select all/none, and stale-pin refusal against the sandboxed fake GitHub server (`e2e/lib/github.mjs`).
 
 ## Journeys
 Driven by HTTP tests through the router against a stand-in GitHub API with real git
-(`internal/web/skill_updates_handlers.go`).
+(`internal/web/home_handlers_test.go`, `internal/webauth/hub_update_test.go`).
 
 `e2e/journeys/catalog/updates.spec.mjs` drives the real hub binary against the stand-in in
 `e2e/lib/github.mjs` (the hub's `HTTPS_PROXY` points at it; it answers only
@@ -122,6 +121,7 @@ gaining a 0755 script; acme/extras for Add from GitHub):
   adds the new version
 
 ## Gaps
+- Known product gaps to track (do not paper over): (1) inline per-skill Auto-update switches on `/skills/updates` post `scope={{.HomeKey}}` without a slash, which `handleSkillUpdatesAuto` silently skips (the skill drawer works because it sends `home+"/"+name`); (2) no scheduled 6h skill auto-update background loop or disk pruning of `auto-review.json` is wired in Go yet (`hubapi.CommitAutoUpdate` is uncalled).
 - Not driven in a browser (HTTP tests only): a file removed upstream, an edited project
   skill, rate limits and unknown repos.
 
