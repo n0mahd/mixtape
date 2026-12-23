@@ -174,81 +174,112 @@ func SyncAgentNativeSkills(ctx context.Context, opts NativeSkillSyncOptions) (Na
 	}
 
 	// If no skills are desired and the native skills directory does not exist yet,
-	// leave disk untouched (zero-write no-op pass).
+	// skip creating it (zero-write no-op pass for the active directory), while still
+	// checking the alternate OpenBot skills directory for stale Mixtape-managed skills.
+	activeExists := true
 	if len(desired) == 0 {
 		exists, chkErr := subdirExistsNoSymlink(providerRoot, skillsRelDir)
 		if chkErr != nil {
 			return NativeSkillSyncResult{}, chkErr
 		}
-		if !exists {
-			return res, nil
-		}
+		activeExists = exists
 	} else {
 		if mkErr := ensureSubdirInRoot(providerRoot, skillsRelDir, 0o755); mkErr != nil {
 			return NativeSkillSyncResult{}, mkErr
 		}
 	}
 
-	skillsRoot, openSkillsErr := safefs.OpenRootNoSymlinkAncestors(skillsAbsDir)
-	if openSkillsErr != nil {
-		return NativeSkillSyncResult{}, fmt.Errorf("cannot open native skills directory %s: %w", skillsAbsDir, openSkillsErr)
+	if activeExists {
+		skillsRoot, openSkillsErr := safefs.OpenRootNoSymlinkAncestors(skillsAbsDir)
+		if openSkillsErr != nil {
+			return NativeSkillSyncResult{}, fmt.Errorf("cannot open native skills directory %s: %w", skillsAbsDir, openSkillsErr)
+		}
+		defer closeQuiet(skillsRoot)
+
+		// 1. Materialize or update desired skills.
+		for _, skillSlug := range desired {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return res, ctxErr
+			}
+			slugStr := string(skillSlug)
+			lowerSlug := strings.ToLower(slugStr)
+
+			if _, locked := lockedSlugs[lowerSlug]; locked {
+				res.Skipped = append(res.Skipped, slugStr)
+				res.Warnings = append(res.Warnings, fmt.Sprintf("skipped skill %q: managed by OpenBot skills-lock.json", slugStr))
+				continue
+			}
+
+			srcDir, found := opts.SkillCatalog[skillSlug]
+			if !found || strings.TrimSpace(srcDir) == "" {
+				res.Skipped = append(res.Skipped, slugStr)
+				res.Warnings = append(res.Warnings, fmt.Sprintf("skipped skill %q: not found in local synced skill catalog", slugStr))
+				continue
+			}
+
+			srcFiles, srcHash, readErr := readSourceSkillTree(srcDir)
+			if readErr != nil {
+				res.Skipped = append(res.Skipped, slugStr)
+				res.Warnings = append(res.Warnings, fmt.Sprintf("skipped skill %q: %v", slugStr, readErr))
+				continue
+			}
+
+			status, warn, syncErr := syncOneNativeSkill(skillsRoot, wsSlug, skillSlug, srcFiles, srcHash)
+			if syncErr != nil {
+				return res, syncErr
+			}
+			if warn != "" {
+				res.Warnings = append(res.Warnings, warn)
+			}
+			switch status {
+			case nativeSkillWritten:
+				res.Written = append(res.Written, slugStr)
+			case nativeSkillUnchanged:
+				res.Unchanged = append(res.Unchanged, slugStr)
+			case nativeSkillSkipped:
+				res.Skipped = append(res.Skipped, slugStr)
+			}
+		}
+
+		// 2. Safe pruning pass: remove ONLY Mixtape-managed directories for this workspace
+		// that are no longer desired, never touching OpenBot-managed, locked, symlinked,
+		// or hand-created user skills.
+		pruned, pruneWarnings, pruneErr := pruneRemovedNativeSkills(ctx, skillsRoot, wsSlug, desiredSet, lockedSlugs)
+		if pruneErr != nil {
+			return res, pruneErr
+		}
+		res.Pruned = pruned
+		res.Warnings = append(res.Warnings, pruneWarnings...)
 	}
-	defer closeQuiet(skillsRoot)
 
-	// 1. Materialize or update desired skills.
-	for _, skillSlug := range desired {
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			return res, ctxErr
+	// 3. For OpenBot, also inspect the alternate inactive skills directory
+	// (.agents/skills when active is .claude/skills, and vice versa) so switching
+	// ProviderName prunes stale Mixtape-managed skills without touching
+	// .openbot-managed.json, locked, or unmanaged user skills.
+	if opts.Workspace.Provider == coreagents.ProviderOpenBot {
+		altRelDir := ".claude/skills"
+		if skillsRelDir == ".claude/skills" {
+			altRelDir = ".agents/skills"
 		}
-		slugStr := string(skillSlug)
-		lowerSlug := strings.ToLower(slugStr)
-
-		if _, locked := lockedSlugs[lowerSlug]; locked {
-			res.Skipped = append(res.Skipped, slugStr)
-			res.Warnings = append(res.Warnings, fmt.Sprintf("skipped skill %q: managed by OpenBot skills-lock.json", slugStr))
-			continue
+		altExists, altChkErr := subdirExistsNoSymlink(providerRoot, altRelDir)
+		if altChkErr != nil {
+			return res, altChkErr
 		}
-
-		srcDir, found := opts.SkillCatalog[skillSlug]
-		if !found || strings.TrimSpace(srcDir) == "" {
-			res.Skipped = append(res.Skipped, slugStr)
-			res.Warnings = append(res.Warnings, fmt.Sprintf("skipped skill %q: not found in local synced skill catalog", slugStr))
-			continue
-		}
-
-		srcFiles, srcHash, readErr := readSourceSkillTree(srcDir)
-		if readErr != nil {
-			res.Skipped = append(res.Skipped, slugStr)
-			res.Warnings = append(res.Warnings, fmt.Sprintf("skipped skill %q: %v", slugStr, readErr))
-			continue
-		}
-
-		status, warn, syncErr := syncOneNativeSkill(skillsRoot, wsSlug, skillSlug, srcFiles, srcHash)
-		if syncErr != nil {
-			return res, syncErr
-		}
-		if warn != "" {
-			res.Warnings = append(res.Warnings, warn)
-		}
-		switch status {
-		case nativeSkillWritten:
-			res.Written = append(res.Written, slugStr)
-		case nativeSkillUnchanged:
-			res.Unchanged = append(res.Unchanged, slugStr)
-		case nativeSkillSkipped:
-			res.Skipped = append(res.Skipped, slugStr)
+		if altExists {
+			altAbsDir := filepath.Join(cleanRoot, filepath.FromSlash(altRelDir))
+			altRoot, openAltErr := safefs.OpenRootNoSymlinkAncestors(altAbsDir)
+			if openAltErr != nil {
+				return res, fmt.Errorf("cannot open alternate native skills directory %s: %w", altAbsDir, openAltErr)
+			}
+			altPruned, altWarnings, altPruneErr := pruneRemovedNativeSkills(ctx, altRoot, wsSlug, map[string]struct{}{}, lockedSlugs)
+			closeQuiet(altRoot)
+			if altPruneErr != nil {
+				return res, altPruneErr
+			}
+			res.Pruned = append(res.Pruned, altPruned...)
+			res.Warnings = append(res.Warnings, altWarnings...)
 		}
 	}
-
-	// 2. Safe pruning pass: remove ONLY Mixtape-managed directories for this workspace
-	// that are no longer desired, never touching OpenBot-managed, locked, symlinked,
-	// or hand-created user skills.
-	pruned, pruneWarnings, pruneErr := pruneRemovedNativeSkills(ctx, skillsRoot, wsSlug, desiredSet, lockedSlugs)
-	if pruneErr != nil {
-		return res, pruneErr
-	}
-	res.Pruned = pruned
-	res.Warnings = append(res.Warnings, pruneWarnings...)
 	return res, nil
 }
 
@@ -313,7 +344,7 @@ func readOpenBotSkillsLock(providerRoot *safefs.Root) (map[string]struct{}, erro
 		return nil, fmt.Errorf("read %s: %w", OpenBotSkillsLockRel, readErr)
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
-		return map[string]struct{}{}, nil
+		return nil, fmt.Errorf("parse %s: lockfile is empty", OpenBotSkillsLockRel)
 	}
 	locked, parseErr := parseOpenBotSkillsLockJSON(raw)
 	if parseErr != nil {
@@ -322,78 +353,151 @@ func readOpenBotSkillsLock(providerRoot *safefs.Root) (map[string]struct{}, erro
 	return locked, nil
 }
 
-func parseOpenBotSkillsLockJSON(raw []byte) (map[string]struct{}, error) {
-	out := make(map[string]struct{})
-	addSlug := func(s string) {
-		s = strings.ToLower(strings.TrimSpace(s))
-		if s != "" {
-			out[s] = struct{}{}
-		}
-	}
-	parseSkillCollection := func(msg json.RawMessage) bool {
-		var bySlug map[string]json.RawMessage
-		if json.Unmarshal(msg, &bySlug) == nil && bySlug != nil {
-			for k := range bySlug {
-				addSlug(k)
-			}
-			return true
-		}
-		var arr []json.RawMessage
-		if json.Unmarshal(msg, &arr) == nil && arr != nil {
-			for _, elem := range arr {
-				var str string
-				if json.Unmarshal(elem, &str) == nil {
-					addSlug(str)
-					continue
-				}
-				var obj struct {
-					Slug string `json:"slug"`
-					Name string `json:"name"`
-					ID   string `json:"id"`
-				}
-				if json.Unmarshal(elem, &obj) == nil {
-					if obj.Slug != "" {
-						addSlug(obj.Slug)
-					} else if obj.Name != "" {
-						addSlug(obj.Name)
-					} else if obj.ID != "" {
-						addSlug(obj.ID)
-					}
-				}
-			}
-			return true
-		}
+func isOpenBotLockMetadataKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "version", "lockfileversion", "lockfile_version", "schema", "$schema", "updatedat", "updated_at", "generatedat", "generated_at", "createdat", "created_at":
+		return true
+	default:
 		return false
 	}
+}
 
-	var topObj map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &topObj); err == nil && topObj != nil {
-		matchedContainer := false
+func isValidSkillMapEntryValue(v json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(v))
+	if trimmed == "" {
+		return false
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var obj map[string]json.RawMessage
+		return json.Unmarshal(v, &obj) == nil && obj != nil
+	}
+	if strings.HasPrefix(trimmed, "\"") {
+		var s string
+		return json.Unmarshal(v, &s) == nil && strings.TrimSpace(s) != ""
+	}
+	return false
+}
+
+func parseOpenBotSkillsLockJSON(raw []byte) (map[string]struct{}, error) {
+	trimmedRaw := strings.TrimSpace(string(raw))
+	if trimmedRaw == "" {
+		return nil, errors.New("lockfile is empty")
+	}
+
+	out := make(map[string]struct{})
+	addSlug := func(s string) bool {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s == "" {
+			return false
+		}
+		out[s] = struct{}{}
+		return true
+	}
+
+	parseSkillCollection := func(msg json.RawMessage) error {
+		trimmed := strings.TrimSpace(string(msg))
+		switch {
+		case strings.HasPrefix(trimmed, "{"):
+			var bySlug map[string]json.RawMessage
+			if err := json.Unmarshal(msg, &bySlug); err != nil || bySlug == nil {
+				return errors.New("invalid skill map container")
+			}
+			for k, v := range bySlug {
+				if strings.TrimSpace(k) == "" {
+					return errors.New("empty skill slug key in map container")
+				}
+				if !isValidSkillMapEntryValue(v) {
+					return fmt.Errorf("unsupported value for skill %q", k)
+				}
+				addSlug(k)
+			}
+			return nil
+		case strings.HasPrefix(trimmed, "["):
+			var arr []json.RawMessage
+			if err := json.Unmarshal(msg, &arr); err != nil || arr == nil {
+				return errors.New("invalid skill array container")
+			}
+			for idx, elem := range arr {
+				et := strings.TrimSpace(string(elem))
+				switch {
+				case strings.HasPrefix(et, "\""):
+					var str string
+					if err := json.Unmarshal(elem, &str); err != nil || !addSlug(str) {
+						return fmt.Errorf("invalid string skill entry at index %d", idx)
+					}
+				case strings.HasPrefix(et, "{"):
+					var obj map[string]json.RawMessage
+					if err := json.Unmarshal(elem, &obj); err != nil || obj == nil {
+						return fmt.Errorf("invalid object skill entry at index %d", idx)
+					}
+					found := false
+					for _, field := range [...]string{"slug", "name", "id"} {
+						rawField, ok := obj[field]
+						if !ok {
+							continue
+						}
+						var s string
+						if err := json.Unmarshal(rawField, &s); err == nil && addSlug(s) {
+							found = true
+							break
+						}
+					}
+					if !found {
+						return fmt.Errorf("skill object at index %d missing valid slug, name, or id", idx)
+					}
+				default:
+					return fmt.Errorf("unsupported skill array element at index %d", idx)
+				}
+			}
+			return nil
+		default:
+			return errors.New("skill container must be a JSON object or array")
+		}
+	}
+
+	if strings.HasPrefix(trimmedRaw, "{") {
+		var topObj map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &topObj); err != nil || topObj == nil {
+			return nil, errors.New("invalid JSON object in skills-lock.json")
+		}
+		hasContainer := false
 		for _, key := range [...]string{"skills", "entries", "packages"} {
 			if sub, ok := topObj[key]; ok {
-				if parseSkillCollection(sub) {
-					matchedContainer = true
+				hasContainer = true
+				if err := parseSkillCollection(sub); err != nil {
+					return nil, fmt.Errorf("container %q: %w", key, err)
 				}
 			}
 		}
-		if matchedContainer {
+		if hasContainer {
+			for k := range topObj {
+				if k == "skills" || k == "entries" || k == "packages" || isOpenBotLockMetadataKey(k) {
+					continue
+				}
+				return nil, fmt.Errorf("unrecognized non-metadata key %q in skills-lock.json", k)
+			}
 			return out, nil
 		}
-		// Fallback for flat map lockfiles: {"my-skill": {...}} ignoring metadata keys.
+		// Fallback for flat map lockfiles: {"my-skill": {...}} ignoring known metadata keys.
 		for k, v := range topObj {
-			low := strings.ToLower(strings.TrimSpace(k))
-			if low == "version" || low == "lockfileversion" || low == "schema" || low == "updatedat" || low == "updated_at" {
+			if isOpenBotLockMetadataKey(k) {
 				continue
 			}
-			trimmed := strings.TrimSpace(string(v))
-			if strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "\"") {
-				addSlug(k)
+			if strings.TrimSpace(k) == "" {
+				return nil, errors.New("empty key in skills-lock.json")
 			}
+			if !isValidSkillMapEntryValue(v) {
+				return nil, fmt.Errorf("unrecognized non-metadata value for key %q in skills-lock.json", k)
+			}
+			addSlug(k)
 		}
 		return out, nil
 	}
 
-	if parseSkillCollection(raw) {
+	if strings.HasPrefix(trimmedRaw, "[") {
+		if err := parseSkillCollection(raw); err != nil {
+			return nil, err
+		}
 		return out, nil
 	}
 	return nil, errors.New("unsupported skills-lock.json structure")

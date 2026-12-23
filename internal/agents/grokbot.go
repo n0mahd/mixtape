@@ -729,14 +729,42 @@ func validatePushFileContent(rf coreagents.RemoteFile) error {
 	return nil
 }
 
+func hasDotDotSegment(raw string) bool {
+	for _, seg := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == '/' || r == '\\'
+	}) {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func isFilesystemRootPath(p string) bool {
+	clean := filepath.Clean(p)
+	if clean == "/" {
+		return true
+	}
+	if abs, err := filepath.Abs(clean); err == nil && filepath.Dir(abs) == abs {
+		return true
+	}
+	return false
+}
+
 func cleanLocalAgentDir(label, rawDir string) (string, error) {
 	trimmed := strings.TrimSpace(rawDir)
 	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
 		return "", fmt.Errorf("%s data directory is required", label)
 	}
+	if hasDotDotSegment(trimmed) {
+		return "", fmt.Errorf("%w: refusing %s directory containing parent traversal", safefs.ErrPathEscapes, label)
+	}
 	cleaned := filepath.Clean(trimmed)
 	if strings.HasPrefix(cleaned, "-") {
 		return "", fmt.Errorf("refusing %s data directory starting with '-'", label)
+	}
+	if isFilesystemRootPath(cleaned) {
+		return "", fmt.Errorf("refusing %s directory targeting filesystem root", label)
 	}
 	return cleaned, nil
 }

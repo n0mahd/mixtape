@@ -21,6 +21,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/core/scan"
 	"github.com/n0mahd/mixtape/internal/core/secret"
+	"github.com/n0mahd/mixtape/internal/git"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/webauth"
@@ -308,7 +309,7 @@ func (s *State) SetAgentWorkspaceSkills(
 	}
 
 	relConfig := path.Join(coreagents.WorkspacesDir, string(validSlug), coreagents.WorkspaceConfigFile)
-	commitMsg := fmt.Sprintf("Update %s agent workspace skills (%d)\n\nMixtape-Change: agent-skills\nMixtape-Agent: %s", validSlug, len(normalized), validSlug)
+	commitMsg := formatAgentSkillsCommitMessage(actor, validSlug, len(normalized))
 	repos := []store.RepoChange{{
 		Kind:    catalog.RepoKnowledge{},
 		Root:    s.Sources.Knowledge,
@@ -332,6 +333,39 @@ func (s *State) SetAgentWorkspaceSkills(
 		return store.ChangeOutcome{}, coreagents.WorkspaceConfig{}, http.StatusConflict, changeErr
 	}
 	return outcome, nextCfg, http.StatusOK, nil
+}
+
+func formatAgentSkillsCommitMessage(actor Actor, slug kernel.Slug, skillCount int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Update %s agent workspace skills (%d)\n\n%s: agent-skills\n%s: %s",
+		slug, skillCount, git.MixtapeTrailerKey, git.TrailerAgent, slug)
+	switch actor.Kind {
+	case ActorOwner:
+		// Owner browser saves carry Mixtape-Change: agent-skills without a CLI/MCP actor trailer.
+	case ActorCLI:
+		// Reuse git.WithCLITrailer's exact token-ID sanitization so both
+		// Mixtape-Change: agent-skills and Mixtape-Cli-Token: <id> land in git log.
+		cliMsg := git.WithCLITrailer("cli", actor.CLIAuth.ID)
+		prefix := git.MixtapeCLITokenTrailerKey + ": "
+		for _, line := range strings.Split(cliMsg, "\n") {
+			if strings.HasPrefix(line, prefix) {
+				b.WriteByte('\n')
+				b.WriteString(line)
+				break
+			}
+		}
+	case ActorAgent:
+		mcpMsg := git.WithMCPTrailer("mcp", actor.Machine)
+		prefix := git.MixtapeMachineTrailerKey + ": "
+		for _, line := range strings.Split(mcpMsg, "\n") {
+			if strings.HasPrefix(line, prefix) {
+				b.WriteByte('\n')
+				b.WriteString(line)
+				break
+			}
+		}
+	}
+	return b.String()
 }
 
 // HandleAdminAgentSkills serves `PUT /api/admin/agents/{slug}/skills`.

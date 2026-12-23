@@ -209,11 +209,15 @@ func TestCollectOpenBotSnapshotFullAndSecretRedaction(t *testing.T) {
 	if !ok {
 		t.Fatalf("missing INSTRUCTIONS.md in snapshot: %+v", snap.Files)
 	}
-	if !strings.Contains(instr.Content, "Ops Assistant") || !strings.Contains(instr.Content, "Keep replies concise") {
+	if !strings.Contains(instr.Content, "Keep replies concise") {
 		t.Fatalf("unexpected INSTRUCTIONS.md content:\n%s", instr.Content)
 	}
-	if strings.Contains(instr.Content, "Deleted Bot") {
-		t.Fatalf("deleted agent row must be excluded:\n%s", instr.Content)
+	profile, ok := byPath["agent-profile.md"]
+	if !ok || !strings.Contains(profile.Content, "Ops Assistant") {
+		t.Fatalf("unexpected agent-profile.md content: ok=%v content=%q", ok, profile.Content)
+	}
+	if strings.Contains(instr.Content, "Deleted Bot") || strings.Contains(profile.Content, "Deleted Bot") {
+		t.Fatalf("deleted agent row must be excluded:\ninstr=%s\nprofile=%s", instr.Content, profile.Content)
 	}
 
 	if _, hasDeploy := byPath["memory/deploy-checklist.md"]; !hasDeploy {
@@ -2568,5 +2572,281 @@ INSERT INTO projection_agents (agent_id, name, provider, workspace_path, agent_j
 	}
 	if !bytes.Equal(dbBefore, dbAfter) {
 		t.Fatalf("openbot.db was modified during OpenBotProvider.Push!")
+	}
+}
+
+func TestResolveOpenBotAgentWorkspaceHardening(t *testing.T) {
+	sqlite3Bin := requireSQLite3(t)
+	rootDir := t.TempDir()
+	fakeHome := filepath.Join(rootDir, "fake-home")
+	dataDir := filepath.Join(rootDir, "openbot-data")
+	goodWS := filepath.Join(rootDir, "ws-good")
+	symWS := filepath.Join(rootDir, "ws-symlink")
+	fileWS := filepath.Join(rootDir, "ws-regular-file")
+	for _, d := range []string{fakeHome, dataDir, goodWS, filepath.Join(dataDir, "workspace")} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	t.Setenv("HOME", fakeHome)
+	if err := os.Symlink(goodWS, symWS); err != nil {
+		t.Fatalf("symlink ws: %v", err)
+	}
+	if err := os.WriteFile(fileWS, []byte("not a dir"), 0o600); err != nil {
+		t.Fatalf("write regular file: %v", err)
+	}
+
+	dbPath := filepath.Join(dataDir, openbotDBFilename)
+	seedSQL := fmt.Sprintf(`
+CREATE TABLE projection_agents (
+  agent_id TEXT PRIMARY KEY,
+  name TEXT,
+  provider TEXT,
+  workspace_path TEXT,
+  agent_json TEXT
+);
+INSERT INTO projection_agents (agent_id, name, provider, workspace_path, agent_json) VALUES
+  ('ag-good', 'Good', 'codex', '%s', '{}'),
+  ('ag-dotdot-abs', 'DotDotAbs', 'codex', '%s/../ws-good', '{}'),
+  ('ag-dotdot-rel', 'DotDotRel', 'codex', '../ws-good', '{}'),
+  ('ag-root', 'Root', 'codex', '/', '{}'),
+  ('ag-home', 'Home', 'codex', '%s', '{}'),
+  ('ag-sym', 'Sym', 'codex', '%s', '{}'),
+  ('ag-file', 'File', 'codex', '%s', '{}');
+`, goodWS, goodWS, fakeHome, symWS, fileWS)
+	execSQLiteSeed(t, sqlite3Bin, dbPath, seedSQL)
+
+	// 1. Valid ExternalID resolves cleanly.
+	gotWS, gotProv, err := ResolveOpenBotAgentWorkspace(context.Background(), OpenBotCollectOptions{
+		DataDir:    dataDir,
+		ExternalID: "ag-good",
+		SQLite3Bin: sqlite3Bin,
+	})
+	if err != nil || gotWS != goodWS || gotProv != "codex" {
+		t.Fatalf("ResolveOpenBotAgentWorkspace(ag-good) = (%q, %q, %v), want (%q, codex, nil)", gotWS, gotProv, err, goodWS)
+	}
+
+	// 2. Reject ".." in absolute and relative opts.WorkspaceDir BEFORE filepath.Clean.
+	for _, badWS := range []string{
+		goodWS + "/../ws-good",
+		"../ws-good",
+		"sub/../ws-good",
+		"/",
+		"///",
+		fakeHome,
+		symWS,
+		fileWS,
+	} {
+		if ws, _, rErr := ResolveOpenBotAgentWorkspace(context.Background(), OpenBotCollectOptions{
+			DataDir:      dataDir,
+			WorkspaceDir: badWS,
+			SQLite3Bin:   sqlite3Bin,
+		}); rErr == nil {
+			t.Fatalf("expected ResolveOpenBotAgentWorkspace(WorkspaceDir=%q) to fail, got %q", badWS, ws)
+		}
+	}
+
+	// 3. Reject ".." (abs & rel), "/", $HOME, symlinked dir, and regular file in SQLite workspace_path.
+	for _, badID := range []string{"ag-dotdot-abs", "ag-dotdot-rel", "ag-root", "ag-home", "ag-sym", "ag-file"} {
+		if ws, _, rErr := ResolveOpenBotAgentWorkspace(context.Background(), OpenBotCollectOptions{
+			DataDir:    dataDir,
+			ExternalID: badID,
+			SQLite3Bin: sqlite3Bin,
+		}); rErr == nil {
+			t.Fatalf("expected ResolveOpenBotAgentWorkspace(ExternalID=%q) to fail, got %q", badID, ws)
+		}
+	}
+
+	// 4. Unmatched ExternalID MUST fail closed — never fall back to another agent or <DataDir>/workspace!
+	if ws, _, rErr := ResolveOpenBotAgentWorkspace(context.Background(), OpenBotCollectOptions{
+		DataDir:    dataDir,
+		ExternalID: "ag-does-not-exist",
+		SQLite3Bin: sqlite3Bin,
+	}); rErr == nil {
+		t.Fatalf("expected unmatched ExternalID to fail closed, got %q", ws)
+	}
+
+	// Single-agent DB with unmatched ExternalID must ALSO fail closed (not fall back to the single agent or <DataDir>/workspace).
+	singleDataDir := filepath.Join(rootDir, "single-openbot-data")
+	if mkErr := os.MkdirAll(filepath.Join(singleDataDir, "workspace"), 0o750); mkErr != nil {
+		t.Fatalf("mkdir single workspace: %v", mkErr)
+	}
+	execSQLiteSeed(t, sqlite3Bin, filepath.Join(singleDataDir, openbotDBFilename), fmt.Sprintf(`
+CREATE TABLE projection_agents (agent_id TEXT PRIMARY KEY, name TEXT, provider TEXT, workspace_path TEXT, agent_json TEXT);
+INSERT INTO projection_agents VALUES ('ag-only', 'Only', 'claude', '%s', '{}');
+`, goodWS))
+	if ws, _, rErr := ResolveOpenBotAgentWorkspace(context.Background(), OpenBotCollectOptions{
+		DataDir:    singleDataDir,
+		ExternalID: "ag-wrong-id",
+		SQLite3Bin: sqlite3Bin,
+	}); rErr == nil {
+		t.Fatalf("expected single-agent DB unmatched ExternalID to fail closed, got %q", ws)
+	}
+
+	// 5. Fallback <DataDir>/workspace being a symlink MUST be refused.
+	symFallbackData := filepath.Join(rootDir, "sym-fallback-data")
+	if mkErr := os.MkdirAll(symFallbackData, 0o750); mkErr != nil {
+		t.Fatalf("mkdir symFallbackData: %v", mkErr)
+	}
+	if slErr := os.Symlink(goodWS, filepath.Join(symFallbackData, "workspace")); slErr != nil {
+		t.Fatalf("symlink fallback workspace: %v", slErr)
+	}
+	if ws, _, rErr := ResolveOpenBotAgentWorkspace(context.Background(), OpenBotCollectOptions{
+		DataDir:    symFallbackData,
+		SQLite3Bin: sqlite3Bin,
+	}); !errors.Is(rErr, safefs.ErrSymlink) {
+		t.Fatalf("expected ErrSymlink for symlinked <DataDir>/workspace fallback, got ws=%q err=%v", ws, rErr)
+	}
+}
+
+func TestOpenBotInstructionsPushFetchRoundTrip(t *testing.T) {
+	sqlite3Bin := requireSQLite3(t)
+	rootDir := t.TempDir()
+	dataDir := filepath.Join(rootDir, "openbot-data")
+	wsA := filepath.Join(rootDir, "ws-a")
+	wsB := filepath.Join(rootDir, "ws-b")
+	for _, d := range []string{dataDir, wsA, wsB} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	dbPath := filepath.Join(dataDir, openbotDBFilename)
+	seedSQL := fmt.Sprintf(`
+CREATE TABLE projection_agents (
+  agent_id TEXT PRIMARY KEY,
+  name TEXT,
+  provider TEXT,
+  model TEXT,
+  role TEXT,
+  system_prompt TEXT,
+  workspace_path TEXT,
+  agent_json TEXT
+);
+INSERT INTO projection_agents VALUES
+  ('ag-a', 'Alpha', 'codex', 'gpt-5', 'Engineer', 'DB system prompt for Alpha.', '%s', '{}'),
+  ('ag-b', 'Beta', 'claude', 'claude-sonnet', 'Reviewer', 'DB system prompt for Beta.', '%s', '{}');
+`, wsA, wsB)
+	execSQLiteSeed(t, sqlite3Bin, dbPath, seedSQL)
+
+	prov := &OpenBotProvider{
+		DataDir:    dataDir,
+		BackupDir:  filepath.Join(rootDir, "replaced"),
+		SQLite3Bin: sqlite3Bin,
+		Now:        func() time.Time { return time.Unix(1700002000, 0) },
+	}
+	cfgA := coreagents.WorkspaceConfig{
+		Slug:       "alpha",
+		Provider:   coreagents.ProviderOpenBot,
+		Mode:       coreagents.SyncModeTwoWay,
+		ExternalID: "ag-a",
+	}
+	cfgB := coreagents.WorkspaceConfig{
+		Slug:       "beta",
+		Provider:   coreagents.ProviderOpenBot,
+		Mode:       coreagents.SyncModeTwoWay,
+		ExternalID: "ag-b",
+	}
+
+	findFile := func(t *testing.T, snap coreagents.RemoteSnapshot, rel string) coreagents.RemoteFile {
+		t.Helper()
+		for _, f := range snap.Files {
+			if f.RelPath == rel {
+				return f
+			}
+		}
+		t.Fatalf("snapshot missing %s: %+v", rel, snap.Files)
+		return coreagents.RemoteFile{}
+	}
+
+	// 1. Push raw INSTRUCTIONS.md -> Fetch -> exact byte-for-byte & SHA256 match (zero wrapper, zero drift).
+	pushedV1 := "# Alpha Workspace Rules\n\n- Always verify before shipping.\n- Keep diffs focused.\n"
+	if err := prov.Push(context.Background(), cfgA, nil, []coreagents.RemoteFile{
+		{RelPath: coreagents.InstructionsFile, Kind: coreagents.FileKindInstruction, Content: pushedV1},
+	}); err != nil {
+		t.Fatalf("Push(ag-a v1): %v", err)
+	}
+	snapA1, err := prov.Fetch(context.Background(), cfgA, nil)
+	if err != nil {
+		t.Fatalf("Fetch(ag-a v1): %v", err)
+	}
+	gotInstr1 := findFile(t, snapA1, coreagents.InstructionsFile)
+	if gotInstr1.Content != pushedV1 {
+		t.Fatalf("Push->Fetch content drift:\ngot:  %q\nwant: %q", gotInstr1.Content, pushedV1)
+	}
+	if gotInstr1.SHA256 != coreagents.ContentSHA256(pushedV1) {
+		t.Fatalf("Push->Fetch SHA256 drift: got %q, want %q", gotInstr1.SHA256, coreagents.ContentSHA256(pushedV1))
+	}
+	// DB profile metadata is still preserved cleanly in read-only agent-profile.md.
+	gotProfile := findFile(t, snapA1, "agent-profile.md")
+	if !strings.Contains(gotProfile.Content, "Alpha") || !strings.Contains(gotProfile.Content, "DB system prompt for Alpha.") {
+		t.Fatalf("expected agent-profile.md to preserve DB metadata, got:\n%s", gotProfile.Content)
+	}
+
+	// Second Push->Fetch cycle with the fetched content stays byte-for-byte identical (zero double-wrapping).
+	if pErr := prov.Push(context.Background(), cfgA, nil, []coreagents.RemoteFile{gotInstr1}); pErr != nil {
+		t.Fatalf("Push(ag-a repeat): %v", pErr)
+	}
+	snapA2, err := prov.Fetch(context.Background(), cfgA, nil)
+	if err != nil {
+		t.Fatalf("Fetch(ag-a repeat): %v", err)
+	}
+	gotInstr2 := findFile(t, snapA2, coreagents.InstructionsFile)
+	if gotInstr2.Content != pushedV1 || gotInstr2.SHA256 != gotInstr1.SHA256 {
+		t.Fatalf("repeat Push->Fetch drifted:\ngot:  %q (%s)\nwant: %q (%s)", gotInstr2.Content, gotInstr2.SHA256, pushedV1, gotInstr1.SHA256)
+	}
+
+	// 2. Existing CLAUDE.md (no AGENTS.md): Push -> Fetch round-trip uses CLAUDE.md with zero drift.
+	if wErr := os.WriteFile(filepath.Join(wsB, "CLAUDE.md"), []byte("# Initial Claude\n"), 0o600); wErr != nil {
+		t.Fatalf("seed wsB CLAUDE.md: %v", wErr)
+	}
+	pushedClaude := "# Updated Claude Rules\n\nFocus on security reviews.\n"
+	if pErr := prov.Push(context.Background(), cfgB, nil, []coreagents.RemoteFile{
+		{RelPath: coreagents.InstructionsFile, Kind: coreagents.FileKindInstruction, Content: pushedClaude},
+	}); pErr != nil {
+		t.Fatalf("Push(ag-b CLAUDE.md): %v", pErr)
+	}
+	if _, lErr := os.Lstat(filepath.Join(wsB, "AGENTS.md")); !os.IsNotExist(lErr) {
+		t.Fatalf("AGENTS.md must not be created when CLAUDE.md exists")
+	}
+	snapB, err := prov.Fetch(context.Background(), cfgB, nil)
+	if err != nil {
+		t.Fatalf("Fetch(ag-b): %v", err)
+	}
+	gotClaude := findFile(t, snapB, coreagents.InstructionsFile)
+	if gotClaude.Content != pushedClaude || gotClaude.SHA256 != coreagents.ContentSHA256(pushedClaude) {
+		t.Fatalf("CLAUDE.md Push->Fetch drift:\ngot:  %q (%s)\nwant: %q (%s)", gotClaude.Content, gotClaude.SHA256, pushedClaude, coreagents.ContentSHA256(pushedClaude))
+	}
+
+	// 3. Initial Fetch when no AGENTS.md exists yet -> Edit -> Push -> Fetch: ZERO double-wrapping!
+	wsC := filepath.Join(rootDir, "ws-c")
+	if mkErr := os.MkdirAll(wsC, 0o750); mkErr != nil {
+		t.Fatalf("mkdir wsC: %v", mkErr)
+	}
+	execSQLiteSeed(t, sqlite3Bin, dbPath, fmt.Sprintf(`
+INSERT INTO projection_agents VALUES
+  ('ag-c', 'Gamma', 'codex', 'gpt-5', 'Analyst', 'Initial DB prompt.', '%s', '{}');
+`, wsC))
+	cfgC := coreagents.WorkspaceConfig{Slug: "gamma", Provider: coreagents.ProviderOpenBot, Mode: coreagents.SyncModeTwoWay, ExternalID: "ag-c"}
+	snapC0, err := prov.Fetch(context.Background(), cfgC, nil)
+	if err != nil {
+		t.Fatalf("Fetch(ag-c initial): %v", err)
+	}
+	editedC := findFile(t, snapC0, coreagents.InstructionsFile).Content + "\nExtra user instruction.\n"
+	if pErr := prov.Push(context.Background(), cfgC, nil, []coreagents.RemoteFile{
+		{RelPath: coreagents.InstructionsFile, Kind: coreagents.FileKindInstruction, Content: editedC},
+	}); pErr != nil {
+		t.Fatalf("Push(ag-c edited): %v", pErr)
+	}
+	snapC1, err := prov.Fetch(context.Background(), cfgC, nil)
+	if err != nil {
+		t.Fatalf("Fetch(ag-c post-push): %v", err)
+	}
+	gotC1 := findFile(t, snapC1, coreagents.InstructionsFile)
+	if gotC1.Content != editedC || gotC1.SHA256 != coreagents.ContentSHA256(editedC) {
+		t.Fatalf("initial-DB Push->Fetch drifted or double-wrapped:\ngot:  %q\nwant: %q", gotC1.Content, editedC)
+	}
+	if strings.Count(gotC1.Content, "# OpenBot Instructions") != 1 {
+		t.Fatalf("expected zero double-wrapping of # OpenBot Instructions, got:\n%s", gotC1.Content)
 	}
 }

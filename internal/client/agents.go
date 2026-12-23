@@ -1057,10 +1057,12 @@ func syncAgentNativeSkills(
 	}
 	skillCatalog := buildSyncedLocalSkillCatalog(paths)
 	changed := 0
+	var errs []error
 
 	for _, entry := range cfg.Agents {
 		if ctx.Err() != nil {
-			return changed, ctx.Err()
+			errs = append(errs, ctx.Err())
+			return changed, errors.Join(errs...)
 		}
 		if !entry.AllowPush {
 			continue
@@ -1074,7 +1076,11 @@ func syncAgentNativeSkills(
 		}
 
 		wsCfg, wsPresent, wsErr := loadSyncedWorkspaceConfig(paths, slug)
-		if wsErr != nil || !wsPresent || wsCfg.Paused || wsCfg.Mode != coreagents.SyncModeTwoWay {
+		if wsErr != nil {
+			errs = append(errs, fmt.Errorf("agent %s: %w", slug, wsErr))
+			continue
+		}
+		if !wsPresent || wsCfg.Paused || wsCfg.Mode != coreagents.SyncModeTwoWay {
 			continue
 		}
 
@@ -1082,6 +1088,7 @@ func syncAgentNativeSkills(
 		if strings.TrimSpace(entry.Provider) != "" {
 			parsed, pErr := coreagents.ParseProviderKind(entry.Provider)
 			if pErr != nil {
+				errs = append(errs, fmt.Errorf("agent %s: %w", slug, pErr))
 				continue
 			}
 			entryProv = parsed
@@ -1098,9 +1105,9 @@ func syncAgentNativeSkills(
 			if !okData && wsDir == "" {
 				continue
 			}
-			extID := strings.TrimSpace(entry.ExternalID)
+			extID := strings.TrimSpace(wsCfg.ExternalID)
 			if extID == "" {
-				extID = wsCfg.ExternalID
+				extID = strings.TrimSpace(entry.ExternalID)
 			}
 			resolvedWS, dbProvName, resErr := agents.ResolveOpenBotAgentWorkspace(ctx, agents.OpenBotCollectOptions{
 				DataDir:      dataDir,
@@ -1110,7 +1117,11 @@ func syncAgentNativeSkills(
 				Slug:         string(wsCfg.Slug),
 				SQLite3Bin:   sqlite3Bin,
 			})
-			if resErr != nil || resolvedWS == "" {
+			if resErr != nil {
+				errs = append(errs, fmt.Errorf("agent %s: %w", slug, resErr))
+				continue
+			}
+			if resolvedWS == "" {
 				continue
 			}
 			providerRoot = resolvedWS
@@ -1133,11 +1144,12 @@ func syncAgentNativeSkills(
 			SkillCatalog: skillCatalog,
 		})
 		if syncErr != nil {
+			errs = append(errs, fmt.Errorf("agent %s: %w", slug, syncErr))
 			continue
 		}
 		changed += len(res.Written) + len(res.Pruned)
 	}
-	return changed, nil
+	return changed, errors.Join(errs...)
 }
 
 // sanitizeLocalPushAckError maps local push errors to calm, secret-free,
@@ -1235,7 +1247,12 @@ func runAgentSyncLoopWith(ctx context.Context, paths Paths, httpClient *HubHTTPC
 			if applied, pushErr := runPendingAgentPushes(ctx, paths, freshCfg, httpClient, ""); pushErr == nil && applied > 0 {
 				ranAny = true
 			}
-			if synced, skillErr := syncAgentNativeSkills(ctx, paths, freshCfg, "", ""); skillErr == nil && synced > 0 {
+			if synced, skillErr := syncAgentNativeSkills(ctx, paths, freshCfg, "", ""); skillErr != nil {
+				writeFmt(os.Stderr, "agent native skills sync error: %v\n", skillErr)
+				if synced > 0 {
+					ranAny = true
+				}
+			} else if synced > 0 {
 				ranAny = true
 			}
 		}

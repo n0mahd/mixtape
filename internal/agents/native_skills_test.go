@@ -493,3 +493,320 @@ func TestSyncAgentNativeSkillsSymlinkRefusal(t *testing.T) {
 		t.Fatalf("expected symlinked source skill skipped, got %+v", resBadSrc)
 	}
 }
+
+func TestSyncAgentNativeSkillsOpenBotProviderSwitchPrunesInactiveDir(t *testing.T) {
+	catRoot := t.TempDir()
+	catalog := map[kernel.Slug]string{
+		"skill-a": seedTestSkill(t, catRoot, "skill-a", map[string]string{"SKILL.md": "# Skill A\n"}),
+		"skill-b": seedTestSkill(t, catRoot, "skill-b", map[string]string{"SKILL.md": "# Skill B\n"}),
+	}
+
+	wsDir := t.TempDir()
+	claudeSkills := filepath.Join(wsDir, ".claude", "skills")
+	agentsSkills := filepath.Join(wsDir, ".agents", "skills")
+
+	// Seed protected skills in both directories that must NEVER be pruned across provider switches.
+	seedProtected := func(baseDir string) {
+		t.Helper()
+		obDir := filepath.Join(baseDir, "ob-native")
+		userDir := filepath.Join(baseDir, "handcrafted")
+		otherWSDir := filepath.Join(baseDir, "other-ws-skill")
+		for _, d := range []string{obDir, userDir, otherWSDir} {
+			if err := os.MkdirAll(d, 0o750); err != nil {
+				t.Fatalf("mkdir %s: %v", d, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(obDir, "SKILL.md"), []byte("# OB\n"), 0o600); err != nil {
+			t.Fatalf("write ob SKILL.md: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(obDir, OpenBotSkillMarkerFile), []byte(`{}`), 0o600); err != nil {
+			t.Fatalf("write ob marker: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(userDir, "SKILL.md"), []byte("# User\n"), 0o600); err != nil {
+			t.Fatalf("write user SKILL.md: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(otherWSDir, "SKILL.md"), []byte("# Other\n"), 0o600); err != nil {
+			t.Fatalf("write other SKILL.md: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(otherWSDir, MixtapeSkillMarkerFile), []byte(`{"managed_by":"mixtape","slug":"other-ws-skill","workspace":"another-agent","sha256":"abc"}`), 0o600); err != nil {
+			t.Fatalf("write other marker: %v", err)
+		}
+	}
+	seedProtected(claudeSkills)
+	seedProtected(agentsSkills)
+
+	// 1. Start on ProviderName = "claude" -> writes skill-a into .claude/skills.
+	res1, err := SyncAgentNativeSkills(context.Background(), NativeSkillSyncOptions{
+		Workspace: coreagents.WorkspaceConfig{
+			Slug:         "ob-switch",
+			Provider:     coreagents.ProviderOpenBot,
+			ProviderName: "claude",
+			Mode:         coreagents.SyncModeTwoWay,
+			Skills:       []kernel.Slug{"skill-a"},
+		},
+		ProviderRoot: wsDir,
+		SkillCatalog: catalog,
+	})
+	if err != nil {
+		t.Fatalf("initial claude sync: %v", err)
+	}
+	if !slices.Equal(res1.Written, []string{"skill-a"}) {
+		t.Fatalf("res1.Written = %v, want [skill-a]", res1.Written)
+	}
+
+	// 2. Switch "claude" -> "codex": writes skill-a into .agents/skills AND prunes stale skill-a from .claude/skills!
+	res2, err := SyncAgentNativeSkills(context.Background(), NativeSkillSyncOptions{
+		Workspace: coreagents.WorkspaceConfig{
+			Slug:         "ob-switch",
+			Provider:     coreagents.ProviderOpenBot,
+			ProviderName: "codex",
+			Mode:         coreagents.SyncModeTwoWay,
+			Skills:       []kernel.Slug{"skill-a"},
+		},
+		ProviderRoot: wsDir,
+		SkillCatalog: catalog,
+	})
+	if err != nil {
+		t.Fatalf("claude->codex sync: %v", err)
+	}
+	if !slices.Equal(res2.Written, []string{"skill-a"}) || !slices.Equal(res2.Pruned, []string{"skill-a"}) {
+		t.Fatalf("claude->codex res2 = %+v, want Written=[skill-a] Pruned=[skill-a]", res2)
+	}
+	if _, statErr := os.Lstat(filepath.Join(claudeSkills, "skill-a")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected stale skill-a pruned from .claude/skills")
+	}
+	if _, statErr := os.Stat(filepath.Join(agentsSkills, "skill-a", "SKILL.md")); statErr != nil {
+		t.Fatalf("expected skill-a in .agents/skills: %v", statErr)
+	}
+
+	// 3. Switch "codex" -> "claude" with skill-b: writes skill-b into .claude/skills AND prunes skill-a from .agents/skills!
+	res3, err := SyncAgentNativeSkills(context.Background(), NativeSkillSyncOptions{
+		Workspace: coreagents.WorkspaceConfig{
+			Slug:         "ob-switch",
+			Provider:     coreagents.ProviderOpenBot,
+			ProviderName: "claude",
+			Mode:         coreagents.SyncModeTwoWay,
+			Skills:       []kernel.Slug{"skill-b"},
+		},
+		ProviderRoot: wsDir,
+		SkillCatalog: catalog,
+	})
+	if err != nil {
+		t.Fatalf("codex->claude sync: %v", err)
+	}
+	if !slices.Equal(res3.Written, []string{"skill-b"}) || !slices.Equal(res3.Pruned, []string{"skill-a"}) {
+		t.Fatalf("codex->claude res3 = %+v, want Written=[skill-b] Pruned=[skill-a]", res3)
+	}
+	if _, statErr := os.Lstat(filepath.Join(agentsSkills, "skill-a")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected stale skill-a pruned from .agents/skills")
+	}
+
+	// 4. Switch "claude" -> "" (default -> .agents/skills) with Skills = nil on a fresh ws where .agents/skills does not exist:
+	//    must STILL prune stale skill-b from inactive .claude/skills without creating .agents/skills!
+	wsEmptyActive := t.TempDir()
+	if _, sErr := SyncAgentNativeSkills(context.Background(), NativeSkillSyncOptions{
+		Workspace:    coreagents.WorkspaceConfig{Slug: "ob-empty", Provider: coreagents.ProviderOpenBot, ProviderName: "claude", Mode: coreagents.SyncModeTwoWay, Skills: []kernel.Slug{"skill-b"}},
+		ProviderRoot: wsEmptyActive,
+		SkillCatalog: catalog,
+	}); sErr != nil {
+		t.Fatalf("seed wsEmptyActive: %v", sErr)
+	}
+	res4, err := SyncAgentNativeSkills(context.Background(), NativeSkillSyncOptions{
+		Workspace:    coreagents.WorkspaceConfig{Slug: "ob-empty", Provider: coreagents.ProviderOpenBot, ProviderName: "", Mode: coreagents.SyncModeTwoWay, Skills: nil},
+		ProviderRoot: wsEmptyActive,
+		SkillCatalog: catalog,
+	})
+	if err != nil {
+		t.Fatalf("claude->empty(no skills) sync: %v", err)
+	}
+	if !slices.Equal(res4.Pruned, []string{"skill-b"}) {
+		t.Fatalf("expected skill-b pruned from inactive .claude/skills, got %+v", res4)
+	}
+	if _, statErr := os.Lstat(filepath.Join(wsEmptyActive, ".agents", "skills")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected empty active .agents/skills not created")
+	}
+
+	// 5. Verify all protected dirs in both .claude/skills and .agents/skills stayed untouched.
+	for _, base := range []string{claudeSkills, agentsSkills} {
+		for _, protected := range []string{"ob-native", "handcrafted", "other-ws-skill"} {
+			if _, statErr := os.Stat(filepath.Join(base, protected, "SKILL.md")); statErr != nil {
+				t.Fatalf("protected skill %s/%s was removed or damaged: %v", base, protected, statErr)
+			}
+		}
+	}
+
+	// 6. Symlinked inactive alternate directory fails closed with ErrSymlink.
+	wsAltSym := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(wsAltSym, ".claude"), 0o750); err != nil {
+		t.Fatalf("mkdir .claude: %v", err)
+	}
+	if err := os.Symlink(t.TempDir(), filepath.Join(wsAltSym, ".claude", "skills")); err != nil {
+		t.Fatalf("symlink alt .claude/skills: %v", err)
+	}
+	if _, err := SyncAgentNativeSkills(context.Background(), NativeSkillSyncOptions{
+		Workspace:    coreagents.WorkspaceConfig{Slug: "ob-alt-sym", Provider: coreagents.ProviderOpenBot, ProviderName: "codex", Mode: coreagents.SyncModeTwoWay, Skills: []kernel.Slug{"skill-a"}},
+		ProviderRoot: wsAltSym,
+		SkillCatalog: catalog,
+	}); !errors.Is(err, safefs.ErrSymlink) {
+		t.Fatalf("expected ErrSymlink for symlinked inactive .claude/skills, got %v", err)
+	}
+}
+
+func TestSyncAgentNativeSkillsMalformedSkillsLockFailClosed(t *testing.T) {
+	catRoot := t.TempDir()
+	catalog := map[kernel.Slug]string{
+		"skill-a": seedTestSkill(t, catRoot, "skill-a", map[string]string{"SKILL.md": "# A\n"}),
+	}
+
+	malformed := []struct {
+		name string
+		body string
+	}{
+		{name: "empty", body: ""},
+		{name: "whitespace_only", body: "   \n\t  "},
+		{name: "invalid_json", body: "{not-json"},
+		{name: "top_null", body: "null"},
+		{name: "top_number", body: "123"},
+		{name: "top_string", body: `"skill-a"`},
+		{name: "skills_null", body: `{"version":1,"skills":null}`},
+		{name: "skills_number", body: `{"skills":123}`},
+		{name: "skills_string", body: `{"skills":"skill-a"}`},
+		{name: "entries_null", body: `{"entries":null}`},
+		{name: "packages_bool", body: `{"packages":true}`},
+		{name: "array_number_elem", body: `[123]`},
+		{name: "array_unknown_obj", body: `[{"package":"foo"}]`},
+		{name: "skills_array_number", body: `{"skills":[123]}`},
+		{name: "skills_array_unknown_obj", body: `{"skills":[{"package":"foo"}]}`},
+		{name: "skills_array_empty_str", body: `{"skills":[""]}`},
+		{name: "skills_map_null_val", body: `{"skills":{"skill-a":null}}`},
+		{name: "skills_map_num_val", body: `{"skills":{"skill-a":42}}`},
+		{name: "unrecognized_container", body: `{"unknown_bucket":["skill-a"]}`},
+		{name: "flat_map_number_val", body: `{"skill-a":123}`},
+		{name: "flat_map_null_val", body: `{"skill-a":null}`},
+		{name: "flat_map_bool_val", body: `{"skill-a":true}`},
+		{name: "extra_non_metadata_alongside_skills", body: `{"skills":{},"extra":["skill-a"]}`},
+	}
+
+	for _, tc := range malformed {
+		t.Run("reject_"+tc.name, func(t *testing.T) {
+			wsDir := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(wsDir, ".openbot"), 0o750); err != nil {
+				t.Fatalf("mkdir .openbot: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(wsDir, ".openbot", "skills-lock.json"), []byte(tc.body), 0o600); err != nil {
+				t.Fatalf("write lockfile: %v", err)
+			}
+			if _, err := SyncAgentNativeSkills(context.Background(), NativeSkillSyncOptions{
+				Workspace: coreagents.WorkspaceConfig{
+					Slug:     "ob-lock",
+					Provider: coreagents.ProviderOpenBot,
+					Mode:     coreagents.SyncModeTwoWay,
+					Skills:   []kernel.Slug{"skill-a"},
+				},
+				ProviderRoot: wsDir,
+				SkillCatalog: catalog,
+			}); err == nil {
+				t.Fatalf("expected malformed skills-lock.json (%s: %q) to fail closed", tc.name, tc.body)
+			}
+		})
+	}
+
+	// Valid lockfile formats must still parse and lock the expected slugs.
+	validCases := []struct {
+		name string
+		body string
+		want []string
+	}{
+		{name: "empty_obj", body: `{}`, want: nil},
+		{name: "skills_map", body: `{"version":1,"skills":{"skill-a":{"source":"openbot"}}}`, want: []string{"skill-a"}},
+		{name: "skills_array_mixed", body: `{"version":1,"skills":["s1",{"slug":"s2"},{"name":"s3"},{"id":"s4"}]}`, want: []string{"s1", "s2", "s3", "s4"}},
+		{name: "entries_array", body: `{"entries":[{"name":"e1"}]}`, want: []string{"e1"}},
+		{name: "packages_map_str", body: `{"packages":{"p1":"1.0.0"}}`, want: []string{"p1"}},
+		{name: "top_array", body: `["a1","a2"]`, want: []string{"a1", "a2"}},
+		{name: "flat_map", body: `{"version":1,"my-skill":{"source":"openbot"}}`, want: []string{"my-skill"}},
+	}
+	for _, tc := range validCases {
+		t.Run("accept_"+tc.name, func(t *testing.T) {
+			got, err := parseOpenBotSkillsLockJSON([]byte(tc.body))
+			if err != nil {
+				t.Fatalf("parseOpenBotSkillsLockJSON(%s) unexpected error: %v", tc.name, err)
+			}
+			if len(got) != len(tc.want) {
+				t.Fatalf("parsed %v, want %v", got, tc.want)
+			}
+			for _, w := range tc.want {
+				if _, ok := got[w]; !ok {
+					t.Fatalf("missing expected locked slug %q in %v", w, got)
+				}
+			}
+		})
+	}
+}
+
+func TestSyncAgentNativeSkillsSharedRootCrossWorkspaceIsolation(t *testing.T) {
+	catRoot := t.TempDir()
+	catalog := map[kernel.Slug]string{
+		"skill-a": seedTestSkill(t, catRoot, "skill-a", map[string]string{"SKILL.md": "# Skill A\n"}),
+		"skill-b": seedTestSkill(t, catRoot, "skill-b", map[string]string{"SKILL.md": "# Skill B\n"}),
+	}
+
+	for _, tc := range []struct {
+		name     string
+		provider coreagents.ProviderKind
+	}{
+		{name: "grokbot_shared_root", provider: coreagents.ProviderGrokBot},
+		{name: "muse_shared_root", provider: coreagents.ProviderMuse},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sharedRoot := t.TempDir()
+			skillsDir := filepath.Join(sharedRoot, "skills")
+
+			// Workspace A installs skill-a.
+			if resA, err := SyncAgentNativeSkills(context.Background(), NativeSkillSyncOptions{
+				Workspace:    coreagents.WorkspaceConfig{Slug: "ws-alpha", Provider: tc.provider, Mode: coreagents.SyncModeTwoWay, Skills: []kernel.Slug{"skill-a"}},
+				ProviderRoot: sharedRoot,
+				SkillCatalog: catalog,
+			}); err != nil || !slices.Equal(resA.Written, []string{"skill-a"}) {
+				t.Fatalf("ws-alpha initial sync = (%+v, %v)", resA, err)
+			}
+
+			// Workspace B installs skill-b into the SAME shared skills/ root without pruning ws-alpha's skill-a.
+			if resB, err := SyncAgentNativeSkills(context.Background(), NativeSkillSyncOptions{
+				Workspace:    coreagents.WorkspaceConfig{Slug: "ws-beta", Provider: tc.provider, Mode: coreagents.SyncModeTwoWay, Skills: []kernel.Slug{"skill-b"}},
+				ProviderRoot: sharedRoot,
+				SkillCatalog: catalog,
+			}); err != nil || !slices.Equal(resB.Written, []string{"skill-b"}) || len(resB.Pruned) != 0 {
+				t.Fatalf("ws-beta initial sync = (%+v, %v)", resB, err)
+			}
+
+			// Workspace A removes its LAST skill (Skills: nil) -> prunes ONLY skill-a; ws-beta's skill-b stays intact!
+			resAEmpty, err := SyncAgentNativeSkills(context.Background(), NativeSkillSyncOptions{
+				Workspace:    coreagents.WorkspaceConfig{Slug: "ws-alpha", Provider: tc.provider, Mode: coreagents.SyncModeTwoWay, Skills: nil},
+				ProviderRoot: sharedRoot,
+				SkillCatalog: catalog,
+			})
+			if err != nil {
+				t.Fatalf("ws-alpha empty sync: %v", err)
+			}
+			if !slices.Equal(resAEmpty.Pruned, []string{"skill-a"}) {
+				t.Fatalf("ws-alpha empty sync Pruned = %v, want [skill-a]", resAEmpty.Pruned)
+			}
+			if _, statErr := os.Lstat(filepath.Join(skillsDir, "skill-a")); !os.IsNotExist(statErr) {
+				t.Fatalf("expected skill-a pruned when removed by owning ws-alpha")
+			}
+			if got, rErr := os.ReadFile(filepath.Join(skillsDir, "skill-b", "SKILL.md")); rErr != nil || string(got) != "# Skill B\n" { //nolint:gosec // test file
+				t.Fatalf("ws-beta skill-b must NOT be pruned by ws-alpha: got=%q err=%v", string(got), rErr)
+			}
+
+			// Workspace B removes its last skill -> prunes skill-b cleanly.
+			resBEmpty, err := SyncAgentNativeSkills(context.Background(), NativeSkillSyncOptions{
+				Workspace:    coreagents.WorkspaceConfig{Slug: "ws-beta", Provider: tc.provider, Mode: coreagents.SyncModeTwoWay, Skills: nil},
+				ProviderRoot: sharedRoot,
+				SkillCatalog: catalog,
+			})
+			if err != nil || !slices.Equal(resBEmpty.Pruned, []string{"skill-b"}) {
+				t.Fatalf("ws-beta empty sync = (%+v, %v)", resBEmpty, err)
+			}
+		})
+	}
+}

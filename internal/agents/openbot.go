@@ -314,7 +314,16 @@ func ResolveOpenBotAgentWorkspace(ctx context.Context, opts OpenBotCollectOption
 	}
 
 	if cleanWorkspace != "" {
-		return cleanWorkspace, providerName, nil
+		validWS, vErr := validateResolvedOpenBotWorkspaceDir(cleanWorkspace)
+		if vErr != nil {
+			return "", providerName, vErr
+		}
+		return validWS, providerName, nil
+	}
+
+	extID := strings.TrimSpace(opts.ExternalID)
+	if extID != "" && matchedAgent == nil {
+		return "", "", fmt.Errorf("openbot agent external_id %q not found in projection_agents", extID)
 	}
 
 	if matchedAgent != nil && matchedAgent.workspacePath != "" {
@@ -322,7 +331,11 @@ func ResolveOpenBotAgentWorkspace(ctx context.Context, opts OpenBotCollectOption
 		if !ok {
 			return "", providerName, errors.New("openbot agent workspace_path is invalid")
 		}
-		return resolved, providerName, nil
+		validWS, vErr := validateResolvedOpenBotWorkspaceDir(resolved)
+		if vErr != nil {
+			return "", providerName, vErr
+		}
+		return validWS, providerName, nil
 	}
 
 	if len(allAgents) > 1 {
@@ -340,7 +353,44 @@ func ResolveOpenBotAgentWorkspace(ctx context.Context, opts OpenBotCollectOption
 	if fallback == "" {
 		return "", providerName, errors.New("openbot workspace directory could not be resolved safely")
 	}
-	return fallback, providerName, nil
+	validWS, vErr := validateResolvedOpenBotWorkspaceDir(fallback)
+	if vErr != nil {
+		return "", providerName, vErr
+	}
+	return validWS, providerName, nil
+}
+
+func validateResolvedOpenBotWorkspaceDir(dir string) (string, error) {
+	if dir == "" || strings.ContainsRune(dir, 0) {
+		return "", errors.New("openbot workspace directory could not be resolved safely")
+	}
+	if hasDotDotSegment(dir) {
+		return "", fmt.Errorf("%w: refusing openbot workspace directory containing parent traversal", safefs.ErrPathEscapes)
+	}
+	clean := filepath.Clean(dir)
+	if strings.HasPrefix(clean, "-") {
+		return "", errors.New("refusing openbot workspace directory starting with '-'")
+	}
+	if isFilesystemRootPath(clean) {
+		return "", errors.New("refusing openbot workspace directory targeting filesystem root")
+	}
+	if looksLikeUserHomeDir(clean) {
+		return "", errors.New("refusing openbot workspace directory targeting user home directory")
+	}
+	if err := safefs.CheckNoSymlinksAlong(clean); err != nil {
+		return "", fmt.Errorf("refusing unsafe openbot workspace directory %s: %w", clean, err)
+	}
+	if info, lErr := os.Lstat(clean); lErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("%w: refusing symlinked openbot workspace directory %s", safefs.ErrSymlink, clean)
+		}
+		if !info.IsDir() {
+			return "", fmt.Errorf("%w: openbot workspace path %s is not a directory", safefs.ErrNotDir, clean)
+		}
+	} else if !errors.Is(lErr, os.ErrNotExist) {
+		return "", fmt.Errorf("inspect openbot workspace directory %s: %w", clean, lErr)
+	}
+	return clean, nil
 }
 
 func matchOpenBotAgentFromMetaRows(rows []map[string]any, filterExtID, matchDisplayName, matchSlug string) ([]openbotAgentRow, *openbotAgentRow) {
@@ -403,12 +453,12 @@ func sanitizeOpenBotWorkspacePath(raw string) string {
 
 func resolveAgentWorkspacePathCandidate(cleanDataDir, rawWS string) (string, bool) {
 	cleaned := sanitizeOpenBotWorkspacePath(rawWS)
-	if cleaned == "" {
+	if cleaned == "" || hasDotDotSegment(cleaned) {
 		return "", false
 	}
 	if filepath.IsAbs(cleaned) {
 		abs := filepath.Clean(cleaned)
-		if strings.HasPrefix(abs, "-") || looksLikeUserHomeDir(abs) {
+		if strings.HasPrefix(abs, "-") || isFilesystemRootPath(abs) || looksLikeUserHomeDir(abs) {
 			return "", false
 		}
 		return abs, true
@@ -416,11 +466,8 @@ func resolveAgentWorkspacePathCandidate(cleanDataDir, rawWS string) (string, boo
 	if cleanDataDir == "" {
 		return "", false
 	}
-	if strings.Contains(filepath.ToSlash(cleaned), "..") {
-		return "", false
-	}
 	joined := filepath.Clean(filepath.Join(cleanDataDir, cleaned))
-	if strings.HasPrefix(joined, "-") || looksLikeUserHomeDir(joined) {
+	if strings.HasPrefix(joined, "-") || isFilesystemRootPath(joined) || looksLikeUserHomeDir(joined) {
 		return "", false
 	}
 	return joined, true
@@ -2908,7 +2955,9 @@ func collectOpenBotWorkspaceFiles(wsDir string, explicit bool) (agentsMD string,
 	switch {
 	case mdErr == nil:
 		if utf8.Valid(rawMD) && !bytes.ContainsRune(rawMD, 0) {
-			agentsMD = strings.TrimSpace(string(rawMD))
+			if strings.TrimSpace(string(rawMD)) != "" {
+				agentsMD = string(rawMD)
+			}
 		} else {
 			incomplete = true
 		}
@@ -3055,7 +3104,15 @@ func buildOpenBotMarkdownFiles(
 		})
 	}
 
-	if instrMD, ok := renderInstructionsMD(agentsRows, workspaceMD); ok {
+	if workspaceMD != "" {
+		// Map workspace AGENTS.md / CLAUDE.md 1:1 to INSTRUCTIONS.md without
+		// synthetic wrapping so OpenBotProvider.Push -> CollectOpenBotSnapshot
+		// produces an exact byte-for-byte idempotent round-trip with zero hash drift.
+		addFile(coreagents.InstructionsFile, coreagents.FileKindInstruction, workspaceMD, "")
+		if profileMD, ok := renderAgentProfileMD(agentsRows); ok {
+			addFile("agent-profile.md", coreagents.FileKindMeta, profileMD, latestAgentRev(agentsRows))
+		}
+	} else if instrMD, ok := renderInstructionsMD(agentsRows, ""); ok {
 		addFile(coreagents.InstructionsFile, coreagents.FileKindInstruction, instrMD, latestAgentRev(agentsRows))
 	}
 
@@ -3248,6 +3305,13 @@ func latestAgentRev(rows []openbotAgentRow) string {
 		}
 	}
 	return best
+}
+
+func renderAgentProfileMD(agentsRows []openbotAgentRow) (string, bool) {
+	if len(agentsRows) == 0 {
+		return "", false
+	}
+	return renderInstructionsMD(agentsRows, "")
 }
 
 func renderInstructionsMD(agentsRows []openbotAgentRow, workspaceMD string) (string, bool) {

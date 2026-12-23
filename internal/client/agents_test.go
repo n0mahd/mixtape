@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/n0mahd/mixtape/internal/agents"
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
+	"github.com/n0mahd/mixtape/internal/safefs"
 )
 
 func TestClientConfigAgentsRoundTripAndOptInDefault(t *testing.T) {
@@ -2215,5 +2217,144 @@ skills = ["pub-skill"]
 	}
 	if !bytes.Equal(dbBefore, dbAfter) {
 		t.Fatalf("openbot.db was modified during client OpenBot push / native skills sync!")
+	}
+}
+
+func TestRunLocalAgentsSyncSurfacesNativeSkillsErrorsAndExternalIDPrecedence(t *testing.T) {
+	sqlite3Bin := agents.FindSQLite3Binary()
+	if sqlite3Bin == "" {
+		t.Skip("sqlite3 binary not installed")
+	}
+
+	home := t.TempDir()
+	paths := NewPaths(home)
+	obDataDir := filepath.Join(home, "openbot-data")
+	wsBadLock := filepath.Join(home, "ws-bad-lock")
+	wsGood := filepath.Join(home, "ws-good")
+	grokSymDir := filepath.Join(home, "grok-sym")
+	for _, d := range []string{obDataDir, filepath.Join(wsBadLock, ".openbot"), wsGood, grokSymDir} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	// Seed OpenBot DB with two agents (ag-bad-lock and ag-good).
+	dbPath := filepath.Join(obDataDir, "openbot.db")
+	seedSQL := `
+CREATE TABLE projection_agents (
+  agent_id TEXT PRIMARY KEY,
+  name TEXT,
+  provider TEXT,
+  workspace_path TEXT,
+  agent_json TEXT
+);
+INSERT INTO projection_agents VALUES
+  ('ag-bad-lock', 'Bad Lock', 'codex', '` + wsBadLock + `', '{}'),
+  ('ag-good', 'Good Bot', 'codex', '` + wsGood + `', '{}');
+`
+	cmd := exec.CommandContext(context.Background(), sqlite3Bin, dbPath, seedSQL) //nolint:gosec // test helper
+	if out, cErr := cmd.CombinedOutput(); cErr != nil {
+		t.Fatalf("seed openbot.db: %v\n%s", cErr, string(out))
+	}
+	// Write corrupt skills-lock.json in wsBadLock.
+	if err := os.WriteFile(filepath.Join(wsBadLock, ".openbot", "skills-lock.json"), []byte(`{"skills": null}`), 0o600); err != nil {
+		t.Fatalf("write corrupt skills-lock.json: %v", err)
+	}
+	// Create symlinked skills dir in grokSymDir.
+	if err := os.Symlink(t.TempDir(), filepath.Join(grokSymDir, "skills")); err != nil {
+		t.Fatalf("symlink grok skills: %v", err)
+	}
+
+	// Seed synced skill catalog.
+	skillDir := filepath.Join(paths.Sources, "knowledge", "skills", "demo-skill")
+	if err := os.MkdirAll(skillDir, 0o750); err != nil {
+		t.Fatalf("mkdir demo-skill: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("# Demo Skill\n"), 0o600); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+
+	writeTestWorkspaceTOML(t, paths, "ob-bad", `provider = "openbot"
+mode = "two-way"
+machine = "workstation"
+external_id = "ag-bad-lock"
+provider_name = "codex"
+skills = ["demo-skill"]
+`)
+	// wsCfg.ExternalID ("ag-good") must take precedence over stale client.toml Entry.ExternalID ("ag-bad-lock").
+	writeTestWorkspaceTOML(t, paths, "ob-good", `provider = "openbot"
+mode = "two-way"
+machine = "workstation"
+external_id = "ag-good"
+provider_name = "codex"
+skills = ["demo-skill"]
+`)
+	writeTestWorkspaceTOML(t, paths, "grok-sym", `provider = "grokbot"
+mode = "two-way"
+machine = "workstation"
+skills = ["demo-skill"]
+`)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/agents/sync":
+			if _, wErr := w.Write([]byte(`{"ok":true,"slug":"ob-bad","written":0,"skipped":0,"conflicted":0,"removed":0}`)); wErr != nil {
+				t.Errorf("write sync resp: %v", wErr)
+			}
+		case r.Method == http.MethodGet && r.URL.Path == "/api/agents/pending-pushes":
+			if _, wErr := w.Write([]byte(`{"machine":"workstation","pushes":[]}`)); wErr != nil {
+				t.Errorf("write pending-pushes resp: %v", wErr)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := Config{
+		Hub:      srv.URL,
+		ClientID: "cid-1",
+		Token:    NewSecretString("tok-1"),
+		Machine:  "workstation",
+		Agents: []AgentSyncEntry{
+			{Slug: "ob-bad", Provider: "openbot", DataDir: obDataDir, ExternalID: "ag-bad-lock", AllowPush: true},
+			{Slug: "ob-good", Provider: "openbot", DataDir: obDataDir, ExternalID: "ag-bad-lock", AllowPush: true},
+			{Slug: "grok-sym", Provider: "grokbot", DataDir: grokSymDir, AllowPush: true},
+		},
+	}
+	if err := cfg.Save(paths.Config); err != nil {
+		t.Fatalf("save client.toml: %v", err)
+	}
+
+	// 1. RunLocalAgentsSync MUST return an error on corrupt skills-lock.json!
+	var stdout, stderr bytes.Buffer
+	err := RunLocalAgentsSync(context.Background(), paths, NewHubHTTPClientWith(srv.Client()), []string{"--slug", "ob-bad", "--sqlite3", sqlite3Bin}, &stdout, &stderr)
+	if err == nil || !strings.Contains(err.Error(), "skills-lock.json") {
+		t.Fatalf("expected RunLocalAgentsSync to fail on corrupt skills-lock.json, got %v", err)
+	}
+
+	// 2. RunLocalAgentsSync MUST return an error on symlinked native skills directory!
+	stdout.Reset()
+	stderr.Reset()
+	err = RunLocalAgentsSync(context.Background(), paths, NewHubHTTPClientWith(srv.Client()), []string{"--slug", "grok-sym", "--sqlite3", sqlite3Bin}, &stdout, &stderr)
+	if err == nil || !errors.Is(err, safefs.ErrSymlink) {
+		t.Fatalf("expected RunLocalAgentsSync to fail with ErrSymlink, got %v", err)
+	}
+
+	// 3. syncAgentNativeSkills across all workspaces continues past failing workspaces,
+	//    surfaces joined errors, AND honors wsCfg.ExternalID ("ag-good") over stale entry.ExternalID!
+	synced, joinErr := syncAgentNativeSkills(context.Background(), paths, cfg, "", sqlite3Bin)
+	if joinErr == nil {
+		t.Fatalf("expected joined error from failing workspaces")
+	}
+	if !strings.Contains(joinErr.Error(), "ob-bad") || !errors.Is(joinErr, safefs.ErrSymlink) {
+		t.Fatalf("expected both ob-bad and grok-sym errors in joined error, got %v", joinErr)
+	}
+	if synced != 1 {
+		t.Fatalf("expected healthy workspace ob-good to still sync 1 skill, got synced=%d", synced)
+	}
+	if _, statErr := os.Stat(filepath.Join(wsGood, ".agents", "skills", "demo-skill", "SKILL.md")); statErr != nil {
+		t.Fatalf("expected demo-skill materialized into wsGood (proving wsCfg.ExternalID precedence): %v", statErr)
 	}
 }

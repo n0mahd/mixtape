@@ -2365,6 +2365,12 @@ func TestAdminAgentSkillsPutAuthValidationAndCommit(t *testing.T) {
 	if !strings.Contains(commitMsg, "Mixtape-Change: agent-skills") {
 		t.Fatalf("expected Mixtape-Change: agent-skills trailer in commit message:\n%s", commitMsg)
 	}
+	if !strings.Contains(commitMsg, "Mixtape-Agent: skill-agent") {
+		t.Fatalf("expected Mixtape-Agent: skill-agent trailer in commit message:\n%s", commitMsg)
+	}
+	if !strings.Contains(commitMsg, "Mixtape-Cli-Token: ") {
+		t.Fatalf("expected Mixtape-Cli-Token: audit trailer in CLI commit message:\n%s", commitMsg)
+	}
 
 	// 5. Owner browser session (+ CSRF + same-origin) updates skills cleanly (and clearing with [] works).
 	maskedCSRF := webauth.MaskCSRF(th.csrf)
@@ -2377,6 +2383,10 @@ func TestAdminAgentSkillsPutAuthValidationAndCommit(t *testing.T) {
 	recOwner := th.do(putOwner)
 	if recOwner.Code != http.StatusOK {
 		t.Fatalf("PUT skills (owner clear) status=%d body=%s", recOwner.Code, recOwner.Body.String())
+	}
+	ownerCommitMsg := runGitTest(t, th.knowledge, "log", "-1", "--format=%B")
+	if !strings.Contains(ownerCommitMsg, "Mixtape-Change: agent-skills") || strings.Contains(ownerCommitMsg, "Mixtape-Cli-Token:") {
+		t.Fatalf("unexpected owner commit trailers:\n%s", ownerCommitMsg)
 	}
 	var respOwner map[string]any
 	if uErr := json.Unmarshal(recOwner.Body.Bytes(), &respOwner); uErr != nil {
