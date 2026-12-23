@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -76,6 +77,12 @@ type OpenBotCollectOptions struct {
 	WorkspaceDir string
 	// ExternalID optionally filters collected agent/memory rows to one OpenBot agent ID.
 	ExternalID string
+	// DisplayName optionally helps auto-resolve a single agent_id from projection_agents
+	// when ExternalID is empty (for auto-healing workspaces imported without external_id).
+	DisplayName string
+	// Slug optionally helps auto-resolve a single agent_id from projection_agents
+	// when ExternalID is empty (matched case-insensitively against derived SuggestedSlug).
+	Slug string
 	// SQLite3Bin optionally overrides the sqlite3 executable path. When empty, the sqlite3
 	// CLI is preferred when installed on disk and the pure-Go SQLite + WAL reader is used
 	// automatically when sqlite3 is absent.
@@ -114,6 +121,8 @@ func (p *OpenBotProvider) Fetch(ctx context.Context, cfg coreagents.WorkspaceCon
 		DataDir:      p.DataDir,
 		WorkspaceDir: p.WorkspaceDir,
 		ExternalID:   cfg.ExternalID,
+		DisplayName:  cfg.DisplayName,
+		Slug:         string(cfg.Slug),
 		SQLite3Bin:   p.SQLite3Bin,
 		Timeout:      p.Timeout,
 		Now:          p.Now,
@@ -378,6 +387,10 @@ type openbotAgentJSONAllowlist struct {
 	Model       string `json:"model"`
 	Provider    string `json:"provider"`
 	Status      string `json:"status"`
+	AvatarColor string `json:"avatarColor"`
+	AvatarHue   string `json:"avatarHue"`
+	AvatarSeed  string `json:"avatarSeed"`
+	AvatarURL   string `json:"avatarUrl"`
 }
 
 func parseOpenBotAgentJSONAllowlist(raw string) openbotAgentJSONAllowlist {
@@ -407,6 +420,30 @@ func parseOpenBotAgentJSONAllowlist(raw string) openbotAgentJSONAllowlist {
 		}
 		return s
 	}
+	readID := func(keys ...string) string {
+		for _, k := range keys {
+			rawVal, ok := fields[k]
+			if !ok || len(rawVal) == 0 {
+				continue
+			}
+			var s string
+			if err := json.Unmarshal(rawVal, &s); err != nil {
+				continue
+			}
+			s = strings.TrimSpace(s)
+			if s == "" {
+				continue
+			}
+			if coreagents.IsPrefixedUUIDExternalID(s) {
+				return s
+			}
+			if _, hasSecret := secret.FirstLine(s); hasSecret || secret.LooksLikeSecret(s) {
+				continue
+			}
+			return s
+		}
+		return ""
+	}
 	readFirst := func(keys ...string) string {
 		for _, k := range keys {
 			if v := readStr(k); v != "" {
@@ -415,8 +452,79 @@ func parseOpenBotAgentJSONAllowlist(raw string) openbotAgentJSONAllowlist {
 		}
 		return ""
 	}
+	readHue := func(keys ...string) string {
+		for _, k := range keys {
+			rawVal, ok := fields[k]
+			if !ok || len(rawVal) == 0 {
+				continue
+			}
+			var s string
+			if err := json.Unmarshal(rawVal, &s); err == nil {
+				s = strings.TrimSpace(s)
+				if s != "" && len(s) <= 32 && !strings.ContainsRune(s, 0) {
+					if _, hasSecret := secret.FirstLine(s); !hasSecret && !secret.LooksLikeSecret(s) {
+						return s
+					}
+				}
+				continue
+			}
+			dec := json.NewDecoder(bytes.NewReader(rawVal))
+			dec.UseNumber()
+			var num json.Number
+			if err := dec.Decode(&num); err == nil {
+				if n := strings.TrimSpace(num.String()); n != "" && len(n) <= 32 {
+					return n
+				}
+			}
+		}
+		return ""
+	}
+	readSeed := func(keys ...string) string {
+		// avatarSeed is ONLY hashed via SHA-256 into DeriveAvatarVariant (v-<8hex>)
+		// and is never persisted, logged, or returned in any struct or file.
+		for _, k := range keys {
+			rawVal, ok := fields[k]
+			if !ok || len(rawVal) == 0 {
+				continue
+			}
+			var s string
+			if err := json.Unmarshal(rawVal, &s); err == nil {
+				s = strings.TrimSpace(s)
+				if s != "" && len(s) <= 256 && !strings.ContainsRune(s, 0) {
+					return s
+				}
+				continue
+			}
+			dec := json.NewDecoder(bytes.NewReader(rawVal))
+			dec.UseNumber()
+			var num json.Number
+			if err := dec.Decode(&num); err == nil {
+				if n := strings.TrimSpace(num.String()); n != "" && len(n) <= 64 {
+					return n
+				}
+			}
+		}
+		return ""
+	}
+	readLocalAvatarURL := func(keys ...string) string {
+		for _, k := range keys {
+			rawVal, ok := fields[k]
+			if !ok || len(rawVal) == 0 {
+				continue
+			}
+			var s string
+			if err := json.Unmarshal(rawVal, &s); err != nil {
+				continue
+			}
+			if cleaned := sanitizeLocalOpenBotAvatarURL(s); cleaned != "" {
+				return cleaned
+			}
+		}
+		return ""
+	}
+	normColor, _ := coreagents.NormalizeAvatarColor(readFirst("avatarColor", "avatar_color"))
 	return openbotAgentJSONAllowlist{
-		ID:          readFirst("id", "agent_id", "agentId"),
+		ID:          readID("id", "agent_id", "agentId"),
 		Slug:        readStr("slug"),
 		Name:        readStr("name"),
 		DisplayName: readFirst("display_name", "displayName"),
@@ -425,7 +533,25 @@ func parseOpenBotAgentJSONAllowlist(raw string) openbotAgentJSONAllowlist {
 		Model:       readStr("model"),
 		Provider:    readStr("provider"),
 		Status:      readStr("status"),
+		AvatarColor: normColor,
+		AvatarHue:   readHue("avatarHue", "avatar_hue"),
+		AvatarSeed:  readSeed("avatarSeed", "avatar_seed"),
+		AvatarURL:   readLocalAvatarURL("avatarUrl", "avatar_url"),
 	}
+}
+
+func sanitizeLocalOpenBotAvatarURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if !strings.HasPrefix(s, "openbot-avatar://") || len(s) > 256 {
+		return ""
+	}
+	for i := range len(s) {
+		b := s[i]
+		if b <= 0x20 || b >= 0x7f || b == '\\' {
+			return ""
+		}
+	}
+	return s
 }
 
 // parseOpenBotAgentJSONPrompt extracts an optional prompt fallback from
@@ -463,6 +589,9 @@ func parseOpenBotDiscoveryRows(rows []map[string]any, filterExtID string, skills
 		slug        string
 		displayName string
 		role        string
+		avatarColor string
+		avatarHue   string
+		avatarSeed  string
 	}
 	var (
 		agentsList  []agentMeta
@@ -501,6 +630,9 @@ func parseOpenBotDiscoveryRows(rows []map[string]any, filterExtID string, skills
 				id,
 			)
 			role := firstNonEmpty(mapStr(row, "role"), fallback.Role, mapStr(row, "description"), fallback.Description)
+			avatarColor, _ := coreagents.NormalizeAvatarColor(firstNonEmpty(mapStr(row, "avatar_color"), fallback.AvatarColor))
+			avatarHue := firstNonEmpty(mapStr(row, "avatar_hue"), fallback.AvatarHue)
+			avatarSeed := firstNonEmpty(mapStr(row, "avatar_seed"), fallback.AvatarSeed)
 			if filterExtID != "" && id != filterExtID && slug != filterExtID {
 				continue
 			}
@@ -509,6 +641,9 @@ func parseOpenBotDiscoveryRows(rows []map[string]any, filterExtID string, skills
 				slug:        slug,
 				displayName: displayName,
 				role:        role,
+				avatarColor: avatarColor,
+				avatarHue:   avatarHue,
+				avatarSeed:  avatarSeed,
 			})
 		case "cnt_agent_mem", "cnt_chan_mem":
 			c := parseCount(row)
@@ -579,6 +714,8 @@ func parseOpenBotDiscoveryRows(rows []map[string]any, filterExtID string, skills
 			MCPCount:      mcps,
 			CanPush:       false,
 			DetectedAt:    detectedAt,
+			AvatarColor:   ag.avatarColor,
+			AvatarVariant: coreagents.DeriveAvatarVariant(ag.avatarSeed, ag.avatarHue, ag.id),
 		})
 	}
 	return coreagents.SanitizeDiscoveredAgents(out)
@@ -642,17 +779,22 @@ func CollectOpenBotSnapshot(ctx context.Context, opts OpenBotCollectOptions) (co
 
 	complete := true
 	var (
-		agentsRows   []openbotAgentRow
-		memoryRows   []openbotMemoryRow
-		channelRows  []openbotChannelRow
-		mcpRows      []openbotMCPRow
-		routineRows  []openbotRoutineRow
-		dbTruncated  bool
-		dbPresent    bool
-		detectedExt  string
-		workspaceMD  string
-		skills       []openbotSkillEntry
-		wsIncomplete bool
+		agentsRows    []openbotAgentRow
+		memoryRows    []openbotMemoryRow
+		channelRows   []openbotChannelRow
+		mcpRows       []openbotMCPRow
+		routineRows   []openbotRoutineRow
+		resolvedExtID string
+		dbTruncated   bool
+		dbPresent     bool
+		detectedExt   string
+		avatarColor   string
+		avatarVariant string
+		avatarPayload *coreagents.AgentAvatarPayload
+		avatarSynced  bool
+		workspaceMD   string
+		skills        []openbotSkillEntry
+		wsIncomplete  bool
 	)
 
 	dbPath, dbExists, dbErr := validateOpenBotDB(dataRoot, cleanDataDir)
@@ -687,7 +829,12 @@ func CollectOpenBotSnapshot(ctx context.Context, opts OpenBotCollectOptions) (co
 			// confirm the full remote inventory (e.g. unmigrated or schema-drifted DB).
 			complete = false
 		} else if len(rows) > 0 {
-			agentsRows, memoryRows, channelRows, mcpRows, routineRows, dbTruncated = parseOpenBotRows(rows, strings.TrimSpace(opts.ExternalID))
+			agentsRows, memoryRows, channelRows, mcpRows, routineRows, resolvedExtID, dbTruncated = parseOpenBotRows(
+				rows,
+				strings.TrimSpace(opts.ExternalID),
+				strings.TrimSpace(opts.DisplayName),
+				strings.TrimSpace(opts.Slug),
+			)
 			if dbTruncated {
 				complete = false
 			}
@@ -695,9 +842,23 @@ func CollectOpenBotSnapshot(ctx context.Context, opts OpenBotCollectOptions) (co
 	}
 
 	if opts.ExternalID != "" {
-		detectedExt = strings.TrimSpace(opts.ExternalID)
+		if len(agentsRows) == 1 && agentsRows[0].id != "" {
+			detectedExt = agentsRows[0].id
+		} else {
+			detectedExt = strings.TrimSpace(opts.ExternalID)
+		}
+	} else if resolvedExtID != "" {
+		detectedExt = resolvedExtID
 	} else if len(agentsRows) == 1 && agentsRows[0].id != "" {
 		detectedExt = agentsRows[0].id
+	}
+
+	if len(agentsRows) == 1 {
+		ag := agentsRows[0]
+		avatarColor = ag.avatarColor
+		avatarVariant = coreagents.DeriveAvatarVariant(ag.avatarSeed, ag.avatarHue, ag.id)
+		avatarPayload = collectOpenBotAvatar(cleanDataDir, ag.id, ag.avatarURL)
+		avatarSynced = true
 	}
 
 	wsDir, wsExplicit := resolveOpenBotWorkspaceDir(cleanDataDir, opts.WorkspaceDir)
@@ -718,11 +879,16 @@ func CollectOpenBotSnapshot(ctx context.Context, opts OpenBotCollectOptions) (co
 	}
 
 	snap := coreagents.RemoteSnapshot{
-		Provider:          coreagents.ProviderOpenBot,
-		ExternalID:        detectedExt,
-		FetchedAt:         fetchedAt,
-		CompleteInventory: complete,
-		Files:             files,
+		Provider:           coreagents.ProviderOpenBot,
+		ExternalID:         detectedExt,
+		ResolvedExternalID: resolvedExtID,
+		AvatarColor:        avatarColor,
+		AvatarVariant:      avatarVariant,
+		Avatar:             avatarPayload,
+		AvatarSynced:       avatarSynced,
+		FetchedAt:          fetchedAt,
+		CompleteInventory:  complete,
+		Files:              files,
 	}
 	if err := snap.Validate(); err != nil {
 		return coreagents.RemoteSnapshot{}, fmt.Errorf("collected openbot snapshot failed validation: %w", err)
@@ -908,6 +1074,10 @@ var (
 		{name: "model", maxChars: openbotMaxMetaColChars},
 		{name: "provider", maxChars: openbotMaxMetaColChars},
 		{name: "status", maxChars: openbotMaxMetaColChars},
+		{name: "avatar_color", maxChars: 32},
+		{name: "avatar_hue", maxChars: 32},
+		{name: "avatar_seed", maxChars: 256},
+		{name: "avatar_url", maxChars: 256},
 		{name: "agent_json", maxChars: openbotMaxAgentJSONChars},
 		{name: "updated_at", maxChars: openbotMaxMetaColChars},
 	}
@@ -925,6 +1095,10 @@ var (
 		{name: "model", maxChars: openbotMaxMetaColChars},
 		{name: "provider", maxChars: openbotMaxMetaColChars},
 		{name: "status", maxChars: openbotMaxMetaColChars},
+		{name: "avatar_color", maxChars: 32},
+		{name: "avatar_hue", maxChars: 32},
+		{name: "avatar_seed", maxChars: 256},
+		{name: "avatar_url", maxChars: 256},
 		{name: "agent_json", maxChars: openbotMaxAgentJSONChars},
 		{name: "updated_at", maxChars: openbotMaxMetaColChars},
 	}
@@ -1717,6 +1891,10 @@ type openbotAgentRow struct {
 	provider     string
 	status       string
 	updatedAt    string
+	avatarColor  string
+	avatarHue    string
+	avatarSeed   string
+	avatarURL    string
 }
 
 type openbotMemoryRow struct {
@@ -1889,18 +2067,146 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-func parseOpenBotRows(rows []map[string]any, filterExtID string) (
+func normalizeAgentMatchName(s string) string {
+	return strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(s)), " "))
+}
+
+func resolveSingleOpenBotAgent(allAgents []openbotAgentRow, matchDisplayName, matchSlug string) (openbotAgentRow, bool) {
+	wantName := normalizeAgentMatchName(matchDisplayName)
+	wantSlug := strings.ToLower(strings.TrimSpace(matchSlug))
+	if len(allAgents) == 0 || (wantName == "" && wantSlug == "") {
+		return openbotAgentRow{}, false
+	}
+
+	sorted := slices.Clone(allAgents)
+	slices.SortFunc(sorted, func(a, b openbotAgentRow) int {
+		if c := cmp.Compare(a.id, b.id); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.name, b.name)
+	})
+
+	usedSlugs := make(map[kernel.Slug]struct{}, len(sorted))
+	var matched []openbotAgentRow
+	for _, ag := range sorted {
+		slugSeed := firstNonEmpty(ag.slug, ag.name)
+		suggested := coreagents.DeriveWorkspaceSlug(slugSeed, ag.id, usedSlugs)
+		usedSlugs[suggested] = struct{}{}
+
+		nameHit := wantName != "" && normalizeAgentMatchName(ag.name) == wantName
+		slugHit := false
+		if wantSlug != "" {
+			if strings.EqualFold(string(suggested), wantSlug) ||
+				(ag.slug != "" && strings.EqualFold(ag.slug, wantSlug)) ||
+				strings.EqualFold(string(coreagents.DeriveWorkspaceSlug(ag.name, ag.id, nil)), wantSlug) {
+				slugHit = true
+			}
+		}
+		if nameHit || slugHit {
+			matched = append(matched, ag)
+		}
+	}
+	if len(matched) == 1 && matched[0].id != "" {
+		return matched[0], true
+	}
+	return openbotAgentRow{}, false
+}
+
+func isSafeAvatarFileSegment(s string) bool {
+	if s == "" || len(s) > 160 || strings.HasPrefix(s, ".") || strings.Contains(s, "..") {
+		return false
+	}
+	for i := range len(s) {
+		b := s[i]
+		if b <= 0x20 || b >= 0x7f || b == '/' || b == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
+func openBotAvatarCandidates(agentID, avatarURL string) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	add := func(name string) {
+		if !isSafeAvatarFileSegment(name) {
+			return
+		}
+		if _, dup := seen[name]; dup {
+			return
+		}
+		seen[name] = struct{}{}
+		out = append(out, name)
+	}
+	addWithExts := func(base string) {
+		low := strings.ToLower(base)
+		if strings.HasSuffix(low, ".png") || strings.HasSuffix(low, ".jpg") || strings.HasSuffix(low, ".jpeg") || strings.HasSuffix(low, ".webp") {
+			add(base)
+			return
+		}
+		for _, ext := range [...]string{".png", ".jpg", ".jpeg", ".webp"} {
+			add(base + ext)
+		}
+	}
+
+	if rest, ok := strings.CutPrefix(strings.TrimSpace(avatarURL), "openbot-avatar://agent/"); ok {
+		if idx := strings.IndexAny(rest, "?#"); idx >= 0 {
+			rest = rest[:idx]
+		}
+		rest = strings.TrimSpace(rest)
+		if isSafeAvatarFileSegment(rest) {
+			addWithExts(rest)
+		}
+	}
+	if aid := strings.TrimSpace(agentID); isSafeAvatarFileSegment(aid) {
+		addWithExts(aid)
+	}
+	return out
+}
+
+func collectOpenBotAvatar(cleanDataDir, agentID, avatarURL string) *coreagents.AgentAvatarPayload {
+	candidates := openBotAvatarCandidates(agentID, avatarURL)
+	if len(candidates) == 0 {
+		return nil
+	}
+	avatarsDir := filepath.Join(cleanDataDir, "avatars", "agents")
+	avatarsRoot, err := safefs.OpenRootNoSymlinkAncestors(avatarsDir)
+	if err != nil {
+		return nil
+	}
+	defer closeQuiet(avatarsRoot)
+
+	for _, name := range candidates {
+		raw, rErr := avatarsRoot.ReadFileCapped(name, coreagents.MaxAvatarBytes)
+		if rErr != nil || len(raw) == 0 {
+			continue
+		}
+		mime, mErr := coreagents.DetectRasterAvatarMIME(raw)
+		if mErr != nil {
+			continue
+		}
+		return &coreagents.AgentAvatarPayload{
+			MIME: mime,
+			Data: base64.StdEncoding.EncodeToString(raw),
+		}
+	}
+	return nil
+}
+
+func parseOpenBotRows(rows []map[string]any, filterExtID, matchDisplayName, matchSlug string) (
 	agents []openbotAgentRow,
 	memories []openbotMemoryRow,
 	channels []openbotChannelRow,
 	mcps []openbotMCPRow,
 	routines []openbotRoutineRow,
+	resolvedExtID string,
 	truncated bool,
 ) {
 	var (
 		rawAgents, rawMems, rawChans, rawMCPs int
 		rawAgentRoutines, rawChannelRoutines  int
 		rawRoutineTrigs, rawChannelTrigs      int
+		allAgents                             []openbotAgentRow
 		triggers                              []openbotRoutineTriggerRow
 	)
 	parseRoutine := func(row map[string]any, scope string) openbotRoutineRow {
@@ -1950,31 +2256,79 @@ func parseOpenBotRows(rows []map[string]any, filterExtID string) (
 			updatedAt:   strings.TrimSpace(mapStr(row, "updated_at")),
 		}
 	}
+
+	// Pass 1: parse all projection_agents rows so auto-resolution can inspect the
+	// complete agent table before filtering memories and routines.
+	for _, row := range rows {
+		if mapStr(row, "_k") != "agent" {
+			continue
+		}
+		rawAgents++
+		if rawAgents > openbotAgentsLimit {
+			truncated = true
+			continue
+		}
+		fallback := parseOpenBotAgentJSONAllowlist(mapStr(row, "agent_json"))
+		avatarColor, _ := coreagents.NormalizeAvatarColor(firstNonEmpty(mapStr(row, "avatar_color"), fallback.AvatarColor))
+		avatarURL := sanitizeLocalOpenBotAvatarURL(firstNonEmpty(mapStr(row, "avatar_url"), fallback.AvatarURL))
+		item := openbotAgentRow{
+			id:           firstNonEmpty(mapStr(row, "agent_id"), mapStr(row, "id"), fallback.ID),
+			slug:         firstNonEmpty(mapStr(row, "slug"), fallback.Slug),
+			name:         firstNonEmpty(mapStr(row, "display_name"), mapStr(row, "name"), fallback.DisplayName, fallback.Name, mapStr(row, "slug"), fallback.Slug, mapStr(row, "agent_id"), mapStr(row, "id"), fallback.ID),
+			description:  firstNonEmpty(mapStr(row, "description"), fallback.Description),
+			role:         firstNonEmpty(mapStr(row, "role"), fallback.Role),
+			instructions: firstNonEmpty(mapStr(row, "system_prompt"), mapStr(row, "instructions"), parseOpenBotAgentJSONPrompt(mapStr(row, "agent_json"))),
+			model:        firstNonEmpty(mapStr(row, "model"), fallback.Model),
+			provider:     firstNonEmpty(mapStr(row, "provider"), fallback.Provider),
+			status:       firstNonEmpty(mapStr(row, "status"), fallback.Status),
+			updatedAt:    strings.TrimSpace(mapStr(row, "updated_at")),
+			avatarColor:  avatarColor,
+			avatarHue:    firstNonEmpty(mapStr(row, "avatar_hue"), fallback.AvatarHue),
+			avatarSeed:   firstNonEmpty(mapStr(row, "avatar_seed"), fallback.AvatarSeed),
+			avatarURL:    avatarURL,
+		}
+		allAgents = append(allAgents, item)
+	}
+
+	effectiveFilterID := filterExtID
+	switch {
+	case filterExtID != "":
+		for _, ag := range allAgents {
+			if ag.id == filterExtID || ag.slug == filterExtID {
+				agents = append(agents, ag)
+			}
+		}
+		if len(agents) == 1 && agents[0].id != "" {
+			effectiveFilterID = agents[0].id
+		}
+	case matchDisplayName != "" || matchSlug != "":
+		if matched, ok := resolveSingleOpenBotAgent(allAgents, matchDisplayName, matchSlug); ok {
+			agents = []openbotAgentRow{matched}
+			effectiveFilterID = matched.id
+			resolvedExtID = matched.id
+		} else {
+			agents = allAgents
+		}
+	default:
+		agents = allAgents
+	}
+
+	multiAgentDB := len(allAgents) > 1
+	matchesAgentScopedRow := func(rowAgentID string) bool {
+		if effectiveFilterID == "" {
+			return true
+		}
+		if rowAgentID == "" {
+			return !multiAgentDB
+		}
+		return rowAgentID == effectiveFilterID
+	}
+
+	// Pass 2: parse and scope memories, channels, MCP servers, routines, and triggers.
 	for _, row := range rows {
 		switch mapStr(row, "_k") {
 		case "agent":
-			rawAgents++
-			if rawAgents > openbotAgentsLimit {
-				truncated = true
-				continue
-			}
-			fallback := parseOpenBotAgentJSONAllowlist(mapStr(row, "agent_json"))
-			item := openbotAgentRow{
-				id:           firstNonEmpty(mapStr(row, "agent_id"), mapStr(row, "id"), fallback.ID),
-				slug:         firstNonEmpty(mapStr(row, "slug"), fallback.Slug),
-				name:         firstNonEmpty(mapStr(row, "display_name"), mapStr(row, "name"), fallback.DisplayName, fallback.Name, mapStr(row, "slug"), fallback.Slug, mapStr(row, "agent_id"), mapStr(row, "id"), fallback.ID),
-				description:  firstNonEmpty(mapStr(row, "description"), fallback.Description),
-				role:         firstNonEmpty(mapStr(row, "role"), fallback.Role),
-				instructions: firstNonEmpty(mapStr(row, "system_prompt"), mapStr(row, "instructions"), parseOpenBotAgentJSONPrompt(mapStr(row, "agent_json"))),
-				model:        firstNonEmpty(mapStr(row, "model"), fallback.Model),
-				provider:     firstNonEmpty(mapStr(row, "provider"), fallback.Provider),
-				status:       firstNonEmpty(mapStr(row, "status"), fallback.Status),
-				updatedAt:    strings.TrimSpace(mapStr(row, "updated_at")),
-			}
-			if filterExtID != "" && item.id != filterExtID && item.slug != filterExtID {
-				continue
-			}
-			agents = append(agents, item)
+			continue
 
 		case "agent_memory":
 			if strings.TrimSpace(mapStr(row, "archived_at")) != "" {
@@ -1994,7 +2348,7 @@ func parseOpenBotRows(rows []map[string]any, filterExtID string) (
 				content:   firstNonEmpty(mapStr(row, "content"), mapStr(row, "body"), mapStr(row, "value"), mapStr(row, "text"), mapStr(row, "summary")),
 				updatedAt: strings.TrimSpace(mapStr(row, "updated_at")),
 			}
-			if filterExtID != "" && item.agentID != "" && item.agentID != filterExtID {
+			if !matchesAgentScopedRow(item.agentID) {
 				continue
 			}
 			memories = append(memories, item)
@@ -2019,7 +2373,7 @@ func parseOpenBotRows(rows []map[string]any, filterExtID string) (
 				content:     firstNonEmpty(mapStr(row, "content"), mapStr(row, "body"), mapStr(row, "value"), mapStr(row, "text"), mapStr(row, "summary")),
 				updatedAt:   strings.TrimSpace(mapStr(row, "updated_at")),
 			}
-			if filterExtID != "" && item.agentID != "" && item.agentID != filterExtID {
+			if effectiveFilterID != "" && item.agentID != "" && item.agentID != effectiveFilterID {
 				continue
 			}
 			channels = append(channels, item)
@@ -2042,7 +2396,7 @@ func parseOpenBotRows(rows []map[string]any, filterExtID string) (
 				description: strings.TrimSpace(mapStr(row, "description")),
 				updatedAt:   strings.TrimSpace(mapStr(row, "updated_at")),
 			}
-			if filterExtID != "" && item.agentID != "" && item.agentID != filterExtID {
+			if effectiveFilterID != "" && item.agentID != "" && item.agentID != effectiveFilterID {
 				continue
 			}
 			mcps = append(mcps, item)
@@ -2054,7 +2408,7 @@ func parseOpenBotRows(rows []map[string]any, filterExtID string) (
 				continue
 			}
 			item := parseRoutine(row, "agent")
-			if filterExtID != "" && item.agentID != "" && item.agentID != filterExtID {
+			if !matchesAgentScopedRow(item.agentID) {
 				continue
 			}
 			routines = append(routines, item)
@@ -2066,7 +2420,7 @@ func parseOpenBotRows(rows []map[string]any, filterExtID string) (
 				continue
 			}
 			item := parseRoutine(row, "channel")
-			if filterExtID != "" && item.agentID != "" && item.agentID != filterExtID {
+			if effectiveFilterID != "" && item.agentID != "" && item.agentID != effectiveFilterID {
 				continue
 			}
 			routines = append(routines, item)
@@ -2182,7 +2536,7 @@ func parseOpenBotRows(rows []map[string]any, filterExtID string) (
 		}
 		return cmp.Compare(a.id, b.id)
 	})
-	return agents, memories, channels, mcps, routines, truncated
+	return agents, memories, channels, mcps, routines, resolvedExtID, truncated
 }
 
 func looksLikeUserHomeDir(cleanDir string) bool {

@@ -6,12 +6,17 @@
 package agents
 
 import (
+	"bytes"
 	"cmp"
 	"crypto/sha256"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/jpeg"
+	"image/png"
 	"slices"
 	"strconv"
 	"strings"
@@ -69,6 +74,22 @@ const (
 	MaxProviderNameLen = 64
 	// MaxSkills caps the opt-in Phase 2 skills list on a workspace config.
 	MaxSkills = 200
+	// MaxAvatarBytes is the hard 128 KiB cap for custom raster agent avatars.
+	MaxAvatarBytes = 128 * 1024
+	// MaxAvatarDimension is the maximum width or height in pixels for custom raster avatars.
+	MaxAvatarDimension = 4096
+	// MaxAvatarVariantLen caps byte length for derived avatar_variant values.
+	MaxAvatarVariantLen = 32
+
+	// Allowlisted custom raster avatar filenames inside workspaces/<slug>/.
+	AvatarFilePNG  = "avatar.png"
+	AvatarFileJPG  = "avatar.jpg"
+	AvatarFileWebP = "avatar.webp"
+
+	// Allowlisted custom raster avatar MIME types.
+	AvatarMIMEPNG  = "image/png"
+	AvatarMIMEJPEG = "image/jpeg"
+	AvatarMIMEWebP = "image/webp"
 
 	// DefaultPollIntervalSecs is the default polling cadence when PollIntervalSecs is unset (0).
 	DefaultPollIntervalSecs uint32 = 300
@@ -378,6 +399,9 @@ type WorkspaceConfig struct {
 	AllowTailnet     bool          `json:"allow_tailnet,omitempty"`
 	Paused           bool          `json:"paused,omitempty"`
 	MigratedTo       string        `json:"migrated_to,omitempty"`
+	AvatarColor      string        `json:"avatar_color,omitempty"`
+	AvatarVariant    string        `json:"avatar_variant,omitempty"`
+	AvatarFile       string        `json:"avatar_file,omitempty"`
 }
 
 // EffectivePollIntervalSecs returns PollIntervalSecs when set, or DefaultPollIntervalSecs.
@@ -452,6 +476,21 @@ func (c WorkspaceConfig) Validate() error {
 			return err
 		}
 	}
+	if c.AvatarColor != "" {
+		if err := ValidateAvatarColor(c.AvatarColor); err != nil {
+			return err
+		}
+	}
+	if c.AvatarVariant != "" {
+		if err := ValidateAvatarVariant(c.AvatarVariant); err != nil {
+			return err
+		}
+	}
+	if c.AvatarFile != "" {
+		if err := ValidateAvatarFile(c.AvatarFile); err != nil {
+			return err
+		}
+	}
 	if c.PollIntervalSecs != 0 && (c.PollIntervalSecs < MinPollIntervalSecs || c.PollIntervalSecs > MaxPollIntervalSecs) {
 		return fmt.Errorf("poll_interval_secs must be 0 or between %d and %d", MinPollIntervalSecs, MaxPollIntervalSecs)
 	}
@@ -510,6 +549,142 @@ func validatePlainLabel(field, value string, maxRunes int) error {
 	return nil
 }
 
+// knownSecretExternalIDPrefixes lists prefixes that must never be exempted by
+// IsPrefixedUUIDExternalID even when followed by a canonical UUID.
+var knownSecretExternalIDPrefixes = map[string]struct{}{
+	"sk":         {},
+	"pk":         {},
+	"rk":         {},
+	"github_pat": {},
+	"ghp":        {},
+	"gho":        {},
+	"ghu":        {},
+	"ghs":        {},
+	"ghr":        {},
+	"atg":        {},
+	"mxtp":       {},
+	"xox":        {},
+	"pat":        {},
+	"glpat":      {},
+	"akia":       {},
+	"asia":       {},
+	"aiza":       {},
+	"npm":        {},
+	"pypi":       {},
+	"hf":         {},
+	"key":        {},
+	"tok":        {},
+	"token":      {},
+	"secret":     {},
+	"pass":       {},
+	"pwd":        {},
+	"auth":       {},
+	"bearer":     {},
+	"tskey":      {},
+	"whsec":      {},
+	"sg":         {},
+	"gsk":        {},
+	"xai":        {},
+	"r8":         {},
+	"dop":        {},
+	"lin":        {},
+	"ntn":        {},
+	"sbp":        {},
+	"shpat":      {},
+	"ya29":       {},
+}
+
+// IsPrefixedUUIDExternalID reports whether s matches the strict structured
+// external ID format `^[a-z][a-z0-9_-]{0,15}-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`
+// while explicitly rejecting any known secret or credential prefix.
+func IsPrefixedUUIDExternalID(s string) bool {
+	// Minimum: 1-byte prefix + '-' + 36-byte UUID = 38 bytes.
+	// Maximum: 16-byte prefix + '-' + 36-byte UUID = 53 bytes.
+	const uuidLen = 36
+	if len(s) < 1+1+uuidLen || len(s) > 16+1+uuidLen {
+		return false
+	}
+	sepIdx := len(s) - uuidLen - 1
+	if s[sepIdx] != '-' {
+		return false
+	}
+	prefix := s[:sepIdx]
+	uuidPart := s[sepIdx+1:]
+
+	if prefix[0] < 'a' || prefix[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(prefix); i++ {
+		b := prefix[i]
+		ok := (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+		if !ok {
+			return false
+		}
+	}
+	if !isCanonicalUUID(uuidPart) {
+		return false
+	}
+	return !isSecretExternalIDPrefix(prefix)
+}
+
+func isCanonicalUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := range len(s) {
+		b := s[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if b != '-' {
+				return false
+			}
+		default:
+			if !isASCIIHex(b) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isASCIIHex(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isSecretExternalIDPrefix(prefix string) bool {
+	if _, bad := knownSecretExternalIDPrefixes[prefix]; bad {
+		return true
+	}
+	if strings.HasPrefix(prefix, "xox") {
+		return true
+	}
+	if secret.IsName(prefix) {
+		return true
+	}
+	start := 0
+	for i := 0; i <= len(prefix); i++ {
+		if i < len(prefix) && prefix[i] != '-' && prefix[i] != '_' {
+			continue
+		}
+		seg := prefix[start:i]
+		if seg != "" {
+			if _, bad := knownSecretExternalIDPrefixes[seg]; bad {
+				return true
+			}
+			if strings.HasPrefix(seg, "xox") {
+				return true
+			}
+		}
+		start = i + 1
+	}
+	return false
+}
+
+// ValidateExternalID validates a provider-assigned external_id string.
+func ValidateExternalID(id string) error {
+	return validateExternalID(id)
+}
+
 func validateExternalID(id string) error {
 	if id != strings.TrimSpace(id) {
 		return errors.New("external_id cannot have leading or trailing whitespace")
@@ -526,10 +701,304 @@ func validateExternalID(id string) error {
 	if strings.Contains(id, "..") {
 		return errors.New("external_id cannot contain '..'")
 	}
-	if _, hasSecret := secret.FirstLine(id); hasSecret {
-		return errors.New("external_id looks like a secret and cannot be stored in workspace.toml")
+	if !IsPrefixedUUIDExternalID(id) {
+		if _, hasSecret := secret.FirstLine(id); hasSecret || secret.LooksLikeSecret(id) {
+			return errors.New("external_id looks like a secret and cannot be stored in workspace.toml")
+		}
 	}
 	return nil
+}
+
+// NormalizeAvatarColor trims and validates a 6-digit hex RGB color (`^#[0-9a-fA-F]{6}$`),
+// returning its normalized lowercase form (`#rrggbb`).
+func NormalizeAvatarColor(raw string) (string, bool) {
+	s := strings.TrimSpace(raw)
+	if len(s) != 7 || s[0] != '#' {
+		return "", false
+	}
+	for i := 1; i < 7; i++ {
+		if !isASCIIHex(s[i]) {
+			return "", false
+		}
+	}
+	return strings.ToLower(s), true
+}
+
+// ValidateAvatarColor strictly validates a 6-digit hex RGB color (`^#[0-9a-fA-F]{6}$`).
+func ValidateAvatarColor(s string) error {
+	if s != strings.TrimSpace(s) {
+		return errors.New("avatar_color cannot have leading or trailing whitespace")
+	}
+	if _, ok := NormalizeAvatarColor(s); !ok {
+		return errors.New("avatar_color must be a 6-digit hex color like #3b82f6")
+	}
+	return nil
+}
+
+// ValidateAvatarVariant strictly validates a safe avatar_variant (`^[a-z0-9][a-z0-9-]{0,31}$`).
+func ValidateAvatarVariant(s string) error {
+	if s == "" || len(s) > MaxAvatarVariantLen {
+		return fmt.Errorf("avatar_variant must be 1..%d chars of [a-z0-9-], starting with a-z or 0-9", MaxAvatarVariantLen)
+	}
+	b0 := s[0]
+	if (b0 < 'a' || b0 > 'z') && (b0 < '0' || b0 > '9') {
+		return fmt.Errorf("avatar_variant must be 1..%d chars of [a-z0-9-], starting with a-z or 0-9", MaxAvatarVariantLen)
+	}
+	for i := 1; i < len(s); i++ {
+		b := s[i]
+		ok := (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+		if !ok {
+			return fmt.Errorf("avatar_variant must be 1..%d chars of [a-z0-9-], starting with a-z or 0-9", MaxAvatarVariantLen)
+		}
+	}
+	if _, hasSecret := secret.FirstLine(s); hasSecret || secret.LooksLikeSecret(s) {
+		return errors.New("avatar_variant looks like a secret")
+	}
+	return nil
+}
+
+// DeriveAvatarVariant deterministically derives a safe, non-reversible avatar_variant
+// (`v-<8hex>`) from optional avatar seed, hue, and agent ID via SHA-256 so raw
+// seed tokens or UUIDs are never persisted in git or hub state.
+func DeriveAvatarVariant(seed, hue, agentID string) string {
+	s := strings.TrimSpace(seed)
+	h := strings.TrimSpace(hue)
+	id := strings.TrimSpace(agentID)
+	if s == "" && h == "" && id == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte("mixtape-avatar-v1\x00" + s + "\x00" + h + "\x00" + id))
+	return "v-" + hex.EncodeToString(sum[:4])
+}
+
+// ValidateAvatarFile strictly checks that s is one of the allowlisted raster
+// avatar filenames (`avatar.png`, `avatar.jpg`, or `avatar.webp`).
+func ValidateAvatarFile(s string) error {
+	switch s {
+	case AvatarFilePNG, AvatarFileJPG, AvatarFileWebP:
+		return nil
+	default:
+		return errors.New("avatar_file must be avatar.png, avatar.jpg, or avatar.webp")
+	}
+}
+
+// AvatarFileForMIME maps an allowlisted raster image MIME type to its canonical filename.
+func AvatarFileForMIME(mime string) (string, bool) {
+	switch mime {
+	case AvatarMIMEPNG:
+		return AvatarFilePNG, true
+	case AvatarMIMEJPEG:
+		return AvatarFileJPG, true
+	case AvatarMIMEWebP:
+		return AvatarFileWebP, true
+	default:
+		return "", false
+	}
+}
+
+// DetectRasterAvatarMIME verifies size bounds (<= 128 KiB) and strict raster
+// container/bitstream structure (PNG, JPEG, or WebP with non-zero dimensions
+// <= 4096x4096), strictly refusing SVG, HTML, polyglots, truncated files, and
+// unknown formats.
+func DetectRasterAvatarMIME(data []byte) (string, error) {
+	if len(data) == 0 {
+		return "", errors.New("avatar image is empty")
+	}
+	if len(data) > MaxAvatarBytes {
+		return "", fmt.Errorf("avatar image exceeds maximum size of %d bytes", MaxAvatarBytes)
+	}
+	if len(data) >= 8 && bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
+		cfg, err := png.DecodeConfig(bytes.NewReader(data))
+		if err != nil || !isValidAvatarDimensions(cfg.Width, cfg.Height) {
+			return "", errors.New("avatar image is not a valid PNG")
+		}
+		if _, err := png.Decode(bytes.NewReader(data)); err != nil {
+			return "", errors.New("avatar image is not a valid PNG")
+		}
+		return AvatarMIMEPNG, nil
+	}
+	if len(data) >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff {
+		cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
+		if err != nil || !isValidAvatarDimensions(cfg.Width, cfg.Height) {
+			return "", errors.New("avatar image is not a valid JPEG")
+		}
+		if _, err := jpeg.Decode(bytes.NewReader(data)); err != nil {
+			return "", errors.New("avatar image is not a valid JPEG")
+		}
+		return AvatarMIMEJPEG, nil
+	}
+	if len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
+		if !validateWebPRaster(data) {
+			return "", errors.New("avatar image is not a valid WebP")
+		}
+		return AvatarMIMEWebP, nil
+	}
+	return "", errors.New("avatar image must be a valid PNG, JPEG, or WebP raster file")
+}
+
+func isValidAvatarDimensions(w, h int) bool {
+	return w >= 1 && w <= MaxAvatarDimension && h >= 1 && h <= MaxAvatarDimension
+}
+
+func validateWebPRaster(data []byte) bool {
+	if len(data) < 20 {
+		return false
+	}
+	if string(data[:4]) != "RIFF" || string(data[8:12]) != "WEBP" {
+		return false
+	}
+	riffSize := int64(binary.LittleEndian.Uint32(data[4:8]))
+	if riffSize != int64(len(data)-8) {
+		return false
+	}
+
+	firstChunkID, firstPayload, nextOff, ok := readWebPChunk(data, 12)
+	if !ok {
+		return false
+	}
+	switch firstChunkID {
+	case "VP8 ":
+		return nextOff == len(data) && validateWebPVP8Lossy(firstPayload)
+	case "VP8L":
+		return nextOff == len(data) && validateWebPVP8Lossless(firstPayload)
+	case "VP8X":
+		if !validateWebPVP8X(firstPayload) {
+			return false
+		}
+		hasImageChunk := false
+		for off := nextOff; off < len(data); {
+			chunkID, payload, next, chunkOK := readWebPChunk(data, off)
+			if !chunkOK {
+				return false
+			}
+			switch chunkID {
+			case "VP8 ":
+				if !validateWebPVP8Lossy(payload) {
+					return false
+				}
+				hasImageChunk = true
+			case "VP8L":
+				if !validateWebPVP8Lossless(payload) {
+					return false
+				}
+				hasImageChunk = true
+			case "ANMF":
+				if len(payload) < 16 {
+					return false
+				}
+				hasImageChunk = true
+			case "ALPH", "ANIM", "ICCP", "EXIF", "XMP ":
+				// Standard WebP extended metadata, alpha, and animation chunks.
+			default:
+				return false
+			}
+			off = next
+		}
+		return hasImageChunk
+	default:
+		return false
+	}
+}
+
+func readWebPChunk(data []byte, off int) (string, []byte, int, bool) {
+	if off < 0 || off+8 > len(data) {
+		return "", nil, 0, false
+	}
+	chunkID := string(data[off : off+4])
+	chunkSize := int64(binary.LittleEndian.Uint32(data[off+4 : off+8]))
+	payloadStart := int64(off) + 8
+	payloadEnd := payloadStart + chunkSize
+	paddedEnd := payloadEnd + (chunkSize & 1)
+	if chunkSize < 0 || paddedEnd > int64(len(data)) {
+		return "", nil, 0, false
+	}
+	if chunkSize&1 == 1 && data[payloadEnd] != 0 {
+		return "", nil, 0, false
+	}
+	return chunkID, data[payloadStart:payloadEnd], int(paddedEnd), true
+}
+
+func validateWebPVP8Lossy(payload []byte) bool {
+	if len(payload) < 10 {
+		return false
+	}
+	// Bit 0 of the 24-bit frame tag must be 0 (keyframe).
+	if payload[0]&1 != 0 {
+		return false
+	}
+	// Keyframe start code: 0x9d 0x01 0x2a.
+	if payload[3] != 0x9d || payload[4] != 0x01 || payload[5] != 0x2a {
+		return false
+	}
+	width := int(binary.LittleEndian.Uint16(payload[6:8]) & 0x3fff)
+	height := int(binary.LittleEndian.Uint16(payload[8:10]) & 0x3fff)
+	return isValidAvatarDimensions(width, height)
+}
+
+func validateWebPVP8Lossless(payload []byte) bool {
+	if len(payload) < 5 {
+		return false
+	}
+	// VP8L signature byte must be 0x2f.
+	if payload[0] != 0x2f {
+		return false
+	}
+	bits := binary.LittleEndian.Uint32(payload[1:5])
+	// Version bits (bits 29..31) must be 0 per RFC 9649.
+	if (bits>>29)&0x7 != 0 {
+		return false
+	}
+	width := int(bits&0x3fff) + 1
+	height := int((bits>>14)&0x3fff) + 1
+	return isValidAvatarDimensions(width, height)
+}
+
+func validateWebPVP8X(payload []byte) bool {
+	if len(payload) != 10 {
+		return false
+	}
+	width := (int(payload[4]) | int(payload[5])<<8 | int(payload[6])<<16) + 1
+	height := (int(payload[7]) | int(payload[8])<<8 | int(payload[9])<<16) + 1
+	return isValidAvatarDimensions(width, height)
+}
+
+// AgentAvatarPayload carries an optional custom raster avatar image separately
+// from UTF-8 Markdown Files on a RemoteSnapshot.
+type AgentAvatarPayload struct {
+	MIME string `json:"mime"`
+	Data string `json:"data"`
+}
+
+// DecodeAndValidate enforces the 128 KiB size cap, base64 validity, allowlisted
+// MIME type, and exact magic-byte match, returning the raw raster bytes and
+// canonical allowlisted filename (`avatar.png`, `avatar.jpg`, or `avatar.webp`).
+func (p *AgentAvatarPayload) DecodeAndValidate() ([]byte, string, error) {
+	if p == nil {
+		return nil, "", errors.New("avatar payload is nil")
+	}
+	filename, ok := AvatarFileForMIME(p.MIME)
+	if !ok {
+		return nil, "", fmt.Errorf("unsupported avatar MIME type %q", p.MIME)
+	}
+	encoded := strings.TrimSpace(p.Data)
+	if encoded == "" {
+		return nil, "", errors.New("avatar image data is empty")
+	}
+	if len(encoded) > base64.StdEncoding.EncodedLen(MaxAvatarBytes) {
+		return nil, "", fmt.Errorf("avatar image exceeds maximum size of %d bytes", MaxAvatarBytes)
+	}
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return nil, "", errors.New("avatar image data is not valid base64")
+	}
+	detectedMIME, err := DetectRasterAvatarMIME(raw)
+	if err != nil {
+		return nil, "", err
+	}
+	if detectedMIME != p.MIME {
+		return nil, "", fmt.Errorf("avatar image bytes (%s) do not match declared MIME type %q", detectedMIME, p.MIME)
+	}
+	return raw, filename, nil
 }
 
 // ValidateEndpoint validates an agent provider endpoint URL with Tailnet
@@ -1096,11 +1565,16 @@ func (f RemoteFile) Validate() error {
 
 // RemoteSnapshot is a bounded point-in-time file inventory fetched from an agent provider.
 type RemoteSnapshot struct {
-	Provider          ProviderKind `json:"provider"`
-	ExternalID        string       `json:"external_id,omitempty"`
-	FetchedAt         int64        `json:"fetched_at"`
-	CompleteInventory bool         `json:"complete_inventory"`
-	Files             []RemoteFile `json:"files"`
+	Provider           ProviderKind        `json:"provider"`
+	ExternalID         string              `json:"external_id,omitempty"`
+	ResolvedExternalID string              `json:"resolved_external_id,omitempty"`
+	AvatarColor        string              `json:"avatar_color,omitempty"`
+	AvatarVariant      string              `json:"avatar_variant,omitempty"`
+	Avatar             *AgentAvatarPayload `json:"avatar,omitempty"`
+	AvatarSynced       bool                `json:"avatar_synced,omitempty"`
+	FetchedAt          int64               `json:"fetched_at"`
+	CompleteInventory  bool                `json:"complete_inventory"`
+	Files              []RemoteFile        `json:"files"`
 }
 
 // Validate checks snapshot bounds (max 500 files, no duplicates, no case-folding
@@ -1108,6 +1582,31 @@ type RemoteSnapshot struct {
 func (s RemoteSnapshot) Validate() error {
 	if s.Provider != "" && !s.Provider.Valid() {
 		return fmt.Errorf("invalid snapshot provider %q", s.Provider)
+	}
+	if s.ExternalID != "" {
+		if err := validateExternalID(s.ExternalID); err != nil {
+			return err
+		}
+	}
+	if s.ResolvedExternalID != "" {
+		if err := validateExternalID(s.ResolvedExternalID); err != nil {
+			return err
+		}
+	}
+	if s.AvatarColor != "" {
+		if err := ValidateAvatarColor(s.AvatarColor); err != nil {
+			return err
+		}
+	}
+	if s.AvatarVariant != "" {
+		if err := ValidateAvatarVariant(s.AvatarVariant); err != nil {
+			return err
+		}
+	}
+	if s.Avatar != nil {
+		if _, _, err := s.Avatar.DecodeAndValidate(); err != nil {
+			return err
+		}
 	}
 	if len(s.Files) > MaxFilesPerWorkspace {
 		return fmt.Errorf("remote snapshot exceeds maximum of %d files", MaxFilesPerWorkspace)
