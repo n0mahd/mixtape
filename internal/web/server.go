@@ -1254,7 +1254,7 @@ func (s *Server) buildNav(section, scope string) []webviews.NavItem {
 		Icon:          webviews.SectionIcon("Agents"),
 		Label:         "Agents",
 		Href:          "/agents",
-		Active:        section == "/agents" || section == "/routines",
+		Active:        section == "/agents",
 		Badge:         agentsConnected,
 		BadgeReady:    agentsDiscovered > 0,
 		BadgeShowZero: agentsDiscovered > 0,

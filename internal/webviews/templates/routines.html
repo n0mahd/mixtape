@@ -3,10 +3,10 @@
   <div class="routine-top-bar">
     <div class="routine-top-meta">
       <details class="info">
-        <summary aria-label="About Routines backups">i</summary>
-        <p><strong>Routines</strong> shows read-only git backups of scheduled tasks from T3 Code (<code class="mono">routines/</code>) alongside routines inside connected persistent agent workspaces (<code class="mono">workspaces/&lt;agent&gt;/routines/</code>). Webhook tokens and signing secrets are never backed up.</p>
+        <summary aria-label="About T3 Code task backups">i</summary>
+        <p><strong>T3 Code tasks</strong> shows read-only git backups of scheduled tasks from T3 Code (<code class="mono">routines/</code>). Prompt text and schedules are synced safely; webhook tokens and signing secrets are never backed up.</p>
       </details>
-      <span class="muted">Scheduled task backups in <code class="mono">routines/</code> and connected agent workspaces</span>
+      <span class="muted">Read-only git backups of T3 Code scheduled tasks in <code class="mono">routines/</code></span>
     </div>
     <div class="routine-top-actions">
       {{if .Page.LocalMode}}
@@ -46,7 +46,7 @@
             <form method="post" action="/routines/settings" class="routine-toggle-form">
               <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
               <input type="hidden" name="t3_backup" value="{{if .V.T3BackupEnabled}}false{{else}}true{{end}}">
-              <input type="hidden" name="back" value="/agents#routines">
+              <input type="hidden" name="back" value="/routines">
               <button type="submit" class="toggle routine-toggle-btn" role="switch" aria-checked="{{.V.T3BackupEnabled}}" aria-label="Automatic T3 Code task backup">
                 <span class="switch-track" aria-hidden="true"></span>
                 <span class="toggle-label">Back up T3 tasks</span>
@@ -71,8 +71,8 @@
     </div>
   </section>
 
-  {{if gt .V.TotalCount 0}}
-  <nav class="routine-filters" aria-label="Filter routines by source or scope">
+  {{if gt (len .V.Filters) 1}}
+  <nav class="routine-filters" aria-label="Filter tasks by source">
     {{range .V.Filters}}
     <a class="routine-filter-pill{{if .Active}} active{{end}}" href="{{route $.Page.Base .Href}}"{{if .Active}} aria-current="page"{{end}}>
       <span>{{.Label}}</span>
@@ -85,7 +85,7 @@
   {{if eq .V.TotalCount 0}}
   <section class="section agent-empty-section" id="routines-empty">
     <div class="section-head">
-      <h2>Backed-up routines</h2>
+      <h2>Backed-up tasks</h2>
       <span class="count">0</span>
       <span class="badge badge-muted">Backup (read-only)</span>
     </div>
@@ -93,25 +93,22 @@
       <div class="agent-empty-hero">
         <div class="agent-empty-emblem" aria-hidden="true">{{.V.Icon}}</div>
         <div class="agent-empty-copy-wrap">
-          <h3 class="agent-empty-title">No routines backed up yet</h3>
-          <p class="agent-empty-copy">{{if .V.T3BackupEnabled}}Automatic T3 Code task backup is enabled. Your paired machines will back up their scheduled tasks on the next sync pass — or connect a persistent agent on Agents to see its routines here.{{else}}Turn on automatic T3 Code task backup above to snapshot scheduled tasks from your paired machines, or connect a persistent agent on Agents to inspect its routines here.{{end}}</p>
+          <h3 class="agent-empty-title">No T3 Code tasks backed up yet</h3>
+          <p class="agent-empty-copy">{{if .V.T3BackupEnabled}}Automatic T3 Code task backup is enabled. Your paired machines will back up their scheduled tasks on the next sync pass.{{else}}Turn on automatic T3 Code task backup above to snapshot scheduled tasks from your paired machines.{{end}}</p>
         </div>
-      </div>
-      <div class="agent-empty-actions">
-        <a class="button-plain" href="{{route .Page.Base "/agents"}}">Open Agents</a>
       </div>
     </div>
   </section>
   {{else if eq .V.ShownCount 0}}
   <section class="section" id="routines-filtered-empty">
     <div class="section-head">
-      <h2>Matching routines</h2>
+      <h2>Matching tasks</h2>
       <span class="count">0</span>
     </div>
     <div class="agent-empty-panel">
-      <p class="agent-empty-copy">No routines match the selected filter.</p>
+      <p class="agent-empty-copy">No backed-up tasks match the selected filter.</p>
       <div class="agent-empty-actions">
-        <a class="button-plain button-small" href="{{route .Page.Base "/agents#routines"}}">Show all routines</a>
+        <a class="button-plain button-small" href="{{route .Page.Base "/routines"}}">Show all tasks</a>
       </div>
     </div>
   </section>
@@ -119,7 +116,7 @@
     {{if .V.GlobalRows}}
     <section class="section" id="global-routines">
       <div class="section-head">
-        <h2>Global &amp; machine routines</h2>
+        <h2>Backed-up tasks</h2>
         <span class="count">{{len .V.GlobalRows}}</span>
       </div>
       <ul class="rows">
@@ -147,38 +144,6 @@
               {{end}}
             </span>
             <span class="link-cap agent-inspect-cap">Inspect</span>
-            <span class="chev right" aria-hidden="true"></span>
-          </a>
-        </li>
-        {{end}}
-      </ul>
-    </section>
-    {{end}}
-
-    {{if .V.AgentRows}}
-    <section class="section" id="agent-routines">
-      <div class="section-head">
-        <h2>Agent workspace routines</h2>
-        <span class="count">{{len .V.AgentRows}}</span>
-      </div>
-      <ul class="rows">
-        {{range .V.AgentRows}}
-        <li>
-          <a class="row routine-row" href="{{route $.Page.Base .Href}}">
-            <span class="agent-row-icon" aria-hidden="true">{{.Icon}}</span>
-            <span class="row-main">
-              <span class="row-title-line">
-                <span class="row-name">{{.Slug}}</span>
-                <span class="badge badge-muted">{{.Provider}}</span>
-                <span class="badge badge-muted mono">{{.ScopeLabel}}</span>
-                <span class="badge agent-sync-badge routine-sync-{{.Sync.State}}"><span class="led {{.Sync.LED}}" aria-hidden="true"></span>{{.Sync.Label}}</span>
-                {{if gt .FlagCount 0}}<span class="badge routine-risk-chip" title="{{.Risk.Summary}}">{{.FlagCount}} {{if eq .FlagCount 1}}flag{{else}}flags{{end}}</span>{{end}}
-              </span>
-              <span class="row-desc">
-                {{.AgentName}} · <span class="mono">{{breakable .RelPath}}</span> · {{.SizeLabel}}
-              </span>
-            </span>
-            <span class="link-cap agent-inspect-cap">Open in Agent</span>
             <span class="chev right" aria-hidden="true"></span>
           </a>
         </li>

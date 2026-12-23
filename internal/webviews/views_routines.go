@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 
-	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	coreroutines "github.com/n0mahd/mixtape/internal/core/routines"
 	"github.com/n0mahd/mixtape/internal/core/secret"
@@ -58,38 +57,19 @@ type RoutineRow struct {
 	Icon              template.HTML
 }
 
-// AgentRoutineRow is one agent-scoped routine row (workspaces/<agent>/routines/*.md) on /routines.
-type AgentRoutineRow struct {
-	Slug       string
-	AgentSlug  string
-	AgentName  string
-	Provider   string
-	ProviderID string
-	ScopeLabel string
-	RelPath    string
-	SizeLabel  string
-	Sync       RoutineSyncBadge
-	Risk       Risk
-	FlagCount  int
-	Href       string
-	Icon       template.HTML
-}
-
-// RoutinesListView is the view model body for routines.html.
+// RoutinesListView is the view model body for routines.html (T3 Code & machine
+// scheduled task backups under routines/<slug>/; never aggregates agent workspaces).
 type RoutinesListView struct {
 	T3BackupEnabled bool
 	Filters         []RoutineFilterPill
 	ActiveFilter    string
 	GlobalRows      []RoutineRow
-	AgentRows       []AgentRoutineRow
 	TotalCount      int
 	ShownCount      int
 	GlobalCount     int
-	AgentCount      int
 	AttentionCount  int
 	CLISnippet      string
 	Icon            template.HTML
-	AgentIcon       template.HTML
 }
 
 // RoutinesPage is the full-page view model for routines.html.
@@ -499,33 +479,23 @@ func LookupRoutineSyncState(states []coreroutines.SyncState, rv *coreroutines.Ro
 	return nil
 }
 
-// BuildRoutinesListView builds the unified Global / Machine + Agent routines list
-// and Scope/Source filter pills shared by both Hub web UI and Desktop localui.
+// BuildRoutinesListView builds the T3 Code & machine scheduled task backups list
+// (routines/<slug>/ only; persistent agent workspace routines live strictly inside
+// each agent's own /agents/{slug}?tab=routines page) shared by Hub and Desktop localui.
 func BuildRoutinesListView(
 	routines []coreroutines.RoutineView,
-	workspaces []coreagents.WorkspaceView,
 	routineStates []coreroutines.SyncState,
-	agentStates map[kernel.Slug]coreagents.SyncState,
 	t3BackupEnabled bool,
-	scopeFilter string,
 	sourceFilter string,
 	relTimeFn func(uint64) string,
 ) RoutinesListView {
-	normScope := strings.TrimSpace(scopeFilter)
 	normSource := strings.ToLower(strings.TrimSpace(sourceFilter))
-
-	var activeAgent kernel.Slug
 	activeFilterKey := "all"
-	if slug, ok := ParseAgentScope(normScope); ok {
-		activeAgent = slug
-		activeFilterKey = "agent:" + string(slug)
-	} else {
-		switch normSource {
-		case "t3", "openbot", "manual":
-			activeFilterKey = "source:" + normSource
-		default:
-			normSource = ""
-		}
+	switch normSource {
+	case "t3", "manual":
+		activeFilterKey = "source:" + normSource
+	default:
+		normSource = ""
 	}
 
 	allGlobal := make([]RoutineRow, 0, len(routines))
@@ -597,124 +567,45 @@ func BuildRoutinesListView(
 		return cmp.Compare(strings.ToLower(a.Title), strings.ToLower(b.Title))
 	})
 
-	allAgent := make([]AgentRoutineRow, 0)
-	openbotCount := 0
-	agentCounts := make(map[kernel.Slug]int)
-	agentOrder := make([]kernel.Slug, 0, len(workspaces))
-	for i := range workspaces {
-		ws := &workspaces[i]
-		if len(ws.Routines) == 0 && ws.Config.Slug != activeAgent {
-			continue
-		}
-		agentOrder = append(agentOrder, ws.Config.Slug)
-		var astPtr *coreagents.SyncState
-		if agentStates != nil {
-			if st, ok := agentStates[ws.Config.Slug]; ok {
-				cp := st
-				astPtr = &cp
-			}
-		}
-		ab, _, _ := AgentSyncBadgeOf(astPtr, len(WorkspaceAllFiles(ws)), relTimeFn)
-		rtBadge := RoutineSyncBadge(ab)
-		for j := range ws.Routines {
-			rf := &ws.Routines[j]
-			agentCounts[ws.Config.Slug]++
-			if ws.Config.Provider == coreagents.ProviderOpenBot {
-				openbotCount++
-			}
-			if len(rf.Flags) > 0 || rtBadge.State == "error" || rtBadge.State == "conflict" {
-				attentionCount++
-			}
-			raw := string(rf.Body.Raw())
-			allAgent = append(allAgent, AgentRoutineRow{
-				Slug:       rf.Name,
-				AgentSlug:  string(ws.Config.Slug),
-				AgentName:  ws.Config.EffectiveDisplayName(),
-				Provider:   ws.Config.Provider.DisplayName(),
-				ProviderID: ws.Config.Provider.ID(),
-				ScopeLabel: "agent:" + string(ws.Config.Slug),
-				RelPath:    rf.RelPath,
-				SizeLabel:  HumanDecimalBytes(uint64(len(raw))), // #nosec G115 -- non-negative string length
-				Sync:       rtBadge,
-				Risk:       RiskOf(rf.Flags),
-				FlagCount:  len(rf.Flags),
-				Href:       AgentFileHref(string(ws.Config.Slug), rf.RelPath),
-				Icon:       IconPersistentAgent,
+	totalCount := len(allGlobal)
+
+	// Show source filter pills only when multiple sources exist or a filter is active.
+	var filters []RoutineFilterPill
+	if totalCount > 0 && (manualCount > 0 || normSource != "") {
+		filters = append(filters,
+			RoutineFilterPill{
+				Label:  "All",
+				Href:   "/routines",
+				Active: activeFilterKey == "all",
+				Count:  totalCount,
+			},
+			RoutineFilterPill{
+				Label:  "T3 Code",
+				Href:   "/routines?source=t3",
+				Active: activeFilterKey == "source:t3",
+				Count:  t3Count,
+			},
+		)
+		if manualCount > 0 || activeFilterKey == "source:manual" {
+			filters = append(filters, RoutineFilterPill{
+				Label:  "Manual",
+				Href:   "/routines?source=manual",
+				Active: activeFilterKey == "source:manual",
+				Count:  manualCount,
 			})
 		}
-	}
-	slices.SortFunc(allAgent, func(a, b AgentRoutineRow) int {
-		if c := cmp.Compare(a.AgentSlug, b.AgentSlug); c != 0 {
-			return c
-		}
-		return cmp.Compare(strings.ToLower(a.Slug), strings.ToLower(b.Slug))
-	})
-
-	totalCount := len(allGlobal) + len(allAgent)
-
-	// Build Scope/Source filter pills: All, T3 Code, OpenBot, optional Manual, plus agent:<slug> when present.
-	filters := []RoutineFilterPill{
-		{
-			Label:  "All",
-			Href:   "/agents#routines",
-			Active: activeFilterKey == "all",
-			Count:  totalCount,
-		},
-		{
-			Label:  "T3 Code",
-			Href:   "/agents?source=t3#routines",
-			Active: activeFilterKey == "source:t3",
-			Count:  t3Count,
-		},
-		{
-			Label:  "OpenBot",
-			Href:   "/agents?source=openbot#routines",
-			Active: activeFilterKey == "source:openbot",
-			Count:  openbotCount,
-		},
-	}
-	if manualCount > 0 || activeFilterKey == "source:manual" {
-		filters = append(filters, RoutineFilterPill{
-			Label:  "Manual",
-			Href:   "/agents?source=manual#routines",
-			Active: activeFilterKey == "source:manual",
-			Count:  manualCount,
-		})
-	}
-	for _, agSlug := range agentOrder {
-		scopeVal := "agent:" + string(agSlug)
-		filters = append(filters, RoutineFilterPill{
-			Label:  scopeVal,
-			Href:   "/agents?scope=" + url.QueryEscape(scopeVal) + "#routines",
-			Active: activeFilterKey == scopeVal,
-			Count:  agentCounts[agSlug],
-		})
 	}
 
 	// Apply active filter.
 	var filteredGlobal []RoutineRow
-	var filteredAgent []AgentRoutineRow
-	switch {
-	case activeAgent != "":
-		for _, ar := range allAgent {
-			if ar.AgentSlug == string(activeAgent) {
-				filteredAgent = append(filteredAgent, ar)
-			}
-		}
-	case normSource != "":
+	if normSource != "" {
 		for _, gr := range allGlobal {
 			if gr.SourceID == normSource {
 				filteredGlobal = append(filteredGlobal, gr)
 			}
 		}
-		for _, ar := range allAgent {
-			if ar.ProviderID == normSource {
-				filteredAgent = append(filteredAgent, ar)
-			}
-		}
-	default:
+	} else {
 		filteredGlobal = allGlobal
-		filteredAgent = allAgent
 	}
 
 	return RoutinesListView{
@@ -722,15 +613,12 @@ func BuildRoutinesListView(
 		Filters:         filters,
 		ActiveFilter:    activeFilterKey,
 		GlobalRows:      filteredGlobal,
-		AgentRows:       filteredAgent,
 		TotalCount:      totalCount,
-		ShownCount:      len(filteredGlobal) + len(filteredAgent),
+		ShownCount:      len(filteredGlobal),
 		GlobalCount:     len(allGlobal),
-		AgentCount:      len(allAgent),
 		AttentionCount:  attentionCount,
 		CLISnippet:      RoutineCLISnippet(),
 		Icon:            IconRoutines,
-		AgentIcon:       IconPersistentAgent,
 	}
 }
 

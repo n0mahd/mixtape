@@ -57,7 +57,9 @@ export const ALL_SCREENS = [...SCREENS, ...EXTRA_SCREENS];
 
 /**
  * The 15 top-level routes exercised by the read-only live dogfood suite
- * (`e2e/journeys/live/live.spec.mjs`). Routines lives inside `/agents#routines`.
+ * (`e2e/journeys/live/live.spec.mjs`). Agent routines live inside each agent's
+ * `/agents/{slug}?tab=routines` tab; optional T3 Code task backups live under
+ * `/settings#t3-routines` and `/routines`.
  */
 export const LIVE_SCREENS = [
   { name: "front", path: "/" },

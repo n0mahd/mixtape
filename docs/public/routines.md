@@ -8,25 +8,23 @@ Source: https://docs.mxtp.dev/routines/
 
 Routines sync is strictly **backup-only**: T3 Code and external agents remain the source of truth for their own runtime databases, Mixtape never patches a harness database, and local hand-edits in git are never silently overwritten.
 
-## Git layout & unified view
+## Git layout & where routines live in the UI
 
-Mixtape reads routines from two locations under your Knowledge repository:
+Mixtape stores routines in two locations under your Knowledge repository, keeping each nested in its owning flow rather than carving out a separate top-level aggregate:
 
-- **Global routines (`<knowledge>/routines/<slug>/`):** Backed-up T3 Code scheduled tasks (`source = "t3"`) and manual routines (`source = "manual"`). Each folder contains:
+- **Agent workspace routines (`<knowledge>/workspaces/<agent>/routines/*.md`):** Backed-up Markdown routine definitions from connected [Agent Workspaces](/agent-workspaces/) (such as OpenBot, GrokBot, or Muse) live directly inside each agent's detail view under the **Routines** tab (`/agents/<slug>?tab=routines`, alongside Identity, Memory, Skills, MCP, and Files).
+- **T3 Code & machine scheduled tasks (`<knowledge>/routines/<slug>/`):** Backed-up T3 Code scheduled tasks (`source = "t3"`) and manual routines (`source = "manual"`). Each folder contains:
   - `routine.toml` (schema v1): title, source, machine, schedule (`interval`, `fixed_time`, `once`, `cron`, `webhook`, `event`), execution modes, workspace strategy, model selection, and boolean flags (`has_gate_script`, `has_webhook_trigger`, `schedule.has_signature`).
   - `PROMPT.md`: the routine's Markdown prompt, scanned by Mixtape's content scanner (`FormatMarkdown`).
   - `gate.sh` *(optional)*: stored strictly **non-executable (`0644`)** as a backup copy only, scanned as code (`FormatCode`), and never executed by Mixtape.
-- **Agent workspace routines (`<knowledge>/workspaces/<agent>/routines/*.md`):** Backed-up Markdown routine definitions from connected [Agent Workspaces](/agent-workspaces/) (such as OpenBot), visible alongside global routines through `mxtp routines list` / `show` and the `list_routines` / `read_routine` MCP tools.
 
 Deterministic slugs for synced T3 tasks take the form `<machine-slug>-<title-slug>-<short-id6>` (clamped to 64 characters) so tasks across multiple machines never collide.
 
-## Opt-in backup & zero-terminal Hub toggle
+## Opt-in T3 Code backup & zero-terminal Settings toggle
 
-In Mixtape Hub and Mixtape Desktop, **Routines** lives as a dedicated section inside **Agents** (`/agents#routines`; visiting `/routines` redirects there automatically).
+T3 scheduled task backup is **off by default** (`t3_backup = false`) and lives quietly under **Settings → T3 Code tasks** (`/settings#t3-routines`, with no standalone left-rail item). Once enabled (or whenever backed-up tasks exist), **Settings → T3 Code tasks** offers an **Open backed-up tasks →** link to `/routines`, which lists only `routines/<slug>/` tasks (never aggregating agent workspaces):
 
-T3 scheduled task backup is **off by default** (`t3_backup = false`). You can enable it across all paired machines from the **Routines** section inside **Agents** without editing config files on each machine:
-
-- **Hub-wide toggle (`<knowledge>/mixtape/routines.toml`):** Controlled via the 1-click toggle in **Agents → Routines** or `GET`/`PATCH /api/admin/routines/settings`:
+- **Hub-wide toggle (`<knowledge>/mixtape/routines.toml`):** Controlled via the 1-click toggle in **Settings → T3 Code tasks** (`/settings#t3-routines`) or `GET`/`PATCH /api/admin/routines/settings`:
   ```toml
   schema = 1
   t3_backup = true

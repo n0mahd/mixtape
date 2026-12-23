@@ -541,7 +541,7 @@ func (s *Server) computeLiveStateFP(route string) uint64 {
 		}
 	}
 
-	if (route == "/agents" || route == "/routines" || route == "/instructions" || route == "/memory") && s.state.AgentStates != nil {
+	if (route == "/agents" || route == "/instructions" || route == "/memory") && s.state.AgentStates != nil {
 		if states, err := s.state.AgentStates.List(); err == nil {
 			writeU64(uint64(len(states)))
 			for _, st := range states {
@@ -555,7 +555,7 @@ func (s *Server) computeLiveStateFP(route string) uint64 {
 		}
 	}
 
-	if route == "/agents" || route == "/routines" {
+	if route == "/settings" || route == "/routines" {
 		if hubapi.ReadRoutineSettings(s.state.Sources.Knowledge).T3Backup {
 			writeU64(1)
 		} else {

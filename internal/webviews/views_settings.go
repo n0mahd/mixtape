@@ -128,5 +128,7 @@ type SettingsPage struct {
 	Subagents                 bool
 	Cookies                   *bool
 	Artifacts                 *SettingsArtifactsView
+	T3BackupEnabled           bool
+	RoutinesCount             int
 	GatewaySummary            GatewayUseSummary
 }

@@ -442,6 +442,17 @@
     {{end}}
   </section>
   {{end}}
+  <section class="section" id="t3-routines">
+    <div class="section-head"><h2>T3 Code tasks</h2><span class="count">{{if .T3BackupEnabled}}On{{else}}Off{{end}}</span></div>
+    <form method="post" action="/routines/settings" class="setting-row">
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <input type="hidden" name="t3_backup" value="{{if .T3BackupEnabled}}false{{else}}true{{end}}">
+      <input type="hidden" name="back" value="/settings#t3-routines">
+      <span class="toggle-line"><button type="submit" class="toggle" role="switch" aria-checked="{{.T3BackupEnabled}}" aria-describedby="info-t3-routines"><span class="switch-track" aria-hidden="true"></span><span class="toggle-label">Back up T3 tasks</span><span class="toggle-state" data-on-text="On" data-off-text="Off">{{if .T3BackupEnabled}}On{{else}}Off{{end}}</span></button><span class="info-wrap"><button type="button" class="info-btn" aria-label="About T3 Code task backup" aria-expanded="false" aria-controls="info-t3-routines">i</button><span class="info-pop" role="tooltip" id="info-t3-routines">Backs up T3 Code scheduled tasks from paired machines as read-only git history in <code>routines/</code>. Prompt text and schedules are synced safely; webhook tokens, signing secrets, and execution permissions are never backed up.</span></span></span>
+      {{if or .T3BackupEnabled (gt .RoutinesCount 0)}}<a class="button-plain button-small" href="/routines">Open backed-up tasks →</a>{{end}}
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+  </section>
   <section class="section" id="gateway-log">
     <div class="section-head"><span class="num" aria-hidden="true">V</span><h2>Gateway use</h2><span class="count">{{.GatewaySummary.Total}}</span></div>
     <div class="setting-row">

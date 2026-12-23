@@ -3419,9 +3419,12 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, flash st
 	}
 
 	autoUpdateAll := false
+	routinesCount := 0
 	if cat, cErr := s.state.Catalog(); cErr == nil && cat != nil {
 		autoUpdateAll = cat.Placements.Updates.AutoUpdateAll
+		routinesCount = len(cat.Routines)
 	}
+	t3BackupEnabled := hubapi.ReadRoutineSettings(s.state.Sources.Knowledge).T3Backup
 	var waiting, needsTap string
 	if page.SignedIn {
 		if n := s.unsentChangeCount(); n > 0 {
@@ -3476,6 +3479,8 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, flash st
 		Subagents:                 subagents,
 		Cookies:                   cookiesPtr,
 		Artifacts:                 artView,
+		T3BackupEnabled:           t3BackupEnabled,
+		RoutinesCount:             routinesCount,
 		GatewaySummary:            gwSummary,
 	})
 }
@@ -3548,6 +3553,14 @@ func (s *Server) handleSettingsPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	flash, tokErr := settingsFlashMessage(r.URL.Query().Get("flash"))
+	if flash == "" {
+		switch r.URL.Query().Get("t3_backup") {
+		case "true":
+			flash = "Automatic T3 Code task backup turned on."
+		case "false":
+			flash = "Automatic T3 Code task backup turned off."
+		}
+	}
 	var newTok *webviews.NewCLITokenView
 	if tok, has := s.state.Writer.TakeNewToken(sessKey); has {
 		newTok = &webviews.NewCLITokenView{
