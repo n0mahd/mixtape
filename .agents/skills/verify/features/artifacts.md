@@ -10,8 +10,11 @@ rendering `artifacts_off.html` ("Artifacts are off" with an **Open Settings** li
 - `GET /artifacts/domains`
 - `POST /artifacts/domains`
 - `POST /artifacts/domains/check`
+- `POST /artifacts/domains/{name}/check`
 - `POST /artifacts/domains/attach`
 - `POST /artifacts/domains/remove`
+- `POST /artifacts/domains/{name}/remove`
+- `POST /artifacts/upload`
 - `POST /artifacts/upload/start`
 - `PUT /artifacts/upload/blob/{sha}`
 - `POST /artifacts/upload/finish`
@@ -25,10 +28,11 @@ rendering `artifacts_off.html` ("Artifacts are off" with an **Open Settings** li
 - `POST /artifacts/{slug}/comments/{id}/resolve`
 - `POST /artifacts/{slug}/delete`
 - `POST /artifacts/{slug}/restore`
+- `GET /artifacts/{slug}/export`
 - `GET /artifacts/{slug}/export.zip`
-- `GET /a/{site}`
-- `GET /a/{site}/`
-- `GET /a/{site}/{*path}`
+- `GET/HEAD /a/{site}`
+- `GET/HEAD /a/{site}/{rest...}`
+- `GET /s/{token}` / `GET /s/{token}/{rest...}` (on hub origin, returns 404 via `handleShareOnHubNotFound`; served on public listener)
 - `POST /settings/artifacts`
 - `POST /settings/artifacts/public`
 - `GET /api/artifacts/index`
@@ -58,7 +62,7 @@ rendering `artifacts_off.html` ("Artifacts are off" with an **Open Settings** li
 
 ## Sub-features
 - **Switch & public serving** (Settings → Artifacts): on adds Artifacts to the nav after
-  Machines (no stripe) and an unstriped Home tile (count + `"None yet"` / `"Private only"` / `"All public"` / `"<M> public"`); shows `Open Artifacts →`,
+  **Agents** (below Machines → Agents, no stripe) and an unstriped Home tile (count + `"None yet"` / `"1 page"` / `"N pages"`, or `"None mirrored yet"` in offline local mode); shows `Open Artifacts →`,
   Custom domains counts + `Manage domains →`, live Public serving setup (`POST
   /settings/artifacts/public`, loopback-only `>= 1024`, owner session + CSRF, persisted to
   `<state_dir>/artifacts/public.json` unless locked by `hub.toml`), and storage against
@@ -71,8 +75,7 @@ rendering `artifacts_off.html` ("Artifacts are off" with an **Open Settings** li
 - **Artifact page**: **Upload new version**, Open, Copy link, Export .zip, Delete; tabs Preview (sandboxed iframe `sandbox="allow-scripts allow-forms allow-downloads"` pointing at `/a/~<grant>/<site>/`, version picker, phone/tablet/desktop widths), Versions (Promote / Roll back, newest 50), Files (raw links), Comments (by version and optional file; Add, Resolve, Reopen), Sharing (Private/Public toggle, share links, plus inline **Add a custom domain for this artifact** and **Attach an existing domain** forms).
 - **Preview** (`/a/[~<grant>/]<slug>[--v<n>]/…`): `Content-Security-Policy: sandbox allow-scripts
   allow-forms allow-popups allow-downloads; frame-ancestors 'self'` and never
-  `allow-same-origin`; only the artifact page's CSP adds `frame-src 'self'`. Every other
-  hub page keeps its CSP exactly. A 12-hour HMAC preview grant (`/a/~<grant>/<site>/`) lets the opaque sandbox load its own subresources while refusing cross-site/hub subresource fetches (`403`) and failing closed (`403`) in standalone `PasskeyOnly` mode without session or grant. Hub `security_headers` omits HSTS on `http://localhost` and sends it on HTTPS.
+  `allow-same-origin`; only the artifact viewer page and `/board` add `frame-src 'self'` to their CSP, while every other hub page keeps `default-src 'none'`. A 12-hour HMAC preview grant (`/a/~<grant>/<site>/`) lets the opaque sandbox load its own subresources while refusing cross-site/hub subresource fetches (`403`); in standalone `PasskeyOnly` mode, unauthenticated `GET /a/<site>/` (no `~` grant) redirects `303 /signin?next=...` (non-GET/HEAD `401`), while an invalid `/a/~<bad-grant>/<site>/` returns `404`. Hub `security_headers` omits HSTS on `http://localhost` and sends it on HTTPS.
 - **Sharing**: Private / Public (Public and links need `artifact_bind`); share links with
   label, version (live or pinned), expiry and optional password. The URL is shown once on
   an uncompressed page; Revoke stops it at once.
@@ -81,7 +84,7 @@ rendering `artifacts_off.html` ("Artifacts are off" with an **Open Settings** li
   under an active wildcard; share links at `/s/<token>/` on `artifact_public_url`, with a
   password page and a signed 12-hour path grant redirecting `303` to **`/s/<token>/~<grant>/`** (no
   cookie); 5 tries per link per 15 minutes. Serves `/.well-known/mixtape-artifacts/<challenge>` and `/.well-known/mixtape-artifacts/ask` (Caddy on-demand TLS).
-- **Domains** (`/artifacts/domains`): inline **Turn on the public listener** (**Enable public listener**) setup when off (or collapsible **Public listener settings** when on), add (exact or `*.base`) → DNS records (TXT `_mixtape-challenge.<base>`) and proxy snippets (Caddy, cloudflared, Nginx, Funnel) → **Check now** (TXT, then an HTTPS probe through the proxy) → status labels (`Waiting for DNS`, `Verified, not reaching this hub yet`, `Live`, `Check failed`); attach an exact domain to one artifact or every public one, plus collapsed **Advanced / CLI** disclosure.
+- **Domains** (`/artifacts/domains`): inline **Turn on the public listener** (**Enable public listener**) setup when off (or collapsible **Public listener settings** when on), add (exact or `*.base`) → DNS records (TXT `_mixtape-challenge.<base>`) and proxy snippets (Caddy, cloudflared, Nginx, Funnel) → **Check now** (TXT, then an HTTPS probe through the proxy) → status labels (`Waiting for DNS`, `Verified, not reaching this hub yet`, `Live`, `Failing`); attach an exact domain to one artifact or every public one, plus collapsed **Advanced / CLI** disclosure.
 - **API and CLI** (`/api/artifacts/*`, `mxtp artifacts …`): the CLI token acts as the
   owner; a paired machine's client token acts as an agent (unless `--as-owner` is passed from an interactive TTY; agents can publish, promote a private artifact, read manifests, blobs and comments, reply). An agent's publish to a public or
   shared artifact lands in preview. `/api/admin/artifacts/*` refuses a machine token
@@ -107,7 +110,7 @@ rendering `artifacts_off.html` ("Artifacts are off" with an **Open Settings** li
 
 ## How to get to it (user POV)
 - Left side banner → **Settings** → **Artifacts** switch (turns on `mixtape/artifacts.toml`).
-- Once enabled: left side banner → **Artifacts** (unstriped, below Machines) or the unstriped **Artifacts** tile on Home.
+- Once enabled: left side banner → **Artifacts** (unstriped, below Machines → Agents) or the unstriped **Artifacts** tile on Home.
 - Terminal: `mxtp settings artifacts on|off`, `mxtp artifacts publish <dir>`, `mxtp artifacts list`.
 
 ## Driving it with control-mixtape
@@ -128,8 +131,8 @@ Screenshots of Settings toggle, `/artifacts`, sandboxed preview (phone/tablet/de
 
 ## Gaps
 - Real public DNS TXT propagation and Caddy on-demand TLS against external networks are mocked at the DNS/probe boundary in `artifacts.spec.mjs`.
-- Browser `.zip`/folder upload, `/artifacts/{slug}` **Upload new version** panel, signed-out `/artifacts` **Sign in to publish** CTA, and live UI public-listener enable/rebind/disable are currently verified in Go router tests (`internal/hubapi/`) rather than Playwright.
+- Browser `.zip`/folder upload, `/artifacts/{slug}` **Upload new version** panel, signed-out `/artifacts` **Sign in to publish** CTA, and live UI public-listener enable/rebind/disable are currently verified in Go router tests (`internal/web/artifacts_handlers_test.go`, `internal/web/web_test.go`, and `internal/hubapi/artifacts_api_test.go`) rather than Playwright.
 
 ## Gotchas
-- Only the artifact viewer page adds `frame-src 'self'` to its CSP; `/a/<site>/*` must never include `allow-same-origin` in its sandbox CSP.
+- Only the artifact viewer page and `/board` add `frame-src 'self'` to their CSP; `/a/<site>/*` must never include `allow-same-origin` in its sandbox CSP.
 - While Artifacts is off, `GET /artifacts` answers **`200`** (`artifacts_off.html`, linking to **Open Settings** `/settings#artifacts`) while `/artifacts/*` subroutes and `/a/*` answer `404` without deleting stored versions on disk.

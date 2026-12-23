@@ -2,7 +2,7 @@
 
 ## Routes
 - `GET /signin`
-- `POST /auth/confirm/start` (single-use sensitive-action grant; reuses active verification window unless locked/expired/Always ask — `app_signin:*` always requires a fresh tap; decision 0038)
+- `POST /auth/confirm/start` (single-use sensitive-action grant; reuses active verification window unless locked/expired/Always ask — `app_signin:*` and `hub_update` always require a fresh tap; decision 0038)
 - `POST /auth/confirm/finish`
 - `POST /settings/signout-everywhere`
 - `POST /settings/passkey-window` (configure sensitive-action passkey verification window: Always ask, 1h, 8h, 24h, 7d)
@@ -12,7 +12,7 @@
 - `POST /auth/enrol/finish`
 - `POST /auth/signin/start`
 - `POST /auth/signin/finish`
-- `POST /auth/signout`
+- `POST /auth/signout` (alias: `POST /signout`)
 - `POST /auth/app/start` (the desktop/iOS app's sign-in through the browser)
 - `POST /auth/app/poll`
 - `GET /auth/app/approve/{id}`
@@ -21,9 +21,20 @@
 - `POST /auth/app/confirm/poll`
 - `GET /auth/app/confirm/{id}`
 - `POST /auth/app/confirm/{id}`
+- `GET /passkeys`, `GET /passkeys/{rest...}`, `POST /passkeys/{id}/remove` (friendly passkey aliases)
+- `GET /confirm`, `GET /confirm/{id}`, `POST /confirm/{id}` (friendly confirmation aliases)
+- `GET /app-signin`, `GET /app-signin/{id}`, `POST /app-signin/{id}` (friendly app-signin aliases)
+- `GET /updates/status`, `GET /updates/version`, `POST /updates/check`, `POST /updates/apply`, `POST /updates/restart` (Hub self-updater & `#rail-update` popover, `401` when signed out in `PasskeyOnly`)
 - `GET /settings`
 - `POST /settings`
+- `POST /settings/sync/pause`
 - `POST /settings/dream`
+- `POST /settings/subagents`
+- `POST /settings/cookies` (alias: `POST /settings/browser-signins`)
+- `POST /settings/artifacts`
+- `POST /settings/artifacts/public`
+- `POST /routines/settings` (`#t3-routines` toggle in Settings)
+- `POST /settings/connected-apps/{id}/revoke`
 - `POST /settings/keys/{id}/remove`
 - `POST /settings/tokens`
 - `POST /settings/tokens/{id}/remove`
@@ -31,20 +42,22 @@
 - `GET /skills/{home}/{name}/edit`
 - `POST /skills/{home}/{name}/edit`
 - `GET /memory/{name}/edit`
+- `POST /memory/{name}/edit`
 - `GET /instructions/{scope}/{file}/edit`
-- `GET /static/{*path}`
+- `POST /instructions/{scope}/{file}/edit`
+- `GET /static/{path...}`
 
 ## Sub-features
 - First run: with no passkey and the window open (`first_run_minutes`), the signed-in
-  Tailscale login (or standalone `Access::PasskeyOnly` bootstrap setup link) creates the
-  first passkey; `sign_in_with_sync` runs inline on enrolment/sign-in so Update #1 is sent
+  Tailscale login (or standalone `hubapi.AccessModePasskeyOnly` bootstrap setup link) creates the
+  first passkey; `webauth.FlowSignInSync` runs inline on enrolment/sign-in so Update #1 is sent
   and awaited before landing signed in. Afterwards `/signin` is the usual sign-in.
 - First run closed: the page points to `mxtp hub setup`; enrol/start is refused (403).
 - Setup link (`mxtp hub setup`): enrols a passkey on another device, works once (404
   after), lands on Settings signed in.
-- **Standalone `Access::PasskeyOnly` mode**: hubs initialized with `auth = "passkey"`
+- **Standalone `hubapi.AccessModePasskeyOnly` mode**: hubs initialized with `auth = "passkey"`
   (`mxtp hub init`) run fail-closed without Tailscale headers, gating every route behind a
-  passkey session (`GET`/`HEAD` redirects to `/signin?next=...`, `/ui/events` and non-GET return `401`, HTML 404 renders minimal fail-closed frame without store reads, `first_run_minutes` is ignored so `/signin` shows `SetupRequired`, signed-out rail reads **Sign in**, and `POST /auth/signout` redirects to `/signin`). Unauthenticated `/auth/*` and `/setup/*` endpoints enforce sliding-window rate limits (`429` + `Retry-After: 60`), and `privileged_flows` (`Enrol`/`Confirm`) are stored separately from `signin_flows`.
+  passkey session (`GET`/`HEAD` redirects to `/signin?next=...`, `/ui/events`, `/updates/*`, and non-GET return `401`, `first_run_minutes` is ignored so `/signin` shows `SignInModeSetupRequired`, signed-out rail reads **Sign in**, and `POST /auth/signout` redirects to `/signin`). Unauthenticated `/auth/*` and `/setup/*` endpoints enforce sliding-window rate limits (`429` + `Retry-After: 60`), and `privFlows` (`Enrol`/`Confirm`) are stored separately from `signInFlows`.
 - **Localhost vs HTTPS session cookie & HSTS**: over `http://localhost[:port]`
   the hub issues a non-`Secure` `mixtape=` (`HttpOnly; SameSite=Strict`) session cookie and omits
   `Strict-Transport-Security` so local macOS/Linux hubs work cleanly in Safari/WebKit/WKWebView;
@@ -56,7 +69,7 @@
   nothing.
 - Read-only hub (no `public_url`): no sign-in control, no pencils; `/signin`, `/settings`
   and the edit routes are 404.
-- Settings: `#appearance` (phone Appearance switcher + PWA Install app), **Sync & updates** (`#sync-and-updates`, background sync pause/resume, push project repos toggle, skill auto-update default; the pre-0108 "Send on save" switch is retired), passkey list (name, added, by, last used), add a passkey (another authenticator), remove one (not the last: no button, plus a nudge to add a second; removing a passkey ends its sessions, calls `lock_verification()`, and revokes background sync delegation), sensitive-action verification window (`Always ask` / `1h` / `8h` / `24h` default / `7d`; shortening applies immediately, lengthening needs `settings:passkey-window` grant) & **Lock now** / **Sign out all**, **Connected apps** (`#connected-apps`, Remote MCP OAuth 2.1 clients with 1-click revoke via `POST` `/settings/connected-apps/{id}/revoke`), Cookies/Subagents/Artifacts feature switches, `#gateway-log` (**Gateway use**), and CLI tokens.
+- Settings: `#appearance` (phone Appearance switcher + PWA Install app), **Sync & updates** (`#sync-and-updates`, background sync pause/resume, push project repos toggle, skill auto-update default, plus `#updates` Hub version / **Check now** / **Update Hub** / **Advanced** disclosure wired to `/updates/*` and the bottom-left `#rail-update` / `#rail-update-pop` popover), passkey list (name, added, by, last used), add a passkey (another authenticator), remove one (not the last: no button, plus a nudge to add a second; removing a passkey ends that key's sessions and flags `passkeysDifferFromLatestRelease` for an owner-signed update), sensitive-action verification window (`Always ask` / `1h` / `8h` / `24h` default / `7d`; shortening applies immediately, lengthening needs `settings:passkey-window` grant) & **Lock now** / **Sign out all**, **Connected apps** (`#connected-apps`, Remote MCP OAuth 2.1 clients with 1-click revoke via `POST /settings/connected-apps/{id}/revoke`), **Dreaming** (`#dreaming`, master toggle with `data-confirm="dream_config"`, 3-way `Off`/`Suggest`/`On` scopes for Memory/Instructions/Skills, cadence/session threshold/machine/agent selectors, and run history), **Subagents**, **Cookies**, **Artifacts**, **T3 Code tasks** (`#t3-routines`, 1-click `role="switch"` **Back up T3 tasks** toggle posting `POST /routines/settings` with `back=/settings#t3-routines` and revealing `Open backed-up tasks →` `/routines` when enabled or populated), `#gateway-log` (**Gateway use**), and CLI tokens.
 - Desktop & iOS app auth: `passkey.js` detects both `MixtapeDesktop/` and `MixtapeIOS/` user agents. Newer builds injecting `window.__MIXTAPE_NATIVE_PASSKEY__` complete passkey sign-in, enrolment, and confirmations natively in-app (with an in-Settings `[data-desktop-passkey]` prompt/status/upgrade row). Without a local native passkey, Sign in uses the 6-digit browser hand-off (`/auth/app/start` → `/auth/app/approve/{id}`, 5-min TTL, single-use, always requiring a fresh tap), while `form[data-confirm]` actions either receive an immediate grant during the shared verification window or use the inline `/auth/app/confirm/*` 6-digit hand-off.
 - CLI tokens: create in Settings (shown once as `mxtp login <hub>` and the token beside it, each with a Copy button; the token is pasted at the hidden prompt, never put on a command line) or on host via `mxtp hub token <name>` + `mxtp login <hub-url> [token]`; listed after reload without the secret, works on `/api/admin/machines`, inline `<details>` **Revoke** → **Confirm revoke `<name>`** → `401`; a blank name is refused with a reason. Sessions persist across hub restarts in `<state>/sessions.json` (mode `0600`).
 
@@ -92,7 +105,7 @@ Preconditions:
 
 `e2e/journeys/security/enrolment.spec.mjs`: a closed first run points to `mxtp hub setup`,
 and its link works. `e2e/journeys/access/readonly.spec.mjs`: a read-only hub shows everything
-and offers no way to change it.
+and offers no way to change it. `e2e/journeys/catalog/dream.spec.mjs` covers Settings → `#dreaming`, and `e2e/journeys/distribute/bottom-left-update.spec.mjs` covers `#rail-update` / `#rail-update-pop` and `/updates/*`.
 
 ## Evidence
 Screenshots of each state (first run, closed, setup link, cancelled prompt, settings with
@@ -102,7 +115,7 @@ credential counts; HTTP status of the CLI token before and after revoking; 403 b
 ## Gaps
 - Removing the last passkey through the UI is impossible by design (no button); the
   server's "That's your only passkey" refusal isn't driven.
-- Browser E2E journeys do not yet drive `POST /settings/passkey-window`, `POST /settings/passkey-lock`, `POST /auth/app/confirm/start`, standalone `Access::PasskeyOnly` browser flows, or `429` auth rate limits (all covered in Rust tests `passkey_only_tests.rs`, `edit/tests/confirm.rs`, and `edit/tests/local_http.rs`); first-run expiry while open can use `restartHubWithClock` / `advanceClock` in `e2e/lib/security.mjs`.
+- Browser E2E journeys do not yet drive `POST /settings/passkey-window`, `POST /settings/passkey-lock`, `POST /auth/app/confirm/start`, standalone `PasskeyOnly` browser flows, or `429` auth rate limits (covered in Go suites `internal/webauth/auth_test.go`, `internal/webauth/hub_update_test.go`, `internal/web/web_test.go`, `internal/web/board_cookies_machines_settings_test.go`, and `internal/hubapi/state_and_security_test.go`); first-run expiry while open can use `restartHubWithClock` / `advanceClock` in `e2e/lib/security.mjs`.
 
 ## Gotchas
 - When the verification window is locked, expired, or set to `Always ask`, adding a passkey is two ceremonies (confirm with an enrolled passkey, then register the new one); within an active verification window `/auth/confirm/start` returns `{ grant }` immediately. Chrome won't choose between two virtual authenticators, so `swapAuthenticator` swaps devices at `/auth/enrol/start`.
