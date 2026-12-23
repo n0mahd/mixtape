@@ -4187,12 +4187,23 @@ html:not(.js) .board-drawer-backdrop { display: none; }
   background: transparent;
   box-shadow: 0 0 0 1px var(--hair-strong);
 }
+.agent-row-icon.has-bloub-avatar,
+.agent-detail-avatar.has-bloub-avatar {
+  box-shadow: none;
+  border: 0;
+  background: transparent;
+  overflow: visible;
+}
 .agent-avatar-img {
   width: 100%;
   height: 100%;
   display: block;
   object-fit: cover;
   border-radius: inherit;
+}
+.has-bloub-avatar .agent-avatar-img {
+  object-fit: contain;
+  border-radius: 0;
 }
 .agent-row-error {
   display: block;
@@ -5275,9 +5286,13 @@ html:not(.js) .board-drawer-backdrop { display: none; }
   overflow-x: auto;
   -webkit-overflow-scrolling: touch;
   scrollbar-width: none;
-  padding-bottom: 2px;
+  padding: 1px 2px 2px 1px;
 }
 .tabs-scroll::-webkit-scrollbar { display: none; }
+.tabs-scroll > .segmented {
+  max-width: none;
+  width: max-content;
+}
 .segmented {
   display: inline-flex;
   flex-wrap: nowrap;

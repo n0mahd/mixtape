@@ -2047,6 +2047,68 @@ func TestRenderAgentAvatarSVGAndHref(t *testing.T) {
 	if !has2 || href2 == href1 {
 		t.Fatalf("AgentAvatarHref(file) = (%q, %v), expected distinct cache-busting tag from %q", href2, has2, href1)
 	}
+
+	// OpenBot Bloub plush & flat rendering across all 14 shapes and 16 expressions.
+	if AgentAvatarIsBloub(cfgColor) {
+		t.Errorf("legacy v-11223344 should not be marked AvatarIsBloub")
+	}
+	cfgBloub := cfgBase
+	cfgBloub.AvatarColor = "#a3a3a3"
+	cfgBloub.AvatarVariant = "bloub-squircle-heureux-plush"
+	if !AgentAvatarIsBloub(cfgBloub) {
+		t.Errorf("valid Bloub config without AvatarFile should be marked AvatarIsBloub")
+	}
+	cfgBloubWithRaster := cfgBloub
+	cfgBloubWithRaster.AvatarFile = coreagents.AvatarFilePNG
+	if AgentAvatarIsBloub(cfgBloubWithRaster) {
+		t.Errorf("uploaded raster AvatarFile must disable AvatarIsBloub framing")
+	}
+
+	alfredSVG, okAlfred := RenderAgentAvatarSVG("#a3a3a3", "bloub-squircle-heureux-plush")
+	if !okAlfred {
+		t.Fatal("RenderAgentAvatarSVG(Alfred Bloub) returned ok=false")
+	}
+	alfredStr := string(alfredSVG)
+	for _, want := range []string{`viewBox="-158 -158 316 316"`, `radialGradient id="body"`, `linearGradient id="eye"`, `#a3a3a3`, `transform="translate(0 9)"`} {
+		if !strings.Contains(alfredStr, want) {
+			t.Errorf("Alfred Bloub SVG missing %q", want)
+		}
+	}
+	if strings.Contains(alfredStr, "<rect ") {
+		t.Errorf("Bloub plush SVG must not draw a boxy square background rect")
+	}
+
+	durinSVG, okDurin := RenderAgentAvatarSVG("#8b5e3c", "bloub-hexagone-surpris-plush")
+	if !okDurin {
+		t.Fatal("RenderAgentAvatarSVG(Durin Bloub) returned ok=false")
+	}
+	if !strings.Contains(string(durinSVG), "#8b5e3c") || string(durinSVG) == alfredStr {
+		t.Errorf("Durin Bloub SVG should differ from Alfred and contain #8b5e3c")
+	}
+
+	flatSVG, okFlat := RenderAgentAvatarSVG("#f5f5f5", "bloub-fantome-somnolent-flat")
+	if !okFlat {
+		t.Fatal("RenderAgentAvatarSVG(flat light) returned ok=false")
+	}
+	if !strings.Contains(string(flatSVG), `fill="#f5f5f5"`) || !strings.Contains(string(flatSVG), `fill="#19191e"`) {
+		t.Errorf("flat light Bloub SVG should use dark eyes on luminance > 0.80: %s", string(flatSVG))
+	}
+
+	shapes := []string{"cercle", "galet", "squircle", "capsule", "triangle", "hexagone", "nuage", "goutte", "carre", "losange", "pentagone", "fantome", "meduse", "poulpe"}
+	exprs := []string{"neutre", "attentif", "surpris", "excite", "heureux", "hilare", "colere", "triste", "effraye", "mefiant", "confus", "curieux", "fier", "timide", "blase", "somnolent"}
+	for _, sh := range shapes {
+		for _, ex := range exprs {
+			for _, st := range []string{"plush", "flat"} {
+				svgBytes, ok := RenderAgentAvatarSVG("#3b93f0", "bloub-"+sh+"-"+ex+"-"+st)
+				if !ok || !strings.HasPrefix(string(svgBytes), `<svg xmlns="http://www.w3.org/2000/svg" viewBox="-158 -158 316 316"`) || !strings.HasSuffix(string(svgBytes), "</svg>") {
+					t.Fatalf("Bloub render failed for %s/%s/%s", sh, ex, st)
+				}
+				if strings.Contains(string(svgBytes), "NaN") || strings.Contains(string(svgBytes), "Inf") {
+					t.Fatalf("Bloub SVG produced NaN/Inf for %s/%s/%s", sh, ex, st)
+				}
+			}
+		}
+	}
 }
 
 func TestWorkspaceInventoryCountsMCPTable(t *testing.T) {
@@ -2145,17 +2207,18 @@ func TestAgentsTemplatesRenderAvatarImgAndProviderLogosWithoutInlineStyles(t *te
 			},
 			Rows: []AgentRow{
 				{
-					Slug:        "openbot-ops",
-					DisplayName: "OpenBot Ops",
-					Provider:    "OpenBot",
-					ProviderID:  "openbot",
-					ModeLabel:   "Backup (read-only)",
-					Sync:        AgentSyncBadge{State: "synced", LED: "live", Label: "Synced"},
-					Href:        "/agents/openbot-ops",
-					MigrateHref: "/agents/openbot-ops?migrate=1",
-					HasAvatar:   true,
-					AvatarHref:  "/agents/openbot-ops/avatar?v=11223344",
-					Icon:        AgentProviderIcon(coreagents.ProviderOpenBot),
+					Slug:          "openbot-ops",
+					DisplayName:   "OpenBot Ops",
+					Provider:      "OpenBot",
+					ProviderID:    "openbot",
+					ModeLabel:     "Backup (read-only)",
+					Sync:          AgentSyncBadge{State: "synced", LED: "live", Label: "Synced"},
+					Href:          "/agents/openbot-ops",
+					MigrateHref:   "/agents/openbot-ops?migrate=1",
+					HasAvatar:     true,
+					AvatarIsBloub: true,
+					AvatarHref:    "/agents/openbot-ops/avatar?v=11223344",
+					Icon:          AgentProviderIcon(coreagents.ProviderOpenBot),
 				},
 				{
 					Slug:        "grok-triage",
@@ -2178,6 +2241,7 @@ func TestAgentsTemplatesRenderAvatarImgAndProviderLogosWithoutInlineStyles(t *te
 		t.Fatalf("render agents.html: %v", err)
 	}
 	for _, want := range []string{
+		`agent-row-icon has-avatar has-bloub-avatar`,
 		`<img class="agent-avatar-img" src="/agents/openbot-ops/avatar?v=11223344" alt="" width="36" height="36">`,
 		string(AgentProviderIcon(coreagents.ProviderOpenBot)),
 		string(AgentProviderIcon(coreagents.ProviderGrokBot)),
@@ -2196,21 +2260,25 @@ func TestAgentsTemplatesRenderAvatarImgAndProviderLogosWithoutInlineStyles(t *te
 	detailPage := AgentDetailPage{
 		Page: samplePage("/agents", "OpenBot Ops"),
 		V: AgentDetailView{
-			Slug:        "openbot-ops",
-			DisplayName: "OpenBot Ops",
-			Provider:    "OpenBot",
-			ProviderID:  "openbot",
-			ModeLabel:   "Backup (read-only)",
-			Sync:        AgentSyncBadge{State: "synced", LED: "live", Label: "Synced"},
-			ActiveTab:   "identity",
-			HasAvatar:   true,
-			AvatarHref:  "/agents/openbot-ops/avatar?v=11223344",
-			Icon:        AgentProviderIcon(coreagents.ProviderOpenBot),
+			Slug:          "openbot-ops",
+			DisplayName:   "OpenBot Ops",
+			Provider:      "OpenBot",
+			ProviderID:    "openbot",
+			ModeLabel:     "Backup (read-only)",
+			Sync:          AgentSyncBadge{State: "synced", LED: "live", Label: "Synced"},
+			ActiveTab:     "identity",
+			HasAvatar:     true,
+			AvatarIsBloub: true,
+			AvatarHref:    "/agents/openbot-ops/avatar?v=11223344",
+			Icon:          AgentProviderIcon(coreagents.ProviderOpenBot),
 		},
 	}
 	detailHTML, err := eng.RenderString("agent_detail.html", detailPage)
 	if err != nil {
 		t.Fatalf("render agent_detail.html: %v", err)
+	}
+	if !strings.Contains(detailHTML, `agent-detail-avatar has-avatar has-bloub-avatar`) {
+		t.Errorf("agent_detail.html missing has-bloub-avatar class")
 	}
 	if !strings.Contains(detailHTML, `<img class="agent-avatar-img" src="/agents/openbot-ops/avatar?v=11223344" alt="" width="36" height="36">`) {
 		t.Errorf("agent_detail.html missing header avatar img")
@@ -2257,9 +2325,9 @@ func TestAgentTwoWayHelpersAndSkillsPickerTemplate(t *testing.T) {
 		{Name: "release-notes", Home: catalog.PublicHome(), Description: "Draft release notes"},
 		{Name: "shop-only", Home: catalog.ProjectHome("shop"), Description: "Project-scoped"},
 	}
-	picker := BuildAgentSkillPicker(catSkills, []kernel.Slug{"daily-brief", "legacy-skill"})
+	picker := BuildAgentSkillPicker(catSkills, []kernel.Slug{"daily-brief", "legacy-skill", "legacy-skill"})
 	if len(picker) != 3 {
-		t.Fatalf("BuildAgentSkillPicker len = %d, want 3: %+v", len(picker), picker)
+		t.Fatalf("BuildAgentSkillPicker len = %d, want 3 (deduplicated missing slugs): %+v", len(picker), picker)
 	}
 	if picker[0].Slug != "daily-brief" || !picker[0].Checked || picker[0].Description != "Private version" || picker[0].Missing {
 		t.Errorf("unexpected picker[0]: %+v", picker[0])
@@ -2310,7 +2378,8 @@ func TestAgentTwoWayHelpersAndSkillsPickerTemplate(t *testing.T) {
 		t.Fatalf("render signed-in skills picker: %v", err)
 	}
 	for _, want := range []string{
-		"Preview push",
+		"Review changes",
+		"Review &amp; send changes",
 		"Switch to backup",
 		"Advanced: client.toml",
 		"allow_push = true",
@@ -2341,6 +2410,30 @@ func TestAgentTwoWayHelpersAndSkillsPickerTemplate(t *testing.T) {
 	for _, want := range []string{"Mixtape skills", "daily-brief", "Private version", "Manage on Hub"} {
 		if !strings.Contains(htmlLocal, want) {
 			t.Errorf("local agent_detail.html missing %q", want)
+		}
+	}
+
+	// GrokBot & Muse skills note must not mention OpenBot-managed.
+	for _, prov := range []struct {
+		id   string
+		name string
+	}{
+		{"grokbot", "GrokBot"},
+		{"muse", "Muse"},
+	} {
+		p := signedInPage
+		p.V.ProviderID = prov.id
+		p.V.Provider = prov.name
+		p.V.IsLocalOpenBot = false
+		rendered, rErr := eng.RenderString("agent_detail.html", p)
+		if rErr != nil {
+			t.Fatalf("render %s skills tab: %v", prov.id, rErr)
+		}
+		if !strings.Contains(rendered, "Hand-created skills are never overwritten.") {
+			t.Errorf("%s skills tab missing clean Hand-created skills note", prov.id)
+		}
+		if strings.Contains(rendered, "OpenBot-managed") {
+			t.Errorf("%s skills tab must not mention OpenBot-managed", prov.id)
 		}
 	}
 	if strings.Contains(htmlLocal, `action="/agents/openbot-local/skills"`) || strings.Contains(htmlLocal, "Save skills") {

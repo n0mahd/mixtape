@@ -140,6 +140,7 @@ func (s *Server) buildAgentsListView(
 			MigrateHref:   "/agents/" + string(ws.Config.Slug) + "?migrate=1#migrate-agent",
 			JustImported:  justImportedSlug != "" && string(ws.Config.Slug) == justImportedSlug,
 			HasAvatar:     hasAvatar,
+			AvatarIsBloub: webviews.AgentAvatarIsBloub(ws.Config),
 			AvatarHref:    avatarHref,
 			Icon:          webviews.AgentProviderIcon(ws.Config.Provider),
 		})
@@ -1018,7 +1019,7 @@ func (s *Server) renderAgentDetailWithPreview(
 		}
 	} else if rawModeUpdated := strings.TrimSpace(q.Get("mode_updated")); rawModeUpdated != "" {
 		if rawModeUpdated == coreagents.SyncModeTwoWay.ID() {
-			page.Flash = "Two-way sync enabled. Review a push preview whenever you are ready to send edits."
+			page.Flash = "Two-way sync enabled. Review changes before sending whenever you're ready."
 		} else if rawModeUpdated == coreagents.SyncModeBackup.ID() {
 			page.Flash = "Switched back to backup (read-only) mode."
 		}
@@ -1135,6 +1136,7 @@ func (s *Server) renderAgentDetailWithPreview(
 			MigrationTargetHref:   migrationTargetHref,
 			MigrationTargetName:   migrationTargetName,
 			HasAvatar:             hasAvatar,
+			AvatarIsBloub:         webviews.AgentAvatarIsBloub(ws.Config),
 			AvatarHref:            avatarHref,
 			Icon:                  webviews.AgentProviderIcon(ws.Config.Provider),
 		},

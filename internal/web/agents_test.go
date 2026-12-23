@@ -1491,7 +1491,7 @@ func TestHubAgentsFlow4TwoWayModeConflictsAndPlanHashPush(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Two-way sync",
-		"Preview push",
+		"Review changes",
 		"Advanced: client.toml",
 		"allow_push = true",
 		"data-push-modal",
@@ -2197,7 +2197,7 @@ func TestHubAgentsLocalOpenBotTwoWayUIAndSkillsPicker(t *testing.T) {
 		}
 	}
 
-	// Upgrade local OpenBot to two-way sync and verify Preview push, Switch to backup, and collapsible client.toml disclosure.
+	// Upgrade local OpenBot to two-way sync and verify Review changes, Switch to backup, and collapsible client.toml disclosure.
 	upResp, upBody := env.do(http.MethodPost, "/agents/local-openbot/mode", strings.NewReader(url.Values{
 		"csrf":    {env.csrf},
 		"mode":    {"two-way"},
@@ -2209,14 +2209,16 @@ func TestHubAgentsLocalOpenBotTwoWayUIAndSkillsPicker(t *testing.T) {
 	if upResp.StatusCode != http.StatusSeeOther {
 		t.Fatalf("POST /agents/local-openbot/mode = %d body=%s, want 303", upResp.StatusCode, upBody)
 	}
-	obTwoWayResp, obTwoWayBody := env.do(http.MethodGet, "/agents/local-openbot", nil, nil)
+	obTwoWayResp, obTwoWayBody := env.do(http.MethodGet, upResp.Header.Get("Location"), nil, nil)
 	if obTwoWayResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /agents/local-openbot (two-way) = %d", obTwoWayResp.StatusCode)
 	}
 	assertStrictCSPHygiene(t, "GET /agents/local-openbot (two-way)", obTwoWayBody)
 	for _, want := range []string{
+		"Two-way sync enabled. Review changes before sending whenever you&#39;re ready.",
 		"Two-way sync",
-		"Preview push",
+		"Review changes",
+		"Review &amp; send changes",
 		"Switch to backup",
 		"Advanced: client.toml",
 		"allow_push = true",

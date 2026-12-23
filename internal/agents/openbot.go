@@ -820,7 +820,7 @@ func parseOpenBotAgentJSONAllowlist(raw string) openbotAgentJSONAllowlist {
 		return ""
 	}
 	readSeed := func(keys ...string) string {
-		// avatarSeed is ONLY hashed via SHA-256 into DeriveAvatarVariant (v-<8hex>)
+		// avatarSeed is ONLY hashed via DeriveOpenBotBloubProfile / DeriveAvatarVariant
 		// and is never persisted, logged, or returned in any struct or file.
 		for _, k := range keys {
 			rawVal, ok := fields[k]
@@ -1043,6 +1043,14 @@ func parseOpenBotDiscoveryRows(rows []map[string]any, filterExtID string, skills
 			mcps += unscopedMCP
 		}
 
+		avatarColor := ag.avatarColor
+		var avatarVariant string
+		if ag.avatarSeed != "" || ag.avatarHue != "" || ag.avatarColor != "" {
+			avatarColor, avatarVariant = coreagents.DeriveOpenBotBloubProfile(ag.avatarSeed, ag.avatarHue, ag.avatarColor)
+		} else {
+			avatarVariant = coreagents.DeriveAvatarVariant(ag.avatarSeed, ag.avatarHue, ag.id)
+		}
+
 		out = append(out, coreagents.DiscoveredAgent{
 			Provider:      coreagents.ProviderOpenBot,
 			ExternalID:    ag.id,
@@ -1055,8 +1063,8 @@ func parseOpenBotDiscoveryRows(rows []map[string]any, filterExtID string, skills
 			MCPCount:      mcps,
 			CanPush:       true,
 			DetectedAt:    detectedAt,
-			AvatarColor:   ag.avatarColor,
-			AvatarVariant: coreagents.DeriveAvatarVariant(ag.avatarSeed, ag.avatarHue, ag.id),
+			AvatarColor:   avatarColor,
+			AvatarVariant: avatarVariant,
 		})
 	}
 	return coreagents.SanitizeDiscoveredAgents(out)
@@ -1196,8 +1204,12 @@ func CollectOpenBotSnapshot(ctx context.Context, opts OpenBotCollectOptions) (co
 
 	if len(agentsRows) == 1 {
 		ag := agentsRows[0]
-		avatarColor = ag.avatarColor
-		avatarVariant = coreagents.DeriveAvatarVariant(ag.avatarSeed, ag.avatarHue, ag.id)
+		if ag.avatarSeed != "" || ag.avatarHue != "" || ag.avatarColor != "" {
+			avatarColor, avatarVariant = coreagents.DeriveOpenBotBloubProfile(ag.avatarSeed, ag.avatarHue, ag.avatarColor)
+		} else {
+			avatarColor = ag.avatarColor
+			avatarVariant = coreagents.DeriveAvatarVariant(ag.avatarSeed, ag.avatarHue, ag.id)
+		}
 		avatarPayload = collectOpenBotAvatar(cleanDataDir, ag.id, ag.avatarURL)
 		avatarSynced = true
 	}

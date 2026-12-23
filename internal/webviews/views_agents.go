@@ -56,6 +56,7 @@ type AgentRow struct {
 	MigrateHref   string
 	JustImported  bool
 	HasAvatar     bool
+	AvatarIsBloub bool
 	AvatarHref    string
 	Icon          template.HTML
 }
@@ -366,6 +367,7 @@ type AgentDetailView struct {
 	MigrationTargetHref   string
 	MigrationTargetName   string
 	HasAvatar             bool
+	AvatarIsBloub         bool
 	AvatarHref            string
 	Icon                  template.HTML
 }
@@ -465,10 +467,25 @@ func AgentAvatarHref(cfg coreagents.WorkspaceConfig) (string, bool) {
 	return "/agents/" + url.PathEscape(string(cfg.Slug)) + "/avatar?v=" + tag, true
 }
 
+// AgentAvatarIsBloub reports whether cfg renders as a free-standing OpenBot
+// Bloub SVG avatar (no uploaded raster avatar_file, valid avatar_color, and a
+// validated bloub-<shape>-<expression>-<style> variant).
+func AgentAvatarIsBloub(cfg coreagents.WorkspaceConfig) bool {
+	if cfg.AvatarFile != "" {
+		return false
+	}
+	if _, ok := coreagents.NormalizeAvatarColor(cfg.AvatarColor); !ok {
+		return false
+	}
+	_, ok := coreagents.ParseBloubAvatarVariant(cfg.AvatarVariant)
+	return ok
+}
+
 // RenderAgentAvatarSVG deterministically renders an original, minimal geometric
-// SVG avatar using ONLY a strictly validated #rrggbb hex color and bounded
-// integer indices derived from SHA-256 of avatarVariant (zero raw user strings
-// are ever interpolated into the SVG markup).
+// SVG avatar (or faithful OpenBot Bloub avatar when avatarVariant matches a
+// validated bloub-<shape>-<expression>-<style> spec) using ONLY a strictly
+// validated #rrggbb hex color and bounded allowlisted indices (zero raw user
+// strings are ever interpolated into the SVG markup).
 func RenderAgentAvatarSVG(avatarColor, avatarVariant string) ([]byte, bool) {
 	normHex, ok := coreagents.NormalizeAvatarColor(avatarColor)
 	if !ok {
@@ -481,6 +498,9 @@ func RenderAgentAvatarSVG(avatarColor, avatarVariant string) ([]byte, bool) {
 		return nil, false
 	}
 	r, g, b := uint8(r64), uint8(g64), uint8(b64)
+	if spec, okBloub := coreagents.ParseBloubAvatarVariant(avatarVariant); okBloub {
+		return renderBloubAvatarSVG(r, g, b, spec), true
+	}
 	bgHex := fmt.Sprintf("#%02x%02x%02x", r, g, b)
 	darkHex := fmt.Sprintf("#%02x%02x%02x", scaleChannel(r, 0.76), scaleChannel(g, 0.76), scaleChannel(b, 0.76))
 	lightHex := fmt.Sprintf("#%02x%02x%02x", blendChannel(r, 255, 0.18), blendChannel(g, 255, 0.18), blendChannel(b, 255, 0.18))
@@ -1563,10 +1583,12 @@ func BuildAgentSkillPicker(catalogSkills []catalog.Skill, assigned []kernel.Slug
 			Checked:     checked[slug],
 		})
 	}
+	seenMissing := make(map[kernel.Slug]bool)
 	for _, slug := range assigned {
-		if _, exists := bySlug[slug]; exists {
+		if _, exists := bySlug[slug]; exists || seenMissing[slug] {
 			continue
 		}
+		seenMissing[slug] = true
 		items = append(items, AgentSkillPickerItem{
 			Slug:        string(slug),
 			Name:        string(slug),

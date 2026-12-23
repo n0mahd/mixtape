@@ -2393,6 +2393,7 @@ func BuildAgentsView(in LocalInput) AgentsPage {
 			ErrorText:     errTxt,
 			Href:          "/agents/" + string(ws.Config.Slug),
 			HasAvatar:     hasAvatar,
+			AvatarIsBloub: AgentAvatarIsBloub(ws.Config),
 			AvatarHref:    avatarHref,
 			Icon:          AgentProviderIcon(ws.Config.Provider),
 		})
@@ -2686,6 +2687,7 @@ func BuildAgentDetailViewWithTab(in LocalInput, slug kernel.Slug, tabParam, file
 			InstructionsHref:    "/instructions?scope=" + url.QueryEscape("agent:"+string(slug)),
 			MemoryHref:          "/memory?scope=" + url.QueryEscape("agent:"+string(slug)),
 			HasAvatar:           hasAvatar,
+			AvatarIsBloub:       AgentAvatarIsBloub(ws.Config),
 			AvatarHref:          avatarHref,
 			Icon:                AgentProviderIcon(ws.Config.Provider),
 		},
