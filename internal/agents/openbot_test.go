@@ -8,6 +8,9 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -2192,6 +2195,9 @@ INSERT INTO projection_agents VALUES ('agent-22222222-2222-2222-2222-22222222222
 	if ambigSnap.ResolvedExternalID != "" {
 		t.Fatalf("ambiguous DisplayName must not resolve, got %q", ambigSnap.ResolvedExternalID)
 	}
+	if ambigSnap.AvatarSynced {
+		t.Fatalf("ambiguous multi-agent snapshot must not set AvatarSynced=true")
+	}
 }
 
 func TestOpenBotAvatarMetadataAndRasterCollection(t *testing.T) {
@@ -2239,7 +2245,13 @@ INSERT INTO projection_agents VALUES (
 	if mkErr := os.MkdirAll(avatarsDir, 0o750); mkErr != nil {
 		t.Fatalf("mkdir avatarsDir: %v", mkErr)
 	}
-	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R'}
+	var pngBuf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	img.SetRGBA(0, 0, color.RGBA{R: 0x3b, G: 0x82, B: 0xf6, A: 0xff})
+	if encErr := png.Encode(&pngBuf, img); encErr != nil {
+		t.Fatalf("png.Encode: %v", encErr)
+	}
+	pngBytes := pngBuf.Bytes()
 	pngPath := filepath.Join(avatarsDir, agentID+".png")
 	if wErr := os.WriteFile(pngPath, pngBytes, 0o600); wErr != nil {
 		t.Fatalf("write png: %v", wErr)
@@ -2252,6 +2264,9 @@ INSERT INTO projection_agents VALUES (
 	})
 	if err != nil {
 		t.Fatalf("CollectOpenBotSnapshot(png): %v", err)
+	}
+	if !snap.AvatarSynced {
+		t.Fatalf("expected resolved single-agent OpenBot snapshot to set AvatarSynced=true")
 	}
 	if snap.AvatarColor != "#3b82f6" || snap.AvatarVariant != wantVariant {
 		t.Fatalf("snapshot avatar metadata = (%q, %q), want (#3b82f6, %q)", snap.AvatarColor, snap.AvatarVariant, wantVariant)
@@ -2269,20 +2284,25 @@ INSERT INTO projection_agents VALUES (
 		}
 	}
 
-	// 3. Adversarial: SVG disguised as .png is strictly refused.
-	if wErr := os.WriteFile(pngPath, []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`), 0o600); wErr != nil {
-		t.Fatalf("write svg-as-png: %v", wErr)
-	}
-	snapSVG, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
-		DataDir:    dataDir,
-		ExternalID: agentID,
-		SQLite3Bin: sqlite3Bin,
-	})
-	if err != nil {
-		t.Fatalf("CollectOpenBotSnapshot(svg): %v", err)
-	}
-	if snapSVG.Avatar != nil {
-		t.Fatalf("expected SVG disguised as PNG to be refused, got %+v", snapSVG.Avatar)
+	// 3. Adversarial: SVG disguised as .png AND PNG-magic-prefixed SVG are strictly refused.
+	for _, badContent := range [][]byte{
+		[]byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`),
+		[]byte("\x89PNG\r\n\x1a\n<svg onload=alert(1)>"),
+	} {
+		if wErr := os.WriteFile(pngPath, badContent, 0o600); wErr != nil {
+			t.Fatalf("write bad png: %v", wErr)
+		}
+		snapSVG, sErr := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+			DataDir:    dataDir,
+			ExternalID: agentID,
+			SQLite3Bin: sqlite3Bin,
+		})
+		if sErr != nil {
+			t.Fatalf("CollectOpenBotSnapshot(bad png): %v", sErr)
+		}
+		if snapSVG.Avatar != nil {
+			t.Fatalf("expected adversarial PNG payload to be refused, got %+v", snapSVG.Avatar)
+		}
 	}
 
 	// 4. Adversarial: Oversized (> 128 KiB) PNG is strictly refused.
@@ -2329,7 +2349,11 @@ INSERT INTO projection_agents VALUES (
 	if rmErr := os.Remove(pngPath); rmErr != nil {
 		t.Fatalf("remove symlink: %v", rmErr)
 	}
-	webpBytes := []byte{'R', 'I', 'F', 'F', 0x24, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' '}
+	webpBytes := []byte{
+		'R', 'I', 'F', 'F', 0x1a, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P',
+		'V', 'P', '8', 'L', 0x0e, 0x00, 0x00, 0x00,
+		0x2f, 0x00, 0x00, 0x00, 0x10, 0x07, 0x10, 0x11, 0x11, 0x88, 0x88, 0xfe, 0x07, 0x00,
+	}
 	if wErr := os.WriteFile(filepath.Join(avatarsDir, agentID+".webp"), webpBytes, 0o600); wErr != nil {
 		t.Fatalf("write webp: %v", wErr)
 	}
@@ -2341,7 +2365,7 @@ INSERT INTO projection_agents VALUES (
 	if err != nil {
 		t.Fatalf("CollectOpenBotSnapshot(webp): %v", err)
 	}
-	if snapWebP.Avatar == nil || snapWebP.Avatar.MIME != coreagents.AvatarMIMEWebP {
-		t.Fatalf("expected WebP Avatar payload, got %+v", snapWebP.Avatar)
+	if snapWebP.Avatar == nil || snapWebP.Avatar.MIME != coreagents.AvatarMIMEWebP || !snapWebP.AvatarSynced {
+		t.Fatalf("expected WebP Avatar payload with AvatarSynced=true, got avatar=%+v synced=%v", snapWebP.Avatar, snapWebP.AvatarSynced)
 	}
 }

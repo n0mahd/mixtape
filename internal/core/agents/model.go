@@ -10,10 +10,13 @@ import (
 	"cmp"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image/jpeg"
+	"image/png"
 	"slices"
 	"strconv"
 	"strings"
@@ -73,6 +76,8 @@ const (
 	MaxSkills = 200
 	// MaxAvatarBytes is the hard 128 KiB cap for custom raster agent avatars.
 	MaxAvatarBytes = 128 * 1024
+	// MaxAvatarDimension is the maximum width or height in pixels for custom raster avatars.
+	MaxAvatarDimension = 4096
 	// MaxAvatarVariantLen caps byte length for derived avatar_variant values.
 	MaxAvatarVariantLen = 32
 
@@ -547,43 +552,46 @@ func validatePlainLabel(field, value string, maxRunes int) error {
 // knownSecretExternalIDPrefixes lists prefixes that must never be exempted by
 // IsPrefixedUUIDExternalID even when followed by a canonical UUID.
 var knownSecretExternalIDPrefixes = map[string]struct{}{
-	"sk":     {},
-	"pk":     {},
-	"rk":     {},
-	"ghp":    {},
-	"gho":    {},
-	"ghu":    {},
-	"ghs":    {},
-	"ghr":    {},
-	"atg":    {},
-	"mxtp":   {},
-	"xox":    {},
-	"pat":    {},
-	"glpat":  {},
-	"akia":   {},
-	"asia":   {},
-	"aiza":   {},
-	"npm":    {},
-	"pypi":   {},
-	"hf":     {},
-	"key":    {},
-	"tok":    {},
-	"token":  {},
-	"secret": {},
-	"pass":   {},
-	"pwd":    {},
-	"auth":   {},
-	"bearer": {},
-	"tskey":  {},
-	"whsec":  {},
-	"gsk":    {},
-	"xai":    {},
-	"dop":    {},
-	"lin":    {},
-	"ntn":    {},
-	"sbp":    {},
-	"shpat":  {},
-	"ya29":   {},
+	"sk":         {},
+	"pk":         {},
+	"rk":         {},
+	"github_pat": {},
+	"ghp":        {},
+	"gho":        {},
+	"ghu":        {},
+	"ghs":        {},
+	"ghr":        {},
+	"atg":        {},
+	"mxtp":       {},
+	"xox":        {},
+	"pat":        {},
+	"glpat":      {},
+	"akia":       {},
+	"asia":       {},
+	"aiza":       {},
+	"npm":        {},
+	"pypi":       {},
+	"hf":         {},
+	"key":        {},
+	"tok":        {},
+	"token":      {},
+	"secret":     {},
+	"pass":       {},
+	"pwd":        {},
+	"auth":       {},
+	"bearer":     {},
+	"tskey":      {},
+	"whsec":      {},
+	"sg":         {},
+	"gsk":        {},
+	"xai":        {},
+	"r8":         {},
+	"dop":        {},
+	"lin":        {},
+	"ntn":        {},
+	"sbp":        {},
+	"shpat":      {},
+	"ya29":       {},
 }
 
 // IsPrefixedUUIDExternalID reports whether s matches the strict structured
@@ -788,8 +796,10 @@ func AvatarFileForMIME(mime string) (string, bool) {
 	}
 }
 
-// DetectRasterAvatarMIME verifies size bounds (<= 128 KiB) and exact raster magic
-// bytes (PNG, JPEG, or WebP), strictly refusing SVG, HTML, and unknown formats.
+// DetectRasterAvatarMIME verifies size bounds (<= 128 KiB) and strict raster
+// container/bitstream structure (PNG, JPEG, or WebP with non-zero dimensions
+// <= 4096x4096), strictly refusing SVG, HTML, polyglots, truncated files, and
+// unknown formats.
 func DetectRasterAvatarMIME(data []byte) (string, error) {
 	if len(data) == 0 {
 		return "", errors.New("avatar image is empty")
@@ -798,15 +808,158 @@ func DetectRasterAvatarMIME(data []byte) (string, error) {
 		return "", fmt.Errorf("avatar image exceeds maximum size of %d bytes", MaxAvatarBytes)
 	}
 	if len(data) >= 8 && bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
+		cfg, err := png.DecodeConfig(bytes.NewReader(data))
+		if err != nil || !isValidAvatarDimensions(cfg.Width, cfg.Height) {
+			return "", errors.New("avatar image is not a valid PNG")
+		}
+		if _, err := png.Decode(bytes.NewReader(data)); err != nil {
+			return "", errors.New("avatar image is not a valid PNG")
+		}
 		return AvatarMIMEPNG, nil
 	}
 	if len(data) >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff {
+		cfg, err := jpeg.DecodeConfig(bytes.NewReader(data))
+		if err != nil || !isValidAvatarDimensions(cfg.Width, cfg.Height) {
+			return "", errors.New("avatar image is not a valid JPEG")
+		}
+		if _, err := jpeg.Decode(bytes.NewReader(data)); err != nil {
+			return "", errors.New("avatar image is not a valid JPEG")
+		}
 		return AvatarMIMEJPEG, nil
 	}
 	if len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
+		if !validateWebPRaster(data) {
+			return "", errors.New("avatar image is not a valid WebP")
+		}
 		return AvatarMIMEWebP, nil
 	}
 	return "", errors.New("avatar image must be a valid PNG, JPEG, or WebP raster file")
+}
+
+func isValidAvatarDimensions(w, h int) bool {
+	return w >= 1 && w <= MaxAvatarDimension && h >= 1 && h <= MaxAvatarDimension
+}
+
+func validateWebPRaster(data []byte) bool {
+	if len(data) < 20 {
+		return false
+	}
+	if string(data[:4]) != "RIFF" || string(data[8:12]) != "WEBP" {
+		return false
+	}
+	riffSize := int64(binary.LittleEndian.Uint32(data[4:8]))
+	if riffSize != int64(len(data)-8) {
+		return false
+	}
+
+	firstChunkID, firstPayload, nextOff, ok := readWebPChunk(data, 12)
+	if !ok {
+		return false
+	}
+	switch firstChunkID {
+	case "VP8 ":
+		return nextOff == len(data) && validateWebPVP8Lossy(firstPayload)
+	case "VP8L":
+		return nextOff == len(data) && validateWebPVP8Lossless(firstPayload)
+	case "VP8X":
+		if !validateWebPVP8X(firstPayload) {
+			return false
+		}
+		hasImageChunk := false
+		for off := nextOff; off < len(data); {
+			chunkID, payload, next, chunkOK := readWebPChunk(data, off)
+			if !chunkOK {
+				return false
+			}
+			switch chunkID {
+			case "VP8 ":
+				if !validateWebPVP8Lossy(payload) {
+					return false
+				}
+				hasImageChunk = true
+			case "VP8L":
+				if !validateWebPVP8Lossless(payload) {
+					return false
+				}
+				hasImageChunk = true
+			case "ANMF":
+				if len(payload) < 16 {
+					return false
+				}
+				hasImageChunk = true
+			case "ALPH", "ANIM", "ICCP", "EXIF", "XMP ":
+				// Standard WebP extended metadata, alpha, and animation chunks.
+			default:
+				return false
+			}
+			off = next
+		}
+		return hasImageChunk
+	default:
+		return false
+	}
+}
+
+func readWebPChunk(data []byte, off int) (string, []byte, int, bool) {
+	if off < 0 || off+8 > len(data) {
+		return "", nil, 0, false
+	}
+	chunkID := string(data[off : off+4])
+	chunkSize := int64(binary.LittleEndian.Uint32(data[off+4 : off+8]))
+	payloadStart := int64(off) + 8
+	payloadEnd := payloadStart + chunkSize
+	paddedEnd := payloadEnd + (chunkSize & 1)
+	if chunkSize < 0 || paddedEnd > int64(len(data)) {
+		return "", nil, 0, false
+	}
+	if chunkSize&1 == 1 && data[payloadEnd] != 0 {
+		return "", nil, 0, false
+	}
+	return chunkID, data[payloadStart:payloadEnd], int(paddedEnd), true
+}
+
+func validateWebPVP8Lossy(payload []byte) bool {
+	if len(payload) < 10 {
+		return false
+	}
+	// Bit 0 of the 24-bit frame tag must be 0 (keyframe).
+	if payload[0]&1 != 0 {
+		return false
+	}
+	// Keyframe start code: 0x9d 0x01 0x2a.
+	if payload[3] != 0x9d || payload[4] != 0x01 || payload[5] != 0x2a {
+		return false
+	}
+	width := int(binary.LittleEndian.Uint16(payload[6:8]) & 0x3fff)
+	height := int(binary.LittleEndian.Uint16(payload[8:10]) & 0x3fff)
+	return isValidAvatarDimensions(width, height)
+}
+
+func validateWebPVP8Lossless(payload []byte) bool {
+	if len(payload) < 5 {
+		return false
+	}
+	// VP8L signature byte must be 0x2f.
+	if payload[0] != 0x2f {
+		return false
+	}
+	bits := binary.LittleEndian.Uint32(payload[1:5])
+	// Version bits (bits 29..31) must be 0 per RFC 9649.
+	if (bits>>29)&0x7 != 0 {
+		return false
+	}
+	width := int(bits&0x3fff) + 1
+	height := int((bits>>14)&0x3fff) + 1
+	return isValidAvatarDimensions(width, height)
+}
+
+func validateWebPVP8X(payload []byte) bool {
+	if len(payload) != 10 {
+		return false
+	}
+	width := (int(payload[4]) | int(payload[5])<<8 | int(payload[6])<<16) + 1
+	height := (int(payload[7]) | int(payload[8])<<8 | int(payload[9])<<16) + 1
+	return isValidAvatarDimensions(width, height)
 }
 
 // AgentAvatarPayload carries an optional custom raster avatar image separately
@@ -1418,6 +1571,7 @@ type RemoteSnapshot struct {
 	AvatarColor        string              `json:"avatar_color,omitempty"`
 	AvatarVariant      string              `json:"avatar_variant,omitempty"`
 	Avatar             *AgentAvatarPayload `json:"avatar,omitempty"`
+	AvatarSynced       bool                `json:"avatar_synced,omitempty"`
 	FetchedAt          int64               `json:"fetched_at"`
 	CompleteInventory  bool                `json:"complete_inventory"`
 	Files              []RemoteFile        `json:"files"`

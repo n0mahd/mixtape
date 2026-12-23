@@ -3,7 +3,12 @@ package agents_test
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
 	"reflect"
 	"strconv"
 	"strings"
@@ -1822,6 +1827,10 @@ func TestIsPrefixedUUIDExternalIDAndSecretRejection(t *testing.T) {
 		"pwd-" + uuid,
 		"auth-" + uuid,
 		"bearer-" + uuid,
+		"r8-" + uuid,
+		"r8_abc-" + uuid,
+		"sg-" + uuid,
+		"sg_abc-" + uuid,
 		"agent-sk-" + uuid,
 		"agent-sk-proj-" + uuid,
 		"agent-" + "sk-proj-" + "1234567890abcdef1234567890abcdef",
@@ -1831,6 +1840,81 @@ func TestIsPrefixedUUIDExternalIDAndSecretRejection(t *testing.T) {
 		if agents.IsPrefixedUUIDExternalID(id) {
 			t.Errorf("IsPrefixedUUIDExternalID(%q) = true, want false", id)
 		}
+	}
+
+	// Specifically verify Replicate r8_ prefix with canonical UUID is blocked by both helpers.
+	const replicatePrefixedUUID = "r8_abc-" + uuid
+	if agents.IsPrefixedUUIDExternalID(replicatePrefixedUUID) {
+		t.Errorf("IsPrefixedUUIDExternalID(%q) = true, want false", replicatePrefixedUUID)
+	}
+	if err := agents.ValidateExternalID(replicatePrefixedUUID); err == nil {
+		t.Errorf("ValidateExternalID(%q) succeeded, want secret refusal", replicatePrefixedUUID)
+	}
+
+	// Parity check: EVERY prefix in internal/core/secret/secret.go MUST be blocked
+	// from IsPrefixedUUIDExternalID in both raw and lowercase hyphen/underscore forms.
+	secretPrefixes := []string{
+		"sk-",
+		"sk_live_",
+		"sk_test_",
+		"rk_live_",
+		"pk_live_",
+		"ghp_",
+		"gho_",
+		"ghu_",
+		"ghs_",
+		"ghr_",
+		"github_pat_",
+		"glpat-",
+		"xox",
+		"AKIA",
+		"ASIA",
+		"AIza",
+		"key-",
+		"ya29.",
+		"npm_",
+		"hf_",
+		"tskey-",
+		"AGE-SECRET-KEY-1",
+		"AGE-SECRET-KEY-PQ-1",
+		"whsec_",
+		"SG.",
+		"gsk_",
+		"xai-",
+		"r8_",
+		"pypi-AgE",
+		"dop_v1_",
+		"lin_api_",
+		"ntn_",
+		"sbp_",
+		"shpat_",
+	}
+	for _, pfx := range secretPrefixes {
+		rawCand := pfx + "abc-" + uuid
+		if agents.IsPrefixedUUIDExternalID(rawCand) {
+			t.Errorf("IsPrefixedUUIDExternalID(%q) = true, want false (secret prefix %q)", rawCand, pfx)
+		}
+		normPfx := strings.ToLower(strings.TrimRight(strings.ReplaceAll(pfx, ".", "_"), "-_"))
+		if len(normPfx) > 16 {
+			normPfx = normPfx[:16]
+		}
+		for _, cand := range []string{normPfx + "-" + uuid, normPfx + "_abc-" + uuid} {
+			if agents.IsPrefixedUUIDExternalID(cand) {
+				t.Errorf("IsPrefixedUUIDExternalID(%q) = true, want false (normalized secret prefix %q)", cand, pfx)
+			}
+		}
+	}
+
+	// DeriveWorkspaceSlug must preserve a valid prefixed UUID external_id when display_name is empty,
+	// while still falling back to "agent" for secret-prefixed IDs.
+	if got := agents.DeriveWorkspaceSlug("", "agent-"+uuid, nil); got != kernel.Slug("agent-"+uuid) {
+		t.Errorf("DeriveWorkspaceSlug(\"\", agent-<uuid>) = %q, want %q", got, "agent-"+uuid)
+	}
+	if got := agents.DeriveWorkspaceSlug("", "sk-"+uuid, nil); got != kernel.Slug("agent") {
+		t.Errorf("DeriveWorkspaceSlug(\"\", sk-<uuid>) = %q, want %q", got, "agent")
+	}
+	if got := agents.DeriveWorkspaceSlug("", replicatePrefixedUUID, nil); got != kernel.Slug("agent") {
+		t.Errorf("DeriveWorkspaceSlug(\"\", r8_abc-<uuid>) = %q, want %q", got, "agent")
 	}
 
 	// Config round-trip with OpenBot high-entropy agent-<uuid>.
@@ -1976,19 +2060,48 @@ func TestAvatarMetadataAndPayloadValidation(t *testing.T) {
 		t.Fatalf("unexpected formatted workspace.toml:\n%s", formatted)
 	}
 
-	// 5. AgentAvatarPayload magic-byte, MIME match, and 128 KiB cap enforcement.
-	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d}
-	jpgBytes := []byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10}
-	webpBytes := []byte{'R', 'I', 'F', 'F', 0x24, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' '}
+	// 5. AgentAvatarPayload strict raster structure, MIME match, and 128 KiB cap enforcement.
+	var pngBuf, jpgBuf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	img.SetRGBA(0, 0, color.RGBA{R: 0x3b, G: 0x82, B: 0xf6, A: 0xff})
+	if encErr := png.Encode(&pngBuf, img); encErr != nil {
+		t.Fatalf("png.Encode: %v", encErr)
+	}
+	if encErr := jpeg.Encode(&jpgBuf, img, nil); encErr != nil {
+		t.Fatalf("jpeg.Encode: %v", encErr)
+	}
+	pngBytes := pngBuf.Bytes()
+	jpgBytes := jpgBuf.Bytes()
+	webpLossless := []byte{
+		'R', 'I', 'F', 'F', 0x1a, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P',
+		'V', 'P', '8', 'L', 0x0e, 0x00, 0x00, 0x00,
+		0x2f, 0x00, 0x00, 0x00, 0x10, 0x07, 0x10, 0x11, 0x11, 0x88, 0x88, 0xfe, 0x07, 0x00,
+	}
+	webpLossy := []byte{
+		'R', 'I', 'F', 'F', 0x24, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P',
+		'V', 'P', '8', ' ', 0x18, 0x00, 0x00, 0x00,
+		0x30, 0x01, 0x00, 0x9d, 0x01, 0x2a, 0x01, 0x00, 0x01, 0x00, 0x02, 0x00,
+		0x34, 0x25, 0xa4, 0x00, 0x03, 0x70, 0x00, 0xfe, 0xfb, 0xfd, 0x50, 0x00,
+	}
+	webpExtended := []byte{
+		'R', 'I', 'F', 'F', 0x2c, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P',
+		'V', 'P', '8', 'X', 0x0a, 0x00, 0x00, 0x00,
+		0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		'V', 'P', '8', 'L', 0x0e, 0x00, 0x00, 0x00,
+		0x2f, 0x00, 0x00, 0x00, 0x10, 0x07, 0x10, 0x11, 0x11, 0x88, 0x88, 0xfe, 0x07, 0x00,
+	}
 
 	for _, tc := range []struct {
+		name     string
 		mime     string
 		data     []byte
 		wantFile string
 	}{
-		{agents.AvatarMIMEPNG, pngBytes, agents.AvatarFilePNG},
-		{agents.AvatarMIMEJPEG, jpgBytes, agents.AvatarFileJPG},
-		{agents.AvatarMIMEWebP, webpBytes, agents.AvatarFileWebP},
+		{"png", agents.AvatarMIMEPNG, pngBytes, agents.AvatarFilePNG},
+		{"jpeg", agents.AvatarMIMEJPEG, jpgBytes, agents.AvatarFileJPG},
+		{"webp_vp8l", agents.AvatarMIMEWebP, webpLossless, agents.AvatarFileWebP},
+		{"webp_vp8", agents.AvatarMIMEWebP, webpLossy, agents.AvatarFileWebP},
+		{"webp_vp8x", agents.AvatarMIMEWebP, webpExtended, agents.AvatarFileWebP},
 	} {
 		p := &agents.AgentAvatarPayload{
 			MIME: tc.mime,
@@ -1996,11 +2109,22 @@ func TestAvatarMetadataAndPayloadValidation(t *testing.T) {
 		}
 		gotBytes, gotFile, dErr := p.DecodeAndValidate()
 		if dErr != nil || gotFile != tc.wantFile || !bytes.Equal(gotBytes, tc.data) {
-			t.Fatalf("DecodeAndValidate(%s) = (%d bytes, %q, %v), want %q", tc.mime, len(gotBytes), gotFile, dErr, tc.wantFile)
+			t.Fatalf("DecodeAndValidate(%s) = (%d bytes, %q, %v), want %q", tc.name, len(gotBytes), gotFile, dErr, tc.wantFile)
 		}
 	}
 
-	// Reject SVG disguised as PNG, MIME mismatch, oversized > 128 KiB, and SVG MIME.
+	// Build a WebP VP8L payload claiming 5000x1 dimensions (> 4096 cap) to verify dimension bounds.
+	oversizedDimWebP := append([]byte(nil), webpLossless...)
+	binary.LittleEndian.PutUint32(oversizedDimWebP[21:25], uint32(4999)|(uint32(0)<<14))
+
+	// Build a WebP VP8X payload with invalid chunk size (8 instead of 10).
+	badVP8XSize := []byte{
+		'R', 'I', 'F', 'F', 0x14, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P',
+		'V', 'P', '8', 'X', 0x08, 0x00, 0x00, 0x00,
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+	}
+
+	// Reject SVG/HTML polyglots, magic-prefixed scripts, truncated images, bad chunk lengths, MIME mismatch, and oversized > 128 KiB.
 	oversizedPNG := append(append([]byte(nil), pngBytes...), make([]byte, agents.MaxAvatarBytes)...)
 	badPayloads := []struct {
 		name string
@@ -2009,6 +2133,16 @@ func TestAvatarMetadataAndPayloadValidation(t *testing.T) {
 		{"svg_as_png", agents.AgentAvatarPayload{MIME: agents.AvatarMIMEPNG, Data: base64.StdEncoding.EncodeToString([]byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`))}},
 		{"svg_mime", agents.AgentAvatarPayload{MIME: "image/svg+xml", Data: base64.StdEncoding.EncodeToString([]byte(`<svg></svg>`))}},
 		{"html_as_webp", agents.AgentAvatarPayload{MIME: agents.AvatarMIMEWebP, Data: base64.StdEncoding.EncodeToString([]byte(`<html><script>alert(1)</script></html>`))}},
+		{"jpeg_magic_script", agents.AgentAvatarPayload{MIME: agents.AvatarMIMEJPEG, Data: base64.StdEncoding.EncodeToString([]byte("\xff\xd8\xff<script>alert(1)</script>"))}},
+		{"png_magic_svg", agents.AgentAvatarPayload{MIME: agents.AvatarMIMEPNG, Data: base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\n<svg onload=alert(1)>"))}},
+		{"webp_zero_riff_html", agents.AgentAvatarPayload{MIME: agents.AvatarMIMEWebP, Data: base64.StdEncoding.EncodeToString([]byte("RIFF\x00\x00\x00\x00WEBP<html><script>alert(1)</script></html>"))}},
+		{"webp_exact_riff_html", agents.AgentAvatarPayload{MIME: agents.AvatarMIMEWebP, Data: base64.StdEncoding.EncodeToString([]byte("RIFF\x18\x00\x00\x00WEBP<html>alert(1)</html>"))}},
+		{"truncated_png", agents.AgentAvatarPayload{MIME: agents.AvatarMIMEPNG, Data: base64.StdEncoding.EncodeToString(pngBytes[:len(pngBytes)/2])}},
+		{"truncated_jpeg", agents.AgentAvatarPayload{MIME: agents.AvatarMIMEJPEG, Data: base64.StdEncoding.EncodeToString(jpgBytes[:len(jpgBytes)/2])}},
+		{"truncated_webp", agents.AgentAvatarPayload{MIME: agents.AvatarMIMEWebP, Data: base64.StdEncoding.EncodeToString(webpLossless[:len(webpLossless)-2])}},
+		{"webp_trailing_garbage", agents.AgentAvatarPayload{MIME: agents.AvatarMIMEWebP, Data: base64.StdEncoding.EncodeToString(append(append([]byte(nil), webpLossless...), []byte("<script>")...))}},
+		{"webp_oversized_dims", agents.AgentAvatarPayload{MIME: agents.AvatarMIMEWebP, Data: base64.StdEncoding.EncodeToString(oversizedDimWebP)}},
+		{"webp_bad_vp8x_size", agents.AgentAvatarPayload{MIME: agents.AvatarMIMEWebP, Data: base64.StdEncoding.EncodeToString(badVP8XSize)}},
 		{"mime_mismatch", agents.AgentAvatarPayload{MIME: agents.AvatarMIMEPNG, Data: base64.StdEncoding.EncodeToString(jpgBytes)}},
 		{"oversized_128kib", agents.AgentAvatarPayload{MIME: agents.AvatarMIMEPNG, Data: base64.StdEncoding.EncodeToString(oversizedPNG)}},
 		{"bad_base64", agents.AgentAvatarPayload{MIME: agents.AvatarMIMEPNG, Data: "not-valid-base64!!!"}},

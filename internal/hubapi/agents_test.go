@@ -6,6 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1953,8 +1956,18 @@ func TestAPIAgentsSyncAutoHealAndAvatars(t *testing.T) {
 	}
 
 	const agentUUID = "agent-22ad25e0-6b93-4f29-a833-b9f0dcfcb936"
-	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d}
-	webpBytes := []byte{'R', 'I', 'F', 'F', 0x24, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' '}
+	var pngBuf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	img.SetRGBA(0, 0, color.RGBA{R: 0x3b, G: 0x82, B: 0xf6, A: 0xff})
+	if encErr := png.Encode(&pngBuf, img); encErr != nil {
+		t.Fatalf("png.Encode: %v", encErr)
+	}
+	pngBytes := pngBuf.Bytes()
+	webpBytes := []byte{
+		'R', 'I', 'F', 'F', 0x1a, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P',
+		'V', 'P', '8', 'L', 0x0e, 0x00, 0x00, 0x00,
+		0x2f, 0x00, 0x00, 0x00, 0x10, 0x07, 0x10, 0x11, 0x11, 0x88, 0x88, 0xfe, 0x07, 0x00,
+	}
 
 	postSync := func(snap coreagents.RemoteSnapshot) (int, AgentSyncResponse, string) {
 		t.Helper()
@@ -1984,6 +1997,7 @@ func TestAPIAgentsSyncAutoHealAndAvatars(t *testing.T) {
 			MIME: coreagents.AvatarMIMEPNG,
 			Data: base64.StdEncoding.EncodeToString(pngBytes),
 		},
+		AvatarSynced:      true,
 		CompleteInventory: true,
 		Files: []coreagents.RemoteFile{
 			{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "# Alpha Ops\n"},
@@ -2035,9 +2049,22 @@ func TestAPIAgentsSyncAutoHealAndAvatars(t *testing.T) {
 		t.Fatalf("avatar.webp mismatch: err=%v", err)
 	}
 
-	// 5. Removing custom avatar on complete sync deletes avatar.webp and clears avatar_file in workspace.toml.
+	// 5a. Sync without AvatarSynced (e.g., ambiguous OpenBot or GrokBot/Muse) MUST NOT wipe existing avatar.
+	unsyncedAvatarSnap := firstSnap
+	unsyncedAvatarSnap.Avatar = nil
+	unsyncedAvatarSnap.AvatarSynced = false
+	code, resp, body = postSync(unsyncedAvatarSnap)
+	if code != http.StatusOK || resp.Committed {
+		t.Fatalf("unsynced avatar sync = (%d, %+v, %s), want 200 committed=false", code, resp, body)
+	}
+	if _, statErr := os.Lstat(filepath.Join(wsDir, "avatar.webp")); statErr != nil {
+		t.Fatalf("expected avatar.webp preserved when AvatarSynced=false, statErr=%v", statErr)
+	}
+
+	// 5b. Removing custom avatar when AvatarSynced=true deletes avatar.webp and clears avatar_file in workspace.toml.
 	noAvatarSnap := firstSnap
 	noAvatarSnap.Avatar = nil
+	noAvatarSnap.AvatarSynced = true
 	code, resp, body = postSync(noAvatarSnap)
 	if code != http.StatusOK || !resp.Committed {
 		t.Fatalf("avatar removal sync = (%d, %+v, %s), want 200 committed=true", code, resp, body)
@@ -2060,6 +2087,10 @@ func TestAPIAgentsSyncAutoHealAndAvatars(t *testing.T) {
 		avatar *coreagents.AgentAvatarPayload
 	}{
 		{"svg_as_png", &coreagents.AgentAvatarPayload{MIME: coreagents.AvatarMIMEPNG, Data: base64.StdEncoding.EncodeToString([]byte(`<svg></svg>`))}},
+		{"jpeg_magic_script", &coreagents.AgentAvatarPayload{MIME: coreagents.AvatarMIMEJPEG, Data: base64.StdEncoding.EncodeToString([]byte("\xff\xd8\xff<script>alert(1)</script>"))}},
+		{"png_magic_svg", &coreagents.AgentAvatarPayload{MIME: coreagents.AvatarMIMEPNG, Data: base64.StdEncoding.EncodeToString([]byte("\x89PNG\r\n\x1a\n<svg onload=alert(1)>"))}},
+		{"webp_zero_riff_html", &coreagents.AgentAvatarPayload{MIME: coreagents.AvatarMIMEWebP, Data: base64.StdEncoding.EncodeToString([]byte("RIFF\x00\x00\x00\x00WEBP<html><script>alert(1)</script></html>"))}},
+		{"truncated_png", &coreagents.AgentAvatarPayload{MIME: coreagents.AvatarMIMEPNG, Data: base64.StdEncoding.EncodeToString(pngBytes[:len(pngBytes)/2])}},
 		{"mime_mismatch", &coreagents.AgentAvatarPayload{MIME: coreagents.AvatarMIMEPNG, Data: base64.StdEncoding.EncodeToString(webpBytes)}},
 		{"oversized", &coreagents.AgentAvatarPayload{MIME: coreagents.AvatarMIMEPNG, Data: base64.StdEncoding.EncodeToString(append(append([]byte(nil), pngBytes...), make([]byte, coreagents.MaxAvatarBytes)...))}},
 	} {
@@ -2083,5 +2114,160 @@ func TestAPIAgentsSyncAutoHealAndAvatars(t *testing.T) {
 	symCode, _, symBody := postSync(firstSnap)
 	if symCode != http.StatusConflict {
 		t.Fatalf("expected 409 Conflict for symlinked avatar.png, got %d body=%s", symCode, symBody)
+	}
+}
+
+func TestAPIAgentsSyncAutoHealPrunesCrossAgentFiles(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+	paired, err := th.state.Writer.Clients.Pair("openbot-box", "dev", "")
+	if err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+
+	// 1. Connect an OpenBot workspace WITHOUT external_id (legacy unscoped import).
+	createReq := newReq(http.MethodPost, "/api/admin/agents", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"slug":         "alpha-ops",
+		"provider":     "openbot",
+		"display_name": "Alpha Ops",
+		"machine":      "openbot-box",
+	})))
+	createReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	if rec := th.do(createReq); rec.Code != http.StatusOK {
+		t.Fatalf("create alpha-ops: %d %s", rec.Code, rec.Body.String())
+	}
+
+	postSync := func(snap coreagents.RemoteSnapshot) (int, AgentSyncResponse, string) {
+		t.Helper()
+		req := newReq(http.MethodPost, "/api/agents/sync", bytes.NewReader(mustMarshalJSON(t, AgentSyncRequest{
+			Slug:     "alpha-ops",
+			Snapshot: snap,
+		})))
+		req.Header.Set("Authorization", "Bearer "+paired.Token)
+		rec := th.do(req)
+		var resp AgentSyncResponse
+		if rec.Code == http.StatusOK {
+			if decErr := json.Unmarshal(rec.Body.Bytes(), &resp); decErr != nil {
+				t.Fatalf("decode sync response: %v", decErr)
+			}
+		}
+		return rec.Code, resp, rec.Body.String()
+	}
+
+	// 2. Initial unscoped sync writes combined files from 2 agents (Alpha + Beta).
+	combinedSnap := coreagents.RemoteSnapshot{
+		Provider:          coreagents.ProviderOpenBot,
+		CompleteInventory: true,
+		Files: []coreagents.RemoteFile{
+			{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "# Combined Agents\n\nAlpha and Beta.\n"},
+			{RelPath: "memory/alpha.md", Kind: coreagents.FileKindMemory, Content: "# Alpha Note\n\nBelongs to Alpha.\n"},
+			{RelPath: "routines/alpha-check.md", Kind: coreagents.FileKindRoutine, Content: "# Alpha Routine\n\nCheck Alpha.\n"},
+			{RelPath: "memory/beta.md", Kind: coreagents.FileKindMemory, Content: "# Beta Note\n\nBelongs to Beta.\n"},
+			{RelPath: "routines/beta-check.md", Kind: coreagents.FileKindRoutine, Content: "# Beta Routine\n\nCheck Beta.\n"},
+			{RelPath: "memory/beta-edited.md", Kind: coreagents.FileKindMemory, Content: "# Beta Shared Note\n\nOriginal Beta text.\n"},
+		},
+	}
+	code, resp, body := postSync(combinedSnap)
+	if code != http.StatusOK || !resp.Committed || resp.Written != 6 {
+		t.Fatalf("combined sync = (%d, %+v, %s), want 200 committed written=6", code, resp, body)
+	}
+
+	wsDir := filepath.Join(th.knowledge, "workspaces", "alpha-ops")
+
+	// 3. Owner locally hand-edits one file from the other agent (memory/beta-edited.md).
+	editedPath := filepath.Join(wsDir, "memory", "beta-edited.md")
+	editedContent := "# Beta Shared Note\n\nOwner hand-edited notes that MUST never be deleted.\n"
+	if wErr := os.WriteFile(editedPath, []byte(editedContent), 0o600); wErr != nil {
+		t.Fatalf("write local hand-edit: %v", wErr)
+	}
+	runGitTest(t, th.knowledge, "add", "workspaces/alpha-ops/memory/beta-edited.md")
+	runGitTest(t, th.knowledge, "commit", "-q", "-m", "Owner hand-edit on beta-edited.md")
+
+	// 4. Re-sync with isolated Agent Alpha subset + resolved agent-<uuid> (auto-heal transition "" -> agent-<uuid>).
+	const alphaUUID = "agent-22ad25e0-6b93-4f29-a833-b9f0dcfcb936"
+	isolatedSnap := coreagents.RemoteSnapshot{
+		Provider:           coreagents.ProviderOpenBot,
+		ExternalID:         alphaUUID,
+		ResolvedExternalID: alphaUUID,
+		AvatarSynced:       true,
+		CompleteInventory:  true,
+		Files: []coreagents.RemoteFile{
+			{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "# Alpha Ops\n\nIsolated Alpha instructions.\n"},
+			{RelPath: "memory/alpha.md", Kind: coreagents.FileKindMemory, Content: "# Alpha Note\n\nBelongs to Alpha.\n"},
+			{RelPath: "routines/alpha-check.md", Kind: coreagents.FileKindRoutine, Content: "# Alpha Routine\n\nCheck Alpha.\n"},
+		},
+	}
+	code, resp, body = postSync(isolatedSnap)
+	if code != http.StatusOK || !resp.Committed || resp.Written != 1 || resp.Removed != 2 || resp.Conflicted != 1 {
+		t.Fatalf("isolated auto-heal sync = (%d, %+v, %s), want 200 committed written=1 removed=2 conflicted=1", code, resp, body)
+	}
+
+	// Verify workspace.toml healed external_id.
+	rawCfg, err := os.ReadFile(filepath.Join(wsDir, "workspace.toml")) //nolint:gosec // test reads temp workspace
+	if err != nil {
+		t.Fatalf("read workspace.toml: %v", err)
+	}
+	healedCfg, err := coreagents.ParseWorkspaceConfig(kernel.Slug("alpha-ops"), string(rawCfg))
+	if err != nil || healedCfg.ExternalID != alphaUUID {
+		t.Fatalf("expected healed external_id=%q, err=%v cfg=%+v", alphaUUID, err, healedCfg)
+	}
+
+	// Verify unedited cross-agent files were pruned from disk.
+	for _, prunedRel := range []string{"memory/beta.md", "routines/beta-check.md"} {
+		if _, statErr := os.Lstat(filepath.Join(wsDir, filepath.FromSlash(prunedRel))); !os.IsNotExist(statErr) {
+			t.Fatalf("expected unedited cross-agent file %s pruned from disk, statErr=%v", prunedRel, statErr)
+		}
+		// Verify git history preserves recovery in HEAD~1.
+		prevBody := runGitTest(t, th.knowledge, "show", "HEAD~1:workspaces/alpha-ops/"+prunedRel)
+		if !strings.Contains(prevBody, "Beta") {
+			t.Fatalf("expected %s preserved in git history HEAD~1, got %q", prunedRel, prevBody)
+		}
+	}
+
+	// Verify git working tree is clean (pruned removals were committed in the atomic commit).
+	if statusOut := strings.TrimSpace(runGitTest(t, th.knowledge, "status", "--porcelain")); statusOut != "" {
+		t.Fatalf("expected clean git working tree after auto-heal prune, got:\n%s", statusOut)
+	}
+
+	// Verify locally hand-edited file is STILL on disk untouched and recorded as a conflict.
+	gotEdited, err := os.ReadFile(editedPath) //nolint:gosec // test reads temp workspace
+	if err != nil || string(gotEdited) != editedContent {
+		t.Fatalf("locally hand-edited file was lost or altered: err=%v body=%q", err, string(gotEdited))
+	}
+	if len(resp.Conflicts) != 1 || resp.Conflicts[0].RelPath != "memory/beta-edited.md" {
+		t.Fatalf("expected conflict on memory/beta-edited.md, got %+v", resp.Conflicts)
+	}
+
+	// Verify pruned keys are deleted from persisted SyncState.Files while Alpha files remain.
+	st, ok, err := th.state.AgentStates.Load(kernel.Slug("alpha-ops"))
+	if err != nil || !ok {
+		t.Fatalf("AgentStates.Load: ok=%v err=%v", ok, err)
+	}
+	for _, prunedRel := range []string{"memory/beta.md", "routines/beta-check.md"} {
+		if _, exists := st.Files[prunedRel]; exists {
+			t.Fatalf("expected pruned key %s deleted from SyncState.Files, got %+v", prunedRel, st.Files[prunedRel])
+		}
+	}
+	for _, keptRel := range []string{"INSTRUCTIONS.md", "memory/alpha.md", "routines/alpha-check.md"} {
+		if _, exists := st.Files[keptRel]; !exists {
+			t.Fatalf("expected Alpha file %s retained in SyncState.Files", keptRel)
+		}
+	}
+	if len(st.Conflicts) != 1 || st.Conflicts[0].RelPath != "memory/beta-edited.md" {
+		t.Fatalf("expected persisted conflict on memory/beta-edited.md, got %+v", st.Conflicts)
+	}
+
+	// 5. Once already scoped (external_id != ""), a subsequent remote removal MUST keep the local backup on disk.
+	laterSnap := isolatedSnap
+	laterSnap.Files = []coreagents.RemoteFile{
+		{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "# Alpha Ops\n\nIsolated Alpha instructions.\n"},
+		{RelPath: "memory/alpha.md", Kind: coreagents.FileKindMemory, Content: "# Alpha Note\n\nBelongs to Alpha.\n"},
+		// routines/alpha-check.md omitted on already-scoped workspace => must NOT be pruned.
+	}
+	code, resp, body = postSync(laterSnap)
+	if code != http.StatusOK || resp.Committed || resp.Removed != 1 {
+		t.Fatalf("already-scoped removal sync = (%d, %+v, %s), want 200 committed=false removed=1", code, resp, body)
+	}
+	if _, statErr := os.Lstat(filepath.Join(wsDir, "routines", "alpha-check.md")); statErr != nil {
+		t.Fatalf("expected routines/alpha-check.md preserved on already-scoped workspace, statErr=%v", statErr)
 	}
 }

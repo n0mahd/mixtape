@@ -199,7 +199,7 @@ func DeriveWorkspaceSlug(displayName, externalID string, existing map[kernel.Slu
 	if base == "" {
 		base = slugifyWorkspaceName(externalID)
 	}
-	if base == "" || isSecretString(base) {
+	if base == "" || (!IsPrefixedUUIDExternalID(base) && isSecretString(base)) {
 		base = "agent"
 	}
 	base = clampSlugText(base, kernel.MaxSlugLen)

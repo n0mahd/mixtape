@@ -321,7 +321,7 @@ func (s *State) applyAgentPullSnapshotLocked(
 					removeAvatarFiles = append(removeAvatarFiles, other)
 				}
 			}
-		} else if snap.CompleteInventory {
+		} else if snap.AvatarSynced {
 			for _, name := range allAvatarFiles {
 				if existingAvatar[name] {
 					removeAvatarFiles = append(removeAvatarFiles, name)
@@ -366,8 +366,12 @@ func (s *State) applyAgentPullSnapshotLocked(
 	// overwrites local hand-edits or pushes upstream during a pull).
 	plan := coreagents.Reconcile(base, localFiles, snap, coreagents.SyncModeBackup)
 
+	autoHealScoping := view.Config.ExternalID == "" && nextCfg.ExternalID != "" && snap.CompleteInventory
+
 	var (
 		writes        []coreagents.ReconcileAction
+		prunePaths    []string
+		prunedSet     map[string]struct{}
 		skippedCount  int
 		conflictCount int
 		removedCount  int
@@ -386,17 +390,33 @@ func (s *State) applyAgentPullSnapshotLocked(
 			}
 		case coreagents.ActionMarkRemoteRemoved:
 			removedCount++
+			if autoHealScoping {
+				if localEntry, hasLocal := localFiles[act.RelPath]; hasLocal {
+					if baseEntry, hasBaseEntry := base.Files[act.RelPath]; hasBaseEntry &&
+						baseEntry.BaseSHA256 != "" &&
+						localEntry.EffectiveSHA256() == baseEntry.BaseSHA256 {
+						prunePaths = append(prunePaths, act.RelPath)
+						if prunedSet == nil {
+							prunedSet = make(map[string]struct{})
+						}
+						prunedSet[act.RelPath] = struct{}{}
+					}
+				}
+			}
 		case coreagents.ActionSkipNoop:
 			skippedCount++
 		}
 	}
 
 	var outcome store.ChangeOutcome
-	hasChanges := len(writes) > 0 || configChanged || writeAvatar || len(removeAvatarFiles) > 0
+	hasChanges := len(writes) > 0 || len(prunePaths) > 0 || configChanged || writeAvatar || len(removeAvatarFiles) > 0
 	if hasChanges {
-		relRepoPaths := make([]string, 0, len(writes)+len(removeAvatarFiles)+2)
+		relRepoPaths := make([]string, 0, len(writes)+len(prunePaths)+len(removeAvatarFiles)+2)
 		for _, act := range writes {
 			relRepoPaths = append(relRepoPaths, path.Join(coreagents.WorkspacesDir, string(slug), act.RelPath))
+		}
+		for _, rem := range prunePaths {
+			relRepoPaths = append(relRepoPaths, path.Join(coreagents.WorkspacesDir, string(slug), rem))
 		}
 		if configChanged {
 			relRepoPaths = append(relRepoPaths, path.Join(coreagents.WorkspacesDir, string(slug), coreagents.WorkspaceConfigFile))
@@ -409,8 +429,13 @@ func (s *State) applyAgentPullSnapshotLocked(
 		}
 
 		msgText := fmt.Sprintf("Sync %s agent workspace metadata", slug)
-		if len(writes) > 0 {
+		switch {
+		case len(writes) > 0 && len(prunePaths) > 0:
+			msgText = fmt.Sprintf("Sync %s agent workspace (%d files, pruned %d cross-agent files)", slug, len(writes), len(prunePaths))
+		case len(writes) > 0:
 			msgText = fmt.Sprintf("Sync %s agent workspace (%d files)", slug, len(writes))
+		case len(prunePaths) > 0:
+			msgText = fmt.Sprintf("Sync %s agent workspace (pruned %d cross-agent files)", slug, len(prunePaths))
 		}
 		commitMsg := git.WithAgentSyncTrailer(msgText, string(slug))
 		repos := []store.RepoChange{{
@@ -436,6 +461,29 @@ func (s *State) applyAgentPullSnapshotLocked(
 				}
 				if wErr := safefs.WriteAtomic(wsRoot.Raw(), act.RelPath, []byte(act.Content), 0o644); wErr != nil {
 					return wErr
+				}
+			}
+			for _, rem := range prunePaths {
+				if dir := path.Dir(rem); dir != "." && dir != "" {
+					if chkErr := verifySubdirsNoSymlink(wsRoot, dir); chkErr != nil {
+						return chkErr
+					}
+				}
+				info, lErr := wsRoot.Lstat(rem)
+				if lErr != nil {
+					if errors.Is(lErr, os.ErrNotExist) {
+						continue
+					}
+					return lErr
+				}
+				if info.Mode()&os.ModeSymlink != 0 {
+					return fmt.Errorf("%w: %s", safefs.ErrSymlink, rem)
+				}
+				if !info.Mode().IsRegular() {
+					return fmt.Errorf("%w: %s", safefs.ErrNotRegular, rem)
+				}
+				if rmErr := wsRoot.Remove(rem); rmErr != nil {
+					return rmErr
 				}
 			}
 			if writeAvatar {
@@ -491,7 +539,7 @@ func (s *State) applyAgentPullSnapshotLocked(
 	if !workspaceDirExists(s.Sources.Knowledge, slug) {
 		return AgentSyncResponse{}, http.StatusNotFound, fmt.Sprintf("Agent workspace %q is not configured on this hub.", slug)
 	}
-	nextState := buildNextSyncState(base, nextCfg, snap, plan, now)
+	nextState := buildNextSyncState(base, nextCfg, snap, plan, prunedSet, now)
 	if saveErr := s.AgentStates.Save(nextState); saveErr != nil {
 		return AgentSyncResponse{}, http.StatusInternalServerError, "Failed to save workspace sync state."
 	}
@@ -526,6 +574,7 @@ func buildNextSyncState(
 	cfg coreagents.WorkspaceConfig,
 	snap coreagents.RemoteSnapshot,
 	plan coreagents.ReconcilePlan,
+	prunedPaths map[string]struct{},
 	now int64,
 ) coreagents.SyncState {
 	nextFiles := make(map[string]coreagents.FileSyncEntry, len(base.Files)+len(plan.Actions))
@@ -548,6 +597,10 @@ func buildNextSyncState(
 		case coreagents.ActionPushRemote:
 			// Phase 1 is backup-only; no remote push baseline updates.
 		case coreagents.ActionMarkRemoteRemoved:
+			if _, pruned := prunedPaths[act.RelPath]; pruned {
+				delete(nextFiles, act.RelPath)
+				continue
+			}
 			entry := nextFiles[act.RelPath]
 			entry.RelPath = act.RelPath
 			entry.Kind = act.FileKind
@@ -665,6 +718,35 @@ func workspaceViewAllFiles(v *coreagents.WorkspaceView) []coreagents.WorkspaceFi
 		return cmp.Compare(a.RelPath, b.RelPath)
 	})
 	return files
+}
+
+func verifySubdirsNoSymlink(root *safefs.Root, relDir string) error {
+	parts := strings.Split(relDir, "/")
+	prefix := ""
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." {
+			return fmt.Errorf("invalid subdirectory segment %q", seg)
+		}
+		if prefix == "" {
+			prefix = seg
+		} else {
+			prefix = prefix + "/" + seg
+		}
+		info, err := root.Lstat(prefix)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %s", safefs.ErrSymlink, prefix)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%w: %s", safefs.ErrNotDir, prefix)
+		}
+	}
+	return nil
 }
 
 func ensureSubdirsNoSymlink(root *safefs.Root, relDir string) error {

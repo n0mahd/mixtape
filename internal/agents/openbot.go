@@ -791,6 +791,7 @@ func CollectOpenBotSnapshot(ctx context.Context, opts OpenBotCollectOptions) (co
 		avatarColor   string
 		avatarVariant string
 		avatarPayload *coreagents.AgentAvatarPayload
+		avatarSynced  bool
 		workspaceMD   string
 		skills        []openbotSkillEntry
 		wsIncomplete  bool
@@ -857,6 +858,7 @@ func CollectOpenBotSnapshot(ctx context.Context, opts OpenBotCollectOptions) (co
 		avatarColor = ag.avatarColor
 		avatarVariant = coreagents.DeriveAvatarVariant(ag.avatarSeed, ag.avatarHue, ag.id)
 		avatarPayload = collectOpenBotAvatar(cleanDataDir, ag.id, ag.avatarURL)
+		avatarSynced = true
 	}
 
 	wsDir, wsExplicit := resolveOpenBotWorkspaceDir(cleanDataDir, opts.WorkspaceDir)
@@ -883,6 +885,7 @@ func CollectOpenBotSnapshot(ctx context.Context, opts OpenBotCollectOptions) (co
 		AvatarColor:        avatarColor,
 		AvatarVariant:      avatarVariant,
 		Avatar:             avatarPayload,
+		AvatarSynced:       avatarSynced,
 		FetchedAt:          fetchedAt,
 		CompleteInventory:  complete,
 		Files:              files,
@@ -2174,18 +2177,8 @@ func collectOpenBotAvatar(cleanDataDir, agentID, avatarURL string) *coreagents.A
 	defer closeQuiet(avatarsRoot)
 
 	for _, name := range candidates {
-		info, lErr := avatarsRoot.Lstat(name)
-		if lErr != nil {
-			continue
-		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			continue
-		}
-		if info.Size() <= 0 || info.Size() > coreagents.MaxAvatarBytes {
-			continue
-		}
-		raw, rErr := safefs.ReadBoundedRegular(filepath.Join(avatarsDir, name), coreagents.MaxAvatarBytes)
-		if rErr != nil {
+		raw, rErr := avatarsRoot.ReadFileCapped(name, coreagents.MaxAvatarBytes)
+		if rErr != nil || len(raw) == 0 {
 			continue
 		}
 		mime, mErr := coreagents.DetectRasterAvatarMIME(raw)

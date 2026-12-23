@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1877,7 +1880,13 @@ INSERT INTO projection_agent_routines VALUES ('r-b1', '` + agentBID + `', 'Beta 
 		t.Fatalf("sqlite3 seed: %v\n%s", err, string(out))
 	}
 
-	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0x00, 0x00, 0x00, 0x0d}
+	var pngBuf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 1, 1))
+	img.SetRGBA(0, 0, color.RGBA{R: 0x22, G: 0xc5, B: 0x5e, A: 0xff})
+	if encErr := png.Encode(&pngBuf, img); encErr != nil {
+		t.Fatalf("png.Encode: %v", encErr)
+	}
+	pngBytes := pngBuf.Bytes()
 	if err := os.WriteFile(filepath.Join(obDir, "avatars", "agents", agentBID+".png"), pngBytes, 0o600); err != nil {
 		t.Fatalf("write avatar png: %v", err)
 	}
@@ -1953,8 +1962,8 @@ INSERT INTO projection_agent_routines VALUES ('r-b1', '` + agentBID + `', 'Beta 
 	if captured.ExternalID != agentBID || captured.ResolvedExternalID != agentBID {
 		t.Fatalf("expected auto-resolved %q, got ExternalID=%q ResolvedExternalID=%q", agentBID, captured.ExternalID, captured.ResolvedExternalID)
 	}
-	if captured.AvatarColor != "#22c55e" || captured.AvatarVariant == "" || captured.Avatar == nil || captured.Avatar.MIME != coreagents.AvatarMIMEPNG {
-		t.Fatalf("unexpected avatar fields on synced snapshot: color=%q variant=%q avatar=%+v", captured.AvatarColor, captured.AvatarVariant, captured.Avatar)
+	if captured.AvatarColor != "#22c55e" || captured.AvatarVariant == "" || captured.Avatar == nil || captured.Avatar.MIME != coreagents.AvatarMIMEPNG || !captured.AvatarSynced {
+		t.Fatalf("unexpected avatar fields on synced snapshot: color=%q variant=%q avatar=%+v synced=%v", captured.AvatarColor, captured.AvatarVariant, captured.Avatar, captured.AvatarSynced)
 	}
 	for _, f := range captured.Files {
 		if strings.Contains(f.Content, "Alpha only.") || strings.Contains(f.Content, "Alpha check.") {
