@@ -143,8 +143,6 @@ type AgentsListView struct {
 	TotalCount      int
 	SyncedCount     int
 	AttentionCount  int
-	RoutinesTotal   int
-	Routines        RoutinesListView
 	DiscoveredTotal int
 	Discovered      []DiscoveredAgentGroup
 	ImportBanner    *AgentImportBanner
@@ -154,11 +152,9 @@ type AgentsListView struct {
 	ConnectHref     string
 	SignInHref      string
 	CancelHref      string
-	RoutinesHref    string
 	CLISnippet      string
 	Icon            template.HTML
 	SubagentIcon    template.HTML
-	RoutineIcon     template.HTML
 }
 
 // AgentsPage is the full-page view model for agents.html.
@@ -333,7 +329,6 @@ type AgentDetailView struct {
 	PushAction            string
 	InstructionsHref      string
 	MemoryHref            string
-	RoutinesHref          string
 	MigrateHref           string
 	BundleHref            string
 	MigrateAction         string
@@ -348,7 +343,6 @@ type AgentDetailView struct {
 	MigrationTargetHref   string
 	MigrationTargetName   string
 	Icon                  template.HTML
-	RoutineIcon           template.HTML
 }
 
 // AgentDetailPage is the full-page view model for agent_detail.html.

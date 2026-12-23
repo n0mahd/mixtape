@@ -97,6 +97,8 @@ test("Agent Workspaces Phase 1C: empty, connect, sync, detail browsing, grouped 
 
   await expect(owner.locator("#agents-empty")).toBeVisible();
   await expect(owner.getByText("No persistent agents connected yet")).toBeVisible();
+  await expect(owner.locator("#routines")).toHaveCount(0);
+  await expect(owner.locator(".agent-top-actions a", { hasText: "Routines" })).toHaveCount(0);
   await checkViewAndCapture(owner, projectName, "01-agents-empty");
 
   // 2. Open guided Connect Agent form and connect an OpenBot workspace.
@@ -188,9 +190,11 @@ test("Agent Workspaces Phase 1C: empty, connect, sync, detail browsing, grouped 
   expect(syncJSON.ok).toBe(true);
   expect(syncJSON.written).toBe(7);
 
-  // 4. Verify populated /agents list in Light & Dark across Desktop & Phone.
+  // 4. Verify populated /agents list in Light & Dark across Desktop & Phone (zero carved-out Routines card/button).
   await owner.goto("/agents");
   await expect(owner.locator("#agents-list")).toBeVisible();
+  await expect(owner.locator("#routines")).toHaveCount(0);
+  await expect(owner.locator(".agent-top-actions a", { hasText: "Routines" })).toHaveCount(0);
   await expect(owner.getByText("OpenBot · Ops")).toBeVisible();
   await expect(owner.getByText("Backup (read-only)")).toBeVisible();
   await expect(owner.locator(".agent-sync-synced").first()).toContainText("Synced");
@@ -463,7 +467,7 @@ test("Agent Workspaces Phase 2 (Flows 1A–4): discovery import, direct sign-in,
     expect(await owner.content()).not.toContain(remoteToken);
 
     // ------------------------------------------------------------------
-    // Flow 2: Tabbed /agents/remote-grok inspector, BodyWithheld, /routines nav
+    // Flow 2: Tabbed /agents/remote-grok inspector, BodyWithheld, self-contained Routines tab
     // ------------------------------------------------------------------
     const fakeSecret = "ghp_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
     const secretFileRel = "workspaces/remote-grok/memory/leaked-secret.md";
@@ -476,6 +480,7 @@ test("Agent Workspaces Phase 2 (Flows 1A–4): discovery import, direct sign-in,
     await owner.locator(".agent-import-banner a", { hasText: "Open Remote Grok" }).click();
     await expect(owner).toHaveURL(/\/agents\/remote-grok$/);
     await expect(owner.locator(".agent-prose")).toContainText("Follow release checklists carefully.");
+    await expect(owner.locator(".agent-deck-right a", { hasText: "Routines" })).toHaveCount(0);
 
     // Memory tab: shows normal note AND withholds secret file without leaking secret bytes.
     await owner.locator(".agent-tabs a", { hasText: "Memory" }).click();
@@ -484,12 +489,17 @@ test("Agent Workspaces Phase 2 (Flows 1A–4): discovery import, direct sign-in,
     await expect(owner.locator(".agent-main-col")).toContainText("File withheld:");
     expect(await owner.content()).not.toContain(fakeSecret);
 
-    // Skills, Routines, MCP, Files tabs.
+    // Skills, Routines (click row to inspect inline inside /agents/remote-grok), MCP, Files tabs.
     await owner.locator(".agent-tabs a", { hasText: "Skills" }).click();
     await expect(owner.locator(".agent-main-col")).toContainText("release-check");
 
     await owner.locator(".agent-tabs a", { hasText: "Routines" }).click();
+    await expect(owner).toHaveURL(/\/agents\/remote-grok\?tab=routines/);
     await expect(owner.locator(".agent-main-col")).toContainText("nightly-check");
+    await checkViewAndCapture(owner, projectName, "07a-agent-detail-routines-tab");
+    await owner.locator(".agent-main-col a.agent-tab-row", { hasText: "nightly-check" }).click();
+    await expect(owner).toHaveURL(/\/agents\/remote-grok\?file=routines%2Fnightly-check\.md/);
+    await expect(owner.locator(".agent-prose")).toContainText("Verify nightly health.");
 
     await owner.locator(".agent-tabs a", { hasText: "MCP" }).click();
     await expect(owner.locator(".agent-main-col")).toContainText("ci-status");
@@ -497,10 +507,25 @@ test("Agent Workspaces Phase 2 (Flows 1A–4): discovery import, direct sign-in,
     await owner.locator(".agent-tabs a", { hasText: "Files" }).click();
     await expect(owner.locator(".agent-prose")).toContainText("Follow release checklists carefully.");
 
-    // Navigate to embedded #routines section on /agents from the agent deck and back.
-    await owner.locator(".agent-deck-right a", { hasText: "Routines" }).click();
-    await expect(owner).toHaveURL(/\/agents\?scope=agent%3Aremote-grok#routines/);
-    await expect(owner.locator("#routines")).toBeVisible();
+    // Quiet T3 Code task backup toggle lives in /settings#t3-routines (no standalone rail item, no agent routine aggregation in /routines).
+    await owner.goto("/settings#t3-routines");
+    const t3Sec = owner.locator("#t3-routines");
+    await expect(t3Sec).toBeVisible();
+    await expect(t3Sec.getByRole("switch", { name: /Back up T3 tasks/ })).toHaveAttribute("aria-checked", "false");
+    await expect(t3Sec.locator('a[href="/routines"]')).toHaveCount(0);
+    await checkViewAndCapture(owner, projectName, "07b-settings-t3-routines");
+    await t3Sec.getByRole("switch", { name: /Back up T3 tasks/ }).click();
+    await expect(owner).toHaveURL(/\/settings\?t3_backup=true#t3-routines/);
+    await expect(owner.locator("#t3-routines").getByRole("switch", { name: /Back up T3 tasks/ })).toHaveAttribute("aria-checked", "true");
+    const openTasksLink = owner.locator('#t3-routines a[href="/routines"]');
+    await expect(openTasksLink).toBeVisible();
+    await openTasksLink.click();
+    await expect(owner).toHaveURL(/\/routines$/);
+    await expect(owner.locator("#agent-routines")).toHaveCount(0);
+    await expect(owner.locator("main")).not.toContainText("nightly-check");
+    await owner.goto("/settings#t3-routines");
+    await owner.locator("#t3-routines").getByRole("switch", { name: /Back up T3 tasks/ }).click();
+    await expect(owner).toHaveURL(/\/settings\?t3_backup=false#t3-routines/);
 
     // Remove the synthetic secret file before Flow 3 migration so migration proceeds cleanly.
     git(world, world.knowledge, "rm", secretFileRel);

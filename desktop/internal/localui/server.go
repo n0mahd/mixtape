@@ -740,8 +740,7 @@ func (s *Server) handleSubagentDetail(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 	snap := s.cache.Get()
 	in := s.buildLocalInput(snap, false)
-	q := r.URL.Query()
-	s.renderHTML(w, r, http.StatusOK, "agents.html", webviews.BuildAgentsViewWithRoutinesFilter(in, q.Get("scope"), q.Get("source")))
+	s.renderHTML(w, r, http.StatusOK, "agents.html", webviews.BuildAgentsView(in))
 }
 
 func (s *Server) handleAgentDetail(w http.ResponseWriter, r *http.Request) {
@@ -769,18 +768,9 @@ func (s *Server) handleAgentDetail(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRoutines(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	out := url.Values{}
-	for _, key := range []string{"source", "scope"} {
-		if v := strings.TrimSpace(q.Get(key)); v != "" {
-			out.Set(key, v)
-		}
-	}
-	target := s.localBase + "/agents#routines"
-	if enc := out.Encode(); enc != "" {
-		target = s.localBase + "/agents?" + enc + "#routines"
-	}
-	http.Redirect(w, r, target, http.StatusSeeOther) // #nosec G710 -- validated localBase + hardcoded internal /agents route
+	snap := s.cache.Get()
+	in := s.buildLocalInput(snap, false)
+	s.renderHTML(w, r, http.StatusOK, "routines.html", webviews.BuildLocalRoutinesList(in, r.URL.Query().Get("source")))
 }
 
 func (s *Server) handleRoutineDetail(w http.ResponseWriter, r *http.Request) {

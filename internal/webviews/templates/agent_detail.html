@@ -16,10 +16,6 @@
       {{if .V.InventoryText}}<span class="agent-subline-counts muted">{{.V.InventoryText}}</span>{{end}}
     </div>
     <div class="agent-deck-right">
-      <a class="button-plain button-small" href="{{route .Page.Base .V.RoutinesHref}}">
-        <span class="agent-btn-ico" aria-hidden="true">{{.V.RoutineIcon}}</span>
-        <span>Routines</span>
-      </a>
       <a class="button-plain button-small" href="{{route .Page.Base .V.InstructionsHref}}">Instructions</a>
       <a class="button-plain button-small" href="{{route .Page.Base .V.MemoryHref}}">Memory</a>
       {{if .Page.LocalMode}}
@@ -418,7 +414,7 @@
           </ul>
           {{else}}
           <div class="agent-empty-panel">
-            <p class="agent-empty-copy">No routines backed up inside <code class="mono">workspaces/{{.V.Slug}}/routines/</code> yet. <a href="{{route .Page.Base .V.RoutinesHref}}">View unified Routines</a>.</p>
+            <p class="agent-empty-copy">No routines backed up inside <code class="mono">workspaces/{{.V.Slug}}/routines/</code> yet.</p>
           </div>
           {{end}}
         </section>

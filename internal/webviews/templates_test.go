@@ -739,7 +739,6 @@ func allTemplateFixtures() map[string]any {
 				RemoveAction:       "/agents/openbot-ops/remove",
 				InstructionsHref:   "/instructions?scope=agent%3Aopenbot-ops",
 				MemoryHref:         "/memory?scope=agent%3Aopenbot-ops",
-				RoutinesHref:       "/agents?scope=agent%3Aopenbot-ops#routines",
 				MigrateHref:        "/agents/openbot-ops?migrate=1#migrate-agent",
 				BundleHref:         "/agents/openbot-ops/bundle.zip",
 				MigrateAction:      "/agents/openbot-ops/migrate",
@@ -755,7 +754,6 @@ func allTemplateFixtures() map[string]any {
 				UndoShortSHA:    "0123456789",
 				MigrationBanner: "Migrated OpenBot · Ops to GrokBot.",
 				Icon:            IconPersistentAgent,
-				RoutineIcon:     IconRoutines,
 			},
 		},
 		"agents.html": AgentsPage{
@@ -779,52 +777,8 @@ func allTemplateFixtures() map[string]any {
 					MigrateHref:   "/agents/openbot-ops?migrate=1#migrate-agent",
 					Icon:          IconPersistentAgent,
 				}},
-				TotalCount:    1,
-				SyncedCount:   1,
-				RoutinesTotal: 2,
-				Routines: RoutinesListView{
-					T3BackupEnabled: true,
-					Filters: []RoutineFilterPill{
-						{Label: "All", Href: "/agents#routines", Active: true, Count: 2},
-						{Label: "T3 Code", Href: "/agents?source=t3#routines", Count: 1},
-						{Label: "OpenBot", Href: "/agents?source=openbot#routines", Count: 1},
-						{Label: "agent:openbot-ops", Href: "/agents?scope=agent%3Aopenbot-ops#routines", Count: 1},
-					},
-					ActiveFilter: "all",
-					GlobalRows: []RoutineRow{{
-						Slug:         "devbox-nightly-digest-a1b2c3",
-						Title:        "Nightly Digest",
-						Source:       "T3 Code",
-						SourceID:     "t3",
-						Machine:      "devbox",
-						ScheduleText: "Mon/Wed/Fri at 09:00",
-						Enabled:      true,
-						Sync:         RoutineSyncBadge{State: "synced", LED: "live", Label: "Synced", Detail: "2m ago"},
-						LastSyncText: "2m ago",
-						Href:         "/routines/devbox-nightly-digest-a1b2c3",
-						Icon:         IconRoutines,
-					}},
-					AgentRows: []AgentRoutineRow{{
-						Slug:       "nightly-triage",
-						AgentSlug:  "openbot-ops",
-						AgentName:  "OpenBot · Ops",
-						Provider:   "OpenBot",
-						ProviderID: "openbot",
-						ScopeLabel: "agent:openbot-ops",
-						RelPath:    "routines/nightly-triage.md",
-						SizeLabel:  "128 B",
-						Sync:       RoutineSyncBadge{State: "synced", LED: "live", Label: "Synced", Detail: "2m ago"},
-						Href:       "/agents/openbot-ops?file=routines%2Fnightly-triage.md",
-						Icon:       IconPersistentAgent,
-					}},
-					TotalCount:  2,
-					ShownCount:  2,
-					GlobalCount: 1,
-					AgentCount:  1,
-					CLISnippet:  RoutineCLISnippet(),
-					Icon:        IconRoutines,
-					AgentIcon:   IconPersistentAgent,
-				},
+				TotalCount:      1,
+				SyncedCount:     1,
 				DiscoveredTotal: 1,
 				Discovered: []DiscoveredAgentGroup{{
 					ID:           "discover-openbot-1",
@@ -856,9 +810,7 @@ func allTemplateFixtures() map[string]any {
 					Provider:     "grokbot",
 					KeystoreKeys: []string{"openbot-support-key"},
 				},
-				RoutinesHref: "#routines",
-				SignInHref:   "/agents?signin=1#platform-signin",
-				RoutineIcon:  IconRoutines,
+				SignInHref: "/agents?signin=1#platform-signin",
 				Connect: AgentConnectForm{ //nolint:gosec // SecretKey is a keystore key name, not a credential.
 					DisplayName:  "OpenBot · Support",
 					Slug:         "openbot-support",
@@ -1298,9 +1250,9 @@ func allTemplateFixtures() map[string]any {
 		},
 		"routine_detail.html": RoutineDetailPage{
 			Page: func() Page {
-				p := samplePage("/agents", "Nightly Digest")
+				p := samplePage("/settings", "Nightly Digest")
 				p.IsDetail = true
-				p.BackHref = "/agents#routines"
+				p.BackHref = "/routines"
 				p.Totals = "Mon/Wed/Fri at 09:00"
 				return p
 			}(),
@@ -1340,14 +1292,18 @@ func allTemplateFixtures() map[string]any {
 			},
 		},
 		"routines.html": RoutinesPage{
-			Page: samplePage("/agents", "Routines"),
+			Page: func() Page {
+				p := samplePage("/settings", "T3 Code tasks")
+				p.IsDetail = true
+				p.BackHref = "/settings#t3-routines"
+				p.Totals = "1 task"
+				return p
+			}(),
 			V: RoutinesListView{
 				T3BackupEnabled: true,
 				Filters: []RoutineFilterPill{
-					{Label: "All", Href: "/agents#routines", Active: true, Count: 2},
-					{Label: "T3 Code", Href: "/agents?source=t3#routines", Count: 1},
-					{Label: "OpenBot", Href: "/agents?source=openbot#routines", Count: 1},
-					{Label: "agent:openbot-ops", Href: "/agents?scope=agent%3Aopenbot-ops#routines", Count: 1},
+					{Label: "All", Href: "/routines", Active: true, Count: 1},
+					{Label: "T3 Code", Href: "/routines?source=t3", Count: 1},
 				},
 				ActiveFilter: "all",
 				GlobalRows: []RoutineRow{{
@@ -1367,26 +1323,11 @@ func allTemplateFixtures() map[string]any {
 					Href:              "/routines/devbox-nightly-digest-a1b2c3",
 					Icon:              IconRoutines,
 				}},
-				AgentRows: []AgentRoutineRow{{
-					Slug:       "nightly-triage",
-					AgentSlug:  "openbot-ops",
-					AgentName:  "OpenBot · Ops",
-					Provider:   "OpenBot",
-					ProviderID: "openbot",
-					ScopeLabel: "agent:openbot-ops",
-					RelPath:    "routines/nightly-triage.md",
-					SizeLabel:  "128 B",
-					Sync:       RoutineSyncBadge{State: "synced", LED: "live", Label: "Synced", Detail: "2m ago"},
-					Href:       "/agents/openbot-ops?file=routines%2Fnightly-triage.md",
-					Icon:       IconPersistentAgent,
-				}},
-				TotalCount:  2,
-				ShownCount:  2,
+				TotalCount:  1,
+				ShownCount:  1,
 				GlobalCount: 1,
-				AgentCount:  1,
 				CLISnippet:  RoutineCLISnippet(),
 				Icon:        IconRoutines,
-				AgentIcon:   IconPersistentAgent,
 			},
 		},
 		"send_check.html": SendCheckPage{Page: samplePage("/send", "Check next update")},
@@ -1437,6 +1378,8 @@ func allTemplateFixtures() map[string]any {
 			Subagents:                 true,
 			Cookies:                   &cookiesOn,
 			Artifacts:                 &SettingsArtifactsView{Enabled: true, Listener: true, DomainsActive: 1, DomainsTotal: 1, Bind: "127.0.0.1:8787", BindInput: "127.0.0.1:8787", ShareURL: "https://share.example.org", Usage: "4 MB", Quota: "1 GB", Percent: 1},
+			T3BackupEnabled:           true,
+			RoutinesCount:             1,
 			GatewaySummary:            GatewayUseSummary{Total: 10, Allowed: 9, Denied: 1, LatestServer: "brave-search", LatestTool: "search", LatestWhen: "1m ago", LatestAllowed: true},
 		},
 		"signin.html": SignInPage{

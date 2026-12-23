@@ -1522,64 +1522,74 @@ type = "webhook"
 		},
 	}
 
-	// 1. GET /routines redirects (303) to /<base>/agents#routines (preserving source/scope query params).
-	redirResp := doReq(t, noRedirClient, http.MethodGet, srv.LocalURL("/routines"), nil, "")
-	if redirResp.StatusCode != http.StatusSeeOther {
-		t.Fatalf("GET /routines = %d, want 303", redirResp.StatusCode)
+	// 1. GET /agents stays clean (ZERO embedded #routines section, ZERO Routines button, NO standalone Routines nav item).
+	agResp := doReq(t, client, http.MethodGet, srv.LocalURL("/agents"), nil, "")
+	if agResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents = %d", agResp.StatusCode)
 	}
-	if loc := redirResp.Header.Get("Location"); loc != srv.LocalBase()+"/agents#routines" {
-		t.Fatalf("GET /routines Location = %q, want %q", loc, srv.LocalBase()+"/agents#routines")
+	for _, forbid := range []string{`id="routines"`, `href="#routines"`, "Nightly Digest", "nightly-triage"} {
+		if strings.Contains(agResp.Body, forbid) {
+			t.Fatalf("localui /agents must not contain routines aggregate %q", forbid)
+		}
 	}
-	redirT3 := doReq(t, noRedirClient, http.MethodGet, srv.LocalURL("/routines?source=t3"), nil, "")
-	if redirT3.StatusCode != http.StatusSeeOther || redirT3.Header.Get("Location") != srv.LocalBase()+"/agents?source=t3#routines" {
-		t.Fatalf("GET /routines?source=t3 = (%d, %q)", redirT3.StatusCode, redirT3.Header.Get("Location"))
+	agTabResp := doReq(t, client, http.MethodGet, srv.LocalURL("/agents/openbot-ops?tab=routines"), nil, "")
+	if agTabResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents/openbot-ops?tab=routines = %d", agTabResp.StatusCode)
+	}
+	if !strings.Contains(agTabResp.Body, "nightly-triage") || !strings.Contains(agTabResp.Body, srv.LocalBase()+"/agents/openbot-ops?file=routines%2Fnightly-triage.md") {
+		t.Fatalf("localui /agents/openbot-ops?tab=routines missing agent routine row")
+	}
+	if strings.Contains(agTabResp.Body, "View unified Routines") || strings.Contains(agTabResp.Body, "#routines") {
+		t.Fatalf("localui agent detail must not link out to an aggregate routines page")
 	}
 
-	// 1b. GET /agents (and following /routines) renders embedded offline #routines section without write forms or standalone Routines nav item.
-	listResp := doReq(t, client, http.MethodGet, srv.LocalURL("/routines"), nil, "")
+	// 2. GET /routines renders routines.html directly (200, NO 303 redirect) with strictly T3/machine tasks (NO agent workspace aggregation) and NO standalone Routines nav item.
+	listResp := doReq(t, noRedirClient, http.MethodGet, srv.LocalURL("/routines"), nil, "")
 	if listResp.StatusCode != http.StatusOK {
-		t.Fatalf("GET /routines (followed) = %d", listResp.StatusCode)
+		t.Fatalf("GET /routines = %d, want 200", listResp.StatusCode)
 	}
 	for _, want := range []string{
-		`id="routines"`,
 		"Local offline view (read-only)",
 		"Hub setting: On",
 		"Nightly Digest",
 		"Mon/Wed/Fri at 09:00",
 		"Deploy Webhook",
 		webviews.WebhookBackupNotice,
-		"nightly-triage",
-		srv.LocalBase() + "/agents/openbot-ops?file=routines%2Fnightly-triage.md",
 		srv.LocalBase() + "/routines/devbox-nightly-digest-a1b2c3",
-		`href="https://hub.example.test/agents?live=1"`,
+		`href="https://hub.example.test/settings#t3-routines"`,
+		`href="https://hub.example.test/routines?live=1"`,
 	} {
 		if !strings.Contains(listResp.Body, want) {
-			t.Fatalf("localui /agents embedded routines missing %q", want)
+			t.Fatalf("localui /routines missing %q", want)
 		}
 	}
-	if strings.Contains(listResp.Body, `action="/routines/settings"`) {
-		t.Fatalf("localui /agents must not render owner write form")
+	for _, forbid := range []string{
+		`action="/routines/settings"`,
+		"nightly-triage",
+		"Agent workspace routines",
+		`id="agent-routines"`,
+		"OpenBot",
+	} {
+		if strings.Contains(listResp.Body, forbid) {
+			t.Fatalf("localui /routines must not contain %q", forbid)
+		}
 	}
 	navStart := strings.Index(listResp.Body, `<nav id="nav-rail"`)
 	navEnd := strings.Index(listResp.Body, `</nav>`)
 	if navStart < 0 || navEnd <= navStart {
-		t.Fatalf("localui /agents missing #nav-rail")
+		t.Fatalf("localui /routines missing #nav-rail")
 	}
 	if strings.Contains(listResp.Body[navStart:navEnd], `>Routines<`) {
 		t.Fatalf("localui left rail must not include standalone Routines item")
 	}
 
-	// 2. Source/scope filters work offline on /agents (and via /routines redirect).
-	t3Resp := doReq(t, client, http.MethodGet, srv.LocalURL("/agents?source=t3"), nil, "")
-	if t3Resp.StatusCode != http.StatusOK || !strings.Contains(t3Resp.Body, "Nightly Digest") || strings.Contains(t3Resp.Body, "nightly-triage") {
-		t.Fatalf("localui /agents?source=t3 filter failed: status=%d", t3Resp.StatusCode)
-	}
-	obResp := doReq(t, client, http.MethodGet, srv.LocalURL("/agents?source=openbot"), nil, "")
-	if obResp.StatusCode != http.StatusOK || !strings.Contains(obResp.Body, "nightly-triage") || strings.Contains(obResp.Body, "Nightly Digest") {
-		t.Fatalf("localui /agents?source=openbot filter failed: status=%d", obResp.StatusCode)
+	// 2b. Source filter works offline on /routines.
+	t3Resp := doReq(t, client, http.MethodGet, srv.LocalURL("/routines?source=t3"), nil, "")
+	if t3Resp.StatusCode != http.StatusOK || !strings.Contains(t3Resp.Body, "Nightly Digest") {
+		t.Fatalf("localui /routines?source=t3 filter failed: status=%d", t3Resp.StatusCode)
 	}
 
-	// 3. GET /routines/{slug} renders PROMPT.md, non-executable gate.sh (0644), metadata, Agents active in rail, BackHref to /agents#routines, and read-only banner.
+	// 3. GET /routines/{slug} renders PROMPT.md, non-executable gate.sh (0644), metadata, BackHref to /routines, and read-only banner.
 	detResp := doReq(t, client, http.MethodGet, srv.LocalURL("/routines/devbox-nightly-digest-a1b2c3"), nil, "")
 	if detResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /routines/{slug} = %d", detResp.StatusCode)
@@ -1591,7 +1601,7 @@ type = "webhook"
 		"Non-executable backup (0644)",
 		"echo gate-ok",
 		"anthropic / claude-sonnet",
-		`href="` + srv.LocalBase() + `/agents#routines"`,
+		`href="` + srv.LocalBase() + `/routines"`,
 		`href="https://hub.example.test/routines/devbox-nightly-digest-a1b2c3?live=1"`,
 	} {
 		if !strings.Contains(detResp.Body, want) {

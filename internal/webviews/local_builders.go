@@ -312,7 +312,7 @@ func BuildLocalNav(in LocalInput, section, scope string) []NavItem {
 		Icon:       SectionIcon("Agents"),
 		Label:      "Agents",
 		Href:       "/agents",
-		Active:     section == "/agents" || section == "/routines",
+		Active:     section == "/agents",
 		Sep:        !hasHub,
 		Badge:      agentsCount,
 		BadgeMuted: true,
@@ -2334,27 +2334,10 @@ func BuildSubagentDetailView(in LocalInput, name kernel.Slug) (SubagentPage, boo
 
 // ---------------------------------------------------------------- Agents (Phase 1C)
 
-// BuildAgentsView projects local read-only agent workspaces and routines into AgentsPage.
+// BuildAgentsView projects local read-only agent workspaces into AgentsPage.
 func BuildAgentsView(in LocalInput) AgentsPage {
-	return BuildAgentsViewWithRoutinesFilter(in, "", "")
-}
-
-// BuildAgentsViewWithRoutinesFilter projects local read-only agent workspaces and
-// embedded filtered routines into AgentsPage.
-func BuildAgentsViewWithRoutinesFilter(in LocalInput, routineScope, routineSource string) AgentsPage {
 	cat := localCatalog(in)
 	page := BuildLocalPage(in, "/agents", "Agents", "global", false)
-	if page.HubOrigin != "" && (strings.TrimSpace(routineScope) != "" || strings.TrimSpace(routineSource) != "") {
-		q := url.Values{}
-		if strings.TrimSpace(routineScope) != "" {
-			q.Set("scope", strings.TrimSpace(routineScope))
-		}
-		if strings.TrimSpace(routineSource) != "" {
-			q.Set("source", strings.TrimSpace(routineSource))
-		}
-		q.Set("live", "1")
-		page.LiveHref = HubURL(page.HubOrigin, "/agents?"+q.Encode()+"#routines")
-	}
 
 	rows := make([]AgentRow, 0, len(cat.Workspaces))
 	syncedCount := 0
@@ -2412,17 +2395,6 @@ func BuildAgentsViewWithRoutinesFilter(in LocalInput, routineScope, routineSourc
 		})
 	}
 
-	routinesView := BuildRoutinesListView(
-		cat.Routines,
-		cat.Workspaces,
-		nil,
-		nil,
-		in.RoutinesT3Backup,
-		routineScope,
-		routineSource,
-		nil,
-	)
-
 	page.Totals = fmt.Sprintf("%d connected", len(rows))
 	return AgentsPage{
 		Page: page,
@@ -2431,15 +2403,11 @@ func BuildAgentsViewWithRoutinesFilter(in LocalInput, routineScope, routineSourc
 			TotalCount:     len(rows),
 			SyncedCount:    syncedCount,
 			AttentionCount: attentionCount,
-			RoutinesTotal:  routinesView.TotalCount,
-			Routines:       routinesView,
 			ConnectHref:    "/agents?connect=1#connect-agent",
 			CancelHref:     "/agents",
-			RoutinesHref:   "#routines",
 			CLISnippet:     AgentCLISyncSnippet("openbot-ops", coreagents.ProviderOpenBot),
 			Icon:           IconPersistentAgent,
 			SubagentIcon:   SectionIcon("Subagents"),
-			RoutineIcon:    IconRoutines,
 		},
 	}
 }
@@ -2659,9 +2627,7 @@ func BuildAgentDetailViewWithTab(in LocalInput, slug kernel.Slug, tabParam, file
 			RemoveAction:        "/agents/" + string(slug) + "/remove",
 			InstructionsHref:    "/instructions?scope=" + url.QueryEscape("agent:"+string(slug)),
 			MemoryHref:          "/memory?scope=" + url.QueryEscape("agent:"+string(slug)),
-			RoutinesHref:        "/agents?scope=" + url.QueryEscape("agent:"+string(slug)) + "#routines",
 			Icon:                IconPersistentAgent,
-			RoutineIcon:         IconRoutines,
 		},
 	}, true
 }
@@ -2767,34 +2733,33 @@ func sameDeviceInode(a, b os.FileInfo) bool {
 	return sa.Dev == sb.Dev && sa.Ino == sb.Ino
 }
 
-// BuildLocalRoutinesList projects local read-only routines (Global/Machine + Agent)
-// into RoutinesPage for Mixtape Desktop's offline localui.
-func BuildLocalRoutinesList(in LocalInput, scope, source string) RoutinesPage {
+// BuildLocalRoutinesList projects local read-only T3 Code & machine scheduled
+// task backups (routines/<slug>/ only) into RoutinesPage for Mixtape Desktop's
+// offline localui.
+func BuildLocalRoutinesList(in LocalInput, source string) RoutinesPage {
 	cat := localCatalog(in)
-	page := BuildLocalPage(in, "/agents", "Routines", "global", false)
+	page := BuildLocalPage(in, "/settings", "T3 Code tasks", "global", false)
+	page.IsDetail = true
 	if page.HubOrigin != "" {
+		page.BackHref = HubURL(page.HubOrigin, "/settings#t3-routines")
 		q := url.Values{}
-		if strings.TrimSpace(scope) != "" {
-			q.Set("scope", strings.TrimSpace(scope))
-		}
 		if strings.TrimSpace(source) != "" {
 			q.Set("source", strings.TrimSpace(source))
 		}
 		q.Set("live", "1")
-		page.LiveHref = HubURL(page.HubOrigin, "/agents?"+q.Encode()+"#routines")
+		page.LiveHref = HubURL(page.HubOrigin, "/routines?"+q.Encode())
+	} else {
+		page.BackHref = "/"
 	}
 
 	v := BuildRoutinesListView(
 		cat.Routines,
-		cat.Workspaces,
-		nil,
 		nil,
 		in.RoutinesT3Backup,
-		scope,
 		source,
 		nil,
 	)
-	page.Totals = Plural(v.TotalCount, "routine", "routines")
+	page.Totals = Plural(v.TotalCount, "task", "tasks")
 	return RoutinesPage{
 		Page: page,
 		V:    v,
@@ -2832,9 +2797,9 @@ func BuildLocalRoutineDetail(in LocalInput, slug kernel.Slug) (RoutineDetailPage
 	base := NormalizeBase(in.Base)
 	v := BuildRoutineDetailViewModel(rv, promptText, gateText, hasGate, nil, in.HomeDir, base, nil)
 
-	page := BuildLocalPage(in, "/agents", v.Title, "global", false)
+	page := BuildLocalPage(in, "/settings", v.Title, "global", false)
 	page.IsDetail = true
-	page.BackHref = "/agents#routines"
+	page.BackHref = "/routines"
 	page.Totals = v.ScheduleText
 	if page.HubOrigin != "" {
 		page.LiveHref = HubURL(page.HubOrigin, "/routines/"+url.PathEscape(string(slug))+"?live=1")

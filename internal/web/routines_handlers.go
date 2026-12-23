@@ -33,21 +33,53 @@ func (s *Server) routineStatesList() []coreroutines.SyncState {
 }
 
 func (s *Server) handleRoutinesPage(w http.ResponseWriter, r *http.Request) {
+	s.serveCachedPage(w, r, "/routines", "", s.handleRoutinesPageInner)
+}
+
+func (s *Server) handleRoutinesPageInner(w http.ResponseWriter, r *http.Request) {
+	snap, err := s.state.Snapshot()
+	if err != nil {
+		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
+		return
+	}
 	q := r.URL.Query()
-	out := url.Values{}
-	for _, key := range []string{"source", "scope", "t3_backup"} {
-		if v := strings.TrimSpace(q.Get(key)); v != "" {
-			out.Set(key, v)
+	page := s.buildPageForRequest(r, "/settings", "T3 Code tasks", snap, "global", false)
+	page.IsDetail = true
+	page.BackHref = "/settings#t3-routines"
+
+	if q.Get("t3_backup") == "true" {
+		page.Flash = "Automatic T3 Code task backup turned on."
+	} else if q.Get("t3_backup") == "false" {
+		page.Flash = "Automatic T3 Code task backup turned off."
+	} else if removed := strings.TrimSpace(q.Get("routine_removed")); removed != "" {
+		if slug, okErr := kernel.NewSlug(removed); okErr == nil {
+			page.Flash = fmt.Sprintf("Removed %s backup from Mixtape. Git history is preserved.", slug)
+		} else {
+			page.Flash = "Removed routine backup from Mixtape. Git history is preserved."
 		}
+	} else if removed := strings.TrimSpace(q.Get("removed")); removed != "" {
+		if slug, okErr := kernel.NewSlug(removed); okErr == nil {
+			page.Flash = fmt.Sprintf("Removed %s backup from Mixtape. Git history is preserved.", slug)
+		} else {
+			page.Flash = "Removed routine backup from Mixtape. Git history is preserved."
+		}
+	} else if q.Get("sent") == "1" {
+		page.Flash = "Saved"
 	}
-	if v := strings.TrimSpace(q.Get("removed")); v != "" {
-		out.Set("routine_removed", v)
-	}
-	target := "/agents#routines"
-	if enc := out.Encode(); enc != "" {
-		target = "/agents?" + enc + "#routines"
-	}
-	http.Redirect(w, r, target, http.StatusSeeOther) // #nosec G710 -- hardcoded internal /agents route with encoded query
+
+	routineSettings := hubapi.ReadRoutineSettings(s.state.Sources.Knowledge)
+	v := webviews.BuildRoutinesListView(
+		snap.Catalog.Routines,
+		s.routineStatesList(),
+		routineSettings.T3Backup,
+		q.Get("source"),
+		formatRelTime,
+	)
+	page.Totals = webviews.Plural(v.TotalCount, "task", "tasks")
+	s.renderPageForRequest(w, r, "routines.html", page, webviews.RoutinesPage{
+		Page: page,
+		V:    v,
+	})
 }
 
 func routineBackTarget(rawBack, defaultTarget string) string {
@@ -104,7 +136,7 @@ func (s *Server) handleRoutinesSettings(w http.ResponseWriter, r *http.Request) 
 		hubapi.WriteChangeError(w, r, changeErr)
 		return
 	}
-	back := routineBackTarget(formVals.Get("back"), "/agents#routines")
+	back := routineBackTarget(formVals.Get("back"), "/settings#t3-routines")
 	s.finishSave(w, r, appendQueryParamPreservingFragment(back, "t3_backup", strconv.FormatBool(enabled)))
 }
 
@@ -148,9 +180,9 @@ func (s *Server) handleRoutineDetail(w http.ResponseWriter, r *http.Request) {
 		formatRelTime,
 	)
 
-	page := s.buildPage(r.Header, "/agents", v.Title, snap, "global", false)
+	page := s.buildPage(r.Header, "/settings", v.Title, snap, "global", false)
 	page.IsDetail = true
-	page.BackHref = "/agents#routines"
+	page.BackHref = "/routines"
 	page.Totals = v.ScheduleText
 	if r.URL.Query().Get("sent") == "1" {
 		page.Flash = "Saved"
@@ -249,7 +281,7 @@ func (s *Server) handleRoutineRemove(w http.ResponseWriter, r *http.Request) {
 		unlock = nil
 	}
 	s.state.PruneRoutineFromStates(slug, "")
-	back := routineBackTarget(formVals.Get("back"), "/agents#routines")
+	back := routineBackTarget(formVals.Get("back"), "/routines")
 	s.finishSave(w, r, appendQueryParamPreservingFragment(back, "routine_removed", string(slug)))
 }
 

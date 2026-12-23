@@ -1723,7 +1723,7 @@ func TestRoutineConfigSecretWithholdingListAndDetail(t *testing.T) {
 			}
 
 			// 1. List view (shared by Hub and offline Desktop).
-			listView := BuildRoutinesListView([]coreroutines.RoutineView{rv}, nil, nil, nil, false, "", "", nil)
+			listView := BuildRoutinesListView([]coreroutines.RoutineView{rv}, nil, false, "", nil)
 			if len(listView.GlobalRows) != 1 {
 				t.Fatalf("expected 1 GlobalRow, got %d", len(listView.GlobalRows))
 			}
@@ -1766,7 +1766,7 @@ func TestRoutineConfigSecretWithholdingListAndDetail(t *testing.T) {
 				HubOrigin: testHubOrigin,
 				Catalog:   &catalog.StoreCatalog{Routines: []coreroutines.RoutineView{rv}},
 			}
-			localList := BuildLocalRoutinesList(localIn, "", "")
+			localList := BuildLocalRoutinesList(localIn, "")
 			localListHTML, err := eng.RenderString("routines.html", localList)
 			if err != nil {
 				t.Fatalf("render local routines.html: %v", err)
@@ -1971,14 +1971,14 @@ func TestBuildAgentLocalUIReadOnlyTwoWayPillAndConflicts(t *testing.T) {
 	}
 }
 
-func TestLocalNavRoutinesInsideAgents(t *testing.T) {
+func TestLocalNavNoStandaloneRoutines(t *testing.T) {
 	in := LocalInput{
 		Base:      testHexBase,
 		HubOrigin: testHubOrigin,
 		Catalog:   &catalog.StoreCatalog{},
 	}
 
-	for _, sec := range []string{"/agents", "/routines"} {
+	for _, sec := range []string{"/agents", "/settings", "/routines"} {
 		nav := BuildLocalNav(in, sec, "global")
 		foundAgents := false
 		for _, item := range nav {
@@ -1987,8 +1987,9 @@ func TestLocalNavRoutinesInsideAgents(t *testing.T) {
 			}
 			if item.Label == "Agents" {
 				foundAgents = true
-				if !item.Active {
-					t.Fatalf("BuildLocalNav(%q) expected Agents item active", sec)
+				wantActive := sec == "/agents"
+				if item.Active != wantActive {
+					t.Fatalf("BuildLocalNav(%q) Agents active=%v, want %v", sec, item.Active, wantActive)
 				}
 			}
 		}
