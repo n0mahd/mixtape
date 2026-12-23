@@ -65,8 +65,10 @@ func hookEventFormLabel(ev catalog.HookEvent) string {
 		return "After a tool"
 	case catalog.HookStop:
 		return "Agent stops"
-	case catalog.HookSessionStart, catalog.HookUserPrompt:
-		return ev.Label()
+	case catalog.HookSessionStart:
+		return "Session start"
+	case catalog.HookUserPrompt:
+		return "User prompt"
 	default:
 		return ev.Label()
 	}

@@ -2,8 +2,10 @@ package web_test
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -28,7 +30,9 @@ func TestCustomHookWebFormPreviewCreateEditAndProposal(t *testing.T) {
 		`name="hook_mode" value="custom"`,
 		`Custom (code)`,
 		`name="events" value="session-start"`,
+		`Session start`,
 		`name="events" value="user-prompt"`,
+		`User prompt`,
 		`name="events" value="stop"`,
 		`MIXTAPE_HOOK_EVENT`,
 	} {
@@ -194,5 +198,48 @@ func TestCustomHookWebFormPreviewCreateEditAndProposal(t *testing.T) {
 	}
 	if !after.Manifest.IsCustom() || len(after.Manifest.Events) != 2 || after.Manifest.Matcher == nil || *after.Manifest.Matcher != "Bash" {
 		t.Fatalf("unexpected saved custom manifest: %+v", after.Manifest)
+	}
+}
+
+func TestCustomHookNonToolMatcherVisibilityAndJSONValidation(t *testing.T) {
+	cssBytes, err := os.ReadFile(filepath.Join("..", "webviews", "static", "mixtape.css"))
+	if err != nil {
+		t.Fatalf("read mixtape.css: %v", err)
+	}
+	wantRule := `.hook-form:has(input[name="hook_mode"][value="custom"]:checked):not(:has(input[name="events"][value$="tool-use"]:checked)) .matcher-field:not([data-matcher-error="1"]):has(input[name="matcher"]:placeholder-shown) { display: none; }`
+	if !strings.Contains(string(cssBytes), wantRule) {
+		t.Fatalf("mixtape.css missing non-empty matcher guard rule %q", wantRule)
+	}
+
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	vals := url.Values{
+		"csrf":        {env.csrf},
+		"name":        {"bad-json-matcher"},
+		"description": {"Has matcher without tool event"},
+		"hook_mode":   {"custom"},
+		"events":      {"session-start", "stop"},
+		"matcher":     {"Bash"},
+		"run":         {"run.sh"},
+		"mode":        {"all"},
+		"script":      {"#!/bin/sh\nexit 0\n"},
+	}
+	resp, body := env.do(http.MethodPost, "/hooks/new", strings.NewReader(vals.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+		"Accept":       "application/json",
+	})
+	if resp.StatusCode != http.StatusConflict {
+		t.Fatalf("expected 409 JSON for custom matcher without tool event, got %d body=%s", resp.StatusCode, body)
+	}
+	var payload struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(body), &payload); err != nil {
+		t.Fatalf("decode 409 JSON response: %v (body=%s)", err, body)
+	}
+	if !strings.Contains(strings.ToLower(payload.Error), "matcher") {
+		t.Fatalf("expected JSON error referencing matcher, got %q", payload.Error)
 	}
 }
