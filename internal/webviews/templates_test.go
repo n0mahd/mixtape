@@ -2441,6 +2441,81 @@ func TestAgentTwoWayHelpersAndSkillsPickerTemplate(t *testing.T) {
 	}
 }
 
+func TestConfirmRemoveCancelButtons(t *testing.T) {
+	eng, err := NewEngine()
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	fixtures := allTemplateFixtures()
+
+	// Verify confirm_send_remove (hooks.html), confirm_cancel (agent_detail.html, mcp.html),
+	// cookies_domains.html (Block confirm), and mcp.html (Set/Replace key confirm) all render
+	// a JS-gated Cancel button (data-close-details data-js-only) paired inside .confirm-actions.
+	cases := []struct {
+		name     string
+		template string
+		want     []string
+	}{
+		{
+			name:     "confirm_send_remove via hooks.html",
+			template: "hooks.html",
+			want: []string{
+				`<summary class="button-plain button-small warn-btn">Delete hook</summary>`,
+				`<span class="confirm-actions">`,
+				`<button class="button-plain button-small" type="button" data-close-details data-js-only>Cancel</button>`,
+				`<button class="button-ink button-small danger" type="submit">Delete</button>`,
+			},
+		},
+		{
+			name:     "confirm_cancel via agent_detail.html",
+			template: "agent_detail.html",
+			want: []string{
+				`<span class="confirm-actions">`,
+				`<button class="button-plain button-small" type="button" data-close-details data-js-only>Cancel</button>`,
+				`Confirm disconnect `,
+			},
+		},
+		{
+			name:     "cookies_domains.html Block confirm",
+			template: "cookies_domains.html",
+			want: []string{
+				`action="/browser-signins/revoke" class="confirm-box"`,
+				`<span class="confirm-actions">`,
+				`<button class="button-plain button-small" type="button" data-close-details data-js-only>Cancel</button>`,
+				`<button class="button-ink button-small danger" type="submit">Block</button>`,
+			},
+		},
+		{
+			name:     "mcp.html key Set/Replace and Remove confirms",
+			template: "mcp.html",
+			want: []string{
+				`action="/mcp/keys" class="confirm-box"`,
+				`<span class="confirm-actions">`,
+				`<button class="button-plain button-small" type="button" data-close-details data-js-only>Cancel</button>`,
+				`<button class="button-ink button-small" type="submit">Save</button>`,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data, ok := fixtures[tc.template]
+			if !ok {
+				t.Fatalf("missing fixture for %s", tc.template)
+			}
+			rendered, err := eng.RenderString(tc.template, data)
+			if err != nil {
+				t.Fatalf("render %s: %v", tc.template, err)
+			}
+			for _, sub := range tc.want {
+				if !strings.Contains(rendered, sub) {
+					t.Errorf("%s missing %q", tc.template, sub)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkRenderOverviewCached(b *testing.B) {
 	eng, err := NewEngine()
 	if err != nil {

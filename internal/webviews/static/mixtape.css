@@ -939,8 +939,13 @@ main[data-stripe="cookies"] { --page-stripe: var(--stripe-cookies); }
 .button-ink:disabled, .button-plain:disabled { opacity: 0.45; cursor: not-allowed; }
 .button-small, .button-sm { min-height: 30px; padding: 5px 12px; font-size: 12.5px; }
 .button-plain.danger, .warn-btn { color: var(--problem); border-color: var(--problem); }
-.button-plain.danger:hover:not(:disabled), .warn-btn:hover:not(:disabled) {
-  background: linear-gradient(180deg, #D9382C, #B6261C); border-color: #9A1E15; color: #FFFFFF;
+@media (hover: hover) and (pointer: fine) {
+  .button-plain.danger:hover:not(:disabled), .warn-btn:hover:not(:disabled) {
+    background: linear-gradient(180deg, #D9382C, #B6261C); border-color: #9A1E15; color: #FFFFFF;
+  }
+}
+.button-plain.danger:active:not(:disabled), .warn-btn:active:not(:disabled) {
+  background: var(--problem-soft); border-color: var(--problem); color: var(--problem);
 }
 .button-ink.danger {
   background: linear-gradient(180deg, #D9382C, #B6261C); border-color: #9A1E15; color: #FFFFFF;
@@ -1437,13 +1442,21 @@ fieldset.choice-row > legend { float: left; padding: 0; margin-right: 12px; }
 .confirm-remove > summary { list-style: none; }
 .confirm-remove > summary::-webkit-details-marker { display: none; }
 .confirm-remove[open] { display: block; width: 100%; position: relative; padding-top: 8px; border-top: 1px solid var(--hair); }
-.confirm-remove[open] > summary { margin-bottom: 8px; color: var(--ink); border-color: var(--hair-strong); }
+html.js .confirm-remove[open] > summary { display: none; }
+.confirm-remove[open] > summary,
+.confirm-remove[open] > summary:hover:not(:disabled) {
+  margin-bottom: 8px;
+  background: transparent;
+  color: var(--muted);
+  border-color: var(--hair-strong);
+}
 .drawer .confirm-remove[open] { border-top: 0; padding-top: 0; }
 .aside-remove { border-top: 1px solid var(--hair); padding-top: 10px; }
 .aside-remove[open] { padding-top: 10px; }
 .aside-remove > summary { width: fit-content; }
 .confirm-box { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; min-height: 30px; margin: 0; }
 .confirm-text { flex: 1 1 160px; min-width: 0; font-size: 13px; color: var(--ink-soft); overflow-wrap: anywhere; }
+.confirm-box .confirm-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 0; flex-shrink: 0; }
 .client-row:has(.confirm-remove[open]) > .confirm-remove,
 .client-row:has(.confirm-remove[open]) > .client-actions { flex-basis: 100%; }
 .code-row { display: flex; align-items: stretch; gap: 8px; margin-top: 6px; }
@@ -1833,7 +1846,12 @@ form.row.static { margin: 0; }
 .agent-picks { display: flex; flex-wrap: wrap; gap: 4px 18px; }
 .agent-picks .mark { color: var(--icon); }
 a.button-ink, a.button-plain { text-decoration: none; }
-.drawer-foot .confirm-remove[open] { flex-basis: 100%; }
+.drawer-foot .confirm-remove[open] {
+  flex-basis: 100%;
+  padding-top: 10px;
+  margin-top: 2px;
+  border-top: 1px solid var(--hair);
+}
 @media (max-width: 720px) {
   .row > summary .kind { order: 4; }
   /* An agent's mark leads the name: leave room for it, so the chevron stays on the first line. */
