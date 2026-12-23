@@ -3,11 +3,59 @@ package catalog
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/core/scan"
 )
+
+// HookMode identifies whether a hook uses standard single-event config or custom (code-backed) mode.
+type HookMode string
+
+const (
+	// HookModeStandard is the default single-event hook mode.
+	HookModeStandard HookMode = "standard"
+	// HookModeCustom is the code-backed hook mode whose script handles its own logic across one or more events.
+	HookModeCustom HookMode = "custom"
+)
+
+// ID returns the hook.toml mode identifier.
+func (m HookMode) ID() string {
+	switch m {
+	case HookModeStandard:
+		return "standard"
+	case HookModeCustom:
+		return "custom"
+	}
+	return ""
+}
+
+// ParseHookMode parses a hook.toml mode identifier.
+func ParseHookMode(id string) (HookMode, error) {
+	switch id {
+	case string(HookModeStandard):
+		return HookModeStandard, nil
+	case string(HookModeCustom):
+		return HookModeCustom, nil
+	default:
+		return "", fmt.Errorf("unknown hook mode %q; use one of: %s, %s", id, HookModeStandard.ID(), HookModeCustom.ID())
+	}
+}
+
+// UnmarshalJSON validates HookMode on decode.
+func (m *HookMode) UnmarshalJSON(data []byte) error {
+	var raw string
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	parsed, err := ParseHookMode(raw)
+	if err != nil {
+		return err
+	}
+	*m = parsed
+	return nil
+}
 
 // HookEvent identifies when a Mixtape hook runs (Decision 0011).
 type HookEvent string
@@ -113,7 +161,9 @@ func (e *HookEvent) UnmarshalJSON(data []byte) error {
 // HookManifest models hook.toml for one hook definition.
 type HookManifest struct {
 	Description string               `json:"description"`
-	Event       HookEvent            `json:"event"`
+	Mode        HookMode             `json:"mode,omitempty"`
+	Event       HookEvent            `json:"event,omitempty"`
+	Events      []HookEvent          `json:"events,omitempty"`
 	Matcher     *string              `json:"matcher,omitempty"`
 	Run         string               `json:"run"`
 	Timeout     *uint32              `json:"timeout,omitempty"`
@@ -123,17 +173,61 @@ type HookManifest struct {
 	Enabled     bool                 `json:"enabled"`
 }
 
-// UnmarshalJSON decodes HookManifest while gracefully dropping retired harness IDs.
+// EffectiveMode returns m.Mode, defaulting empty to HookModeStandard.
+func (m HookManifest) EffectiveMode() HookMode {
+	if m.Mode == "" {
+		return HookModeStandard
+	}
+	return m.Mode
+}
+
+// IsCustom reports whether the hook uses custom (code-backed) mode.
+func (m HookManifest) IsCustom() bool {
+	return m.EffectiveMode() == HookModeCustom
+}
+
+// EffectiveEvents returns the hook's configured events.
+// For custom mode it returns a clone of m.Events; for standard mode it returns
+// []HookEvent{m.Event} when m.Event is non-empty, or nil otherwise.
+func (m HookManifest) EffectiveEvents() []HookEvent {
+	if m.IsCustom() {
+		return slices.Clone(m.Events)
+	}
+	if m.Event != "" {
+		return []HookEvent{m.Event}
+	}
+	return nil
+}
+
+// HasToolEvent reports whether any effective event accepts a tool matcher.
+func (m HookManifest) HasToolEvent() bool {
+	for _, ev := range m.EffectiveEvents() {
+		if ev.TakesMatcher() {
+			return true
+		}
+	}
+	return false
+}
+
+// UnmarshalJSON decodes HookManifest while validating mode and gracefully dropping retired harness IDs.
 func (m *HookManifest) UnmarshalJSON(data []byte) error {
 	type hookManifestAlias HookManifest
 	var raw struct {
 		*hookManifestAlias
+		Mode      string   `json:"mode,omitempty"`
 		Harnesses []string `json:"harnesses,omitempty"`
 	}
 	var out HookManifest
 	raw.hookManifestAlias = (*hookManifestAlias)(&out)
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
+	}
+	if raw.Mode != "" {
+		mode, err := ParseHookMode(raw.Mode)
+		if err != nil {
+			return err
+		}
+		out.Mode = mode
 	}
 	if len(raw.Harnesses) > 0 {
 		hs, err := parseHarnessSliceSkippingRetired(raw.Harnesses)

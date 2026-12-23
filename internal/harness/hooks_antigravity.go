@@ -47,21 +47,16 @@ func isAntigravityToolEvent(event HookEvent) bool {
 	return event == HookPreToolUse || event == HookPostToolUse
 }
 
-func antigravitySpec(hook ManagedHook, event string) *JSONValue {
-	h := hookHandler(hook, shellQuoteHook(hook.Script))
-	var listItem *JSONValue
+func antigravityEventItem(hook ManagedHook) *JSONValue {
+	h := hookHandler(hook, hookScriptCommand(hook))
 	if isAntigravityToolEvent(hook.Event) {
 		m := "*"
 		if hook.HasMatcher {
 			m = hook.Matcher
 		}
-		listItem = hookMatcherGroup(m, true, h)
-	} else {
-		listItem = h
+		return hookMatcherGroup(m, true, h)
 	}
-	s := NewOrderedObject()
-	s.Set(event, JSONArrayVal([]*JSONValue{listItem}))
-	return JSONObjectVal(s)
+	return h
 }
 
 func matcherOfJSON(v *JSONValue) (string, bool) {
@@ -254,21 +249,28 @@ func AntigravityHooks(current []byte, desired []ManagedHook) (Change, error) {
 	if err != nil {
 		return Unchanged(), err
 	}
-	type wantedKV struct {
-		key string
-		val *JSONValue
+	type wantedSpec struct {
+		key  string
+		spec *OrderedObject
 	}
-	var wanted []wantedKV
+	var wanted []wantedSpec
+	wantedByKey := make(map[string]*OrderedObject)
 	var activeReplaces []ManagedHook
 	for _, h := range desired {
 		ev, ok := AntigravityEvent(h.Event)
 		if !ok {
 			continue
 		}
-		wanted = append(wanted, wantedKV{
-			key: AntigravityPrefix + h.Name.String(),
-			val: antigravitySpec(h, ev),
-		})
+		key := AntigravityPrefix + h.Name.String()
+		specObj, exists := wantedByKey[key]
+		if !exists {
+			specObj = NewOrderedObject()
+			wantedByKey[key] = specObj
+			wanted = append(wanted, wantedSpec{key: key, spec: specObj})
+		}
+		if specObj.Get(ev) == nil {
+			specObj.Set(ev, JSONArrayVal([]*JSONValue{antigravityEventItem(h)}))
+		}
 		if h.HasReplaces {
 			activeReplaces = append(activeReplaces, h)
 		}
@@ -278,14 +280,7 @@ func AntigravityHooks(current []byte, desired []ManagedHook) (Change, error) {
 	keptMembers := make([]JSONMember, 0, len(obj.Members))
 	for _, m := range obj.Members {
 		if strings.HasPrefix(m.Key, AntigravityPrefix) {
-			inWanted := false
-			for _, w := range wanted {
-				if w.key == m.Key {
-					inWanted = true
-					break
-				}
-			}
-			if !inWanted {
+			if _, inWanted := wantedByKey[m.Key]; !inWanted {
 				continue
 			}
 		}
@@ -337,7 +332,7 @@ func AntigravityHooks(current []byte, desired []ManagedHook) (Change, error) {
 	}
 
 	for _, w := range wanted {
-		obj.Set(w.key, w.val)
+		obj.Set(w.key, JSONObjectVal(w.spec))
 	}
 	return finishJSON(original, obj), nil
 }

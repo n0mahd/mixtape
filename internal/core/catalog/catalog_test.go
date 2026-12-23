@@ -188,6 +188,119 @@ func TestHookManifestAndEvent(t *testing.T) {
 	if AllHookEvents()[0] != HookSessionStart || !HookPreToolUse.TakesMatcher() || HookStop.TakesMatcher() {
 		t.Fatalf("HookEvent metadata mismatch")
 	}
+	if m.EffectiveMode() != HookModeStandard || m.IsCustom() || !m.HasToolEvent() {
+		t.Fatalf("standard HookManifest helpers mismatch: mode=%q custom=%v tool=%v", m.EffectiveMode(), m.IsCustom(), m.HasToolEvent())
+	}
+	if evs := m.EffectiveEvents(); len(evs) != 1 || evs[0] != HookPreToolUse {
+		t.Fatalf("standard EffectiveEvents = %v", evs)
+	}
+}
+
+func TestHookModeAndCustomManifest(t *testing.T) {
+	if HookModeStandard.ID() != "standard" || HookModeCustom.ID() != "custom" || HookMode("other").ID() != "" {
+		t.Fatalf("HookMode.ID mismatch")
+	}
+	for _, tc := range []struct {
+		raw  string
+		want HookMode
+	}{
+		{"standard", HookModeStandard},
+		{"custom", HookModeCustom},
+	} {
+		got, err := ParseHookMode(tc.raw)
+		if err != nil || got != tc.want {
+			t.Fatalf("ParseHookMode(%q) = (%q, %v), want %q", tc.raw, got, err, tc.want)
+		}
+		var jm HookMode
+		if err := json.Unmarshal([]byte(`"`+tc.raw+`"`), &jm); err != nil || jm != tc.want {
+			t.Fatalf("HookMode.UnmarshalJSON(%q) = (%q, %v), want %q", tc.raw, jm, err, tc.want)
+		}
+	}
+	for _, bad := range []string{"", "invalid", "CUSTOM"} {
+		if _, err := ParseHookMode(bad); err == nil {
+			t.Fatalf("ParseHookMode(%q) unexpectedly succeeded", bad)
+		}
+		var jm HookMode
+		if err := json.Unmarshal([]byte(`"`+bad+`"`), &jm); err == nil {
+			t.Fatalf("HookMode.UnmarshalJSON(%q) unexpectedly succeeded", bad)
+		}
+	}
+
+	// Custom manifest decode and helpers.
+	rawCustom := `{"description":"Track lifecycle","mode":"custom","events":["session-start","stop"],"run":"run.sh","enabled":true}`
+	var cm HookManifest
+	if err := json.Unmarshal([]byte(rawCustom), &cm); err != nil {
+		t.Fatalf("unmarshal custom HookManifest: %v", err)
+	}
+	if cm.Mode != HookModeCustom || cm.EffectiveMode() != HookModeCustom || !cm.IsCustom() {
+		t.Fatalf("unexpected custom mode state: %+v", cm)
+	}
+	if cm.Event != "" {
+		t.Fatalf("expected empty single Event on custom manifest, got %q", cm.Event)
+	}
+	if cm.HasToolEvent() {
+		t.Fatalf("expected HasToolEvent=false for session-start + stop")
+	}
+	evs := cm.EffectiveEvents()
+	if len(evs) != 2 || evs[0] != HookSessionStart || evs[1] != HookStop {
+		t.Fatalf("custom EffectiveEvents = %v", evs)
+	}
+	// Mutating EffectiveEvents must not alias cm.Events.
+	evs[0] = HookPreToolUse
+	if cm.Events[0] != HookSessionStart {
+		t.Fatalf("EffectiveEvents aliased underlying slice")
+	}
+
+	// Custom manifest with a tool event reports HasToolEvent=true.
+	cmTool := HookManifest{
+		Mode:   HookModeCustom,
+		Events: []HookEvent{HookSessionStart, HookPostToolUse, HookStop},
+	}
+	if !cmTool.HasToolEvent() {
+		t.Fatalf("expected HasToolEvent=true when post-tool-use is present")
+	}
+
+	// Empty standard manifest returns nil EffectiveEvents and HasToolEvent=false.
+	var empty HookManifest
+	if empty.EffectiveMode() != HookModeStandard || empty.IsCustom() || empty.EffectiveEvents() != nil || empty.HasToolEvent() {
+		t.Fatalf("unexpected empty HookManifest helpers: mode=%q custom=%v evs=%v tool=%v",
+			empty.EffectiveMode(), empty.IsCustom(), empty.EffectiveEvents(), empty.HasToolEvent())
+	}
+
+	// UnmarshalJSON rejects invalid mode and unknown event in events.
+	var badMode HookManifest
+	if err := json.Unmarshal([]byte(`{"description":"x","mode":"bogus","run":"run.sh"}`), &badMode); err == nil {
+		t.Fatalf("expected invalid mode rejection in HookManifest.UnmarshalJSON")
+	}
+	var badEv HookManifest
+	if err := json.Unmarshal([]byte(`{"description":"x","mode":"custom","events":["session-start","nope"],"run":"run.sh"}`), &badEv); err == nil {
+		t.Fatalf("expected invalid event rejection in HookManifest.UnmarshalJSON")
+	}
+
+	// Retired harness graceful dropping still works on custom manifests.
+	var retired HookManifest
+	if err := json.Unmarshal([]byte(`{"description":"x","mode":"custom","events":["stop"],"run":"run.sh","harnesses":["gemini"],"enabled":true}`), &retired); err != nil {
+		t.Fatalf("unmarshal retired custom HookManifest: %v", err)
+	}
+	if retired.Mode != HookModeCustom || retired.Enabled || len(retired.Harnesses) != 0 {
+		t.Fatalf("expected retired-only custom manifest disabled, got %+v", retired)
+	}
+
+	// Round-trip JSON marshal/unmarshal omits empty Mode and empty Event cleanly.
+	b, err := json.Marshal(cm)
+	if err != nil {
+		t.Fatalf("marshal custom HookManifest: %v", err)
+	}
+	if strings.Contains(string(b), `"event":`) {
+		t.Fatalf("marshaled custom HookManifest should omit empty event: %s", b)
+	}
+	var cmBack HookManifest
+	if err := json.Unmarshal(b, &cmBack); err != nil {
+		t.Fatalf("unmarshal round-trip custom HookManifest: %v", err)
+	}
+	if cmBack.Mode != HookModeCustom || len(cmBack.Events) != 2 || cmBack.Events[0] != HookSessionStart || cmBack.Events[1] != HookStop {
+		t.Fatalf("round-trip custom HookManifest mismatch: %+v", cmBack)
+	}
 }
 
 const hookCommandShapes = `
