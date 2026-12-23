@@ -216,6 +216,16 @@ type AgentSkillEntry struct {
 	SourceLabel string
 }
 
+// AgentSkillPickerItem is one selectable Mixtape catalog skill rendered in the
+// per-agent Mixtape skills picker on /agents/{slug}?tab=skills.
+type AgentSkillPickerItem struct {
+	Slug        string
+	Name        string
+	Description string
+	Checked     bool
+	Missing     bool
+}
+
 // AgentRoutineEntry represents one routine Markdown file inside an agent workspace.
 type AgentRoutineEntry struct {
 	RelPath      string
@@ -291,6 +301,7 @@ type AgentDetailView struct {
 	Mode                  string
 	ModeLabel             string
 	IsTwoWay              bool
+	IsLocalOpenBot        bool
 	CanTwoWay             bool
 	CanPushNow            bool
 	NeedsLocalAllowPush   bool
@@ -318,6 +329,7 @@ type AgentDetailView struct {
 	IdentityDocs          []AgentFilePreview
 	MemoryItems           []AgentMemoryEntry
 	SkillItems            []AgentSkillEntry
+	SkillPicker           []AgentSkillPickerItem
 	SkillsDoc             *AgentFilePreview
 	RoutineItems          []AgentRoutineEntry
 	MCPDoc                *AgentFilePreview
@@ -333,6 +345,8 @@ type AgentDetailView struct {
 	CLISyncSnippet        string
 	RemoveAction          string
 	ModeAction            string
+	SkillsAction          string
+	SignInHref            string
 	ConflictResolveAction string
 	PushPreviewAction     string
 	PushAction            string
@@ -1519,33 +1533,117 @@ func AgentModeLabel(mode coreagents.SyncMode) string {
 	return "Backup (read-only)"
 }
 
+// BuildAgentSkillPicker builds the sorted, deduplicated list of global Mixtape
+// catalog skills (Private taking precedence over Public, matching paired-machine
+// native skill resolution) with pre-checked state for slugs in assigned. Any
+// already-assigned slug missing from the global catalog is kept checked so
+// saving never silently drops an existing workspace entry.
+func BuildAgentSkillPicker(catalogSkills []catalog.Skill, assigned []kernel.Slug) []AgentSkillPickerItem {
+	bySlug := make(map[kernel.Slug]catalog.Skill)
+	for _, sk := range catalogSkills {
+		if sk.Home.Kind == catalog.SkillHomeProject {
+			continue
+		}
+		existing, ok := bySlug[sk.Name]
+		if !ok || (existing.Home.Kind == catalog.SkillHomePublic && sk.Home.Kind == catalog.SkillHomePrivate) {
+			bySlug[sk.Name] = sk
+		}
+	}
+	checked := make(map[kernel.Slug]bool, len(assigned))
+	for _, slug := range assigned {
+		checked[slug] = true
+	}
+
+	items := make([]AgentSkillPickerItem, 0, len(bySlug)+len(assigned))
+	for slug, sk := range bySlug {
+		items = append(items, AgentSkillPickerItem{
+			Slug:        string(slug),
+			Name:        string(slug),
+			Description: strings.TrimSpace(sk.Description),
+			Checked:     checked[slug],
+		})
+	}
+	for _, slug := range assigned {
+		if _, exists := bySlug[slug]; exists {
+			continue
+		}
+		items = append(items, AgentSkillPickerItem{
+			Slug:        string(slug),
+			Name:        string(slug),
+			Description: "Configured in workspace.toml (not currently in global Mixtape skills)",
+			Checked:     true,
+			Missing:     true,
+		})
+	}
+	slices.SortFunc(items, func(a, b AgentSkillPickerItem) int {
+		return cmp.Compare(a.Slug, b.Slug)
+	})
+	return items
+}
+
+// EnrichAgentSkillItems fills in concise catalog descriptions for linked
+// Mixtape skills rendered read-only (offline LocalMode or signed out).
+func EnrichAgentSkillItems(items []AgentSkillEntry, catalogSkills []catalog.Skill) []AgentSkillEntry {
+	if len(items) == 0 || len(catalogSkills) == 0 {
+		return items
+	}
+	descBySlug := make(map[string]string, len(catalogSkills))
+	homeBySlug := make(map[string]catalog.SkillHomeKind, len(catalogSkills))
+	for _, sk := range catalogSkills {
+		if sk.Home.Kind == catalog.SkillHomeProject {
+			continue
+		}
+		slug := string(sk.Name)
+		prevHome, ok := homeBySlug[slug]
+		if !ok || (prevHome == catalog.SkillHomePublic && sk.Home.Kind == catalog.SkillHomePrivate) {
+			homeBySlug[slug] = sk.Home.Kind
+			descBySlug[slug] = strings.TrimSpace(sk.Description)
+		}
+	}
+	out := make([]AgentSkillEntry, len(items))
+	copy(out, items)
+	for i := range out {
+		if desc := descBySlug[out[i].Name]; desc != "" {
+			out[i].Description = desc
+		}
+	}
+	return out
+}
+
 // AgentCanTwoWay reports whether cfg supports opt-in two-way sync.
-// Local-only OpenBot workspaces stay strictly backup-only because Mixtape
-// never modifies openbot.db.
+// Local OpenBot workspaces support opt-in two-way sync for INSTRUCTIONS.md and
+// selected Mixtape skills while memories, routines, and openbot.db stay
+// strictly read-only backups.
 func AgentCanTwoWay(cfg coreagents.WorkspaceConfig) bool {
-	return cfg.Provider != coreagents.ProviderOpenBot || strings.TrimSpace(cfg.Endpoint) != ""
+	return cfg.Provider.Valid()
 }
 
 // AgentNeedsLocalAllowPush reports whether a workspace uses the paired-machine
-// local push worker (GrokBot or Muse without a direct remote endpoint), which
-// requires explicit `allow_push = true` in that machine's `client.toml`.
+// local push worker (OpenBot, GrokBot, or Muse without a direct remote endpoint),
+// which requires explicit `allow_push = true` in that machine's `client.toml`.
 func AgentNeedsLocalAllowPush(cfg coreagents.WorkspaceConfig) bool {
-	return strings.TrimSpace(cfg.Endpoint) == "" &&
-		(cfg.Provider == coreagents.ProviderGrokBot || cfg.Provider == coreagents.ProviderMuse)
+	return strings.TrimSpace(cfg.Endpoint) == "" && cfg.Provider.Valid()
 }
 
 // AgentAllowPushCLISnippet builds the collapsible `client.toml` opt-in snippet
-// for paired-machine local GrokBot or Muse two-way push.
+// for paired-machine local OpenBot, GrokBot, or Muse two-way push.
 func AgentAllowPushCLISnippet(slug string, provider coreagents.ProviderKind) string {
 	if slug == "" {
 		slug = "my-agent"
 	}
-	dataDir := "~/.grok"
-	if provider == coreagents.ProviderMuse {
-		dataDir = "~/.config/muse"
-	}
 	if !provider.Valid() {
 		provider = coreagents.ProviderGrokBot
+	}
+	var dataDir string
+	switch provider {
+	case coreagents.ProviderOpenBot:
+		dataDir = "~/.openbot"
+	case coreagents.ProviderMuse:
+		dataDir = "~/.config/muse"
+	case coreagents.ProviderGrokBot:
+		dataDir = "~/.grok"
+	default:
+		dataDir = "~/.grok"
 	}
 	return fmt.Sprintf("# In ~/.config/mixtape/client.toml on the paired machine:\n[[agents]]\nslug = %q\nprovider = %q\ndata_dir = %q\nallow_push = true", slug, provider.ID(), dataDir)
 }

@@ -951,3 +951,164 @@ test("Agent Workspaces T-151b: per-agent avatars, distinct provider logos & accu
 
   expect(cspViolations, "zero CSP violations").toEqual([]);
 });
+
+test("Agent Workspaces T-152b: local OpenBot two-way opt-in UI & per-agent Mixtape skills picker", async ({
+  owner,
+  world,
+}, testInfo) => {
+  const projectName = testInfo.project.name;
+  const cspViolations = [];
+  owner.on("console", (msg) => {
+    const txt = msg.text();
+    if (/content security policy/i.test(txt)) cspViolations.push(txt);
+  });
+
+  // Seed global Mixtape skills in Knowledge repo so the per-agent Skills picker has rich options.
+  const catalogSkills = [
+    {
+      slug: "daily-brief",
+      description: "Summarize calendar conflicts and high-priority threads each morning.",
+    },
+    {
+      slug: "incident-triage",
+      description: "Correlate alerts with runbooks and draft crisp status updates.",
+    },
+    {
+      slug: "release-notes",
+      description: "Compile customer-facing release changelogs from merged commits.",
+    },
+  ];
+  for (const sk of catalogSkills) {
+    const dir = path.join(world.knowledge, "skills", sk.slug);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "SKILL.md"),
+      `---\nname: ${sk.slug}\ndescription: ${sk.description}\n---\n\n# ${sk.slug}\n\n${sk.description}\n`,
+      "utf8",
+    );
+  }
+
+  // Seed a local OpenBot workspace (no remote endpoint) with 1 pre-linked skill + backed-up skills.md.
+  const wsDir = path.join(world.knowledge, "workspaces", "openbot-local");
+  fs.mkdirSync(wsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(wsDir, "workspace.toml"),
+    [
+      'provider = "openbot"',
+      'mode = "backup"',
+      'display_name = "OpenBot · Local Studio"',
+      'machine = "workstation"',
+      'avatar_color = "#1a6f82"',
+      'avatar_variant = "v-t152b001"',
+      'skills = ["daily-brief"]',
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(wsDir, "INSTRUCTIONS.md"),
+    "# OpenBot · Local Studio\n\nKeep studio operations calm and verify every release.\n",
+    "utf8",
+  );
+  fs.writeFileSync(
+    path.join(wsDir, "skills.md"),
+    "# Backed-up OpenBot Skills\n\n- `openbot-calendar-sync` — Native OpenBot skill\n- `openbot-status-digest` — Native OpenBot skill\n",
+    "utf8",
+  );
+  git(world, world.knowledge, "add", "skills", "workspaces/openbot-local");
+  git(world, world.knowledge, "commit", "-m", "Seed T-152b local OpenBot workspace and global skills");
+
+  // Pair a machine and sync openbot-local via POST /api/agents/sync so the Hub synchronously
+  // invalidates its snapshot cache and ingests the local OpenBot workspace cleanly.
+  const m = machine(world, "workstation");
+  const { code } = await pairCode(owner);
+  const pairRes = await m.mxtp("pair", world.url, code, "--machine", "workstation");
+  expect(pairRes.code, pairRes.out).toBe(0);
+  const machineToken = readClientToken(m.home);
+
+  const syncRes = await fetch(`${world.url}/api/agents/sync`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${machineToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      slug: "openbot-local",
+      snapshot: {
+        provider: "openbot",
+        external_id: "openbot-local-01",
+        avatar_color: "#1a6f82",
+        avatar_variant: "v-t152b001",
+        complete_inventory: true,
+        files: [
+          {
+            rel_path: "INSTRUCTIONS.md",
+            kind: "instruction",
+            content: "# OpenBot · Local Studio\n\nKeep studio operations calm and verify every release.\n",
+          },
+          {
+            rel_path: "skills.md",
+            kind: "skills",
+            content:
+              "# Backed-up OpenBot Skills\n\n- `openbot-calendar-sync` — Native OpenBot skill\n- `openbot-status-digest` — Native OpenBot skill\n",
+          },
+        ],
+      },
+    }),
+  });
+  expect(syncRes.status, await syncRes.clone().text()).toBe(200);
+
+  // 1. Open local OpenBot detail page: shows Enable two-way sync opt-in with calm OpenBot-specific copy.
+  await owner.goto("/agents/openbot-local");
+  await expect(owner.getByRole("heading", { level: 1, name: "OpenBot · Local Studio" })).toBeVisible();
+  await expect(owner.locator("[data-agent-mode-pill]")).toContainText("Backup (read-only)");
+
+  const optInDetails = owner.locator("details.agent-twoway-optin");
+  await expect(optInDetails).toBeVisible();
+  await optInDetails.locator("summary").click();
+  await expect(optInDetails).toContainText("INSTRUCTIONS.md");
+  await expect(optInDetails).toContainText(".claude/skills/");
+  await expect(optInDetails).toContainText(".agents/skills/");
+  await expect(optInDetails).toContainText(".mixtape-managed.json");
+  await expect(optInDetails).toContainText("openbot.db");
+  await checkViewAndCapture(owner, projectName, "t152b-01-openbot-twoway-optin");
+
+  // 2. Confirm opt-in two-way sync on local OpenBot -> shows Preview push, Switch to backup, & Advanced: client.toml.
+  await optInDetails.getByRole("button", { name: "Confirm two-way sync" }).click();
+  await expect(owner).toHaveURL(/\/agents\/openbot-local\?mode_updated=two-way/);
+  await expect(owner.locator("[data-agent-mode-pill]")).toContainText("Two-way sync");
+  await expect(owner.locator("[data-open-push-modal]")).toBeVisible();
+  await expect(owner.getByRole("button", { name: "Switch to backup" })).toBeVisible();
+  const clientTomlDetails = owner.locator("#agent-sync-controls details.cli-disclosure");
+  await expect(clientTomlDetails).toBeVisible();
+  await clientTomlDetails.locator("summary").click();
+  await expect(clientTomlDetails).toContainText("allow_push = true");
+  await expect(clientTomlDetails).toContainText("~/.openbot");
+
+  // 3. Open ?tab=skills, verify Mixtape skills picker above skills.md, toggle checkboxes, save, and verify persisted state.
+  await owner.locator(".agent-tabs a", { hasText: "Skills" }).click();
+  await expect(owner).toHaveURL(/\/agents\/openbot-local\?tab=skills/);
+
+  const picker = owner.locator("#agent-skills-picker");
+  await expect(picker).toBeVisible();
+  await expect(picker).toContainText("OpenBot-managed and hand-created skills are never overwritten");
+  await expect(picker.locator('input[name="skill"][value="daily-brief"]')).toBeChecked();
+  await expect(picker.locator('input[name="skill"][value="incident-triage"]')).not.toBeChecked();
+  await expect(picker.locator('input[name="skill"][value="release-notes"]')).not.toBeChecked();
+
+  // Select incident-triage and release-notes alongside daily-brief and save.
+  await picker.locator('input[name="skill"][value="incident-triage"]').check();
+  await picker.locator('input[name="skill"][value="release-notes"]').check();
+  await picker.getByRole("button", { name: "Save skills" }).click();
+
+  await expect(owner).toHaveURL(/\/agents\/openbot-local\?tab=skills&skills_saved=1/);
+  await expect(owner.locator(".flash")).toContainText("Updated synced skills for OpenBot · Local Studio.");
+  await expect(owner.locator('#agent-skills-picker input[name="skill"][value="daily-brief"]')).toBeChecked();
+  await expect(owner.locator('#agent-skills-picker input[name="skill"][value="incident-triage"]')).toBeChecked();
+  await expect(owner.locator('#agent-skills-picker input[name="skill"][value="release-notes"]')).toBeChecked();
+  await expect(owner.locator(".agent-main-col")).toContainText("openbot-calendar-sync");
+
+  await checkViewAndCapture(owner, projectName, "t152b-02-agent-skills-picker");
+
+  expect(cspViolations, "zero CSP violations").toEqual([]);
+});

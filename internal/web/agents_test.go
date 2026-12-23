@@ -21,6 +21,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/git"
 	"github.com/n0mahd/mixtape/internal/hubapi"
+	"github.com/n0mahd/mixtape/internal/tailscale"
 	"github.com/n0mahd/mixtape/internal/web"
 	"github.com/n0mahd/mixtape/internal/webviews"
 )
@@ -2027,5 +2028,289 @@ func TestHubAgentAvatarEndpointProviderLogosAndMCPCounts(t *testing.T) {
 	}
 	if bytes.Contains(rec.Body.Bytes(), pngBytes) {
 		t.Fatalf("unauthenticated PasskeyOnly response leaked PNG bytes")
+	}
+}
+
+func seedGlobalSkill(t *testing.T, env *testHubEnv, slug, description string) {
+	t.Helper()
+	skillRel := filepath.ToSlash(filepath.Join("skills", slug, "SKILL.md"))
+	skillAbs := filepath.Join(env.state.Sources.Knowledge, filepath.FromSlash(skillRel))
+	if err := os.MkdirAll(filepath.Dir(skillAbs), 0o750); err != nil {
+		t.Fatalf("mkdir skill %s: %v", slug, err)
+	}
+	body := "---\nname: " + slug + "\ndescription: " + description + "\n---\n\n# " + slug + "\n\n" + description + "\n"
+	if err := os.WriteFile(skillAbs, []byte(body), 0o600); err != nil {
+		t.Fatalf("write skill %s: %v", slug, err)
+	}
+	repo, err := git.Open(env.state.Sources.Knowledge)
+	if err != nil {
+		t.Fatalf("git.Open: %v", err)
+	}
+	if _, cmErr := repo.CommitPaths([]string{skillRel}, "Seed global skill "+slug, ""); cmErr != nil {
+		t.Fatalf("CommitPaths skill %s: %v", slug, cmErr)
+	}
+	if cErr := repo.Close(); cErr != nil {
+		t.Fatalf("close repo: %v", cErr)
+	}
+	env.state.Invalidate()
+}
+
+func TestHubAgentsLocalOpenBotTwoWayUIAndSkillsPicker(t *testing.T) {
+	env := newTestHub(t)
+
+	// Seed global Mixtape catalog skills + local OpenBot, GrokBot, and Muse workspaces.
+	seedGlobalSkill(t, env, "daily-brief", "Summarize calendar and priority threads each morning.")
+	seedGlobalSkill(t, env, "incident-triage", "Triage production alerts with runbook links.")
+	seedGlobalSkill(t, env, "release-notes", "Draft concise release changelogs from commits.")
+
+	seedAgentWorkspaceCustom(t, env, coreagents.WorkspaceConfig{
+		Slug:        "local-openbot",
+		Provider:    coreagents.ProviderOpenBot,
+		DisplayName: "OpenBot · Studio",
+		Mode:        coreagents.SyncModeBackup,
+		Machine:     "workstation",
+		Skills:      []kernel.Slug{"daily-brief"},
+	}, map[string]string{
+		"INSTRUCTIONS.md": "# OpenBot · Studio\n\nKeep studio operations calm.\n",
+		"skills.md":       "# Backed-up Skills\n\n- `openbot-builtin-weather`\n",
+	})
+	seedAgentWorkspaceCustom(t, env, coreagents.WorkspaceConfig{
+		Slug:        "local-grok",
+		Provider:    coreagents.ProviderGrokBot,
+		DisplayName: "Grok · Local",
+		Mode:        coreagents.SyncModeBackup,
+		Machine:     "workstation",
+	}, map[string]string{
+		"INSTRUCTIONS.md": "# Grok · Local\n",
+	})
+	seedAgentWorkspaceCustom(t, env, coreagents.WorkspaceConfig{
+		Slug:        "local-muse",
+		Provider:    coreagents.ProviderMuse,
+		DisplayName: "Muse · Local",
+		Mode:        coreagents.SyncModeBackup,
+		Machine:     "workstation",
+	}, map[string]string{
+		"INSTRUCTIONS.md": "# Muse · Local\n",
+	})
+
+	// Sign in as owner (enrols passkey so CanSignIn is true for signed-out open-access views too).
+	env.enrolAndSignIn()
+
+	// 1. Signed-out Tailscale-read GET /agents/local-openbot?tab=skills renders linked skills read-only
+	// with "Sign in to manage" and zero write forms; signed-out POST returns 403.
+	tsHandler := web.NewServer(env.state, hubapi.TailscaleAccess([]string{"owner@github"}, tailscale.Serve{})).Handler()
+	tsCtx := tailscale.ContextWithPeer(t.Context(), tailscale.PeerWithUID(tailscale.DefaultServeUID))
+	soReq := httptest.NewRequestWithContext(tsCtx, http.MethodGet, "/agents/local-openbot?tab=skills", nil)
+	soReq.Header.Set(tailscale.LoginHeader, "owner@github")
+	soRec := httptest.NewRecorder()
+	tsHandler.ServeHTTP(soRec, soReq)
+	soBody := soRec.Body.String()
+	if soRec.Code != http.StatusOK {
+		t.Fatalf("signed-out GET /agents/local-openbot?tab=skills = %d", soRec.Code)
+	}
+	assertStrictCSPHygiene(t, "signed-out GET /agents/local-openbot?tab=skills", soBody)
+	for _, want := range []string{
+		"Mixtape skills",
+		"daily-brief",
+		"Summarize calendar and priority threads each morning.",
+		"Sign in to manage",
+		"openbot-builtin-weather",
+	} {
+		if !strings.Contains(soBody, want) {
+			t.Fatalf("signed-out skills tab missing %q", want)
+		}
+	}
+	if strings.Contains(soBody, `action="/agents/local-openbot/skills"`) {
+		t.Fatalf("signed-out skills tab must not render skills picker form")
+	}
+
+	unauthPostReq := httptest.NewRequestWithContext(tsCtx, http.MethodPost, "/agents/local-openbot/skills", strings.NewReader(url.Values{
+		"skill": {"daily-brief"},
+	}.Encode()))
+	unauthPostReq.Header.Set(tailscale.LoginHeader, "owner@github")
+	unauthPostReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	unauthPostReq.Header.Set("Origin", env.origin)
+	unauthPostRec := httptest.NewRecorder()
+	tsHandler.ServeHTTP(unauthPostRec, unauthPostReq)
+	if unauthPostRec.Code != http.StatusForbidden {
+		t.Fatalf("unauthenticated POST /agents/local-openbot/skills = %d, want 403", unauthPostRec.Code)
+	}
+
+	// 2. GET /agents/local-openbot/skills returns 405 Allow: POST.
+	getSkillsResp, _ := env.do(http.MethodGet, "/agents/local-openbot/skills", nil, nil)
+	if getSkillsResp.StatusCode != http.StatusMethodNotAllowed || getSkillsResp.Header.Get("Allow") != http.MethodPost {
+		t.Fatalf("GET /agents/local-openbot/skills = %d (Allow=%q), want 405 Allow=POST", getSkillsResp.StatusCode, getSkillsResp.Header.Get("Allow"))
+	}
+
+	// 3. Bad CSRF POST /agents/local-openbot/skills returns 403 and leaves workspace.toml untouched.
+	badCSRFResp, _ := env.do(http.MethodPost, "/agents/local-openbot/skills", strings.NewReader(url.Values{
+		"csrf":  {"wrong-csrf"},
+		"skill": {"incident-triage"},
+	}.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+	})
+	if badCSRFResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("POST /agents/local-openbot/skills bad CSRF = %d, want 403", badCSRFResp.StatusCode)
+	}
+
+	// 4. Local OpenBot Sync mode card renders Enable two-way sync opt-in with OpenBot-specific copy;
+	// GrokBot & Muse render their provider-specific copy.
+	obResp, obBody := env.do(http.MethodGet, "/agents/local-openbot", nil, nil)
+	if obResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents/local-openbot = %d", obResp.StatusCode)
+	}
+	assertStrictCSPHygiene(t, "GET /agents/local-openbot", obBody)
+	for _, want := range []string{
+		"Enable two-way sync",
+		"Confirm two-way sync",
+		"INSTRUCTIONS.md",
+		"AGENTS.md",
+		"CLAUDE.md",
+		".claude/skills/",
+		".agents/skills/",
+		".mixtape-managed.json",
+		"openbot.db",
+	} {
+		if !strings.Contains(obBody, want) {
+			t.Fatalf("GET /agents/local-openbot missing %q", want)
+		}
+	}
+
+	grokResp, grokBody := env.do(http.MethodGet, "/agents/local-grok", nil, nil)
+	if grokResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents/local-grok = %d", grokResp.StatusCode)
+	}
+	for _, want := range []string{"AGENTS.md", "memory/*.md", "rules/*.md", "~/.grok/skills/"} {
+		if !strings.Contains(grokBody, want) {
+			t.Fatalf("GET /agents/local-grok missing %q", want)
+		}
+	}
+
+	museResp, museBody := env.do(http.MethodGet, "/agents/local-muse", nil, nil)
+	if museResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents/local-muse = %d", museResp.StatusCode)
+	}
+	for _, want := range []string{"AGENTS.md", "memory/*.md", "~/.config/muse/skills/"} {
+		if !strings.Contains(museBody, want) {
+			t.Fatalf("GET /agents/local-muse missing %q", want)
+		}
+	}
+
+	// Upgrade local OpenBot to two-way sync and verify Preview push, Switch to backup, and collapsible client.toml disclosure.
+	upResp, upBody := env.do(http.MethodPost, "/agents/local-openbot/mode", strings.NewReader(url.Values{
+		"csrf":    {env.csrf},
+		"mode":    {"two-way"},
+		"confirm": {"1"},
+	}.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+	})
+	if upResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /agents/local-openbot/mode = %d body=%s, want 303", upResp.StatusCode, upBody)
+	}
+	obTwoWayResp, obTwoWayBody := env.do(http.MethodGet, "/agents/local-openbot", nil, nil)
+	if obTwoWayResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents/local-openbot (two-way) = %d", obTwoWayResp.StatusCode)
+	}
+	assertStrictCSPHygiene(t, "GET /agents/local-openbot (two-way)", obTwoWayBody)
+	for _, want := range []string{
+		"Two-way sync",
+		"Preview push",
+		"Switch to backup",
+		"Advanced: client.toml",
+		"allow_push = true",
+		"~/.openbot",
+		"openbot.db",
+	} {
+		if !strings.Contains(obTwoWayBody, want) {
+			t.Fatalf("GET /agents/local-openbot (two-way) missing %q", want)
+		}
+	}
+
+	// 5. Signed-in GET /agents/local-openbot?tab=skills renders the Mixtape skills picker above skills.md.
+	skResp, skBody := env.do(http.MethodGet, "/agents/local-openbot?tab=skills", nil, nil)
+	if skResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents/local-openbot?tab=skills = %d", skResp.StatusCode)
+	}
+	assertStrictCSPHygiene(t, "GET /agents/local-openbot?tab=skills", skBody)
+	for _, want := range []string{
+		`id="agent-skills-picker"`,
+		`action="/agents/local-openbot/skills"`,
+		`name="skill" value="daily-brief" checked`,
+		`name="skill" value="incident-triage"`,
+		`name="skill" value="release-notes"`,
+		"Save skills",
+		".claude/skills/",
+		".agents/skills/",
+		"allow_push = true",
+		"OpenBot-managed and hand-created skills are never overwritten",
+		"openbot-builtin-weather",
+	} {
+		if !strings.Contains(skBody, want) {
+			t.Fatalf("GET /agents/local-openbot?tab=skills missing %q", want)
+		}
+	}
+	if strings.Index(skBody, `id="agent-skills-picker"`) > strings.Index(skBody, "openbot-builtin-weather") {
+		t.Fatalf("Mixtape skills picker should render above backed-up skills.md")
+	}
+
+	// 6. Save updated skills via POST /agents/local-openbot/skills -> 303 redirect to ?tab=skills&skills_saved=1 + flash + checked state.
+	saveForm := url.Values{
+		"csrf":  {env.csrf},
+		"skill": {"incident-triage", "release-notes"},
+	}
+	saveResp, saveBody := env.do(http.MethodPost, "/agents/local-openbot/skills", strings.NewReader(saveForm.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+	})
+	if saveResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /agents/local-openbot/skills = %d body=%s, want 303", saveResp.StatusCode, saveBody)
+	}
+	loc := saveResp.Header.Get("Location")
+	if !strings.HasPrefix(loc, "/agents/local-openbot?tab=skills&skills_saved=1") {
+		t.Fatalf("POST /agents/local-openbot/skills Location = %q", loc)
+	}
+	afterResp, afterBody := env.do(http.MethodGet, loc, nil, nil)
+	if afterResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET %s = %d", loc, afterResp.StatusCode)
+	}
+	for _, want := range []string{
+		"Updated synced skills for OpenBot · Studio.",
+		`name="skill" value="incident-triage" checked`,
+		`name="skill" value="release-notes" checked`,
+	} {
+		if !strings.Contains(afterBody, want) {
+			t.Fatalf("GET %s missing %q", loc, want)
+		}
+	}
+	if strings.Contains(afterBody, `name="skill" value="daily-brief" checked`) {
+		t.Fatalf("daily-brief should be unchecked after saving new selection")
+	}
+
+	wsToml, err := os.ReadFile(filepath.Join(env.state.Sources.Knowledge, "workspaces", "local-openbot", "workspace.toml")) // #nosec G304 -- test dir
+	if err != nil {
+		t.Fatalf("read workspace.toml: %v", err)
+	}
+	if !strings.Contains(string(wsToml), `"incident-triage"`) || !strings.Contains(string(wsToml), `"release-notes"`) || strings.Contains(string(wsToml), `"daily-brief"`) {
+		t.Fatalf("unexpected skills in workspace.toml:\n%s", string(wsToml))
+	}
+
+	// 7. Submitting zero checkboxes clears all assigned Mixtape skills cleanly.
+	clearResp, clearBody := env.do(http.MethodPost, "/agents/local-openbot/skills", strings.NewReader(url.Values{
+		"csrf": {env.csrf},
+	}.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+	})
+	if clearResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("clear skills POST = %d body=%s, want 303", clearResp.StatusCode, clearBody)
+	}
+	wsTomlAfter, err := os.ReadFile(filepath.Join(env.state.Sources.Knowledge, "workspaces", "local-openbot", "workspace.toml")) // #nosec G304 -- test dir
+	if err != nil {
+		t.Fatalf("read workspace.toml after clear: %v", err)
+	}
+	if strings.Contains(string(wsTomlAfter), "skills =") {
+		t.Fatalf("expected skills to be cleared from workspace.toml, got:\n%s", string(wsTomlAfter))
 	}
 }

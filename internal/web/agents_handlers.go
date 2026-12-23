@@ -973,6 +973,8 @@ func (s *Server) renderAgentDetailWithPreview(
 	hasInstr, notesCount, skillsCount, routinesCount, mcpCount := webviews.WorkspaceInventoryCounts(ws)
 	inventoryText := webviews.FormatAgentInventoryCounts(hasInstr, notesCount, skillsCount, routinesCount, mcpCount)
 	identityDocs, memoryItems, skillItems, skillsDoc, routineItems, mcpDoc := webviews.BuildAgentTabContent(ws, readDisk, s.state.Sources.Home, "")
+	skillItems = webviews.EnrichAgentSkillItems(skillItems, snap.Catalog.Skills)
+	skillPicker := webviews.BuildAgentSkillPicker(snap.Catalog.Skills, ws.Config.Skills)
 
 	stPtr := s.loadAgentState(slug)
 	badge, lastTxt, errTxt := webviews.AgentSyncBadgeOf(stPtr, len(allFiles), formatRelTime)
@@ -1032,6 +1034,8 @@ func (s *Server) renderAgentDetailWithPreview(
 				page.Flash = fmt.Sprintf("Pushed %s to %s.", webviews.Plural(n, "file", "files"), ws.Config.EffectiveDisplayName())
 			}
 		}
+	} else if q.Get("skills_saved") == "1" {
+		page.Flash = fmt.Sprintf("Updated synced skills for %s.", ws.Config.EffectiveDisplayName())
 	} else if q.Get("undone") == "1" {
 		page.Flash = "Migration undone. Pre-migration snapshot restored cleanly in git."
 	} else if q.Get("connected") == "1" {
@@ -1052,6 +1056,7 @@ func (s *Server) renderAgentDetailWithPreview(
 
 	migTargets, defaultDest := webviews.AgentMigrationTargets(ws.Config.Provider)
 	isTwoWay := ws.Config.Mode == coreagents.SyncModeTwoWay
+	isLocalOpenBot := ws.Config.Provider == coreagents.ProviderOpenBot && strings.TrimSpace(ws.Config.Endpoint) == ""
 	canTwoWay := webviews.AgentCanTwoWay(ws.Config)
 	avatarHref, hasAvatar := webviews.AgentAvatarHref(ws.Config)
 
@@ -1065,6 +1070,7 @@ func (s *Server) renderAgentDetailWithPreview(
 			Mode:                  ws.Config.Mode.ID(),
 			ModeLabel:             webviews.AgentModeLabel(ws.Config.Mode),
 			IsTwoWay:              isTwoWay,
+			IsLocalOpenBot:        isLocalOpenBot,
 			CanTwoWay:             canTwoWay,
 			CanPushNow:            isTwoWay && canTwoWay && conflictCount == 0,
 			NeedsLocalAllowPush:   webviews.AgentNeedsLocalAllowPush(ws.Config),
@@ -1092,6 +1098,7 @@ func (s *Server) renderAgentDetailWithPreview(
 			IdentityDocs:          identityDocs,
 			MemoryItems:           memoryItems,
 			SkillItems:            skillItems,
+			SkillPicker:           skillPicker,
 			SkillsDoc:             skillsDoc,
 			RoutineItems:          routineItems,
 			MCPDoc:                mcpDoc,
@@ -1107,6 +1114,8 @@ func (s *Server) renderAgentDetailWithPreview(
 			CLISyncSnippet:        webviews.AgentCLISyncSnippet(string(slug), ws.Config.Provider),
 			RemoveAction:          "/agents/" + string(slug) + "/remove",
 			ModeAction:            "/agents/" + string(slug) + "/mode",
+			SkillsAction:          "/agents/" + string(slug) + "/skills",
+			SignInHref:            webauth.SignInHref("/agents/" + string(slug) + "?tab=skills"),
 			ConflictResolveAction: "/agents/" + string(slug) + "/conflicts/resolve",
 			PushPreviewAction:     "/agents/" + string(slug) + "/push/preview",
 			PushAction:            "/agents/" + string(slug) + "/push",
@@ -1278,6 +1287,43 @@ func (s *Server) handleAgentMode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.finishSave(w, r, next)
+}
+
+func (s *Server) handleAgentSkills(w http.ResponseWriter, r *http.Request) {
+	formVals, _, authOK := s.requireOwnerForm(w, r)
+	if !authOK {
+		return
+	}
+
+	slug, err := kernel.NewSlug(strings.TrimSpace(r.PathValue("slug")))
+	if err != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid workspace slug.")
+		return
+	}
+
+	csrf := formVals.Get("csrf")
+	if csrf == "" {
+		csrf = csrfHeader(r.Header)
+	}
+
+	rawSkills := formVals["skill"]
+	_, _, statusCode, skErr := s.state.SetAgentWorkspaceSkills(
+		r.Context(),
+		hubapi.OwnerActor(r.Header, csrf),
+		slug,
+		rawSkills,
+	)
+	if skErr != nil {
+		var ce *hubapi.ChangeError
+		if errors.As(skErr, &ce) {
+			hubapi.WriteChangeError(w, r, ce)
+			return
+		}
+		s.writeForbiddenOrJSON(w, r, statusCode, skErr.Error())
+		return
+	}
+
+	s.finishSave(w, r, "/agents/"+string(slug)+"?tab=skills&skills_saved=1")
 }
 
 func (s *Server) handleAgentConflictResolve(w http.ResponseWriter, r *http.Request) {

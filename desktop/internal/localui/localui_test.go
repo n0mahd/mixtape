@@ -1828,3 +1828,59 @@ func TestLocalUIAgentAvatarsProviderLogosAndMCPCounts(t *testing.T) {
 		t.Fatalf("localui /agents/openbot-brown missing header avatar img")
 	}
 }
+
+func TestLocalUIAgentSkillsTabReadOnlyAndRefusesPost(t *testing.T) {
+	home := setupRichLocalHome(t)
+	knowledgeDir := filepath.Join(home, ".local", "share", "mixtape", "sources", "knowledge")
+
+	// Seed a global Mixtape skill and link it in a local OpenBot workspace.
+	mustWriteFile(t, filepath.Join(knowledgeDir, "skills", "daily-brief", "SKILL.md"), []byte(
+		"---\nname: daily-brief\ndescription: Summarize priority threads every morning.\n---\n\n# daily-brief\n",
+	), 0o600)
+	wsDir := filepath.Join(knowledgeDir, "workspaces", "openbot-local")
+	mustWriteFile(t, filepath.Join(wsDir, "workspace.toml"), []byte(
+		"provider = \"openbot\"\nmode = \"two-way\"\ndisplay_name = \"OpenBot · Local\"\nmachine = \"dev-workstation\"\nskills = [\"daily-brief\"]\n",
+	), 0o600)
+	mustWriteFile(t, filepath.Join(wsDir, "INSTRUCTIONS.md"), []byte("# OpenBot Local\n"), 0o600)
+	mustWriteFile(t, filepath.Join(wsDir, "skills.md"), []byte("# Backed-up Skills\n\n- `native-helper`\n"), 0o600)
+
+	srv, err := New(Config{Home: home, InitialOnline: false})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer closeTestServer(t, srv)
+
+	client := &http.Client{}
+	resp := doReq(t, client, http.MethodGet, srv.LocalURL("/agents/openbot-local?tab=skills"), nil, "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents/openbot-local?tab=skills = %d body=%s", resp.StatusCode, resp.Body)
+	}
+	if got := resp.Header.Get("Set-Cookie"); got != "" {
+		t.Fatalf("GET skills tab emitted Set-Cookie: %q", got)
+	}
+	if csp := resp.Header.Get("Content-Security-Policy"); !strings.Contains(csp, "default-src 'none'") {
+		t.Fatalf("GET skills tab weak CSP: %q", csp)
+	}
+	for _, want := range []string{
+		"Mixtape skills",
+		"daily-brief",
+		"Summarize priority threads every morning.",
+		"Manage on Hub",
+		"https://hub.example.test/agents/openbot-local?tab=skills&amp;live=1",
+		"native-helper",
+	} {
+		if !strings.Contains(resp.Body, want) {
+			t.Fatalf("localui skills tab missing %q", want)
+		}
+	}
+	for _, forbid := range []string{`action="/agents/openbot-local/skills"`, "Save skills", `style="`} {
+		if strings.Contains(strings.ToLower(resp.Body), strings.ToLower(forbid)) {
+			t.Fatalf("localui skills tab must not contain %q", forbid)
+		}
+	}
+
+	postResp := doReq(t, client, http.MethodPost, srv.LocalURL("/agents/openbot-local/skills"), nil, "")
+	if postResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /agents/openbot-local/skills in localui = %d, want 405", postResp.StatusCode)
+	}
+}
