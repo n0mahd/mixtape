@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -1153,5 +1154,855 @@ func TestParseOpenBotAgentJSONAllowlistMixedTypes(t *testing.T) {
 	}
 	if got.Model != "" || got.Provider != "" || got.Status != "" || got.Description != "" {
 		t.Fatalf("expected non-string and secret-shaped fields to be cleared, got: %+v", got)
+	}
+}
+
+func forcePureGoSQLiteForTest(t *testing.T) {
+	t.Helper()
+	t.Setenv("PATH", "")
+	prev := findSQLite3BinaryFn
+	findSQLite3BinaryFn = func() string {
+		return ""
+	}
+	t.Cleanup(func() {
+		findSQLite3BinaryFn = prev
+	})
+}
+
+func seedOpenBotV094DB(t *testing.T, sqlite3Bin, dbPath string) (sentinels []string) {
+	t.Helper()
+	fakeCheckVal := "sk-proj-" + "checkscriptsecret1234567890ab"
+	fakeHeaderVal := "sk-live-" + "NEVERLEAKHEADERS123456789012"
+	fakeEnvVal := "ghp_" + "NEVERLEAKENVJSON12345678901234567"
+	argsSentinel := "SENTINEL_ARGS_JSON_NEVER_LEAK"
+	envForwardSentinel := "SENTINEL_ENV_PASSTHROUGH_NEVER_LEAK"
+	schedSentinel := "SENTINEL_SCHED_SECRET_NEVER_LEAK"
+	webhookSentinel := "SENTINEL_V094_WEBHOOK_NEVER_LEAK"
+
+	seedSQL := `
+CREATE TABLE projection_agents (
+  agent_id TEXT PRIMARY KEY,
+  thread_id TEXT,
+  model TEXT,
+  updated_at TEXT,
+  sort_order INTEGER,
+  agent_json TEXT,
+  last_event_sequence INTEGER
+);
+CREATE TABLE projection_agent_memories (
+  memory_id TEXT PRIMARY KEY,
+  agent_id TEXT,
+  text TEXT,
+  normalized_text TEXT,
+  origin TEXT,
+  source_turn_id TEXT,
+  created_at TEXT,
+  updated_at TEXT,
+  last_event_sequence INTEGER,
+  site TEXT,
+  archived_at TEXT,
+  last_used_at TEXT
+);
+CREATE TABLE projection_channel_memories (
+  memory_id TEXT PRIMARY KEY,
+  channel_id TEXT,
+  text TEXT,
+  normalized_text TEXT,
+  origin TEXT,
+  source_turn_id TEXT,
+  created_at TEXT,
+  updated_at TEXT,
+  last_event_sequence INTEGER
+);
+CREATE TABLE projection_agent_routines (
+  routine_id TEXT PRIMARY KEY,
+  agent_id TEXT,
+  name TEXT,
+  instruction TEXT,
+  active INTEGER,
+  timezone TEXT,
+  created_at TEXT,
+  updated_at TEXT,
+  last_event_sequence INTEGER,
+  limit_policy TEXT,
+  missed_policy TEXT,
+  run_in TEXT,
+  check_script TEXT,
+  ends_at TEXT,
+  ended_at TEXT,
+  end_reason TEXT
+);
+CREATE TABLE projection_channel_routines (
+  routine_id TEXT PRIMARY KEY,
+  channel_id TEXT,
+  name TEXT,
+  instruction TEXT,
+  active INTEGER,
+  timezone TEXT,
+  created_at TEXT,
+  updated_at TEXT,
+  last_event_sequence INTEGER,
+  limit_policy TEXT,
+  missed_policy TEXT
+);
+CREATE TABLE projection_routine_triggers (
+  trigger_id TEXT PRIMARY KEY,
+  routine_id TEXT,
+  schedule_json TEXT,
+  next_run_at TEXT,
+  created_at TEXT,
+  updated_at TEXT,
+  last_event_sequence INTEGER
+);
+CREATE TABLE projection_channel_routine_triggers (
+  trigger_id TEXT PRIMARY KEY,
+  routine_id TEXT,
+  schedule_json TEXT,
+  next_run_at TEXT,
+  created_at TEXT,
+  updated_at TEXT,
+  last_event_sequence INTEGER
+);
+CREATE TABLE projection_mcp_servers (
+  mcp_server_id TEXT PRIMARY KEY,
+  name TEXT,
+  transport TEXT,
+  enabled INTEGER,
+  command TEXT,
+  args_json TEXT,
+  env_json TEXT,
+  env_passthrough_json TEXT,
+  working_directory TEXT,
+  url TEXT,
+  headers_json TEXT,
+  position INTEGER,
+  created_at TEXT,
+  updated_at TEXT
+);
+CREATE TABLE projection_routine_webhooks (
+  webhook_id TEXT PRIMARY KEY,
+  routine_id TEXT,
+  url TEXT,
+  secret TEXT
+);
+
+INSERT INTO projection_agents VALUES (
+  'ag-v94-1', 'thr-1', 'claude-sonnet-4-6', '2026-12-21T10:00:00Z', 1,
+  '{"displayName":"Research Scout","role":"Market researcher","provider":"anthropic","status":"active","api_key":"` + fakeHeaderVal + `"}',
+  101
+);
+INSERT INTO projection_agents VALUES (
+  'ag-v94-2', 'thr-2', 'gpt-5', '2026-12-21T09:00:00Z', 2,
+  '{"name":"Ops Concierge","role":"Incident coordinator","provider":"openai","status":"active"}',
+  102
+);
+
+INSERT INTO projection_agent_memories VALUES (
+  'mem-v94-1', 'ag-v94-1', 'Track quarterly release milestones.', 'track quarterly release milestones',
+  'user', 'turn-1', '2026-12-21T08:00:00Z', '2026-12-21T10:05:00Z', 103, 'default', NULL, '2026-12-21T10:05:00Z'
+);
+INSERT INTO projection_agent_memories VALUES (
+  'mem-v94-2', 'ag-v94-1', 'Prefer primary source links.', 'prefer primary source links',
+  'user', 'turn-2', '2026-12-21T08:05:00Z', '2026-12-21T10:06:00Z', 104, 'default', '', '2026-12-21T10:06:00Z'
+);
+INSERT INTO projection_agent_memories VALUES (
+  'mem-v94-archived', 'ag-v94-1', 'ARCHIVED_MEMORY_MUST_NOT_APPEAR', 'archived',
+  'user', 'turn-3', '2026-12-20T08:00:00Z', '2026-12-20T09:00:00Z', 105, 'default', '2026-12-21T00:00:00Z', NULL
+);
+INSERT INTO projection_agent_memories VALUES (
+  'mem-v94-3', 'ag-v94-2', 'Check status dashboard first.', 'check status dashboard first',
+  'user', 'turn-4', '2026-12-21T08:10:00Z', '2026-12-21T10:07:00Z', 106, 'default', NULL, NULL
+);
+
+INSERT INTO projection_channel_memories VALUES (
+  'cmem-v94-1', 'chan-ops', 'Escalate latency spikes above 500ms.', 'escalate latency spikes',
+  'channel', 'turn-5', '2026-12-21T08:20:00Z', '2026-12-21T10:08:00Z', 107
+);
+
+INSERT INTO projection_agent_routines VALUES (
+  'rt-v94-1', 'ag-v94-1', 'Morning Digest',
+  'Summarize overnight updates for the research team.', 1, 'America/New_York',
+  '2026-12-21T07:00:00Z', '2026-12-21T10:10:00Z', 108, 'skip', 'run_once', 'sandbox',
+  '#!/bin/sh' || char(10) || 'OPENAI_API_KEY=` + fakeCheckVal + `' || char(10) || 'echo ok',
+  NULL, NULL, NULL
+);
+INSERT INTO projection_channel_routines VALUES (
+  'crt-v94-1', 'chan-ops', 'Friday Wrap',
+  'Compile weekly incident review notes.', 0, 'UTC',
+  '2026-12-21T07:30:00Z', '2026-12-21T10:12:00Z', 109, 'skip', 'skip'
+);
+
+INSERT INTO projection_routine_triggers VALUES (
+  'trig-v94-1', 'rt-v94-1',
+  '{"kind":"cron","cron":"0 8 * * 1-5","timezone":"America/New_York","webhook_secret":"` + schedSentinel + `"}',
+  '2026-12-22T13:00:00Z', '2026-12-21T07:00:00Z', '2026-12-21T10:11:00Z', 110
+);
+INSERT INTO projection_channel_routine_triggers VALUES (
+  'ctrig-v94-1', 'crt-v94-1',
+  '{"type":"interval","intervalMs":3600000,"tz":"UTC","token":"` + schedSentinel + `"}',
+  '2026-12-22T14:00:00Z', '2026-12-21T07:30:00Z', '2026-12-21T10:13:00Z', 111
+);
+
+INSERT INTO projection_mcp_servers VALUES (
+  'mcpsrv-1', 'docs-hub', 'http', 1, '',
+  '["--token","` + argsSentinel + `"]',
+  '{"GH_TOKEN":"` + fakeEnvVal + `"}',
+  '["` + envForwardSentinel + `"]',
+  '/srv/docs',
+  'https://user:pass@docs.example.test/mcp?key=` + fakeEnvVal + `',
+  '{"Authorization":"Bearer ` + fakeHeaderVal + `"}',
+  1, '2026-12-21T06:00:00Z', '2026-12-21T10:15:00Z'
+);
+
+INSERT INTO projection_routine_webhooks VALUES (
+  'wh-v94-1', 'rt-v94-1', 'https://hooks.example.test/v94', '` + webhookSentinel + `'
+);
+`
+	execSQLiteSeed(t, sqlite3Bin, dbPath, seedSQL)
+	return []string{
+		fakeCheckVal,
+		fakeHeaderVal,
+		fakeEnvVal,
+		argsSentinel,
+		envForwardSentinel,
+		schedSentinel,
+		webhookSentinel,
+		"ARCHIVED_MEMORY_MUST_NOT_APPEAR",
+	}
+}
+
+func TestOpenBotV094PureGoDiscoveryAndSnapshotWithoutSQLite3(t *testing.T) {
+	sqlite3Bin := requireSQLite3(t)
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, openbotDBFilename)
+	sentinels := seedOpenBotV094DB(t, sqlite3Bin, dbPath)
+
+	// Force pure-Go fallback path by simulating a host without sqlite3 installed.
+	forcePureGoSQLiteForTest(t)
+
+	fixedNow := time.Unix(1700005000, 0)
+	discovered, err := DiscoverOpenBotAgents(context.Background(), OpenBotCollectOptions{
+		DataDir: dataDir,
+		Now:     func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatalf("DiscoverOpenBotAgents pure-Go: %v", err)
+	}
+	if len(discovered) != 2 {
+		t.Fatalf("expected 2 discovered v0.94 agents, got %d: %+v", len(discovered), discovered)
+	}
+
+	byExt := make(map[string]coreagents.DiscoveredAgent, len(discovered))
+	for _, d := range discovered {
+		byExt[d.ExternalID] = d
+		combined := d.DisplayName + d.Role + d.ExternalID + string(d.SuggestedSlug)
+		for _, s := range sentinels {
+			if strings.Contains(combined, s) {
+				t.Fatalf("discovered agent %+v leaked sentinel %q", d, s)
+			}
+		}
+	}
+
+	ag1 := byExt["ag-v94-1"]
+	if ag1.DisplayName != "Research Scout" || ag1.Role != "Market researcher" || ag1.SuggestedSlug != "research-scout" {
+		t.Fatalf("unexpected ag-v94-1 metadata: %+v", ag1)
+	}
+	// 2 active memories (archived memory excluded!), 1 agent routine, 1 shared MCP server.
+	if ag1.NotesCount != 2 || ag1.RoutinesCount != 1 || ag1.MCPCount != 1 {
+		t.Fatalf("unexpected ag-v94-1 counts (want notes=2 routines=1 mcp=1): %+v", ag1)
+	}
+
+	ag2 := byExt["ag-v94-2"]
+	if ag2.DisplayName != "Ops Concierge" || ag2.Role != "Incident coordinator" || ag2.SuggestedSlug != "ops-concierge" {
+		t.Fatalf("unexpected ag-v94-2 metadata: %+v", ag2)
+	}
+	if ag2.NotesCount != 1 || ag2.RoutinesCount != 0 || ag2.MCPCount != 1 {
+		t.Fatalf("unexpected ag-v94-2 counts (want notes=1 routines=0 mcp=1): %+v", ag2)
+	}
+
+	// Full snapshot via pure-Go (zero sqlite3 binary).
+	snap, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir: dataDir,
+		Now:     func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot pure-Go: %v", err)
+	}
+	if !snap.CompleteInventory {
+		t.Fatalf("expected CompleteInventory=true for clean v0.94 pure-Go snapshot")
+	}
+
+	byPath := make(map[string]coreagents.RemoteFile, len(snap.Files))
+	for _, f := range snap.Files {
+		byPath[f.RelPath] = f
+		if line, hasSecret := secret.FirstLine(f.Content); hasSecret {
+			t.Fatalf("file %s contains secret-shaped line %d:\n%s", f.RelPath, line, f.Content)
+		}
+		for _, bad := range sentinels {
+			if strings.Contains(f.Content, bad) {
+				t.Fatalf("file %s leaked forbidden string %q:\n%s", f.RelPath, bad, f.Content)
+			}
+		}
+	}
+
+	// Verify active memories use `text` column and archived memory is omitted.
+	mem1, ok := byPath["memory/mem-v94-1.md"]
+	if !ok || !strings.Contains(mem1.Content, "Track quarterly release milestones.") {
+		t.Fatalf("expected memory/mem-v94-1.md with text body, got ok=%v files=%+v", ok, snap.Files)
+	}
+	if _, hasArchived := byPath["memory/mem-v94-archived.md"]; hasArchived {
+		t.Fatalf("archived memory must not be backed up")
+	}
+
+	// Verify channel memory uses `text` column.
+	chanMem, ok := byPath["channels/chan-ops.md"]
+	if !ok || !strings.Contains(chanMem.Content, "Escalate latency spikes above 500ms.") {
+		t.Fatalf("expected channels/chan-ops.md with text body, got ok=%v content=%q", ok, chanMem.Content)
+	}
+
+	// Verify agent routine uses `instruction`, `active`, `schedule_json`, and redacted `check_script`.
+	rt1, ok := byPath["routines/morning-digest.md"]
+	if !ok {
+		t.Fatalf("missing routines/morning-digest.md: %+v", snap.Files)
+	}
+	for _, want := range []string{
+		"- **Routine ID:** `rt-v94-1`",
+		"- **Enabled:** true",
+		"Summarize overnight updates for the research team.",
+		"cron `0 8 * * 1-5` (America/New_York)",
+		"## Check Script",
+		redactedLineMarker,
+		"echo ok",
+	} {
+		if !strings.Contains(rt1.Content, want) {
+			t.Fatalf("routines/morning-digest.md missing %q:\n%s", want, rt1.Content)
+		}
+	}
+
+	// Verify channel routine uses `instruction`, `active=0` -> false, and `schedule_json` intervalMs.
+	crt1, ok := byPath["routines/friday-wrap.md"]
+	if !ok {
+		t.Fatalf("missing routines/friday-wrap.md: %+v", snap.Files)
+	}
+	for _, want := range []string{
+		"- **Routine ID:** `crt-v94-1`",
+		"- **Enabled:** false",
+		"Compile weekly incident review notes.",
+		"interval every `3600000` ms (UTC)",
+	} {
+		if !strings.Contains(crt1.Content, want) {
+			t.Fatalf("routines/friday-wrap.md missing %q:\n%s", want, crt1.Content)
+		}
+	}
+
+	// Verify MCP server metadata without any secrets.
+	mcpDoc, ok := byPath[coreagents.MCPServersFile]
+	if !ok || !strings.Contains(mcpDoc.Content, "docs-hub") || !strings.Contains(mcpDoc.Content, "https://docs.example.test/mcp") {
+		t.Fatalf("unexpected mcp-servers.md: ok=%v content=%q", ok, mcpDoc.Content)
+	}
+
+	// Verify deterministic parity between pure-Go and explicit sqlite3 CLI override.
+	cliSnap, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir:    dataDir,
+		SQLite3Bin: sqlite3Bin,
+		Now:        func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot CLI parity check: %v", err)
+	}
+	if len(cliSnap.Files) != len(snap.Files) || cliSnap.CompleteInventory != snap.CompleteInventory {
+		t.Fatalf("pure-Go vs CLI snapshot count mismatch: pureGo=%d cli=%d", len(snap.Files), len(cliSnap.Files))
+	}
+	for i := range snap.Files {
+		if snap.Files[i].RelPath != cliSnap.Files[i].RelPath || snap.Files[i].SHA256 != cliSnap.Files[i].SHA256 {
+			t.Fatalf("pure-Go vs CLI mismatch on file %d (%s):\npureGo:\n%s\ncli:\n%s",
+				i, snap.Files[i].RelPath, snap.Files[i].Content, cliSnap.Files[i].Content)
+		}
+	}
+
+	cliDiscovered, err := DiscoverOpenBotAgents(context.Background(), OpenBotCollectOptions{
+		DataDir:    dataDir,
+		SQLite3Bin: sqlite3Bin,
+		Now:        func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatalf("DiscoverOpenBotAgents CLI parity check: %v", err)
+	}
+	if len(cliDiscovered) != len(discovered) {
+		t.Fatalf("pure-Go vs CLI discovery count mismatch: %+v vs %+v", discovered, cliDiscovered)
+	}
+	for i := range discovered {
+		if discovered[i] != cliDiscovered[i] {
+			t.Fatalf("pure-Go vs CLI discovery mismatch at %d:\npureGo=%+v\ncli=%+v", i, discovered[i], cliDiscovered[i])
+		}
+	}
+}
+
+func TestOpenBotPureGoWALModeSymlinkRefusalAndTruncation(t *testing.T) {
+	sqlite3Bin := requireSQLite3(t)
+
+	// 1. WAL-mode DB with committed but uncheckpointed WAL frames must be read natively in pure-Go.
+	liveDir := t.TempDir()
+	liveDB := filepath.Join(liveDir, openbotDBFilename)
+	snapDir := t.TempDir()
+	snapDB := filepath.Join(snapDir, openbotDBFilename)
+
+	walSeed := fmt.Sprintf(`
+PRAGMA journal_mode=WAL;
+PRAGMA wal_autocheckpoint=0;
+CREATE TABLE projection_agents (
+  agent_id TEXT PRIMARY KEY,
+  thread_id TEXT,
+  model TEXT,
+  updated_at TEXT,
+  sort_order INTEGER,
+  agent_json TEXT,
+  last_event_sequence INTEGER
+);
+CREATE TABLE projection_agent_memories (
+  memory_id TEXT PRIMARY KEY,
+  agent_id TEXT,
+  text TEXT,
+  updated_at TEXT,
+  archived_at TEXT
+);
+INSERT INTO projection_agents VALUES (
+  'ag-base', 'thr-base', 'claude-sonnet-4-6', '2026-12-20T10:00:00Z', 1,
+  '{"display_name":"Base Agent","role":"Checkpointed role"}', 1
+);
+INSERT INTO projection_agent_memories VALUES (
+  'mem-base', 'ag-base', 'Base checkpointed memory.', '2026-12-20T10:00:00Z', NULL
+);
+PRAGMA wal_checkpoint(TRUNCATE);
+INSERT INTO projection_agents VALUES (
+  'ag-wal', 'thr-wal', 'gpt-5', '2026-12-21T12:00:00Z', 2,
+  '{"display_name":"WAL Agent","role":"Fresh WAL role"}', 2
+);
+INSERT INTO projection_agent_memories VALUES (
+  'mem-wal', 'ag-wal', 'Fresh uncheckpointed WAL memory.', '2026-12-21T12:00:00Z', NULL
+);
+.system cp %q %q && cp %q %q
+`, liveDB, snapDB, liveDB+"-wal", snapDB+"-wal")
+	execSQLiteSeed(t, sqlite3Bin, liveDB, walSeed)
+
+	walInfo, statErr := os.Stat(snapDB + "-wal")
+	if statErr != nil || walInfo.Size() == 0 {
+		t.Fatalf("expected non-empty WAL sidecar at %s-wal: err=%v info=%v", snapDB, statErr, walInfo)
+	}
+
+	// Build a second DB exceeding openbotRoutinesLimit to test pure-Go limit+1 truncation.
+	capDir := t.TempDir()
+	var capSQL strings.Builder
+	capSQL.WriteString("CREATE TABLE projection_agent_routines (routine_id TEXT PRIMARY KEY, agent_id TEXT, name TEXT, instruction TEXT, active INTEGER, updated_at TEXT);\n")
+	for i := range openbotRoutinesLimit + 3 {
+		fmt.Fprintf(&capSQL, "INSERT INTO projection_agent_routines VALUES ('rt-%03d', 'ag-1', 'Routine %03d', 'Run check %03d.', 1, '2026-12-21T10:00:00Z');\n", i, i, i)
+	}
+	execSQLiteSeed(t, sqlite3Bin, filepath.Join(capDir, openbotDBFilename), capSQL.String())
+
+	// Force pure-Go fallback path for all assertions below.
+	forcePureGoSQLiteForTest(t)
+
+	discovered, err := DiscoverOpenBotAgents(context.Background(), OpenBotCollectOptions{
+		DataDir: snapDir,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverOpenBotAgents WAL pure-Go: %v", err)
+	}
+	if len(discovered) != 2 {
+		t.Fatalf("expected 2 agents (base + WAL), got %d: %+v", len(discovered), discovered)
+	}
+	foundWALAgent := false
+	for _, d := range discovered {
+		if d.ExternalID == "ag-wal" && d.DisplayName == "WAL Agent" && d.NotesCount == 1 {
+			foundWALAgent = true
+		}
+	}
+	if !foundWALAgent {
+		t.Fatalf("expected WAL-only agent ag-wal in discovered list: %+v", discovered)
+	}
+
+	snap, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir: snapDir,
+	})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot WAL pure-Go: %v", err)
+	}
+	if !snap.CompleteInventory {
+		t.Fatalf("expected CompleteInventory=true for WAL snapshot")
+	}
+	foundWALMem := false
+	for _, f := range snap.Files {
+		if strings.Contains(f.Content, "Fresh uncheckpointed WAL memory.") {
+			foundWALMem = true
+		}
+	}
+	if !foundWALMem {
+		t.Fatalf("expected WAL-only memory in snapshot files: %+v", snap.Files)
+	}
+
+	// 2. Pure-Go limit+1 truncation sets CompleteInventory = false.
+	snapCap, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir: capDir,
+	})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot pure-Go cap: %v", err)
+	}
+	if snapCap.CompleteInventory {
+		t.Fatal("expected CompleteInventory=false when pure-Go read exceeds openbotRoutinesLimit")
+	}
+	if len(snapCap.Files) != openbotRoutinesLimit {
+		t.Fatalf("expected %d capped routine files, got %d", openbotRoutinesLimit, len(snapCap.Files))
+	}
+
+	// 3. Symlinked openbot.db refused under pure-Go mode.
+	symDir := t.TempDir()
+	if err := os.Symlink(snapDB, filepath.Join(symDir, openbotDBFilename)); err != nil {
+		t.Fatalf("symlink db: %v", err)
+	}
+	if _, err := DiscoverOpenBotAgents(context.Background(), OpenBotCollectOptions{
+		DataDir: symDir,
+	}); !errors.Is(err, safefs.ErrSymlink) {
+		t.Fatalf("expected ErrSymlink for symlinked openbot.db in pure-Go discovery, got %v", err)
+	}
+	if _, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir: symDir,
+	}); !errors.Is(err, safefs.ErrSymlink) {
+		t.Fatalf("expected ErrSymlink for symlinked openbot.db in pure-Go snapshot, got %v", err)
+	}
+}
+
+func TestOpenBotCLIPreferredOverPureGoAndFallbackWhenAbsent(t *testing.T) {
+	sqlite3Bin := requireSQLite3(t)
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, openbotDBFilename)
+
+	execSQLiteSeed(t, sqlite3Bin, dbPath, `
+CREATE TABLE projection_agents (
+  agent_id TEXT PRIMARY KEY,
+  agent_json TEXT,
+  updated_at TEXT
+) WITHOUT ROWID;
+INSERT INTO projection_agents VALUES ('ag-wr', '{"display_name":"WithoutRowid Bot","role":"Edge case"}', '2026-12-21T10:00:00Z');
+`)
+
+	// When sqlite3 is installed on disk and opts.SQLite3Bin == "", CLI is preferred
+	// (keeping daemon heap usage bounded and supporting WITHOUT ROWID directly).
+	discovered, err := DiscoverOpenBotAgents(context.Background(), OpenBotCollectOptions{
+		DataDir: dataDir,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverOpenBotAgents CLI-preferred: %v", err)
+	}
+	if len(discovered) != 1 || discovered[0].DisplayName != "WithoutRowid Bot" {
+		t.Fatalf("unexpected CLI-preferred discovery: %+v", discovered)
+	}
+
+	snap, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir: dataDir,
+	})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot CLI-preferred: %v", err)
+	}
+	if len(snap.Files) == 0 || !strings.Contains(snap.Files[0].Content, "WithoutRowid Bot") {
+		t.Fatalf("unexpected CLI-preferred snapshot: %+v", snap.Files)
+	}
+
+	// When sqlite3 is unavailable, OpenBot falls back to pure-Go; WITHOUT ROWID
+	// returns a clean error without crashing.
+	forcePureGoSQLiteForTest(t)
+
+	if _, err := DiscoverOpenBotAgents(context.Background(), OpenBotCollectOptions{
+		DataDir: dataDir,
+	}); err == nil {
+		t.Fatal("expected error for WITHOUT ROWID table when sqlite3 binary is absent")
+	}
+}
+
+func TestParseOpenBotCreateTableColumnsCommentsAndBalancedParens(t *testing.T) {
+	// 1. Direct parser unit tests covering -- and /* */ comments with commas,
+	// apostrophes, ), leading comments before archived_at/deleted_at, quoted literals
+	// containing comment-like sequences and doubled quotes, and trailing WITHOUT ROWID.
+	ddl := `
+CREATE TABLE /* table comment (with parens, commas, 'quotes') */ "projection_agent_memories" (
+  memory_id TEXT PRIMARY KEY, -- id, with comma, ) and 'apostrophe'
+  agent_id TEXT DEFAULT 'it''s -- not a comment, /* or block */, or )',
+  /* block comment with ), comma, and 'unmatched apostrophe */
+  text TEXT CHECK (length(text) >= 0),
+  -- leading line comment before archived_at, with comma and )
+  archived_at TEXT,
+  /* leading block comment before deleted_at, with ) */ deleted_at TEXT,
+  "quoted""col" TEXT
+) /* trailing comment with ) */
+`
+	cols, rowidCol, ok := parseOpenBotCreateTableColumns(ddl)
+	if !ok {
+		t.Fatalf("parseOpenBotCreateTableColumns returned ok=false")
+	}
+	if rowidCol != -1 {
+		t.Fatalf("rowidCol = %d, want -1", rowidCol)
+	}
+	wantCols := []string{"memory_id", "agent_id", "text", "archived_at", "deleted_at", `quoted"col`}
+	if !slices.Equal(cols, wantCols) {
+		t.Fatalf("cols = %q, want %q", cols, wantCols)
+	}
+
+	// Trailing WITHOUT ROWID after a comment containing ')' must still be detected.
+	withoutRowidDDL := `CREATE TABLE t (id TEXT PRIMARY KEY, name TEXT) /* ) */ WITHOUT ROWID`
+	if _, _, wrOK := parseOpenBotCreateTableColumns(withoutRowidDDL); wrOK {
+		t.Fatal("expected ok=false for WITHOUT ROWID table with trailing comment")
+	}
+
+	// Comments adjacent to secret columns must not shift column indices.
+	mcpDDL := `
+CREATE TABLE projection_mcp_servers (
+  mcp_server_id TEXT PRIMARY KEY, -- primary, id )
+  /* comment, before, headers_json ) */ headers_json TEXT,
+  -- comment with , and ' before env_json
+  env_json TEXT,
+  /* comment with ) and , */ args_json TEXT,
+  name TEXT,
+  transport TEXT,
+  url TEXT
+)`
+	mcpCols, _, ok := parseOpenBotCreateTableColumns(mcpDDL)
+	if !ok {
+		t.Fatal("parseOpenBotCreateTableColumns(mcpDDL) returned ok=false")
+	}
+	wantMCPCols := []string{"mcp_server_id", "headers_json", "env_json", "args_json", "name", "transport", "url"}
+	if !slices.Equal(mcpCols, wantMCPCols) {
+		t.Fatalf("mcpCols = %q, want %q", mcpCols, wantMCPCols)
+	}
+
+	// 2. End-to-end pure-Go read against a real SQLite DB whose sqlite_schema DDL
+	// contains all these comments, proving zero column-index shifts and zero secret leakage.
+	sqlite3Bin := requireSQLite3(t)
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, openbotDBFilename)
+
+	headerSentinel := "SENTINEL_COMMENT_HEADERS_NEVER_LEAK"
+	envSentinel := "SENTINEL_COMMENT_ENV_NEVER_LEAK"
+	argsSentinel := "SENTINEL_COMMENT_ARGS_NEVER_LEAK"
+	archivedSentinel := "SENTINEL_ARCHIVED_COMMENT_NEVER_LEAK"
+	deletedSentinel := "SENTINEL_DELETED_COMMENT_NEVER_LEAK"
+
+	execSQLiteSeed(t, sqlite3Bin, dbPath, `
+CREATE TABLE projection_agents (
+  agent_id TEXT PRIMARY KEY, -- id, ) '
+  /* comment, with ) */ agent_json TEXT,
+  updated_at TEXT
+);
+CREATE TABLE projection_agent_memories (
+  memory_id TEXT PRIMARY KEY, -- id, with comma, ) and 'apostrophe'
+  agent_id TEXT,
+  /* block comment with ), comma, and 'quote' */
+  text TEXT DEFAULT 'hello /* not comment */ -- also not )',
+  -- leading comment before archived_at, with comma and )
+  archived_at TEXT,
+  /* leading comment before deleted_at, with ) */ deleted_at TEXT,
+  updated_at TEXT
+) /* trailing comment with ) */;
+CREATE TABLE projection_mcp_servers (
+  mcp_server_id TEXT PRIMARY KEY, -- id, ) '
+  /* secret col comment, with ) */ headers_json TEXT,
+  -- secret col comment, with ' and )
+  env_json TEXT,
+  /* another comment, ) */ args_json TEXT,
+  name TEXT,
+  transport TEXT,
+  url TEXT,
+  updated_at TEXT
+);
+
+INSERT INTO projection_agents VALUES ('ag-c1', '{"display_name":"Comment Safe Bot"}', '2026-12-21T10:00:00Z');
+INSERT INTO projection_agent_memories VALUES ('mem-active', 'ag-c1', 'Visible memory body.', NULL, NULL, '2026-12-21T10:01:00Z');
+INSERT INTO projection_agent_memories VALUES ('mem-arch', 'ag-c1', '`+archivedSentinel+`', '2026-12-21T09:00:00Z', NULL, '2026-12-21T10:02:00Z');
+INSERT INTO projection_agent_memories VALUES ('mem-del', 'ag-c1', '`+deletedSentinel+`', NULL, '2026-12-21T09:00:00Z', '2026-12-21T10:03:00Z');
+INSERT INTO projection_mcp_servers VALUES (
+  'mcp-c1',
+  '{"Authorization":"Bearer `+headerSentinel+`"}',
+  '{"API_KEY":"`+envSentinel+`"}',
+  '["--secret","`+argsSentinel+`"]',
+  'safe-docs',
+  'http',
+  'https://safe.example.test/mcp',
+  '2026-12-21T10:04:00Z'
+);
+`)
+
+	forcePureGoSQLiteForTest(t)
+
+	discovered, err := DiscoverOpenBotAgents(context.Background(), OpenBotCollectOptions{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("DiscoverOpenBotAgents commented DDL pure-Go: %v", err)
+	}
+	if len(discovered) != 1 || discovered[0].DisplayName != "Comment Safe Bot" || discovered[0].NotesCount != 1 || discovered[0].MCPCount != 1 {
+		t.Fatalf("unexpected discovery for commented DDL (want 1 active note, 1 mcp): %+v", discovered)
+	}
+
+	snap, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{DataDir: dataDir})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot commented DDL pure-Go: %v", err)
+	}
+	var foundMemory, foundMCP bool
+	for _, f := range snap.Files {
+		for _, bad := range []string{headerSentinel, envSentinel, argsSentinel, archivedSentinel, deletedSentinel} {
+			if strings.Contains(f.Content, bad) {
+				t.Fatalf("file %s leaked forbidden string %q:\n%s", f.RelPath, bad, f.Content)
+			}
+		}
+		if f.RelPath == "memory/mem-active.md" && strings.Contains(f.Content, "Visible memory body.") {
+			foundMemory = true
+		}
+		if f.RelPath == coreagents.MCPServersFile && strings.Contains(f.Content, "safe-docs") && strings.Contains(f.Content, "https://safe.example.test/mcp") {
+			foundMCP = true
+		}
+	}
+	if !foundMemory || !foundMCP {
+		t.Fatalf("expected active memory and safe MCP server without column shift (mem=%v mcp=%v): %+v", foundMemory, foundMCP, snap.Files)
+	}
+}
+
+func TestOpenBotNeverSweepsHomeDirWorkspace(t *testing.T) {
+	sqlite3Bin := requireSQLite3(t)
+	seedDB := func(dir string) {
+		t.Helper()
+		execSQLiteSeed(t, sqlite3Bin, filepath.Join(dir, openbotDBFilename), `
+CREATE TABLE projection_agents (
+  agent_id TEXT PRIMARY KEY,
+  agent_json TEXT,
+  updated_at TEXT
+);
+INSERT INTO projection_agents VALUES ('ag-home', '{"display_name":"Home Guard Bot"}', '2026-12-21T10:00:00Z');
+`)
+	}
+
+	homeSentinel := "PRIVATE_HOME_AGENTS_MD_MUST_NEVER_SWEEP"
+
+	// Case 1: DataDir matches os.UserHomeDir() ($HOME).
+	fakeHome := t.TempDir()
+	t.Setenv("HOME", fakeHome)
+	seedDB(fakeHome)
+	if err := os.WriteFile(filepath.Join(fakeHome, "AGENTS.md"), []byte(homeSentinel+"\n"), 0o600); err != nil {
+		t.Fatalf("write $HOME/AGENTS.md: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(fakeHome, ".claude", "skills", "private-home-skill"), 0o750); err != nil {
+		t.Fatalf("mkdir $HOME/.claude/skills: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(fakeHome, ".agents", "skills", "private-agents-skill"), 0o750); err != nil {
+		t.Fatalf("mkdir $HOME/.agents/skills: %v", err)
+	}
+
+	if wsDir, _ := resolveOpenBotWorkspaceDir(fakeHome, ""); wsDir != "" {
+		t.Fatalf("resolveOpenBotWorkspaceDir($HOME) = %q, want empty", wsDir)
+	}
+
+	discovered, err := DiscoverOpenBotAgents(context.Background(), OpenBotCollectOptions{DataDir: fakeHome})
+	if err != nil {
+		t.Fatalf("DiscoverOpenBotAgents($HOME): %v", err)
+	}
+	if len(discovered) != 1 || discovered[0].SkillsCount != 0 {
+		t.Fatalf("expected SkillsCount == 0 when DataDir is $HOME, got %+v", discovered)
+	}
+
+	snap, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{DataDir: fakeHome})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot($HOME): %v", err)
+	}
+	for _, f := range snap.Files {
+		if f.RelPath == coreagents.SkillsDocFile {
+			t.Fatalf("unexpected skills.md swept from $HOME: %s", f.Content)
+		}
+		if strings.Contains(f.Content, homeSentinel) || strings.Contains(f.Content, "private-home-skill") || strings.Contains(f.Content, "private-agents-skill") {
+			t.Fatalf("file %s swept private $HOME content:\n%s", f.RelPath, f.Content)
+		}
+	}
+
+	// Case 2: Non-$HOME directory that looks like a home directory (.config + .claude).
+	otherHome := t.TempDir()
+	seedDB(otherHome)
+	if mkErr := os.MkdirAll(filepath.Join(otherHome, ".config"), 0o750); mkErr != nil {
+		t.Fatalf("mkdir otherHome/.config: %v", mkErr)
+	}
+	if mkErr := os.MkdirAll(filepath.Join(otherHome, ".claude", "skills", "other-home-skill"), 0o750); mkErr != nil {
+		t.Fatalf("mkdir otherHome/.claude/skills: %v", mkErr)
+	}
+	if wErr := os.WriteFile(filepath.Join(otherHome, "AGENTS.md"), []byte(homeSentinel+"\n"), 0o600); wErr != nil {
+		t.Fatalf("write otherHome/AGENTS.md: %v", wErr)
+	}
+	if wsDir, _ := resolveOpenBotWorkspaceDir(otherHome, ""); wsDir != "" {
+		t.Fatalf("resolveOpenBotWorkspaceDir(home-shaped dir) = %q, want empty", wsDir)
+	}
+	snapOther, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{DataDir: otherHome})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot(otherHome): %v", err)
+	}
+	for _, f := range snapOther.Files {
+		if f.RelPath == coreagents.SkillsDocFile || strings.Contains(f.Content, homeSentinel) || strings.Contains(f.Content, "other-home-skill") {
+			t.Fatalf("file %s swept home-shaped directory content:\n%s", f.RelPath, f.Content)
+		}
+	}
+
+	// Case 3: An explicit <DataDir>/workspace subdirectory IS still used without touching $HOME files.
+	wsSubdir := filepath.Join(fakeHome, "workspace")
+	if mkErr := os.MkdirAll(filepath.Join(wsSubdir, ".claude", "skills", "openbot-ws-skill"), 0o750); mkErr != nil {
+		t.Fatalf("mkdir workspace skill: %v", mkErr)
+	}
+	if wErr := os.WriteFile(filepath.Join(wsSubdir, "AGENTS.md"), []byte("Workspace instructions only.\n"), 0o600); wErr != nil {
+		t.Fatalf("write workspace AGENTS.md: %v", wErr)
+	}
+	discWS, err := DiscoverOpenBotAgents(context.Background(), OpenBotCollectOptions{DataDir: fakeHome})
+	if err != nil {
+		t.Fatalf("DiscoverOpenBotAgents($HOME with workspace/): %v", err)
+	}
+	if len(discWS) != 1 || discWS[0].SkillsCount != 1 {
+		t.Fatalf("expected SkillsCount == 1 from workspace/, got %+v", discWS)
+	}
+	snapWS, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{DataDir: fakeHome})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot($HOME with workspace/): %v", err)
+	}
+	foundWSInstr := false
+	foundWSSkill := false
+	for _, f := range snapWS.Files {
+		if strings.Contains(f.Content, homeSentinel) || strings.Contains(f.Content, "private-home-skill") {
+			t.Fatalf("file %s leaked $HOME content despite workspace/ subdir:\n%s", f.RelPath, f.Content)
+		}
+		if f.RelPath == coreagents.InstructionsFile && strings.Contains(f.Content, "Workspace instructions only.") {
+			foundWSInstr = true
+		}
+		if f.RelPath == coreagents.SkillsDocFile && strings.Contains(f.Content, "openbot-ws-skill") {
+			foundWSSkill = true
+		}
+	}
+	if !foundWSInstr || !foundWSSkill {
+		t.Fatalf("expected workspace/ AGENTS.md and skill collected (instr=%v skill=%v): %+v", foundWSInstr, foundWSSkill, snapWS.Files)
+	}
+}
+
+func TestRenderRoutineMDDynamicBacktickFence(t *testing.T) {
+	cases := []struct {
+		name      string
+		script    string
+		wantFence string
+	}{
+		{name: "no_backticks", script: "echo ok", wantFence: "```"},
+		{name: "single_backtick", script: "echo `date`", wantFence: "```"},
+		{name: "triple_backticks", script: "cat <<'EOF'\n```\nhello\n```\nEOF", wantFence: "````"},
+		{name: "quadruple_backticks", script: "echo ````nested````", wantFence: "`````"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			md := renderRoutineMD(openbotRoutineRow{
+				scope:       "agent",
+				id:          "rt-fence",
+				title:       "Fence Test",
+				checkScript: tc.script,
+			})
+			wantOpen := "## Check Script\n\n" + tc.wantFence + "sh\n"
+			wantClose := "\n" + tc.wantFence + "\n"
+			if !strings.Contains(md, wantOpen) || !strings.HasSuffix(md, wantClose) {
+				t.Fatalf("expected fence %q in rendered markdown:\n%s", tc.wantFence, md)
+			}
+		})
 	}
 }

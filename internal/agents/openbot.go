@@ -10,15 +10,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
+	"github.com/n0mahd/mixtape/internal/cookies"
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/core/secret"
@@ -57,6 +61,9 @@ var openbotDBSidecars = [...]string{
 var (
 	_ coreagents.Provider   = (*OpenBotProvider)(nil)
 	_ coreagents.Discoverer = (*OpenBotProvider)(nil)
+
+	// findSQLite3BinaryFn is overridden only in unit tests to simulate hosts with or without sqlite3.
+	findSQLite3BinaryFn = FindSQLite3Binary
 )
 
 // OpenBotCollectOptions configures one read-only OpenBot snapshot collection pass.
@@ -64,11 +71,14 @@ type OpenBotCollectOptions struct {
 	// DataDir is the OpenBot data directory holding openbot.db (and optionally workspace/).
 	DataDir string
 	// WorkspaceDir optionally points to the OpenBot workspace directory holding AGENTS.md
-	// and .agents/skills or .claude/skills. When empty, checks <DataDir>/workspace and <DataDir>.
+	// and .agents/skills or .claude/skills. When empty, checks <DataDir>/workspace and
+	// falls back to <DataDir> only when <DataDir> does not look like a user home directory.
 	WorkspaceDir string
 	// ExternalID optionally filters collected agent/memory rows to one OpenBot agent ID.
 	ExternalID string
-	// SQLite3Bin optionally overrides the sqlite3 executable path.
+	// SQLite3Bin optionally overrides the sqlite3 executable path. When empty, the sqlite3
+	// CLI is preferred when installed on disk and the pure-Go SQLite + WAL reader is used
+	// automatically when sqlite3 is absent.
 	SQLite3Bin string
 	// Timeout overrides DefaultSQLiteTimeout when > 0.
 	Timeout time.Duration
@@ -130,7 +140,10 @@ func (p *OpenBotProvider) Discover(ctx context.Context, cfg coreagents.Workspace
 
 // DiscoverOpenBotAgents performs a fast, read-only, symlink-refused metadata
 // and COUNT(*) discovery pass against openbot.db without reading memory bodies,
-// prompt bodies, MCP credentials, or webhook tables.
+// prompt bodies, MCP credentials, or webhook tables. When opts.SQLite3Bin is
+// empty, it prefers the sqlite3 CLI when installed on disk (keeping daemon heap
+// usage bounded on large databases) and seamlessly falls back to Mixtape's
+// pure-Go read-only SQLite + WAL reader when sqlite3 is absent.
 func DiscoverOpenBotAgents(ctx context.Context, opts OpenBotCollectOptions) ([]coreagents.DiscoveredAgent, error) {
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -164,38 +177,31 @@ func DiscoverOpenBotAgents(ctx context.Context, opts OpenBotCollectOptions) ([]c
 		return nil, nil
 	}
 
-	sqlite3Bin := opts.SQLite3Bin
-	if sqlite3Bin != "" {
-		if !isExecutableFile(sqlite3Bin) {
-			return nil, fmt.Errorf("sqlite3 binary %q is not an executable regular file", sqlite3Bin)
-		}
-	} else {
-		sqlite3Bin = FindSQLite3Binary()
-		if sqlite3Bin == "" {
-			return nil, errors.New("sqlite3 binary not found in PATH or standard directories")
-		}
-	}
-
 	timeout := opts.Timeout
 	if timeout <= 0 {
 		timeout = DefaultSQLiteTimeout
 	}
 
-	schema, schemaErr := discoverOpenBotSchema(ctx, sqlite3Bin, dataRoot, dbPath, timeout)
-	if schemaErr != nil {
-		return nil, schemaErr
+	var (
+		rows      []map[string]any
+		hasAgents bool
+		qErr      error
+	)
+	if opts.SQLite3Bin != "" {
+		if !isExecutableFile(opts.SQLite3Bin) {
+			return nil, fmt.Errorf("sqlite3 binary %q is not an executable regular file", opts.SQLite3Bin)
+		}
+		rows, hasAgents, qErr = queryOpenBotDiscoveryCLI(ctx, opts.SQLite3Bin, dataRoot, dbPath, timeout)
+	} else if sqlite3Bin := findSQLite3BinaryFn(); sqlite3Bin != "" {
+		rows, hasAgents, qErr = queryOpenBotDiscoveryCLI(ctx, sqlite3Bin, dataRoot, dbPath, timeout)
+	} else {
+		rows, hasAgents, qErr = queryOpenBotDiscoveryPureGo(ctx, dbPath)
 	}
-	if !schema.tables["projection_agents"] {
-		return nil, nil
-	}
-
-	sqlScript := buildOpenBotDiscoverySQL(schema)
-	if sqlScript == "" {
-		return nil, nil
-	}
-	rows, qErr := queryOpenBotSQLite(ctx, sqlite3Bin, dataRoot, dbPath, sqlScript, timeout)
 	if qErr != nil {
 		return nil, qErr
+	}
+	if !hasAgents {
+		return nil, nil
 	}
 
 	skillsCount := 0
@@ -205,6 +211,96 @@ func DiscoverOpenBotAgents(ctx context.Context, opts OpenBotCollectOptions) ([]c
 	}
 
 	return parseOpenBotDiscoveryRows(rows, strings.TrimSpace(opts.ExternalID), skillsCount, detectedAt), nil
+}
+
+func queryOpenBotDiscoveryCLI(ctx context.Context, sqlite3Bin string, dataRoot *safefs.Root, dbPath string, timeout time.Duration) ([]map[string]any, bool, error) {
+	schema, schemaErr := discoverOpenBotSchema(ctx, sqlite3Bin, dataRoot, dbPath, timeout)
+	if schemaErr != nil {
+		return nil, false, schemaErr
+	}
+	if !schema.tables["projection_agents"] {
+		return nil, false, nil
+	}
+	sqlScript := buildOpenBotDiscoverySQL(schema)
+	if sqlScript == "" {
+		return nil, false, nil
+	}
+	rows, qErr := queryOpenBotSQLite(ctx, sqlite3Bin, dataRoot, dbPath, sqlScript, timeout)
+	if qErr != nil {
+		return nil, false, qErr
+	}
+	return rows, true, nil
+}
+
+func queryOpenBotDiscoveryPureGo(ctx context.Context, dbPath string) ([]map[string]any, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	db, err := cookies.OpenSQLiteNoSymlinks(dbPath)
+	if err != nil {
+		return nil, false, err
+	}
+	defer db.Close()
+
+	wanted := map[string]bool{
+		"projection_agents":           true,
+		"projection_agent_memories":   true,
+		"projection_channel_memories": true,
+		"projection_agent_routines":   true,
+		"projection_channel_routines": true,
+		"projection_mcp_servers":      true,
+	}
+	tables, tblErr := openPureGoOpenBotTables(db, wanted)
+	if tblErr != nil {
+		return nil, false, tblErr
+	}
+	agentTbl, hasAgents := tables["projection_agents"]
+	if !hasAgents {
+		return nil, false, nil
+	}
+
+	agentRows, err := readPureGoTableRows(db, agentTbl, openbotTableQuerySpec{
+		tag:   "agent_meta",
+		table: "projection_agents",
+		cols:  openbotDiscoveryAgentCols,
+		limit: coreagents.MaxDiscoveredAgentsPerMachine,
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	if len(agentRows) == 0 {
+		return nil, true, nil
+	}
+
+	rows := make([]map[string]any, 0, len(agentRows)+16)
+	rows = append(rows, agentRows...)
+
+	type countSpec struct {
+		tag             string
+		table           string
+		excludeArchived bool
+	}
+	for _, cs := range [...]countSpec{
+		{tag: "cnt_agent_mem", table: "projection_agent_memories", excludeArchived: true},
+		{tag: "cnt_chan_mem", table: "projection_channel_memories", excludeArchived: true},
+		{tag: "cnt_agent_rt", table: "projection_agent_routines"},
+		{tag: "cnt_chan_rt", table: "projection_channel_routines"},
+		{tag: "cnt_mcp", table: "projection_mcp_servers"},
+	} {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, false, ctxErr
+		}
+		tbl, ok := tables[cs.table]
+		if !ok {
+			continue
+		}
+		cRows, cErr := readPureGoCountRows(db, cs.tag, tbl, cs.excludeArchived)
+		if cErr != nil {
+			return nil, false, cErr
+		}
+		rows = append(rows, cRows...)
+	}
+	return rows, true, nil
 }
 
 func countOpenBotWorkspaceSkills(wsDir string) int {
@@ -232,30 +328,24 @@ func buildOpenBotDiscoverySQL(schema openbotSchema) string {
 
 	// Select strictly metadata columns + bounded agent_json fallback; NEVER select system_prompt or instructions.
 	if schema.tables["projection_agents"] {
-		sql.WriteString(buildBoundedSelect("agent_meta", "projection_agents", schema.cols["projection_agents"], []colCap{
-			{name: "id", maxChars: openbotMaxMetaColChars},
-			{name: "agent_id", maxChars: openbotMaxMetaColChars},
-			{name: "slug", maxChars: openbotMaxMetaColChars},
-			{name: "name", maxChars: openbotMaxMetaColChars},
-			{name: "display_name", maxChars: openbotMaxMetaColChars},
-			{name: "role", maxChars: openbotMaxMetaColChars},
-			{name: "description", maxChars: openbotMaxMetaColChars},
-			{name: "model", maxChars: openbotMaxMetaColChars},
-			{name: "provider", maxChars: openbotMaxMetaColChars},
-			{name: "status", maxChars: openbotMaxMetaColChars},
-			{name: "agent_json", maxChars: openbotMaxAgentJSONChars},
-			{name: "updated_at", maxChars: openbotMaxMetaColChars},
-		}, coreagents.MaxDiscoveredAgentsPerMachine))
+		sql.WriteString(buildBoundedSelect("agent_meta", "projection_agents", schema.cols["projection_agents"], openbotDiscoveryAgentCols, coreagents.MaxDiscoveredAgentsPerMachine, false))
 	}
 
-	writeCountQuery := func(tag, table string) {
+	writeCountQuery := func(tag, table string, excludeArchived bool) {
 		if !schema.tables[table] {
 			return
 		}
 		cols := schema.cols[table]
-		whereClause := ""
+		var conds []string
 		if cols["deleted_at"] {
-			whereClause = " WHERE deleted_at IS NULL"
+			conds = append(conds, "deleted_at IS NULL")
+		}
+		if excludeArchived && cols["archived_at"] {
+			conds = append(conds, "(archived_at IS NULL OR TRIM(CAST(archived_at AS TEXT)) = '')")
+		}
+		whereClause := ""
+		if len(conds) > 0 {
+			whereClause = " WHERE " + strings.Join(conds, " AND ")
 		}
 		if cols["agent_id"] {
 			fmt.Fprintf(&sql, "SELECT '%s' AS _k, COALESCE(CAST(agent_id AS TEXT), '') AS agent_id, COUNT(*) AS cnt FROM %s%s GROUP BY COALESCE(CAST(agent_id AS TEXT), '') LIMIT %d;\n",
@@ -266,11 +356,11 @@ func buildOpenBotDiscoverySQL(schema openbotSchema) string {
 		}
 	}
 
-	writeCountQuery("cnt_agent_mem", "projection_agent_memories")
-	writeCountQuery("cnt_chan_mem", "projection_channel_memories")
-	writeCountQuery("cnt_agent_rt", "projection_agent_routines")
-	writeCountQuery("cnt_chan_rt", "projection_channel_routines")
-	writeCountQuery("cnt_mcp", "projection_mcp_servers")
+	writeCountQuery("cnt_agent_mem", "projection_agent_memories", true)
+	writeCountQuery("cnt_chan_mem", "projection_channel_memories", true)
+	writeCountQuery("cnt_agent_rt", "projection_agent_routines", false)
+	writeCountQuery("cnt_chan_rt", "projection_channel_routines", false)
+	writeCountQuery("cnt_mcp", "projection_mcp_servers", false)
 
 	return sql.String()
 }
@@ -317,17 +407,54 @@ func parseOpenBotAgentJSONAllowlist(raw string) openbotAgentJSONAllowlist {
 		}
 		return s
 	}
+	readFirst := func(keys ...string) string {
+		for _, k := range keys {
+			if v := readStr(k); v != "" {
+				return v
+			}
+		}
+		return ""
+	}
 	return openbotAgentJSONAllowlist{
-		ID:          readStr("id"),
+		ID:          readFirst("id", "agent_id", "agentId"),
 		Slug:        readStr("slug"),
 		Name:        readStr("name"),
-		DisplayName: readStr("display_name"),
+		DisplayName: readFirst("display_name", "displayName"),
 		Role:        readStr("role"),
-		Description: readStr("description"),
+		Description: readFirst("description", "bio"),
 		Model:       readStr("model"),
 		Provider:    readStr("provider"),
 		Status:      readStr("status"),
 	}
+}
+
+// parseOpenBotAgentJSONPrompt extracts an optional prompt fallback from
+// projection_agents.agent_json during full snapshot backups only (never called
+// during discovery). Returned text is subsequently scrubbed via
+// secret.RedactFailClosed before emitting Markdown.
+func parseOpenBotAgentJSONPrompt(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > openbotMaxAgentJSONChars || !strings.HasPrefix(trimmed, "{") {
+		return ""
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &fields); err != nil {
+		return ""
+	}
+	for _, key := range [...]string{"system_prompt", "systemPrompt", "instructions"} {
+		rawVal, ok := fields[key]
+		if !ok || len(rawVal) == 0 {
+			continue
+		}
+		var s string
+		if err := json.Unmarshal(rawVal, &s); err != nil {
+			continue
+		}
+		if s = strings.TrimSpace(s); s != "" {
+			return s
+		}
+	}
+	return ""
 }
 
 func parseOpenBotDiscoveryRows(rows []map[string]any, filterExtID string, skillsCount int, detectedAt int64) []coreagents.DiscoveredAgent {
@@ -477,7 +604,9 @@ func FindSQLite3Binary() string {
 // CollectOpenBotSnapshot performs a read-only, symlink-hardened collection of an
 // OpenBot data directory (`openbot.db`) and optional workspace (`AGENTS.md`,
 // `.agents/skills`, `.claude/skills`), mapping them into bounded, deterministic,
-// secret-redacted Markdown files.
+// secret-redacted Markdown files. When opts.SQLite3Bin is empty, it prefers the
+// sqlite3 CLI when installed on disk and seamlessly falls back to Mixtape's
+// pure-Go read-only SQLite + WAL reader when sqlite3 is absent.
 //
 // CRITICAL SECURITY INVARIANT: `headers_json` and `env_json` on
 // `projection_mcp_servers`, webhook tables (`projection_routine_webhooks`,
@@ -535,37 +664,32 @@ func CollectOpenBotSnapshot(ctx context.Context, opts OpenBotCollectOptions) (co
 		// Missing openbot.db means we cannot confirm the full remote inventory.
 		complete = false
 	} else {
-		sqlite3Bin := opts.SQLite3Bin
-		if sqlite3Bin != "" {
-			if !isExecutableFile(sqlite3Bin) {
-				return coreagents.RemoteSnapshot{}, fmt.Errorf("sqlite3 binary %q is not an executable regular file", sqlite3Bin)
+		var (
+			rows      []map[string]any
+			hasTables bool
+			qErr      error
+		)
+		if opts.SQLite3Bin != "" {
+			if !isExecutableFile(opts.SQLite3Bin) {
+				return coreagents.RemoteSnapshot{}, fmt.Errorf("sqlite3 binary %q is not an executable regular file", opts.SQLite3Bin)
 			}
+			rows, hasTables, qErr = queryOpenBotSnapshotCLI(ctx, opts.SQLite3Bin, dataRoot, dbPath, timeout)
+		} else if sqlite3Bin := findSQLite3BinaryFn(); sqlite3Bin != "" {
+			rows, hasTables, qErr = queryOpenBotSnapshotCLI(ctx, sqlite3Bin, dataRoot, dbPath, timeout)
 		} else {
-			sqlite3Bin = FindSQLite3Binary()
-			if sqlite3Bin == "" {
-				return coreagents.RemoteSnapshot{}, errors.New("sqlite3 binary not found in PATH or standard directories")
-			}
+			rows, hasTables, qErr = queryOpenBotSnapshotPureGo(ctx, dbPath)
 		}
-
-		schema, schemaErr := discoverOpenBotSchema(ctx, sqlite3Bin, dataRoot, dbPath, timeout)
-		if schemaErr != nil {
-			return coreagents.RemoteSnapshot{}, schemaErr
+		if qErr != nil {
+			return coreagents.RemoteSnapshot{}, qErr
 		}
-		if len(schema.tables) == 0 {
+		if !hasTables {
 			// A non-empty openbot.db with zero recognized projection_* tables cannot
 			// confirm the full remote inventory (e.g. unmigrated or schema-drifted DB).
 			complete = false
-		} else {
-			sqlScript := buildOpenBotSnapshotSQL(schema)
-			if sqlScript != "" {
-				rows, qErr := queryOpenBotSQLite(ctx, sqlite3Bin, dataRoot, dbPath, sqlScript, timeout)
-				if qErr != nil {
-					return coreagents.RemoteSnapshot{}, qErr
-				}
-				agentsRows, memoryRows, channelRows, mcpRows, routineRows, dbTruncated = parseOpenBotRows(rows, strings.TrimSpace(opts.ExternalID))
-				if dbTruncated {
-					complete = false
-				}
+		} else if len(rows) > 0 {
+			agentsRows, memoryRows, channelRows, mcpRows, routineRows, dbTruncated = parseOpenBotRows(rows, strings.TrimSpace(opts.ExternalID))
+			if dbTruncated {
+				complete = false
 			}
 		}
 	}
@@ -759,7 +883,781 @@ type colCap struct {
 	maxChars int
 }
 
-func buildBoundedSelect(tag, table string, tableCols map[string]bool, allow []colCap, limit int) string {
+type openbotTableQuerySpec struct {
+	tag             string
+	table           string
+	cols            []colCap
+	limit           int
+	excludeArchived bool
+}
+
+// Strict non-secret column allowlists shared by both pure-Go and sqlite3 CLI readers.
+// SECURITY INVARIANT: NEVER select headers_json, env_json, args_json, env_passthrough_json,
+// headers, env, token, secret*, auth*, webhook_token, webhook_secret, or credentials,
+// and NEVER read webhook tables (projection_routine_webhooks,
+// projection_channel_routine_webhooks, projection_webhook_*).
+var (
+	openbotDiscoveryAgentCols = []colCap{
+		{name: "id", maxChars: openbotMaxMetaColChars},
+		{name: "agent_id", maxChars: openbotMaxMetaColChars},
+		{name: "slug", maxChars: openbotMaxMetaColChars},
+		{name: "name", maxChars: openbotMaxMetaColChars},
+		{name: "display_name", maxChars: openbotMaxMetaColChars},
+		{name: "role", maxChars: openbotMaxMetaColChars},
+		{name: "description", maxChars: openbotMaxMetaColChars},
+		{name: "model", maxChars: openbotMaxMetaColChars},
+		{name: "provider", maxChars: openbotMaxMetaColChars},
+		{name: "status", maxChars: openbotMaxMetaColChars},
+		{name: "agent_json", maxChars: openbotMaxAgentJSONChars},
+		{name: "updated_at", maxChars: openbotMaxMetaColChars},
+	}
+
+	openbotSnapshotAgentCols = []colCap{
+		{name: "id", maxChars: openbotMaxMetaColChars},
+		{name: "agent_id", maxChars: openbotMaxMetaColChars},
+		{name: "slug", maxChars: openbotMaxMetaColChars},
+		{name: "name", maxChars: openbotMaxMetaColChars},
+		{name: "display_name", maxChars: openbotMaxMetaColChars},
+		{name: "description", maxChars: 2048},
+		{name: "role", maxChars: openbotMaxMetaColChars},
+		{name: "system_prompt", maxChars: openbotMaxPromptColChars},
+		{name: "instructions", maxChars: openbotMaxPromptColChars},
+		{name: "model", maxChars: openbotMaxMetaColChars},
+		{name: "provider", maxChars: openbotMaxMetaColChars},
+		{name: "status", maxChars: openbotMaxMetaColChars},
+		{name: "agent_json", maxChars: openbotMaxAgentJSONChars},
+		{name: "updated_at", maxChars: openbotMaxMetaColChars},
+	}
+
+	openbotAgentMemoryCols = []colCap{
+		{name: "id", maxChars: openbotMaxMetaColChars},
+		{name: "memory_id", maxChars: openbotMaxMetaColChars},
+		{name: "agent_id", maxChars: openbotMaxMetaColChars},
+		{name: "slug", maxChars: openbotMaxMetaColChars},
+		{name: "key", maxChars: openbotMaxMetaColChars},
+		{name: "title", maxChars: openbotMaxMetaColChars},
+		{name: "name", maxChars: openbotMaxMetaColChars},
+		{name: "category", maxChars: openbotMaxMetaColChars},
+		{name: "kind", maxChars: openbotMaxMetaColChars},
+		{name: "scope", maxChars: openbotMaxMetaColChars},
+		{name: "content", maxChars: openbotMaxBodyColChars},
+		{name: "body", maxChars: openbotMaxBodyColChars},
+		{name: "value", maxChars: openbotMaxBodyColChars},
+		{name: "text", maxChars: openbotMaxBodyColChars},
+		{name: "summary", maxChars: 4096},
+		{name: "archived_at", maxChars: openbotMaxMetaColChars},
+		{name: "updated_at", maxChars: openbotMaxMetaColChars},
+	}
+
+	openbotChannelMemoryCols = []colCap{
+		{name: "id", maxChars: openbotMaxMetaColChars},
+		{name: "memory_id", maxChars: openbotMaxMetaColChars},
+		{name: "channel_id", maxChars: openbotMaxMetaColChars},
+		{name: "channel_name", maxChars: openbotMaxMetaColChars},
+		{name: "agent_id", maxChars: openbotMaxMetaColChars},
+		{name: "platform", maxChars: openbotMaxMetaColChars},
+		{name: "slug", maxChars: openbotMaxMetaColChars},
+		{name: "title", maxChars: openbotMaxMetaColChars},
+		{name: "name", maxChars: openbotMaxMetaColChars},
+		{name: "content", maxChars: openbotMaxBodyColChars},
+		{name: "body", maxChars: openbotMaxBodyColChars},
+		{name: "value", maxChars: openbotMaxBodyColChars},
+		{name: "text", maxChars: openbotMaxBodyColChars},
+		{name: "summary", maxChars: 4096},
+		{name: "archived_at", maxChars: openbotMaxMetaColChars},
+		{name: "updated_at", maxChars: openbotMaxMetaColChars},
+	}
+
+	openbotMCPAllowCols = []colCap{
+		{name: "id", maxChars: openbotMaxMetaColChars},
+		{name: "mcp_server_id", maxChars: openbotMaxMetaColChars},
+		{name: "server_id", maxChars: openbotMaxMetaColChars},
+		{name: "slug", maxChars: openbotMaxMetaColChars},
+		{name: "name", maxChars: openbotMaxMetaColChars},
+		{name: "display_name", maxChars: openbotMaxMetaColChars},
+		{name: "transport", maxChars: openbotMaxMetaColChars},
+		{name: "type", maxChars: openbotMaxMetaColChars},
+		{name: "kind", maxChars: openbotMaxMetaColChars},
+		{name: "url", maxChars: 1024},
+		{name: "endpoint", maxChars: 1024},
+		{name: "command", maxChars: openbotMaxMetaColChars},
+		{name: "enabled", maxChars: 32},
+		{name: "status", maxChars: openbotMaxMetaColChars},
+		{name: "scope", maxChars: openbotMaxMetaColChars},
+		{name: "agent_id", maxChars: openbotMaxMetaColChars},
+		{name: "description", maxChars: 1024},
+		{name: "updated_at", maxChars: openbotMaxMetaColChars},
+	}
+
+	openbotRoutineAllowCols = []colCap{
+		{name: "id", maxChars: openbotMaxMetaColChars},
+		{name: "routine_id", maxChars: openbotMaxMetaColChars},
+		{name: "agent_id", maxChars: openbotMaxMetaColChars},
+		{name: "channel_id", maxChars: openbotMaxMetaColChars},
+		{name: "channel_name", maxChars: openbotMaxMetaColChars},
+		{name: "slug", maxChars: openbotMaxMetaColChars},
+		{name: "name", maxChars: openbotMaxMetaColChars},
+		{name: "title", maxChars: openbotMaxMetaColChars},
+		{name: "description", maxChars: 4096},
+		{name: "prompt", maxChars: openbotMaxPromptColChars},
+		{name: "instruction", maxChars: openbotMaxPromptColChars},
+		{name: "instructions", maxChars: openbotMaxPromptColChars},
+		{name: "check_script", maxChars: openbotMaxPromptColChars},
+		{name: "schedule", maxChars: openbotMaxMetaColChars},
+		{name: "cron", maxChars: openbotMaxMetaColChars},
+		{name: "timezone", maxChars: openbotMaxMetaColChars},
+		{name: "interval_ms", maxChars: 64},
+		{name: "trigger_type", maxChars: openbotMaxMetaColChars},
+		{name: "kind", maxChars: openbotMaxMetaColChars},
+		{name: "event", maxChars: openbotMaxMetaColChars},
+		{name: "enabled", maxChars: 32},
+		{name: "active", maxChars: 32},
+		{name: "status", maxChars: openbotMaxMetaColChars},
+		{name: "model", maxChars: openbotMaxMetaColChars},
+		{name: "updated_at", maxChars: openbotMaxMetaColChars},
+	}
+
+	openbotTriggerAllowCols = []colCap{
+		{name: "id", maxChars: openbotMaxMetaColChars},
+		{name: "trigger_id", maxChars: openbotMaxMetaColChars},
+		{name: "routine_id", maxChars: openbotMaxMetaColChars},
+		{name: "agent_id", maxChars: openbotMaxMetaColChars},
+		{name: "channel_id", maxChars: openbotMaxMetaColChars},
+		{name: "trigger_type", maxChars: openbotMaxMetaColChars},
+		{name: "kind", maxChars: openbotMaxMetaColChars},
+		{name: "schedule", maxChars: openbotMaxMetaColChars},
+		{name: "schedule_json", maxChars: 2048},
+		{name: "cron", maxChars: openbotMaxMetaColChars},
+		{name: "timezone", maxChars: openbotMaxMetaColChars},
+		{name: "interval_ms", maxChars: 64},
+		{name: "event", maxChars: openbotMaxMetaColChars},
+		{name: "enabled", maxChars: 32},
+		{name: "active", maxChars: 32},
+		{name: "status", maxChars: openbotMaxMetaColChars},
+		{name: "updated_at", maxChars: openbotMaxMetaColChars},
+	}
+
+	openbotSnapshotTableSpecs = []openbotTableQuerySpec{
+		{tag: "agent", table: "projection_agents", cols: openbotSnapshotAgentCols, limit: openbotAgentsLimit},
+		{tag: "agent_memory", table: "projection_agent_memories", cols: openbotAgentMemoryCols, limit: openbotMemoriesLimit, excludeArchived: true},
+		{tag: "channel_memory", table: "projection_channel_memories", cols: openbotChannelMemoryCols, limit: openbotChannelsLimit, excludeArchived: true},
+		{tag: "mcp_server", table: "projection_mcp_servers", cols: openbotMCPAllowCols, limit: openbotMCPServersLimit},
+		{tag: "agent_routine", table: "projection_agent_routines", cols: openbotRoutineAllowCols, limit: openbotRoutinesLimit},
+		{tag: "channel_routine", table: "projection_channel_routines", cols: openbotRoutineAllowCols, limit: openbotRoutinesLimit},
+		{tag: "routine_trigger", table: "projection_routine_triggers", cols: openbotTriggerAllowCols, limit: openbotRoutineTriggersLimit},
+		{tag: "channel_routine_trigger", table: "projection_channel_routine_triggers", cols: openbotTriggerAllowCols, limit: openbotRoutineTriggersLimit},
+	}
+)
+
+func openbotOrderTieBreakerCol(hasCol func(string) bool) string {
+	for _, col := range [...]string{
+		"id",
+		"routine_id",
+		"agent_id",
+		"memory_id",
+		"trigger_id",
+		"mcp_server_id",
+		"server_id",
+		"channel_id",
+		"name",
+	} {
+		if hasCol(col) {
+			return col
+		}
+	}
+	return ""
+}
+
+func queryOpenBotSnapshotCLI(ctx context.Context, sqlite3Bin string, dataRoot *safefs.Root, dbPath string, timeout time.Duration) ([]map[string]any, bool, error) {
+	schema, schemaErr := discoverOpenBotSchema(ctx, sqlite3Bin, dataRoot, dbPath, timeout)
+	if schemaErr != nil {
+		return nil, false, schemaErr
+	}
+	if len(schema.tables) == 0 {
+		return nil, false, nil
+	}
+	sqlScript := buildOpenBotSnapshotSQL(schema)
+	if sqlScript == "" {
+		return nil, true, nil
+	}
+	rows, qErr := queryOpenBotSQLite(ctx, sqlite3Bin, dataRoot, dbPath, sqlScript, timeout)
+	if qErr != nil {
+		return nil, false, qErr
+	}
+	return rows, true, nil
+}
+
+func queryOpenBotSnapshotPureGo(ctx context.Context, dbPath string) ([]map[string]any, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+	db, err := cookies.OpenSQLiteNoSymlinks(dbPath)
+	if err != nil {
+		return nil, false, err
+	}
+	defer db.Close()
+
+	wanted := make(map[string]bool, len(openbotSnapshotTableSpecs))
+	for _, spec := range openbotSnapshotTableSpecs {
+		wanted[spec.table] = true
+	}
+	tables, tblErr := openPureGoOpenBotTables(db, wanted)
+	if tblErr != nil {
+		return nil, false, tblErr
+	}
+	if len(tables) == 0 {
+		return nil, false, nil
+	}
+
+	var rows []map[string]any
+	for _, spec := range openbotSnapshotTableSpecs {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, false, ctxErr
+		}
+		tbl, ok := tables[spec.table]
+		if !ok {
+			continue
+		}
+		tRows, readErr := readPureGoTableRows(db, tbl, spec)
+		if readErr != nil {
+			return nil, false, readErr
+		}
+		rows = append(rows, tRows...)
+	}
+	return rows, true, nil
+}
+
+// openPureGoOpenBotTables reads ONLY explicitly allowlisted table definitions
+// from sqlite_schema (page 1) and parses their column lists with word-boundary
+// constraint detection so columns like check_script are never mistaken for
+// CHECK(...) table constraints. Webhook and unknown tables are ignored.
+func openPureGoOpenBotTables(db *cookies.DB, wanted map[string]bool) (map[string]cookies.Table, error) {
+	schemaTbl := cookies.Table{
+		Name:        "sqlite_schema",
+		Root:        1,
+		Columns:     []string{"type", "name", "tbl_name", "rootpage", "sql"},
+		RowIDColumn: -1,
+	}
+	schemaRows, err := db.Rows(schemaTbl)
+	if err != nil {
+		return nil, err
+	}
+	defer cookies.ZeroRows(schemaRows)
+
+	out := make(map[string]cookies.Table, len(wanted))
+	for i := range schemaRows {
+		r := schemaRows[i]
+		typ, _ := r.At(0).Text()
+		if !strings.EqualFold(typ, "table") {
+			continue
+		}
+		name, _ := r.At(1).Text()
+		lowName := strings.ToLower(name)
+		if !wanted[lowName] {
+			continue
+		}
+		rootInt, hasRoot := r.At(3).Int()
+		if !hasRoot || rootInt <= 0 || rootInt > math.MaxUint32 {
+			return nil, &cookies.SQLError{Kind: cookies.SQLErrCorrupt, Detail: "a table has no root page"}
+		}
+		sqlText, _ := r.At(4).Text()
+		cols, rowidCol, okCols := parseOpenBotCreateTableColumns(sqlText)
+		if !okCols {
+			return nil, &cookies.SQLError{Kind: cookies.SQLErrWithoutRowid, Detail: lowName}
+		}
+		out[lowName] = cookies.Table{
+			Name:        lowName,
+			Root:        uint32(rootInt),
+			Columns:     cols,
+			RowIDColumn: rowidCol,
+		}
+	}
+	return out, nil
+}
+
+func stripSQLComments(sql string) string {
+	if !strings.Contains(sql, "--") && !strings.Contains(sql, "/*") {
+		return sql
+	}
+	var b strings.Builder
+	b.Grow(len(sql))
+	var quote byte
+	for i := 0; i < len(sql); {
+		ch := sql[i]
+		if quote != 0 {
+			b.WriteByte(ch)
+			if quote == '[' {
+				if ch == ']' {
+					quote = 0
+				}
+				i++
+				continue
+			}
+			if ch == quote {
+				if i+1 < len(sql) && sql[i+1] == quote {
+					b.WriteByte(sql[i+1])
+					i += 2
+					continue
+				}
+				quote = 0
+			}
+			i++
+			continue
+		}
+		if ch == '-' && i+1 < len(sql) && sql[i+1] == '-' {
+			i += 2
+			for i < len(sql) && sql[i] != '\n' {
+				i++
+			}
+			if i < len(sql) && sql[i] == '\n' {
+				i++
+			}
+			b.WriteByte(' ')
+			continue
+		}
+		if ch == '/' && i+1 < len(sql) && sql[i+1] == '*' {
+			i += 2
+			for i < len(sql) {
+				if sql[i] == '*' && i+1 < len(sql) && sql[i+1] == '/' {
+					i += 2
+					break
+				}
+				i++
+			}
+			b.WriteByte(' ')
+			continue
+		}
+		if ch == '\'' || ch == '"' || ch == '`' || ch == '[' {
+			quote = ch
+		}
+		b.WriteByte(ch)
+		i++
+	}
+	return b.String()
+}
+
+func findBalancedSQLParens(sql string) (int, int) {
+	openIdx := -1
+	depth := 0
+	var quote byte
+	for i := 0; i < len(sql); {
+		ch := sql[i]
+		if quote != 0 {
+			if quote == '[' {
+				if ch == ']' {
+					quote = 0
+				}
+				i++
+				continue
+			}
+			if ch == quote {
+				if i+1 < len(sql) && sql[i+1] == quote {
+					i += 2
+					continue
+				}
+				quote = 0
+			}
+			i++
+			continue
+		}
+		switch ch {
+		case '\'', '"', '`', '[':
+			quote = ch
+		case '(':
+			if openIdx < 0 {
+				openIdx = i
+				depth = 1
+			} else {
+				depth++
+			}
+		case ')':
+			if openIdx >= 0 {
+				depth--
+				if depth == 0 {
+					return openIdx, i
+				}
+			}
+		}
+		i++
+	}
+	return -1, -1
+}
+
+func parseOpenBotCreateTableColumns(sql string) ([]string, int, bool) {
+	cleaned := stripSQLComments(sql)
+	openIdx, closeIdx := findBalancedSQLParens(cleaned)
+	if openIdx < 0 || closeIdx < 0 {
+		return nil, -1, false
+	}
+	if closeIdx <= openIdx {
+		return nil, -1, true
+	}
+	tail := strings.ToUpper(strings.Join(strings.Fields(cleaned[closeIdx+1:]), " "))
+	if strings.Contains(tail, "WITHOUT ROWID") {
+		return nil, -1, false
+	}
+	var cols []string
+	rowidCol := -1
+	for _, rawDef := range splitSQLTopLevel(cleaned[openIdx+1 : closeIdx]) {
+		def := strings.TrimSpace(rawDef)
+		if def == "" {
+			continue
+		}
+		isQuotedStart := def[0] == '"' || def[0] == '`' || def[0] == '[' || def[0] == '\''
+		if !isQuotedStart {
+			upper := strings.ToUpper(strings.Join(strings.Fields(def), " "))
+			if hasSQLConstraintPrefix(upper) {
+				continue
+			}
+		}
+		name, rest := firstSQLWord(def)
+		restUpper := strings.ToUpper(strings.Join(strings.Fields(rest), " "))
+		if strings.HasPrefix(restUpper, "INTEGER PRIMARY KEY") && !strings.Contains(restUpper, " DESC") {
+			rowidCol = len(cols)
+		}
+		cols = append(cols, unquoteSQLIdent(name))
+	}
+	return cols, rowidCol, true
+}
+
+func hasSQLConstraintPrefix(upper string) bool {
+	for _, kw := range [...]string{
+		"CONSTRAINT",
+		"PRIMARY KEY",
+		"UNIQUE",
+		"CHECK",
+		"FOREIGN KEY",
+	} {
+		if !strings.HasPrefix(upper, kw) {
+			continue
+		}
+		if len(upper) == len(kw) {
+			return true
+		}
+		next := upper[len(kw)]
+		if next == ' ' || next == '(' {
+			return true
+		}
+	}
+	return false
+}
+
+func splitSQLTopLevel(s string) []string {
+	var out []string
+	depth := 0
+	var quote byte
+	start := 0
+	for i := 0; i < len(s); {
+		ch := s[i]
+		if quote != 0 {
+			if quote == '[' {
+				if ch == ']' {
+					quote = 0
+				}
+				i++
+				continue
+			}
+			if ch == quote {
+				if i+1 < len(s) && s[i+1] == quote {
+					i += 2
+					continue
+				}
+				quote = 0
+			}
+			i++
+			continue
+		}
+		switch ch {
+		case '\'', '"', '`', '[':
+			quote = ch
+		case '(':
+			depth++
+		case ')':
+			depth--
+		case ',':
+			if depth == 0 {
+				out = append(out, s[start:i])
+				start = i + 1
+			}
+		}
+		i++
+	}
+	out = append(out, s[start:])
+	return out
+}
+
+func firstSQLWord(def string) (string, string) {
+	d := strings.TrimLeftFunc(def, unicode.IsSpace)
+	if d == "" {
+		return "", ""
+	}
+	open := d[0]
+	if open == '"' || open == '`' || open == '\'' || open == '[' {
+		end := len(d)
+		for i := 1; i < len(d); {
+			if open == '[' {
+				if d[i] == ']' {
+					end = i + 1
+					break
+				}
+				i++
+				continue
+			}
+			if d[i] == open {
+				if i+1 < len(d) && d[i+1] == open {
+					i += 2
+					continue
+				}
+				end = i + 1
+				break
+			}
+			i++
+		}
+		return d[:end], d[end:]
+	}
+	end := len(d)
+	if idx := strings.IndexFunc(d, unicode.IsSpace); idx >= 0 {
+		end = idx
+	}
+	return d[:end], d[end:]
+}
+
+func unquoteSQLIdent(name string) string {
+	n := strings.TrimSpace(name)
+	if len(n) >= 2 {
+		first, last := n[0], n[len(n)-1]
+		switch {
+		case first == '"' && last == '"':
+			n = strings.ReplaceAll(n[1:len(n)-1], `""`, `"`)
+		case first == '`' && last == '`':
+			n = strings.ReplaceAll(n[1:len(n)-1], "``", "`")
+		case first == '\'' && last == '\'':
+			n = strings.ReplaceAll(n[1:len(n)-1], "''", "'")
+		case first == '[' && last == ']':
+			n = n[1 : len(n)-1]
+		}
+	}
+	return strings.ToLower(n)
+}
+
+func sqliteValueToString(v cookies.Value) string {
+	switch v.Kind {
+	case cookies.ValueNull:
+		return ""
+	case cookies.ValueInt:
+		return strconv.FormatInt(v.IntVal, 10)
+	case cookies.ValueReal:
+		return strconv.FormatFloat(v.RealVal, 'g', -1, 64)
+	case cookies.ValueText, cookies.ValueBlob:
+		if s, ok := v.Text(); ok {
+			return s
+		}
+		return ""
+	default:
+		return ""
+	}
+}
+
+func sqliteValueRank(k cookies.ValueKind) int {
+	switch k {
+	case cookies.ValueNull:
+		return 0
+	case cookies.ValueInt, cookies.ValueReal:
+		return 1
+	case cookies.ValueText:
+		return 2
+	case cookies.ValueBlob:
+		return 3
+	default:
+		return 0
+	}
+}
+
+func compareSQLiteValues(a, b cookies.Value) int {
+	ra, rb := sqliteValueRank(a.Kind), sqliteValueRank(b.Kind)
+	if ra != rb {
+		return cmp.Compare(ra, rb)
+	}
+	switch a.Kind {
+	case cookies.ValueNull:
+		return 0
+	case cookies.ValueInt:
+		if b.Kind == cookies.ValueInt {
+			return cmp.Compare(a.IntVal, b.IntVal)
+		}
+		return cmp.Compare(float64(a.IntVal), b.RealVal)
+	case cookies.ValueReal:
+		if b.Kind == cookies.ValueReal {
+			return cmp.Compare(a.RealVal, b.RealVal)
+		}
+		return cmp.Compare(a.RealVal, float64(b.IntVal))
+	case cookies.ValueText, cookies.ValueBlob:
+		return bytes.Compare(a.Bytes(), b.Bytes())
+	default:
+		return 0
+	}
+}
+
+func capRunes(s string, maxChars int) string {
+	if maxChars <= 0 {
+		return ""
+	}
+	if len(s) <= maxChars {
+		return s
+	}
+	count := 0
+	for i := range s {
+		if count == maxChars {
+			return s[:i]
+		}
+		count++
+	}
+	return s
+}
+
+func readPureGoTableRows(db *cookies.DB, tbl cookies.Table, spec openbotTableQuerySpec) ([]map[string]any, error) {
+	type colBinding struct {
+		name     string
+		idx      int
+		maxChars int
+	}
+	selected := make([]colBinding, 0, len(spec.cols))
+	for _, c := range spec.cols {
+		if idx := tbl.Col(c.name); idx >= 0 {
+			selected = append(selected, colBinding{
+				name:     c.name,
+				idx:      idx,
+				maxChars: c.maxChars,
+			})
+		}
+	}
+	if len(selected) == 0 {
+		return nil, nil
+	}
+
+	rawRows, err := db.Rows(tbl)
+	if err != nil {
+		return nil, err
+	}
+	defer cookies.ZeroRows(rawRows)
+
+	delCol := tbl.Col("deleted_at")
+	archCol := -1
+	if spec.excludeArchived {
+		archCol = tbl.Col("archived_at")
+	}
+	updCol := tbl.Col("updated_at")
+	tieCol := -1
+	if tieName := openbotOrderTieBreakerCol(func(c string) bool { return tbl.Col(c) >= 0 }); tieName != "" {
+		tieCol = tbl.Col(tieName)
+	}
+
+	kept := make([]int, 0, len(rawRows))
+	for i := range rawRows {
+		if delCol >= 0 && rawRows[i].At(delCol).Kind != cookies.ValueNull {
+			continue
+		}
+		if archCol >= 0 {
+			av := rawRows[i].At(archCol)
+			if av.Kind != cookies.ValueNull && strings.TrimSpace(sqliteValueToString(av)) != "" {
+				continue
+			}
+		}
+		kept = append(kept, i)
+	}
+	if len(kept) == 0 {
+		return nil, nil
+	}
+
+	if updCol >= 0 || tieCol >= 0 {
+		slices.SortFunc(kept, func(ia, ib int) int {
+			ra, rb := rawRows[ia], rawRows[ib]
+			if updCol >= 0 {
+				if c := compareSQLiteValues(rb.At(updCol), ra.At(updCol)); c != 0 {
+					return c
+				}
+			}
+			if tieCol >= 0 {
+				if c := compareSQLiteValues(ra.At(tieCol), rb.At(tieCol)); c != 0 {
+					return c
+				}
+			}
+			return cmp.Compare(ra.RowID, rb.RowID)
+		})
+	}
+
+	maxRows := spec.limit + 1
+	if len(kept) > maxRows {
+		kept = kept[:maxRows]
+	}
+
+	out := make([]map[string]any, 0, len(kept))
+	for _, rowIdx := range kept {
+		r := rawRows[rowIdx]
+		m := make(map[string]any, len(selected)+1)
+		m["_k"] = spec.tag
+		for _, cb := range selected {
+			m[cb.name] = capRunes(sqliteValueToString(r.At(cb.idx)), cb.maxChars)
+		}
+		out = append(out, m)
+	}
+	return out, nil
+}
+
+func readPureGoCountRows(db *cookies.DB, tag string, tbl cookies.Table, excludeArchived bool) ([]map[string]any, error) {
+	rawRows, err := db.Rows(tbl)
+	if err != nil {
+		return nil, err
+	}
+	defer cookies.ZeroRows(rawRows)
+
+	delCol := tbl.Col("deleted_at")
+	archCol := -1
+	if excludeArchived {
+		archCol = tbl.Col("archived_at")
+	}
+	agentCol := tbl.Col("agent_id")
+
+	counts := make(map[string]int)
+	for i := range rawRows {
+		if delCol >= 0 && rawRows[i].At(delCol).Kind != cookies.ValueNull {
+			continue
+		}
+		if archCol >= 0 {
+			av := rawRows[i].At(archCol)
+			if av.Kind != cookies.ValueNull && strings.TrimSpace(sqliteValueToString(av)) != "" {
+				continue
+			}
+		}
+		aid := ""
+		if agentCol >= 0 {
+			aid = sqliteValueToString(rawRows[i].At(agentCol))
+		}
+		counts[aid]++
+	}
+	if len(counts) == 0 {
+		return nil, nil
+	}
+	keys := make([]string, 0, len(counts))
+	for k := range counts {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	if len(keys) > openbotAgentsLimit {
+		keys = keys[:openbotAgentsLimit]
+	}
+	out := make([]map[string]any, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, map[string]any{
+			"_k":       tag,
+			"agent_id": k,
+			"cnt":      strconv.Itoa(counts[k]),
+		})
+	}
+	return out, nil
+}
+
+func buildBoundedSelect(tag, table string, tableCols map[string]bool, allow []colCap, limit int, excludeArchived bool) string {
 	var selected []string
 	for _, spec := range allow {
 		if !tableCols[spec.name] {
@@ -770,27 +1668,23 @@ func buildBoundedSelect(tag, table string, tableCols map[string]bool, allow []co
 	if len(selected) == 0 {
 		return ""
 	}
-	whereClause := ""
+	var conds []string
 	if tableCols["deleted_at"] {
-		whereClause = " WHERE deleted_at IS NULL"
+		conds = append(conds, "deleted_at IS NULL")
+	}
+	if excludeArchived && tableCols["archived_at"] {
+		conds = append(conds, "(archived_at IS NULL OR TRIM(CAST(archived_at AS TEXT)) = '')")
+	}
+	whereClause := ""
+	if len(conds) > 0 {
+		whereClause = " WHERE " + strings.Join(conds, " AND ")
 	}
 	orderCols := make([]string, 0, 2)
 	if tableCols["updated_at"] {
 		orderCols = append(orderCols, "updated_at DESC")
 	}
-	switch {
-	case tableCols["id"]:
-		orderCols = append(orderCols, "id ASC")
-	case tableCols["routine_id"]:
-		orderCols = append(orderCols, "routine_id ASC")
-	case tableCols["agent_id"]:
-		orderCols = append(orderCols, "agent_id ASC")
-	case tableCols["server_id"]:
-		orderCols = append(orderCols, "server_id ASC")
-	case tableCols["channel_id"]:
-		orderCols = append(orderCols, "channel_id ASC")
-	case tableCols["name"]:
-		orderCols = append(orderCols, "name ASC")
+	if tie := openbotOrderTieBreakerCol(func(c string) bool { return tableCols[c] }); tie != "" {
+		orderCols = append(orderCols, tie+" ASC")
 	}
 	orderClause := ""
 	if len(orderCols) > 0 {
@@ -803,146 +1697,12 @@ func buildBoundedSelect(tag, table string, tableCols map[string]bool, allow []co
 
 func buildOpenBotSnapshotSQL(schema openbotSchema) string {
 	var sql strings.Builder
-
-	if schema.tables["projection_agents"] {
-		sql.WriteString(buildBoundedSelect("agent", "projection_agents", schema.cols["projection_agents"], []colCap{
-			{name: "id", maxChars: openbotMaxMetaColChars},
-			{name: "agent_id", maxChars: openbotMaxMetaColChars},
-			{name: "slug", maxChars: openbotMaxMetaColChars},
-			{name: "name", maxChars: openbotMaxMetaColChars},
-			{name: "display_name", maxChars: openbotMaxMetaColChars},
-			{name: "description", maxChars: 2048},
-			{name: "role", maxChars: openbotMaxMetaColChars},
-			{name: "system_prompt", maxChars: openbotMaxPromptColChars},
-			{name: "instructions", maxChars: openbotMaxPromptColChars},
-			{name: "model", maxChars: openbotMaxMetaColChars},
-			{name: "provider", maxChars: openbotMaxMetaColChars},
-			{name: "status", maxChars: openbotMaxMetaColChars},
-			{name: "agent_json", maxChars: openbotMaxAgentJSONChars},
-			{name: "updated_at", maxChars: openbotMaxMetaColChars},
-		}, openbotAgentsLimit))
+	for _, spec := range openbotSnapshotTableSpecs {
+		if !schema.tables[spec.table] {
+			continue
+		}
+		sql.WriteString(buildBoundedSelect(spec.tag, spec.table, schema.cols[spec.table], spec.cols, spec.limit, spec.excludeArchived))
 	}
-
-	if schema.tables["projection_agent_memories"] {
-		sql.WriteString(buildBoundedSelect("agent_memory", "projection_agent_memories", schema.cols["projection_agent_memories"], []colCap{
-			{name: "id", maxChars: openbotMaxMetaColChars},
-			{name: "memory_id", maxChars: openbotMaxMetaColChars},
-			{name: "agent_id", maxChars: openbotMaxMetaColChars},
-			{name: "slug", maxChars: openbotMaxMetaColChars},
-			{name: "key", maxChars: openbotMaxMetaColChars},
-			{name: "title", maxChars: openbotMaxMetaColChars},
-			{name: "name", maxChars: openbotMaxMetaColChars},
-			{name: "category", maxChars: openbotMaxMetaColChars},
-			{name: "kind", maxChars: openbotMaxMetaColChars},
-			{name: "scope", maxChars: openbotMaxMetaColChars},
-			{name: "content", maxChars: openbotMaxBodyColChars},
-			{name: "body", maxChars: openbotMaxBodyColChars},
-			{name: "value", maxChars: openbotMaxBodyColChars},
-			{name: "summary", maxChars: 4096},
-			{name: "updated_at", maxChars: openbotMaxMetaColChars},
-		}, openbotMemoriesLimit))
-	}
-
-	if schema.tables["projection_channel_memories"] {
-		sql.WriteString(buildBoundedSelect("channel_memory", "projection_channel_memories", schema.cols["projection_channel_memories"], []colCap{
-			{name: "id", maxChars: openbotMaxMetaColChars},
-			{name: "memory_id", maxChars: openbotMaxMetaColChars},
-			{name: "channel_id", maxChars: openbotMaxMetaColChars},
-			{name: "channel_name", maxChars: openbotMaxMetaColChars},
-			{name: "agent_id", maxChars: openbotMaxMetaColChars},
-			{name: "platform", maxChars: openbotMaxMetaColChars},
-			{name: "slug", maxChars: openbotMaxMetaColChars},
-			{name: "title", maxChars: openbotMaxMetaColChars},
-			{name: "name", maxChars: openbotMaxMetaColChars},
-			{name: "content", maxChars: openbotMaxBodyColChars},
-			{name: "body", maxChars: openbotMaxBodyColChars},
-			{name: "summary", maxChars: 4096},
-			{name: "updated_at", maxChars: openbotMaxMetaColChars},
-		}, openbotChannelsLimit))
-	}
-
-	if schema.tables["projection_mcp_servers"] {
-		// SECURITY INVARIANT: strict non-secret allowlist.
-		// NEVER select headers_json, env_json, args_json, headers, env, token, secret, or credentials.
-		sql.WriteString(buildBoundedSelect("mcp_server", "projection_mcp_servers", schema.cols["projection_mcp_servers"], []colCap{
-			{name: "id", maxChars: openbotMaxMetaColChars},
-			{name: "server_id", maxChars: openbotMaxMetaColChars},
-			{name: "slug", maxChars: openbotMaxMetaColChars},
-			{name: "name", maxChars: openbotMaxMetaColChars},
-			{name: "display_name", maxChars: openbotMaxMetaColChars},
-			{name: "transport", maxChars: openbotMaxMetaColChars},
-			{name: "type", maxChars: openbotMaxMetaColChars},
-			{name: "kind", maxChars: openbotMaxMetaColChars},
-			{name: "url", maxChars: 1024},
-			{name: "endpoint", maxChars: 1024},
-			{name: "command", maxChars: openbotMaxMetaColChars},
-			{name: "enabled", maxChars: 32},
-			{name: "status", maxChars: openbotMaxMetaColChars},
-			{name: "scope", maxChars: openbotMaxMetaColChars},
-			{name: "agent_id", maxChars: openbotMaxMetaColChars},
-			{name: "description", maxChars: 1024},
-			{name: "updated_at", maxChars: openbotMaxMetaColChars},
-		}, openbotMCPServersLimit))
-	}
-
-	// SECURITY INVARIANT: strict non-secret column allowlists for the 4 routine/trigger tables.
-	// NEVER select headers_json, env_json, secret*, token*, auth*, webhook_token, webhook_secret,
-	// or any webhook table (projection_routine_webhooks, projection_channel_routine_webhooks, projection_webhook_*).
-	routineAllowCols := []colCap{
-		{name: "id", maxChars: openbotMaxMetaColChars},
-		{name: "routine_id", maxChars: openbotMaxMetaColChars},
-		{name: "agent_id", maxChars: openbotMaxMetaColChars},
-		{name: "channel_id", maxChars: openbotMaxMetaColChars},
-		{name: "channel_name", maxChars: openbotMaxMetaColChars},
-		{name: "slug", maxChars: openbotMaxMetaColChars},
-		{name: "name", maxChars: openbotMaxMetaColChars},
-		{name: "title", maxChars: openbotMaxMetaColChars},
-		{name: "description", maxChars: 4096},
-		{name: "prompt", maxChars: openbotMaxPromptColChars},
-		{name: "instructions", maxChars: openbotMaxPromptColChars},
-		{name: "schedule", maxChars: openbotMaxMetaColChars},
-		{name: "cron", maxChars: openbotMaxMetaColChars},
-		{name: "timezone", maxChars: openbotMaxMetaColChars},
-		{name: "interval_ms", maxChars: 64},
-		{name: "trigger_type", maxChars: openbotMaxMetaColChars},
-		{name: "kind", maxChars: openbotMaxMetaColChars},
-		{name: "event", maxChars: openbotMaxMetaColChars},
-		{name: "enabled", maxChars: 32},
-		{name: "status", maxChars: openbotMaxMetaColChars},
-		{name: "model", maxChars: openbotMaxMetaColChars},
-		{name: "updated_at", maxChars: openbotMaxMetaColChars},
-	}
-
-	triggerAllowCols := []colCap{
-		{name: "id", maxChars: openbotMaxMetaColChars},
-		{name: "routine_id", maxChars: openbotMaxMetaColChars},
-		{name: "agent_id", maxChars: openbotMaxMetaColChars},
-		{name: "channel_id", maxChars: openbotMaxMetaColChars},
-		{name: "trigger_type", maxChars: openbotMaxMetaColChars},
-		{name: "kind", maxChars: openbotMaxMetaColChars},
-		{name: "schedule", maxChars: openbotMaxMetaColChars},
-		{name: "cron", maxChars: openbotMaxMetaColChars},
-		{name: "timezone", maxChars: openbotMaxMetaColChars},
-		{name: "interval_ms", maxChars: 64},
-		{name: "event", maxChars: openbotMaxMetaColChars},
-		{name: "enabled", maxChars: 32},
-		{name: "status", maxChars: openbotMaxMetaColChars},
-		{name: "updated_at", maxChars: openbotMaxMetaColChars},
-	}
-
-	if schema.tables["projection_agent_routines"] {
-		sql.WriteString(buildBoundedSelect("agent_routine", "projection_agent_routines", schema.cols["projection_agent_routines"], routineAllowCols, openbotRoutinesLimit))
-	}
-	if schema.tables["projection_channel_routines"] {
-		sql.WriteString(buildBoundedSelect("channel_routine", "projection_channel_routines", schema.cols["projection_channel_routines"], routineAllowCols, openbotRoutinesLimit))
-	}
-	if schema.tables["projection_routine_triggers"] {
-		sql.WriteString(buildBoundedSelect("routine_trigger", "projection_routine_triggers", schema.cols["projection_routine_triggers"], triggerAllowCols, openbotRoutineTriggersLimit))
-	}
-	if schema.tables["projection_channel_routine_triggers"] {
-		sql.WriteString(buildBoundedSelect("channel_routine_trigger", "projection_channel_routine_triggers", schema.cols["projection_channel_routine_triggers"], triggerAllowCols, openbotRoutineTriggersLimit))
-	}
-
 	return sql.String()
 }
 
@@ -1024,6 +1784,7 @@ type openbotRoutineRow struct {
 	description  string
 	prompt       string
 	instructions string
+	checkScript  string
 	schedule     string
 	cron         string
 	timezone     string
@@ -1036,6 +1797,87 @@ type openbotRoutineRow struct {
 	model        string
 	updatedAt    string
 	triggers     []openbotRoutineTriggerRow
+}
+
+// openbotScheduleJSONAllowlist extracts strictly schedule metadata from
+// OpenBot v0.94 projection_*_triggers.schedule_json, silently dropping
+// unknown keys and any secret-shaped string values.
+type openbotScheduleJSONAllowlist struct {
+	triggerType string
+	kind        string
+	cron        string
+	schedule    string
+	timezone    string
+	intervalMS  string
+	event       string
+}
+
+func parseOpenBotScheduleJSON(raw string) openbotScheduleJSONAllowlist {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 2048 || !strings.HasPrefix(trimmed, "{") {
+		return openbotScheduleJSONAllowlist{}
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &fields); err != nil {
+		return openbotScheduleJSONAllowlist{}
+	}
+	readStr := func(keys ...string) string {
+		for _, key := range keys {
+			rawVal, ok := fields[key]
+			if !ok || len(rawVal) == 0 {
+				continue
+			}
+			var s string
+			if err := json.Unmarshal(rawVal, &s); err != nil {
+				continue
+			}
+			s = strings.TrimSpace(s)
+			if s == "" {
+				continue
+			}
+			if _, hasSecret := secret.FirstLine(s); hasSecret || secret.LooksLikeSecret(s) {
+				continue
+			}
+			return s
+		}
+		return ""
+	}
+	readNumOrStr := func(keys ...string) string {
+		for _, key := range keys {
+			rawVal, ok := fields[key]
+			if !ok || len(rawVal) == 0 {
+				continue
+			}
+			var s string
+			if err := json.Unmarshal(rawVal, &s); err == nil {
+				s = strings.TrimSpace(s)
+				if s != "" {
+					if _, hasSecret := secret.FirstLine(s); !hasSecret && !secret.LooksLikeSecret(s) {
+						return s
+					}
+				}
+				continue
+			}
+			dec := json.NewDecoder(bytes.NewReader(rawVal))
+			dec.UseNumber()
+			var num json.Number
+			if err := dec.Decode(&num); err == nil {
+				if n := strings.TrimSpace(num.String()); n != "" {
+					return n
+				}
+			}
+		}
+		return ""
+	}
+	return openbotScheduleJSONAllowlist{
+		triggerType: readStr("trigger_type", "triggerType", "type"),
+		kind:        readStr("kind"),
+		cron:        readStr("cron", "cron_expression", "cronExpression", "expr", "expression"),
+		schedule:    readStr("schedule", "every", "at", "run_at", "runAt", "rrule"),
+		timezone:    readStr("timezone", "time_zone", "timeZone", "tz"),
+		intervalMS:  readNumOrStr("interval_ms", "intervalMs", "every_ms", "everyMs"),
+		event:       readStr("event", "event_name", "eventName"),
+	}
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -1070,10 +1912,11 @@ func parseOpenBotRows(rows []map[string]any, filterExtID string) (
 			channelName:  strings.TrimSpace(mapStr(row, "channel_name")),
 			slug:         strings.TrimSpace(mapStr(row, "slug")),
 			name:         strings.TrimSpace(mapStr(row, "name")),
-			title:        firstNonEmpty(mapStr(row, "title"), mapStr(row, "name"), mapStr(row, "slug"), mapStr(row, "id")),
+			title:        firstNonEmpty(mapStr(row, "title"), mapStr(row, "name"), mapStr(row, "slug"), mapStr(row, "routine_id"), mapStr(row, "id")),
 			description:  strings.TrimSpace(mapStr(row, "description")),
-			prompt:       strings.TrimSpace(mapStr(row, "prompt")),
+			prompt:       firstNonEmpty(mapStr(row, "prompt"), mapStr(row, "instruction")),
 			instructions: strings.TrimSpace(mapStr(row, "instructions")),
+			checkScript:  strings.TrimSpace(mapStr(row, "check_script")),
 			schedule:     strings.TrimSpace(mapStr(row, "schedule")),
 			cron:         strings.TrimSpace(mapStr(row, "cron")),
 			timezone:     strings.TrimSpace(mapStr(row, "timezone")),
@@ -1081,27 +1924,28 @@ func parseOpenBotRows(rows []map[string]any, filterExtID string) (
 			triggerType:  strings.TrimSpace(mapStr(row, "trigger_type")),
 			kind:         strings.TrimSpace(mapStr(row, "kind")),
 			event:        strings.TrimSpace(mapStr(row, "event")),
-			enabled:      normalizeBoolText(mapStr(row, "enabled")),
+			enabled:      normalizeBoolText(firstNonEmpty(mapStr(row, "enabled"), mapStr(row, "active"))),
 			status:       strings.TrimSpace(mapStr(row, "status")),
 			model:        strings.TrimSpace(mapStr(row, "model")),
 			updatedAt:    strings.TrimSpace(mapStr(row, "updated_at")),
 		}
 	}
 	parseTrigger := func(row map[string]any, scope string) openbotRoutineTriggerRow {
+		sched := parseOpenBotScheduleJSON(mapStr(row, "schedule_json"))
 		return openbotRoutineTriggerRow{
 			scope:       scope,
-			id:          strings.TrimSpace(mapStr(row, "id")),
+			id:          firstNonEmpty(mapStr(row, "trigger_id"), mapStr(row, "id")),
 			routineID:   strings.TrimSpace(mapStr(row, "routine_id")),
 			agentID:     strings.TrimSpace(mapStr(row, "agent_id")),
 			channelID:   strings.TrimSpace(mapStr(row, "channel_id")),
-			triggerType: strings.TrimSpace(mapStr(row, "trigger_type")),
-			kind:        strings.TrimSpace(mapStr(row, "kind")),
-			schedule:    strings.TrimSpace(mapStr(row, "schedule")),
-			cron:        strings.TrimSpace(mapStr(row, "cron")),
-			timezone:    strings.TrimSpace(mapStr(row, "timezone")),
-			intervalMS:  strings.TrimSpace(mapStr(row, "interval_ms")),
-			event:       strings.TrimSpace(mapStr(row, "event")),
-			enabled:     normalizeBoolText(mapStr(row, "enabled")),
+			triggerType: firstNonEmpty(mapStr(row, "trigger_type"), sched.triggerType),
+			kind:        firstNonEmpty(mapStr(row, "kind"), sched.kind),
+			schedule:    firstNonEmpty(mapStr(row, "schedule"), sched.schedule),
+			cron:        firstNonEmpty(mapStr(row, "cron"), sched.cron),
+			timezone:    firstNonEmpty(mapStr(row, "timezone"), sched.timezone),
+			intervalMS:  firstNonEmpty(mapStr(row, "interval_ms"), sched.intervalMS),
+			event:       firstNonEmpty(mapStr(row, "event"), sched.event),
+			enabled:     normalizeBoolText(firstNonEmpty(mapStr(row, "enabled"), mapStr(row, "active"))),
 			status:      strings.TrimSpace(mapStr(row, "status")),
 			updatedAt:   strings.TrimSpace(mapStr(row, "updated_at")),
 		}
@@ -1118,10 +1962,10 @@ func parseOpenBotRows(rows []map[string]any, filterExtID string) (
 			item := openbotAgentRow{
 				id:           firstNonEmpty(mapStr(row, "agent_id"), mapStr(row, "id"), fallback.ID),
 				slug:         firstNonEmpty(mapStr(row, "slug"), fallback.Slug),
-				name:         firstNonEmpty(mapStr(row, "display_name"), mapStr(row, "name"), fallback.DisplayName, fallback.Name, mapStr(row, "slug"), fallback.Slug, mapStr(row, "id"), fallback.ID),
+				name:         firstNonEmpty(mapStr(row, "display_name"), mapStr(row, "name"), fallback.DisplayName, fallback.Name, mapStr(row, "slug"), fallback.Slug, mapStr(row, "agent_id"), mapStr(row, "id"), fallback.ID),
 				description:  firstNonEmpty(mapStr(row, "description"), fallback.Description),
 				role:         firstNonEmpty(mapStr(row, "role"), fallback.Role),
-				instructions: firstNonEmpty(mapStr(row, "system_prompt"), mapStr(row, "instructions")),
+				instructions: firstNonEmpty(mapStr(row, "system_prompt"), mapStr(row, "instructions"), parseOpenBotAgentJSONPrompt(mapStr(row, "agent_json"))),
 				model:        firstNonEmpty(mapStr(row, "model"), fallback.Model),
 				provider:     firstNonEmpty(mapStr(row, "provider"), fallback.Provider),
 				status:       firstNonEmpty(mapStr(row, "status"), fallback.Status),
@@ -1133,6 +1977,9 @@ func parseOpenBotRows(rows []map[string]any, filterExtID string) (
 			agents = append(agents, item)
 
 		case "agent_memory":
+			if strings.TrimSpace(mapStr(row, "archived_at")) != "" {
+				continue
+			}
 			rawMems++
 			if rawMems > openbotMemoriesLimit {
 				truncated = true
@@ -1142,9 +1989,9 @@ func parseOpenBotRows(rows []map[string]any, filterExtID string) (
 				id:        firstNonEmpty(mapStr(row, "memory_id"), mapStr(row, "id")),
 				agentID:   strings.TrimSpace(mapStr(row, "agent_id")),
 				slug:      firstNonEmpty(mapStr(row, "slug"), mapStr(row, "key")),
-				title:     firstNonEmpty(mapStr(row, "title"), mapStr(row, "name"), mapStr(row, "key"), mapStr(row, "slug"), mapStr(row, "id")),
+				title:     firstNonEmpty(mapStr(row, "title"), mapStr(row, "name"), mapStr(row, "key"), mapStr(row, "slug"), mapStr(row, "memory_id"), mapStr(row, "id")),
 				category:  firstNonEmpty(mapStr(row, "category"), mapStr(row, "kind"), mapStr(row, "scope")),
-				content:   firstNonEmpty(mapStr(row, "content"), mapStr(row, "body"), mapStr(row, "value"), mapStr(row, "summary")),
+				content:   firstNonEmpty(mapStr(row, "content"), mapStr(row, "body"), mapStr(row, "value"), mapStr(row, "text"), mapStr(row, "summary")),
 				updatedAt: strings.TrimSpace(mapStr(row, "updated_at")),
 			}
 			if filterExtID != "" && item.agentID != "" && item.agentID != filterExtID {
@@ -1153,6 +2000,9 @@ func parseOpenBotRows(rows []map[string]any, filterExtID string) (
 			memories = append(memories, item)
 
 		case "channel_memory":
+			if strings.TrimSpace(mapStr(row, "archived_at")) != "" {
+				continue
+			}
 			rawChans++
 			if rawChans > openbotChannelsLimit {
 				truncated = true
@@ -1165,8 +2015,8 @@ func parseOpenBotRows(rows []map[string]any, filterExtID string) (
 				agentID:     strings.TrimSpace(mapStr(row, "agent_id")),
 				platform:    strings.TrimSpace(mapStr(row, "platform")),
 				slug:        strings.TrimSpace(mapStr(row, "slug")),
-				title:       firstNonEmpty(mapStr(row, "title"), mapStr(row, "channel_name"), mapStr(row, "name"), mapStr(row, "channel_id"), mapStr(row, "id")),
-				content:     firstNonEmpty(mapStr(row, "content"), mapStr(row, "body"), mapStr(row, "summary")),
+				title:       firstNonEmpty(mapStr(row, "title"), mapStr(row, "channel_name"), mapStr(row, "name"), mapStr(row, "channel_id"), mapStr(row, "memory_id"), mapStr(row, "id")),
+				content:     firstNonEmpty(mapStr(row, "content"), mapStr(row, "body"), mapStr(row, "value"), mapStr(row, "text"), mapStr(row, "summary")),
 				updatedAt:   strings.TrimSpace(mapStr(row, "updated_at")),
 			}
 			if filterExtID != "" && item.agentID != "" && item.agentID != filterExtID {
@@ -1181,8 +2031,8 @@ func parseOpenBotRows(rows []map[string]any, filterExtID string) (
 				continue
 			}
 			item := openbotMCPRow{
-				id:          firstNonEmpty(mapStr(row, "server_id"), mapStr(row, "id")),
-				name:        firstNonEmpty(mapStr(row, "display_name"), mapStr(row, "name"), mapStr(row, "slug"), mapStr(row, "id")),
+				id:          firstNonEmpty(mapStr(row, "mcp_server_id"), mapStr(row, "server_id"), mapStr(row, "id")),
+				name:        firstNonEmpty(mapStr(row, "display_name"), mapStr(row, "name"), mapStr(row, "slug"), mapStr(row, "mcp_server_id"), mapStr(row, "server_id"), mapStr(row, "id")),
 				transport:   firstNonEmpty(mapStr(row, "transport"), mapStr(row, "type"), mapStr(row, "kind")),
 				url:         sanitizeMCPURL(firstNonEmpty(mapStr(row, "url"), mapStr(row, "endpoint"))),
 				command:     strings.TrimSpace(mapStr(row, "command")),
@@ -1335,6 +2185,26 @@ func parseOpenBotRows(rows []map[string]any, filterExtID string) (
 	return agents, memories, channels, mcps, routines, truncated
 }
 
+func looksLikeUserHomeDir(cleanDir string) bool {
+	if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+		cleanHome := filepath.Clean(home)
+		if cleanDir == cleanHome {
+			return true
+		}
+		if dirInfo, err1 := os.Lstat(cleanDir); err1 == nil {
+			if homeInfo, err2 := os.Lstat(cleanHome); err2 == nil && os.SameFile(dirInfo, homeInfo) {
+				return true
+			}
+		}
+	}
+	if _, errCfg := os.Lstat(filepath.Join(cleanDir, ".config")); errCfg == nil {
+		if _, errClaude := os.Lstat(filepath.Join(cleanDir, ".claude")); errClaude == nil {
+			return true
+		}
+	}
+	return false
+}
+
 func resolveOpenBotWorkspaceDir(cleanDataDir, explicitWorkspace string) (string, bool) {
 	if trimmed := strings.TrimSpace(explicitWorkspace); trimmed != "" {
 		return filepath.Clean(trimmed), true
@@ -1342,6 +2212,9 @@ func resolveOpenBotWorkspaceDir(cleanDataDir, explicitWorkspace string) (string,
 	candidate := filepath.Join(cleanDataDir, "workspace")
 	if _, err := os.Lstat(candidate); err == nil {
 		return candidate, false
+	}
+	if looksLikeUserHomeDir(cleanDataDir) {
+		return "", false
 	}
 	return cleanDataDir, false
 }
@@ -1677,7 +2550,31 @@ func renderRoutineMD(row openbotRoutineRow) string {
 		b.WriteByte('\n')
 	}
 
+	if checkScript := strings.TrimSpace(row.checkScript); checkScript != "" {
+		fence := markdownBacktickFence(checkScript)
+		b.WriteString("\n## Check Script\n\n")
+		b.WriteString(fence + "sh\n")
+		b.WriteString(checkScript)
+		b.WriteString("\n" + fence + "\n")
+	}
+
 	return strings.TrimRight(b.String(), "\n") + "\n"
+}
+
+func markdownBacktickFence(body string) string {
+	maxRun := 0
+	curRun := 0
+	for i := 0; i < len(body); i++ {
+		if body[i] == '`' {
+			curRun++
+			if curRun > maxRun {
+				maxRun = curRun
+			}
+		} else {
+			curRun = 0
+		}
+	}
+	return strings.Repeat("`", max(3, maxRun+1))
 }
 
 func latestAgentRev(rows []openbotAgentRow) string {
@@ -1703,8 +2600,12 @@ func renderInstructionsMD(agentsRows []openbotAgentRow, workspaceMD string) (str
 			if ag.id != "" {
 				fmt.Fprintf(&b, "- **Agent ID:** `%s`\n", cleanInline(ag.id))
 			}
-			if ag.provider != "" || ag.model != "" {
-				fmt.Fprintf(&b, "- **Model:** %s\n", cleanInline(strings.TrimSpace(ag.provider+" / "+ag.model)))
+			if ag.provider != "" && ag.model != "" {
+				fmt.Fprintf(&b, "- **Model:** %s\n", cleanInline(ag.provider+" / "+ag.model))
+			} else if ag.model != "" {
+				fmt.Fprintf(&b, "- **Model:** %s\n", cleanInline(ag.model))
+			} else if ag.provider != "" {
+				fmt.Fprintf(&b, "- **Model:** %s\n", cleanInline(ag.provider))
 			}
 			if ag.role != "" {
 				fmt.Fprintf(&b, "- **Role:** %s\n", cleanInline(ag.role))
