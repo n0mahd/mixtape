@@ -51,6 +51,7 @@ type fakeBrowserCDP struct {
 	sessionSeq       int
 	activeSession    string
 	screenshot       []byte
+	onNavigate       func(url string)
 	closed           bool
 	wg               sync.WaitGroup
 }
@@ -206,6 +207,15 @@ func (f *fakeBrowserCDP) handleConn(conn net.Conn) {
 		}
 		if wErr := writeServerWSFrame(conn, true, OpText, respBytes); wErr != nil {
 			return
+		}
+		if req.Method == "Page.navigate" && rpcErrMsg == "" {
+			f.mu.Lock()
+			cb := f.onNavigate
+			navURL := f.currentURL
+			f.mu.Unlock()
+			if cb != nil {
+				cb(navURL)
+			}
 		}
 	}
 }
@@ -1409,7 +1419,7 @@ func TestBrowserMCPBlankTabExpiredCtxCancelledWaitAndPopupCleanup(t *testing.T) 
 	srv, err := NewBrowserMCPServer(BrowserMCPConfig{
 		CDPPort:     cdp.port,
 		StateFile:   stateFile,
-		PostNavWait: 120 * time.Millisecond,
+		PostNavWait: 500 * time.Millisecond,
 		LookupIP: func(_ context.Context, _ string) ([]netip.Addr, error) {
 			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
 		},
@@ -1423,14 +1433,66 @@ func TestBrowserMCPBlankTabExpiredCtxCancelledWaitAndPopupCleanup(t *testing.T) 
 		}
 	}()
 
+	// Warm up CDP connection (CheckCDPOwner + TCP/WS handshake + session attach)
+	// before testing waitPostNav cancellation so slow hosts never race ConnectCDP.
+	statusOut, statusErr := srv.toolStatus(context.Background())
+	if statusErr != nil || statusOut["cdp_reachable"] != true {
+		t.Fatalf("warm-up toolStatus failed: out=%v err=%v", statusOut, statusErr)
+	}
+
 	// 1. Cancelled waitPostNav during browser_navigate MUST still blank the tab.
-	cancelCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	cancelCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	if _, navErr := srv.toolNavigate(cancelCtx, map[string]any{"url": "https://app.example.com/slow"}); navErr == nil {
+
+	var cancelTimerMu sync.Mutex
+	var cancelTimer *time.Timer
+	t.Cleanup(func() {
+		cancelTimerMu.Lock()
+		if cancelTimer != nil {
+			cancelTimer.Stop()
+		}
+		cancelTimerMu.Unlock()
+	})
+
+	const slowURL = "https://app.example.com/slow"
+	cdp.mu.Lock()
+	cdp.onNavigate = func(navURL string) {
+		if navURL != slowURL {
+			return
+		}
+		cancelTimerMu.Lock()
+		if cancelTimer == nil {
+			cancelTimer = time.AfterFunc(15*time.Millisecond, cancel)
+		}
+		cancelTimerMu.Unlock()
+	}
+	cdp.mu.Unlock()
+
+	if _, navErr := srv.toolNavigate(cancelCtx, map[string]any{"url": slowURL}); navErr == nil {
 		t.Fatal("expected cancelled waitPostNav to return an error")
 	}
-	if got := cdp.url(); got != "about:blank" {
-		t.Fatalf("tab URL after cancelled waitPostNav = %q, want about:blank", got)
+	cdp.mu.Lock()
+	cdp.onNavigate = nil
+	cdp.mu.Unlock()
+
+	sawSlowNav := false
+	sawBlankAfterSlow := false
+	for _, c := range cdp.recordedCalls() {
+		if c.Method != "Page.navigate" {
+			continue
+		}
+		u := asString(c.Params["url"])
+		if u == slowURL {
+			sawSlowNav = true
+		} else if sawSlowNav && u == "about:blank" {
+			sawBlankAfterSlow = true
+		}
+	}
+	if !sawSlowNav {
+		t.Fatalf("expected Page.navigate(%q) to execute before waitPostNav cancellation", slowURL)
+	}
+	if !sawBlankAfterSlow || cdp.url() != "about:blank" {
+		t.Fatalf("tab URL after cancelled waitPostNav = %q (sawBlankAfterSlow=%v), want about:blank", cdp.url(), sawBlankAfterSlow)
 	}
 
 	// 2. blankTabLocked with an already-expired ctx MUST still blank the tab.
