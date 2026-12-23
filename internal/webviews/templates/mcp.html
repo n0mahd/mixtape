@@ -74,7 +74,10 @@
             <form method="post" action="/mcp/keys" class="confirm-box" data-confirm="set_key">
               <input type="hidden" name="csrf" value="{{$.Page.CSRF}}"><input type="hidden" name="grant" value=""><input type="hidden" name="name" value="{{.Name}}">
               <label class="field"><span class="sr">New value for {{.Name}}</span><input class="input-small" name="value" type="password" required autocomplete="off" data-1p-ignore data-lpignore="true" data-bwignore placeholder="New value"></label>
-              <button class="button-ink button-small" type="submit">Save</button>
+              <span class="confirm-actions">
+                <button class="button-plain button-small" type="button" data-close-details data-js-only>Cancel</button>
+                <button class="button-ink button-small" type="submit">Save</button>
+              </span>
               <p class="warn-note" data-error hidden role="alert"></p>
             </form>
           </details>

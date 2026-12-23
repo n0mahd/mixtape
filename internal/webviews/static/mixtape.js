@@ -252,7 +252,11 @@
     var closeDetails = event.target.closest("[data-close-details]");
     if (closeDetails) {
       var det = closeDetails.closest("details");
-      if (det) det.open = false;
+      if (det) {
+        det.open = false;
+        var sum = det.querySelector(":scope > summary");
+        if (sum && sum.focus) sum.focus();
+      }
       return;
     }
     document.querySelectorAll("details.confirm-remove[open]").forEach(function (d) {
@@ -530,9 +534,28 @@
         applyFilter(active);
         return;
       }
-      document.querySelectorAll("details.confirm-remove[open]").forEach(function (d) { d.open = false; });
+      var refocusSummary = null;
+      document.querySelectorAll("details.confirm-remove[open]").forEach(function (d) {
+        if (active && d.contains(active)) {
+          refocusSummary = d.querySelector(":scope > summary");
+        }
+        d.open = false;
+      });
+      if (refocusSummary && refocusSummary.focus) refocusSummary.focus();
     }
   });
+
+  document.addEventListener("toggle", function (event) {
+    var det = event.target;
+    if (!det || !det.matches || !det.matches("details.confirm-remove") || !det.open) return;
+    if (!document.documentElement.classList.contains("js")) return;
+    var sum = det.querySelector(":scope > summary");
+    var active = document.activeElement;
+    if (!active || active === document.body || active === document.documentElement || active === sum) {
+      var first = det.querySelector(".confirm-box input:not([type=hidden]), .confirm-box [data-close-details], .confirm-box button[type=submit]");
+      if (first && first.focus) first.focus();
+    }
+  }, true);
 
   // Slow forms marked data-busy disable their button while the hub works, so a second
   // press doesn't start the same job twice.

@@ -52,7 +52,10 @@
               <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
               <input type="hidden" name="domain" value="{{.Domain}}">
               <span class="confirm-text">Removes it from Mixtape and your agent machines' browsers. The session stays valid at <strong class="mono">{{.Domain}}</strong> until you sign out there.</span>
-              <button class="button-ink button-small danger" type="submit">Block</button>
+              <span class="confirm-actions">
+                <button class="button-plain button-small" type="button" data-close-details data-js-only>Cancel</button>
+                <button class="button-ink button-small danger" type="submit">Block</button>
+              </span>
               <p class="marginalia warn-note" data-error hidden role="alert"></p>
             </form>
           </details>

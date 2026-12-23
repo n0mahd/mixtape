@@ -231,9 +231,22 @@ test("Delete hook in its drawer removes it from Mixtape in one commit", async ({
   const row = section(owner, "In Mixtape").locator("details.row", { hasText: "no-rm" });
   await row.locator(":scope > summary").click();
   const ask = row.locator("details.confirm-remove");
-  await ask.locator("summary", { hasText: "Delete hook" }).click();
+  const trigger = ask.locator(":scope > summary", { hasText: "Delete hook" });
+  await trigger.click();
+  await expect(trigger).toBeHidden();
   await expect(ask.locator(".confirm-text")).toContainText("Delete no-rm?");
+  await expect(ask.getByRole("button", { name: "Cancel", exact: true })).toBeVisible();
+  await expect(ask.getByRole("button", { name: /Delete/ })).toHaveCount(1);
   await shot(owner, "delete hook asked");
+
+  // Cancel closes the confirmation and restores the Delete hook trigger.
+  await ask.getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(ask).not.toHaveAttribute("open", "");
+  await expect(trigger).toBeVisible();
+
+  // Reopen and confirm deletion removes the hook in one commit.
+  await trigger.click();
+  await expect(trigger).toBeHidden();
   await press(owner, ask.getByRole("button", { name: "Delete", exact: true }), /\/hooks\?.*sent=1/);
   await expect(owner.locator(".flash")).toContainText("Removed from Mixtape");
   await expect(section(owner, "In Mixtape").locator("details.row", { hasText: "no-rm" })).toHaveCount(0);

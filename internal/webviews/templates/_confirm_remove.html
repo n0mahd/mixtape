@@ -5,7 +5,10 @@
   <form method="post" action="{{.Action}}" class="confirm-box" data-send-on-save>
     <input type="hidden" name="csrf" value="{{.CSRF}}">{{if .ExtraName}}<input type="hidden" name="{{.ExtraName}}" value="{{.ExtraVal}}">{{end}}
     <span class="confirm-text">{{.Prefix}}<strong>{{.Name}}</strong>{{.Suffix}}</span>
-    <button class="button-ink button-small danger" type="submit">{{.Submit}}</button>
+    <span class="confirm-actions">
+      <button class="button-plain button-small" type="button" data-close-details data-js-only>Cancel</button>
+      <button class="button-ink button-small danger" type="submit">{{.Submit}}</button>
+    </span>
     <p class="marginalia warn-note" data-error hidden role="alert"></p>
   </form>
 </details>
@@ -16,8 +19,10 @@
   <form method="post" action="{{.Action}}" class="confirm-box"{{if .ConfirmAttr}} data-confirm="{{.ConfirmAttr}}"{{end}}>
     <input type="hidden" name="csrf" value="{{.CSRF}}">{{if .ConfirmAttr}}<input type="hidden" name="grant" value="">{{end}}
     <span class="confirm-text">{{.Prefix}}{{if .Name}}<strong>{{.Name}}</strong>{{end}}{{.Suffix}}</span>
-    <button class="button-plain {{if .BtnSize}}{{.BtnSize}}{{else}}button-small{{end}}" type="button" data-close-details>Cancel</button>
-    <button class="{{if .SubmitCls}}{{.SubmitCls}}{{else}}button-ink button-small danger{{end}}" type="submit"{{if .SubmitAria}} aria-label="{{.SubmitAria}}"{{end}}>{{.Submit}}</button>{{if .WithError}}
+    <span class="confirm-actions">
+      <button class="button-plain {{if .BtnSize}}{{.BtnSize}}{{else}}button-small{{end}}" type="button" data-close-details data-js-only>Cancel</button>
+      <button class="{{if .SubmitCls}}{{.SubmitCls}}{{else}}button-ink button-small danger{{end}}" type="submit"{{if .SubmitAria}} aria-label="{{.SubmitAria}}"{{end}}>{{.Submit}}</button>
+    </span>{{if .WithError}}
     <p class="warn-note" data-error hidden role="alert"></p>{{end}}
   </form>
 </details>
