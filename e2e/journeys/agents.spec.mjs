@@ -1073,17 +1073,29 @@ test("Agent Workspaces T-152b: local OpenBot two-way opt-in UI & per-agent Mixta
   await expect(optInDetails).toContainText("openbot.db");
   await checkViewAndCapture(owner, projectName, "t152b-01-openbot-twoway-optin");
 
-  // 2. Confirm opt-in two-way sync on local OpenBot -> shows Preview push, Switch to backup, & Advanced: client.toml.
+  // 2. Confirm opt-in two-way sync on local OpenBot -> shows Review changes, Switch to backup, & Advanced: client.toml.
   await optInDetails.getByRole("button", { name: "Confirm two-way sync" }).click();
   await expect(owner).toHaveURL(/\/agents\/openbot-local\?mode_updated=two-way/);
+  await expect(owner.locator(".flash")).toContainText("Two-way sync enabled. Review changes before sending whenever you're ready.");
   await expect(owner.locator("[data-agent-mode-pill]")).toContainText("Two-way sync");
-  await expect(owner.locator("[data-open-push-modal]")).toBeVisible();
+  const reviewBtn = owner.locator("[data-open-push-modal]");
+  await expect(reviewBtn).toBeVisible();
+  await expect(reviewBtn).toHaveText("Review changes");
   await expect(owner.getByRole("button", { name: "Switch to backup" })).toBeVisible();
   const clientTomlDetails = owner.locator("#agent-sync-controls details.cli-disclosure");
   await expect(clientTomlDetails).toBeVisible();
   await clientTomlDetails.locator("summary").click();
   await expect(clientTomlDetails).toContainText("allow_push = true");
   await expect(clientTomlDetails).toContainText("~/.openbot");
+
+  // Open push modal and verify plain-English "Review & send changes" modal title and "Nothing to send" button.
+  await reviewBtn.click();
+  const pushModal = owner.locator("[data-push-modal]");
+  await expect(pushModal).toBeVisible();
+  await expect(pushModal.locator("#push-modal-title")).toHaveText("Review & send changes");
+  await expect(pushModal.locator("[data-push-confirm]")).toHaveText("Nothing to send");
+  await pushModal.locator("[data-modal-close]").click();
+  await expect(pushModal).toBeHidden();
 
   // 3. Open ?tab=skills, verify Mixtape skills picker above skills.md, toggle checkboxes, save, and verify persisted state.
   await owner.locator(".agent-tabs a", { hasText: "Skills" }).click();
@@ -1110,5 +1122,208 @@ test("Agent Workspaces T-152b: local OpenBot two-way opt-in UI & per-agent Mixta
 
   await checkViewAndCapture(owner, projectName, "t152b-02-agent-skills-picker");
 
+  expect(cspViolations, "zero CSP violations").toEqual([]);
+});
+
+test("Agent Workspaces T-153: faithful OpenBot Bloub avatars, mobile scrolled tab bar framing & plain-English copy", async ({
+  owner,
+  world,
+}, testInfo) => {
+  const projectName = testInfo.project.name;
+  const cspViolations = [];
+  owner.on("console", (msg) => {
+    const txt = msg.text();
+    if (/content security policy/i.test(txt)) cspViolations.push(txt);
+  });
+
+  const workspaces = [
+    {
+      slug: "alfred",
+      toml: [
+        'provider = "openbot"',
+        'mode = "two-way"',
+        'display_name = "Alfred"',
+        'machine = "workstation"',
+        'avatar_color = "#a3a3a3"',
+        'avatar_variant = "bloub-squircle-heureux-plush"',
+        "",
+      ].join("\n"),
+      files: {
+        "INSTRUCTIONS.md": "# Alfred\n\nQuiet studio butler keeping schedules and briefs tidy.\n",
+        "memory/preferences.md": "# Preferences\n\nConcise morning summaries before 08:30.\n",
+        "routines/morning-brief.md": "# Morning Brief\n\nSchedule: 0 8 * * 1-5\n\nSummarize open tasks.\n",
+        "skills.md": "# Skills\n\n- `daily-brief`\n",
+        "mcp-servers.md": "# MCP Servers\n\n| Name | Transport | Endpoint / Command | Enabled | Status |\n|---|---|---|---|---|\n| github | http | https://mcp.example.test/github | true | connected |\n| calendar | http | https://mcp.example.test/cal | true | connected |\n",
+      },
+    },
+    {
+      slug: "durin",
+      toml: [
+        'provider = "openbot"',
+        'mode = "backup"',
+        'display_name = "Durin"',
+        'machine = "workstation"',
+        'avatar_color = "#8b5e3c"',
+        'avatar_variant = "bloub-hexagone-surpris-plush"',
+        "",
+      ].join("\n"),
+      files: {
+        "INSTRUCTIONS.md": "# Durin\n\nDeep-forge infrastructure and release guardian.\n",
+        "memory/infra.md": "# Infrastructure Notes\n\nAlways verify checksums before deploy.\n",
+        "routines/nightly-audit.md": "# Nightly Audit\n\nSchedule: 0 3 * * *\n\nCheck cluster drift.\n",
+        "skills.md": "# Skills\n\n- `release-check`\n",
+        "mcp-servers.md": "# MCP Servers\n\n| Name | Transport | Endpoint / Command | Enabled | Status |\n|---|---|---|---|---|\n| prometheus | http | https://mcp.example.test/prom | true | connected |\n",
+      },
+    },
+  ];
+
+  for (const ws of workspaces) {
+    const dir = path.join(world.knowledge, "workspaces", ws.slug);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "workspace.toml"), ws.toml, "utf8");
+    for (const [rel, content] of Object.entries(ws.files)) {
+      const dst = path.join(dir, rel);
+      fs.mkdirSync(path.dirname(dst), { recursive: true });
+      fs.writeFileSync(dst, content, "utf8");
+    }
+  }
+  git(world, world.knowledge, "add", "workspaces");
+  git(world, world.knowledge, "commit", "-m", "Seed T-153 Alfred and Durin OpenBot Bloub workspaces");
+
+  // Sync via paired machine so Hub snapshot cache picks up the newly seeded workspaces immediately.
+  const m = machine(world, "workstation");
+  const { code } = await pairCode(owner);
+  const pairRes = await m.mxtp("pair", world.url, code, "--machine", "workstation");
+  expect(pairRes.code, pairRes.out).toBe(0);
+  const machineToken = readClientToken(m.home);
+
+  for (const item of [
+    { slug: "alfred", color: "#a3a3a3", variant: "bloub-squircle-heureux-plush", instr: "# Alfred\n\nQuiet studio butler keeping schedules and briefs tidy.\n" },
+    { slug: "durin", color: "#8b5e3c", variant: "bloub-hexagone-surpris-plush", instr: "# Durin\n\nDeep-forge infrastructure and release guardian.\n" },
+  ]) {
+    const syncRes = await fetch(`${world.url}/api/agents/sync`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${machineToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        slug: item.slug,
+        snapshot: {
+          provider: "openbot",
+          external_id: `ext-${item.slug}`,
+          avatar_color: item.color,
+          avatar_variant: item.variant,
+          complete_inventory: false,
+          files: [{ rel_path: "INSTRUCTIONS.md", kind: "instruction", content: item.instr }],
+        },
+      }),
+    });
+    expect(syncRes.status, await syncRes.clone().text()).toBe(200);
+  }
+
+  // 1. Verify /agents list renders both Alfred & Durin with .has-bloub-avatar framing & real Bloub SVGs.
+  await owner.goto("/agents");
+  await expect(owner.locator('#agents-list a.agent-row[href="/agents/alfred"] .agent-row-icon.has-bloub-avatar')).toBeVisible();
+  await expect(owner.locator('#agents-list a.agent-row[href="/agents/durin"] .agent-row-icon.has-bloub-avatar')).toBeVisible();
+  for (const slug of ["alfred", "durin"]) {
+    const img = owner.locator(`#agents-list a.agent-row[href="/agents/${slug}"] img.agent-avatar-img`);
+    expect(await img.evaluate((el) => el.complete && el.naturalWidth > 0)).toBe(true);
+    const resp = await owner.request.get(`/agents/${slug}/avatar`);
+    expect(resp.status()).toBe(200);
+    expect(resp.headers()["content-security-policy"]).toBe("default-src 'none'; sandbox");
+    const svgText = await resp.text();
+    expect(svgText).toContain('viewBox="-158 -158 316 316"');
+    expect(svgText).toContain('radialGradient id="body"');
+  }
+
+  if (CAPTURE_PROOF && projectName === "desktop") {
+    fs.mkdirSync(PROOF_DIR, { recursive: true });
+    await owner.setViewportSize({ width: 1440, height: 900 });
+    await setTheme(owner, "dark");
+    await noSideScroll(owner);
+    await owner.screenshot({ path: path.join(PROOF_DIR, "t153-agents-list-desktop-dark.png"), fullPage: true });
+    await setTheme(owner, "light");
+    await owner.screenshot({ path: path.join(PROOF_DIR, "t153-agents-list-desktop-light.png"), fullPage: true });
+  }
+
+  // 2. Verify Alfred detail page: Bloub header avatar, Review changes button, Review & send changes modal,
+  //    and mobile 390x844 scrolled .tabs-scroll > .segmented enclosing MCP & Files cleanly.
+  await owner.goto("/agents/alfred");
+  await expect(owner.locator(".masthead .agent-detail-avatar.has-bloub-avatar img.agent-avatar-img")).toBeVisible();
+  await expect(owner.locator("[data-open-push-modal]")).toHaveText("Review changes");
+  await owner.locator("[data-open-push-modal]").click();
+  await expect(owner.locator("#push-modal-title")).toHaveText("Review & send changes");
+  await owner.locator("[data-push-modal] [data-modal-close]").click();
+
+  // Verify Durin detail page & enable two-way sync to check the exact flash banner copy.
+  await owner.goto("/agents/durin");
+  await expect(owner.locator(".masthead .agent-detail-avatar.has-bloub-avatar img.agent-avatar-img")).toBeVisible();
+  await owner.locator("details.agent-twoway-optin summary").click();
+  await owner.getByRole("button", { name: "Confirm two-way sync" }).click();
+  await expect(owner).toHaveURL(/\/agents\/durin\?mode_updated=two-way/);
+  await expect(owner.locator(".flash")).toContainText("Two-way sync enabled. Review changes before sending whenever you're ready.");
+  await expect(owner.locator("[data-open-push-modal]")).toHaveText("Review changes");
+
+  // 3. Mobile 390x844 horizontal tab-scroll border containment check on both Alfred & Durin.
+  const origVP = owner.viewportSize() || { width: 1440, height: 900 };
+  await owner.setViewportSize({ width: 390, height: 844 });
+  for (const slug of ["alfred", "durin"]) {
+    await owner.goto(`/agents/${slug}`);
+    const geom = await owner.evaluate(() => {
+      const scroller = document.querySelector(".tabs-scroll");
+      const seg = document.querySelector(".tabs-scroll > .segmented");
+      const tabs = Array.from(document.querySelectorAll(".tabs-scroll > .segmented .seg-tab"));
+      if (!scroller || !seg || tabs.length < 6) return null;
+      scroller.scrollLeft = scroller.scrollWidth;
+      const segRect = seg.getBoundingClientRect();
+      const mcpTab = tabs.find((t) => t.textContent && t.textContent.includes("MCP"));
+      const filesTab = tabs.find((t) => t.textContent && t.textContent.includes("Files"));
+      const mcpRect = mcpTab.getBoundingClientRect();
+      const filesRect = filesTab.getBoundingClientRect();
+      return {
+        segLeft: segRect.left,
+        segRight: segRect.right,
+        mcpLeft: mcpRect.left,
+        mcpRight: mcpRect.right,
+        filesLeft: filesRect.left,
+        filesRight: filesRect.right,
+        scrollLeft: scroller.scrollLeft,
+      };
+    });
+    expect(geom).not.toBeNull();
+    expect(geom.mcpLeft, `${slug} MCP left inside segmented`).toBeGreaterThanOrEqual(geom.segLeft - 0.5);
+    expect(geom.mcpRight, `${slug} MCP right inside segmented`).toBeLessThanOrEqual(geom.segRight + 0.5);
+    expect(geom.filesLeft, `${slug} Files left inside segmented`).toBeGreaterThanOrEqual(geom.segLeft - 0.5);
+    expect(geom.filesRight, `${slug} Files right inside segmented`).toBeLessThanOrEqual(geom.segRight + 0.5);
+
+    if (CAPTURE_PROOF && projectName === "desktop") {
+      await setTheme(owner, "dark");
+      await owner.evaluate(() => {
+        const scroller = document.querySelector(".tabs-scroll");
+        if (scroller) scroller.scrollLeft = scroller.scrollWidth;
+      });
+      await noSideScroll(owner);
+      await owner.screenshot({ path: path.join(PROOF_DIR, `t153-${slug}-phone-dark-scrolled.png`), fullPage: false });
+
+      await setTheme(owner, "light");
+      await owner.evaluate(() => {
+        const scroller = document.querySelector(".tabs-scroll");
+        if (scroller) scroller.scrollLeft = scroller.scrollWidth;
+      });
+      await noSideScroll(owner);
+      await owner.screenshot({ path: path.join(PROOF_DIR, `t153-${slug}-phone-light-scrolled.png`), fullPage: false });
+    }
+  }
+
+  if (CAPTURE_PROOF && projectName === "desktop") {
+    await owner.setViewportSize({ width: 1440, height: 900 });
+    for (const slug of ["alfred", "durin"]) {
+      await owner.goto(`/agents/${slug}`);
+      await setTheme(owner, "dark");
+      await noSideScroll(owner);
+      await owner.screenshot({ path: path.join(PROOF_DIR, `t153-${slug}-desktop-dark.png`), fullPage: false });
+    }
+  }
+
+  await owner.setViewportSize(origVP);
+  await setTheme(owner, "light");
   expect(cspViolations, "zero CSP violations").toEqual([]);
 });

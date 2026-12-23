@@ -420,7 +420,7 @@
       <li>
         <div class="agent-row-wrap{{if .JustImported}} just-added{{end}}">
           <a class="row agent-row" href="{{route $.Page.Base .Href}}">
-            <span class="agent-row-icon{{if .HasAvatar}} has-avatar{{else}} agent-prov-ico-{{.ProviderID}}{{end}}" aria-hidden="true">{{if .HasAvatar}}<img class="agent-avatar-img" src="{{route $.Page.Base .AvatarHref}}" alt="" width="36" height="36">{{else}}{{.Icon}}{{end}}</span>
+            <span class="agent-row-icon{{if .HasAvatar}} has-avatar{{if .AvatarIsBloub}} has-bloub-avatar{{end}}{{else}} agent-prov-ico-{{.ProviderID}}{{end}}" aria-hidden="true">{{if .HasAvatar}}<img class="agent-avatar-img" src="{{route $.Page.Base .AvatarHref}}" alt="" width="36" height="36">{{else}}{{.Icon}}{{end}}</span>
             <span class="row-main">
               <span class="row-title-line">
                 <span class="row-name">{{.DisplayName}}</span>

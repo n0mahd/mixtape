@@ -1208,7 +1208,7 @@
       renderPushModal();
     }).catch(function (err) {
       if (!pushState.open) return;
-      pushState.error = err.message || "Could not load push preview.";
+      pushState.error = err.message || "Could not load changes to review.";
       pushState.step = "error";
       renderPushModal();
     });
@@ -1237,7 +1237,7 @@
       var spin = el("div", "spinner");
       spin.setAttribute("aria-hidden", "true");
       box.appendChild(spin);
-      box.appendChild(el("div", "fetch-title", "Computing push preview for " + pushState.name + "…"));
+      box.appendChild(el("div", "fetch-title", "Checking changes for " + pushState.name + "…"));
       box.appendChild(el("div", "muted", "Checking conflicts, scanning for secrets, and binding PlanHash"));
       body.appendChild(box);
 
@@ -1249,7 +1249,7 @@
     }
 
     if (pushState.step === "error") {
-      var errBox = el("div", "marginalia warn-note agent-form-error", pushState.error || "Push preview failed.");
+      var errBox = el("div", "marginalia warn-note agent-form-error", pushState.error || "Could not check changes.");
       errBox.setAttribute("role", "alert");
       body.appendChild(errBox);
 
@@ -1265,7 +1265,7 @@
       var pSpin = el("div", "spinner");
       pSpin.setAttribute("aria-hidden", "true");
       pBox.appendChild(pSpin);
-      pBox.appendChild(el("div", "fetch-title", "Sending confirmed push to " + pushState.name + "…"));
+      pBox.appendChild(el("div", "fetch-title", "Sending changes to " + pushState.name + "…"));
       pBox.appendChild(el("div", "mono muted", pushState.data && pushState.data.plan_hash ? ("PlanHash " + String(pushState.data.plan_hash).slice(0, 16)) : ""));
       body.appendChild(pBox);
       return;
@@ -1374,7 +1374,7 @@
     foot.appendChild(cancelBtn);
 
     var footRight = el("div", "modal-foot-right");
-    var confirmBtn = el("button", "button-ink", items.length > 0 ? ("Confirm & push (" + String(items.length) + ")") : "Nothing to push");
+    var confirmBtn = el("button", "button-ink", items.length > 0 ? "Send changes" : "Nothing to send");
     confirmBtn.type = "button";
     confirmBtn.setAttribute("data-push-confirm", "1");
     confirmBtn.disabled = !d.can_execute || items.length === 0 || !d.plan_hash;

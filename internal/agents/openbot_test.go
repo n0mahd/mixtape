@@ -2227,9 +2227,9 @@ INSERT INTO projection_agents VALUES (
 );
 `, agentID, agentID, rawSeed, agentID))
 
-	wantVariant := coreagents.DeriveAvatarVariant(rawSeed, "210", agentID)
+	wantColor, wantVariant := coreagents.DeriveOpenBotBloubProfile(rawSeed, "210", "#3B82F6")
 
-	// 1. Discovery extracts normalized color and deterministic safe variant (never raw seed).
+	// 1. Discovery extracts normalized color and deterministic safe Bloub variant (never raw seed).
 	discovered, err := DiscoverOpenBotAgents(context.Background(), OpenBotCollectOptions{
 		DataDir:    dataDir,
 		SQLite3Bin: sqlite3Bin,
@@ -2237,8 +2237,11 @@ INSERT INTO projection_agents VALUES (
 	if err != nil {
 		t.Fatalf("DiscoverOpenBotAgents: %v", err)
 	}
-	if len(discovered) != 1 || discovered[0].AvatarColor != "#3b82f6" || discovered[0].AvatarVariant != wantVariant {
-		t.Fatalf("unexpected discovered avatar metadata: %+v (want color=#3b82f6 variant=%q)", discovered, wantVariant)
+	if len(discovered) != 1 || discovered[0].AvatarColor != wantColor || discovered[0].AvatarVariant != wantVariant {
+		t.Fatalf("unexpected discovered avatar metadata: %+v (want color=%q variant=%q)", discovered, wantColor, wantVariant)
+	}
+	if !strings.HasPrefix(discovered[0].AvatarVariant, "bloub-") {
+		t.Fatalf("expected OpenBot Bloub variant, got %q", discovered[0].AvatarVariant)
 	}
 	if strings.Contains(discovered[0].AvatarVariant, "SECRET") || strings.Contains(discovered[0].AvatarVariant, "9f8e") {
 		t.Fatalf("raw avatarSeed leaked into AvatarVariant: %q", discovered[0].AvatarVariant)
@@ -2272,8 +2275,8 @@ INSERT INTO projection_agents VALUES (
 	if !snap.AvatarSynced {
 		t.Fatalf("expected resolved single-agent OpenBot snapshot to set AvatarSynced=true")
 	}
-	if snap.AvatarColor != "#3b82f6" || snap.AvatarVariant != wantVariant {
-		t.Fatalf("snapshot avatar metadata = (%q, %q), want (#3b82f6, %q)", snap.AvatarColor, snap.AvatarVariant, wantVariant)
+	if snap.AvatarColor != wantColor || snap.AvatarVariant != wantVariant {
+		t.Fatalf("snapshot avatar metadata = (%q, %q), want (%q, %q)", snap.AvatarColor, snap.AvatarVariant, wantColor, wantVariant)
 	}
 	if snap.Avatar == nil || snap.Avatar.MIME != coreagents.AvatarMIMEPNG {
 		t.Fatalf("expected PNG Avatar payload, got %+v", snap.Avatar)
@@ -2371,6 +2374,83 @@ INSERT INTO projection_agents VALUES (
 	}
 	if snapWebP.Avatar == nil || snapWebP.Avatar.MIME != coreagents.AvatarMIMEWebP || !snapWebP.AvatarSynced {
 		t.Fatalf("expected WebP Avatar payload with AvatarSynced=true, got avatar=%+v synced=%v", snapWebP.Avatar, snapWebP.AvatarSynced)
+	}
+}
+
+func TestOpenBotBloubProfileDiscoveryAndSnapshot(t *testing.T) {
+	sqlite3Bin := requireSQLite3(t)
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, openbotDBFilename)
+
+	execSQLiteSeed(t, sqlite3Bin, dbPath, `
+CREATE TABLE projection_agents (
+  agent_id TEXT PRIMARY KEY,
+  agent_json TEXT,
+  updated_at TEXT
+);
+INSERT INTO projection_agents VALUES (
+  'agent-11111111-2222-3333-4444-555555555555',
+  '{"id":"agent-11111111-2222-3333-4444-555555555555","display_name":"Alfred","avatarColor":"#a3a3a3","avatarSeed":"mobile:2a8a95fb50fc466d9cf7c59d7c3bf8bd:face:555"}',
+  '2026-12-22T10:00:00Z'
+);
+INSERT INTO projection_agents VALUES (
+  'agent-66666666-7777-8888-9999-aaaaaaaaaaaa',
+  '{"id":"agent-66666666-7777-8888-9999-aaaaaaaaaaaa","display_name":"Durin","avatarColor":"#8b5e3c","avatarHue":30,"avatarSeed":"first-bot:face:75"}',
+  '2026-12-22T10:00:00Z'
+);
+INSERT INTO projection_agents VALUES (
+  'agent-bbbbbbbb-cccc-dddd-eeee-ffffffffffff',
+  '{"id":"agent-bbbbbbbb-cccc-dddd-eeee-ffffffffffff","display_name":"Hue Bot","avatarHue":30,"avatarSeed":"first-bot:face:75"}',
+  '2026-12-22T10:00:00Z'
+);
+`)
+
+	discovered, err := DiscoverOpenBotAgents(context.Background(), OpenBotCollectOptions{
+		DataDir:    dataDir,
+		SQLite3Bin: sqlite3Bin,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverOpenBotAgents: %v", err)
+	}
+	byName := make(map[string]coreagents.DiscoveredAgent, len(discovered))
+	for _, d := range discovered {
+		byName[d.DisplayName] = d
+		if strings.Contains(d.AvatarVariant, "2a8a95fb") || strings.Contains(d.AvatarVariant, "first-bot") {
+			t.Fatalf("raw avatarSeed leaked into AvatarVariant: %q", d.AvatarVariant)
+		}
+	}
+	if a := byName["Alfred"]; a.AvatarColor != "#a3a3a3" || a.AvatarVariant != "bloub-squircle-heureux-plush" {
+		t.Fatalf("Alfred discovery avatar = (%q, %q), want (#a3a3a3, bloub-squircle-heureux-plush)", a.AvatarColor, a.AvatarVariant)
+	}
+	if d := byName["Durin"]; d.AvatarColor != "#8b5e3c" || d.AvatarVariant != "bloub-hexagone-surpris-plush" {
+		t.Fatalf("Durin discovery avatar = (%q, %q), want (#8b5e3c, bloub-hexagone-surpris-plush)", d.AvatarColor, d.AvatarVariant)
+	}
+	if h := byName["Hue Bot"]; h.AvatarColor != "#f08a24" || h.AvatarVariant != "bloub-hexagone-surpris-plush" {
+		t.Fatalf("Hue Bot discovery avatar = (%q, %q), want (#f08a24, bloub-hexagone-surpris-plush)", h.AvatarColor, h.AvatarVariant)
+	}
+
+	alfredSnap, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir:    dataDir,
+		ExternalID: "agent-11111111-2222-3333-4444-555555555555",
+		SQLite3Bin: sqlite3Bin,
+	})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot(Alfred): %v", err)
+	}
+	if alfredSnap.AvatarColor != "#a3a3a3" || alfredSnap.AvatarVariant != "bloub-squircle-heureux-plush" {
+		t.Fatalf("Alfred snapshot avatar = (%q, %q)", alfredSnap.AvatarColor, alfredSnap.AvatarVariant)
+	}
+
+	durinSnap, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir:    dataDir,
+		ExternalID: "agent-66666666-7777-8888-9999-aaaaaaaaaaaa",
+		SQLite3Bin: sqlite3Bin,
+	})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot(Durin): %v", err)
+	}
+	if durinSnap.AvatarColor != "#8b5e3c" || durinSnap.AvatarVariant != "bloub-hexagone-surpris-plush" {
+		t.Fatalf("Durin snapshot avatar = (%q, %q)", durinSnap.AvatarColor, durinSnap.AvatarVariant)
 	}
 }
 
