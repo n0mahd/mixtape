@@ -1439,8 +1439,24 @@ test("Mobile 390x844 Board layout: collapsible filters, scrollable card header, 
         source_priority: 15,
       },
     ],
-    workstreams: [],
-    recent_done: [],
+    workstreams: Array.from({ length: 12 }, (_, idx) => ({
+      id: `T-156-${idx + 1}`,
+      project_id: "p-mob-a",
+      workstream_name: "Mobile Board",
+      title: `Viewport lock verification task ${idx + 1} for mobile Running tab scrolling`,
+      phase: idx < 4 ? "working" : "ready_for_review",
+      branch: `fix/t156-task-${idx + 1}`,
+      notes: "Ensures the Running list panel scrolls cleanly inside the locked viewport.",
+    })),
+    recent_done: Array.from({ length: 12 }, (_, idx) => ({
+      id: `T-150-${idx + 1}`,
+      project_id: "p-mob-a",
+      workstream_name: "Mobile Board",
+      title: `Completed mobile verification item ${idx + 1} for Done tab scrolling`,
+      pr_or_commit: `#${250 + idx}`,
+      notes: "Verified cleanly on mobile viewport.",
+      completed_at: `${idx + 1}h ago`,
+    })),
     active_locks: [
       {
         project_id: "p-mob-a",
@@ -1519,14 +1535,42 @@ test("Mobile 390x844 Board layout: collapsible filters, scrollable card header, 
       const card = mobile.locator('article[data-need-card][data-need-id="need-mob-wide-1"]');
       await expect(card).toBeVisible();
 
-      // 1. Zero horizontal document overflow with wide 900px HTML render + wide table + long code block.
-      const overflowInitial = await mobile.evaluate(() => ({
-        scrollWidth: document.documentElement.scrollWidth,
-        innerWidth: window.innerWidth,
-      }));
-      expect(overflowInitial.scrollWidth, "mobile initial scrollWidth must not exceed innerWidth").toBeLessThanOrEqual(
-        overflowInitial.innerWidth,
-      );
+      // 1. Zero horizontal AND zero vertical outer document scroll (strict viewport lock).
+      const assertViewportLocked = async (label) => {
+        const metrics = await mobile.evaluate(() => {
+          const bar = document.querySelector(".mobile-bar");
+          const dock = document.querySelector('article[data-need-card][data-need-id="need-mob-wide-1"] footer.board-reply-dock');
+          const barRect = bar ? bar.getBoundingClientRect() : null;
+          const dockRect = dock ? dock.getBoundingClientRect() : null;
+          return {
+            scrollWidth: document.documentElement.scrollWidth,
+            innerWidth: window.innerWidth,
+            scrollHeight: document.documentElement.scrollHeight,
+            innerHeight: window.innerHeight,
+            scrollY: window.scrollY,
+            barTop: barRect ? barRect.top : null,
+            dockTop: dockRect ? dockRect.top : null,
+            dockBottom: dockRect ? dockRect.bottom : null,
+          };
+        });
+        expect(metrics.scrollWidth, `${label}: scrollWidth must not exceed innerWidth`).toBeLessThanOrEqual(
+          metrics.innerWidth,
+        );
+        expect(metrics.scrollHeight, `${label}: scrollHeight must not exceed innerHeight (zero outer vertical scroll)`).toBeLessThanOrEqual(
+          metrics.innerHeight,
+        );
+        expect(metrics.scrollY, `${label}: window.scrollY must stay 0`).toBe(0);
+        expect(metrics.barTop, `${label}: .mobile-bar must stay pinned at top`).toBeGreaterThanOrEqual(0);
+        expect(metrics.barTop, `${label}: .mobile-bar top must stay <= 6`).toBeLessThanOrEqual(6);
+        if (metrics.dockTop !== null && metrics.dockBottom !== null) {
+          expect(metrics.dockTop, `${label}: footer.board-reply-dock top must be inside viewport`).toBeGreaterThanOrEqual(0);
+          expect(metrics.dockBottom, `${label}: footer.board-reply-dock bottom must be inside viewport`).toBeLessThanOrEqual(
+            metrics.innerHeight,
+          );
+        }
+      };
+
+      await assertViewportLocked("mobile initial load");
 
       // 2. Top strip has .board-filter-form collapsed by default; tapping [data-mobile-filter-toggle] expands cleanly without overlap.
       const filterForm = mobile.locator("#board-filter-form");
@@ -1577,6 +1621,7 @@ test("Mobile 390x844 Board layout: collapsible filters, scrollable card header, 
       );
       expect(scrollMetrics.dockTopDelta, ".board-reply-dock top must stay pinned").toBeLessThanOrEqual(1);
       expect(scrollMetrics.dockBottomDelta, ".board-reply-dock bottom must stay pinned").toBeLessThanOrEqual(1);
+      await assertViewportLocked("mobile scrolled bottom");
 
       await mobile.screenshot({ path: path.join(proofDir, "board-mobile-needs-scrolled-dark.png"), fullPage: false });
 
@@ -1651,6 +1696,56 @@ test("Mobile 390x844 Board layout: collapsible filters, scrollable card header, 
       await mobile.emulateMedia({ colorScheme: "light" });
       await mobile.waitForTimeout(150);
       await mobile.screenshot({ path: path.join(proofDir, "board-mobile-needs-light.png"), fullPage: false });
+      await mobile.emulateMedia({ colorScheme: "dark" });
+      await mobile.waitForTimeout(100);
+
+      // 5. Clicking mobile hamburger .rail-toggle opens #nav-rail visibly on top of the locked Board viewport, then closes cleanly.
+      const railToggle = mobile.locator(".rail-toggle");
+      const navRail = mobile.locator("#nav-rail");
+      await expect(railToggle).toBeVisible();
+      await railToggle.click();
+      await expect(railToggle).toHaveAttribute("aria-expanded", "true");
+      await expect(navRail).toBeVisible();
+      await mobile.waitForTimeout(250);
+      const railBox = await navRail.boundingBox();
+      expect(railBox, "#nav-rail bounding box must exist when open").not.toBeNull();
+      expect(railBox.x, "#nav-rail must slide into view at x=0").toBeGreaterThanOrEqual(-1);
+      expect(railBox.width, "#nav-rail must have visible width").toBeGreaterThan(200);
+      expect(railBox.height, "#nav-rail must fill viewport height").toBeGreaterThan(700);
+      await mobile.screenshot({ path: path.join(proofDir, "board-mobile-nav-open-dark.png"), fullPage: false });
+
+      await mobile.locator(".rail-close").click();
+      await expect(railToggle).toHaveAttribute("aria-expanded", "false");
+      await mobile.waitForTimeout(250);
+
+      // 6. Switching to Running and Done tabs scrolls their .board-list-panel cleanly while keeping outer viewport locked.
+      for (const tabName of ["running", "done"]) {
+        await mobile.locator(`[data-board-tab="${tabName}"]`).click();
+        await mobile.waitForTimeout(150);
+        const panelScroll = await mobile.evaluate((tab) => {
+          const panel = document.querySelector(`.board-list-panel[data-tab-panel="${tab}"]`);
+          if (!panel) return { found: false };
+          const canScroll = panel.scrollHeight > panel.clientHeight;
+          panel.scrollTop = panel.scrollHeight;
+          const scrolled = panel.scrollTop;
+          panel.scrollTop = 0;
+          return {
+            found: true,
+            canScroll,
+            scrolled,
+            docScrollHeight: document.documentElement.scrollHeight,
+            innerHeight: window.innerHeight,
+            scrollY: window.scrollY,
+          };
+        }, tabName);
+        expect(panelScroll.found, `${tabName} .board-list-panel must exist`).toBe(true);
+        expect(panelScroll.canScroll, `${tabName} .board-list-panel must be scrollable`).toBe(true);
+        expect(panelScroll.scrolled, `${tabName} .board-list-panel must scroll vertically`).toBeGreaterThan(40);
+        expect(panelScroll.docScrollHeight, `${tabName} outer document must stay locked`).toBeLessThanOrEqual(
+          panelScroll.innerHeight,
+        );
+        expect(panelScroll.scrollY, `${tabName} window.scrollY must stay 0`).toBe(0);
+      }
 
       expect(mobileProblems, "zero console/page errors on mobile board").toEqual([]);
     },
