@@ -198,3 +198,145 @@ func TestLaunchURLValidationAndBrowserPicking(t *testing.T) {
 		t.Fatalf("expected AlreadyRunning=true, got %+v err=%v", launched2, err)
 	}
 }
+
+func TestLaunchArdiaAndHeadlessFlags(t *testing.T) {
+	home := t.TempDir()
+
+	// macOS Ardia app bundle discovery.
+	macArdia := filepath.Join(home, "Applications", "Ardia.app", "Contents", "MacOS", "Ardia")
+	if err := os.MkdirAll(filepath.Dir(macArdia), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(macArdia, []byte("#!/bin/sh\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(macArdia, 0o700); err != nil { // #nosec G302 -- test executable
+		t.Fatal(err)
+	}
+	foundMac, okMac := FindChromiumBinary(home, OSMacOS, BrowserArdia)
+	if !okMac || foundMac != macArdia {
+		t.Fatalf("FindChromiumBinary(OSMacOS, BrowserArdia) = (%q, %v), want (%q, true)", foundMac, okMac, macArdia)
+	}
+
+	// Verify default search order keeps Chrome, Chromium, Brave, Edge ahead of Ardia.
+	wantOrder := []Browser{BrowserChrome, BrowserChromium, BrowserBrave, BrowserEdge, BrowserArdia}
+	if len(chromiumSearchOrder) != len(wantOrder) {
+		t.Fatalf("chromiumSearchOrder = %v, want %v", chromiumSearchOrder, wantOrder)
+	}
+	for i, w := range wantOrder {
+		if chromiumSearchOrder[i] != w {
+			t.Fatalf("chromiumSearchOrder[%d] = %v, want %v (full=%v)", i, chromiumSearchOrder[i], w, chromiumSearchOrder)
+		}
+	}
+
+	// Linux Ardia discovery via ~/.local/bin/ardia.
+	binDir := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(binDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+
+	ardiaBin := filepath.Join(binDir, "ardia")
+	if err := os.WriteFile(ardiaBin, []byte("#!/bin/sh\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(ardiaBin, 0o700); err != nil { // #nosec G302 -- test executable
+		t.Fatal(err)
+	}
+	foundLin, okLin := FindChromiumBinary(home, OSLinux, BrowserArdia)
+	if !okLin || foundLin != ardiaBin {
+		t.Fatalf("FindChromiumBinary(OSLinux, BrowserArdia) = (%q, %v), want (%q, true)", foundLin, okLin, ardiaBin)
+	}
+
+	// When Chrome is also installed, Chrome stays preferred by default unless --browser ardia or configured.
+	chromeBin := filepath.Join(binDir, "google-chrome")
+	if err := os.WriteFile(chromeBin, []byte("#!/bin/sh\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(chromeBin, 0o700); err != nil { // #nosec G302 -- test executable
+		t.Fatal(err)
+	}
+	bDefault, _, err := PickChromiumBrowser(home, OSLinux, nil, nil)
+	if err != nil || bDefault != BrowserChrome {
+		t.Fatalf("PickChromiumBrowser(default with Chrome+Ardia) = (%v, %v), want chrome", bDefault, err)
+	}
+	bConfigured, _, err := PickChromiumBrowser(home, OSLinux, nil, []string{"ardia"})
+	if err != nil || bConfigured != BrowserArdia {
+		t.Fatalf("PickChromiumBrowser(configured ardia) = (%v, %v), want ardia", bConfigured, err)
+	}
+	prefArdia := BrowserArdia
+	bPref, pPref, err := PickChromiumBrowser(home, OSLinux, &prefArdia, nil)
+	if err != nil || bPref != BrowserArdia || pPref != ardiaBin {
+		t.Fatalf("PickChromiumBrowser(preferred ardia) = (%v, %q, %v), want ardia", bPref, pPref, err)
+	}
+
+	// Headless launch appends headless flags and NEVER appends --no-sandbox by default.
+	profDir := SinkProfileDir(filepath.Join(home, "state"))
+	var headlessArgs []string
+	calls := 0
+	_, err = LaunchSinkBrowser(context.Background(), LaunchOptions{
+		Home:         home,
+		ProfileDir:   profDir,
+		Port:         9344,
+		OS:           OSLinux,
+		Preferred:    &prefArdia,
+		Headless:     true,
+		ReadyTimeout: time.Second,
+		PollStep:     5 * time.Millisecond,
+		CDPVersion: func(_ context.Context, _ uint16) (Version, error) {
+			calls++
+			if calls == 1 {
+				return Version{}, errors.New("not ready")
+			}
+			return Version{Browser: "Ardia/1.0"}, nil
+		},
+		Spawn: func(_ string, args []string) error {
+			headlessArgs = append([]string(nil), args...)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("LaunchSinkBrowser(Headless=true): %v", err)
+	}
+	joined := strings.Join(headlessArgs, " ")
+	for _, want := range []string{"--headless=new", "--disable-gpu", "--disable-dev-shm-usage"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("headless launch missing %s: %v", want, headlessArgs)
+		}
+	}
+	if strings.Contains(joined, "--no-sandbox") {
+		t.Fatalf("headless launch must NOT include --no-sandbox by default: %v", headlessArgs)
+	}
+
+	// Explicit NoSandbox=true appends --no-sandbox.
+	var noSandboxArgs []string
+	calls = 0
+	_, err = LaunchSinkBrowser(context.Background(), LaunchOptions{
+		Home:         home,
+		ProfileDir:   profDir,
+		Port:         9345,
+		OS:           OSLinux,
+		Preferred:    &prefArdia,
+		Headless:     true,
+		NoSandbox:    true,
+		ReadyTimeout: time.Second,
+		PollStep:     5 * time.Millisecond,
+		CDPVersion: func(_ context.Context, _ uint16) (Version, error) {
+			calls++
+			if calls == 1 {
+				return Version{}, errors.New("not ready")
+			}
+			return Version{Browser: "Ardia/1.0"}, nil
+		},
+		Spawn: func(_ string, args []string) error {
+			noSandboxArgs = append([]string(nil), args...)
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("LaunchSinkBrowser(NoSandbox=true): %v", err)
+	}
+	if !strings.Contains(strings.Join(noSandboxArgs, " "), "--no-sandbox") {
+		t.Fatalf("explicit NoSandbox=true missing --no-sandbox: %v", noSandboxArgs)
+	}
+}

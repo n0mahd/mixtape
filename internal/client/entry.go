@@ -246,7 +246,7 @@ func dispatchClient(ctx context.Context, paths Paths, args []string, stdin io.Re
 		return 0, runMachinesCmd(ctx, paths, rest, stdout, stderr)
 	case "cookies":
 		if isLocalCookieSubcmd(rest) {
-			return 0, runLocalCookiesCLI(ctx, paths, rest, stdout)
+			return 0, runLocalCookiesCLIWithIO(ctx, paths, rest, stdin, stdout, stderr)
 		}
 		cli, err := LoadCLIConfig(paths.CLI)
 		if err != nil {

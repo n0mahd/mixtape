@@ -23,7 +23,7 @@ func isHelpRequest(args []string) bool {
 		if w == "-h" || w == "--help" {
 			return true
 		}
-		if slices.Contains(adminValueFlags, w) || slices.Contains(boardValueFlags, w) {
+		if slices.Contains(adminValueFlags, w) || slices.Contains(boardValueFlags, w) || slices.Contains(cookiesValueFlags, w) {
 			i++
 		}
 	}
@@ -81,7 +81,7 @@ func printNounHelp(w io.Writer, noun string, rest []string) bool {
 	case "machines":
 		writeLine(w, "usage: mxtp machines [list | add <user@host> | track <name> | remove <name-or-id>]")
 	case "cookies":
-		writeLine(w, "usage: mxtp cookies enable|disable|status|doctor|sync|discover|launch|list|revoke|off|revoke-all [--json]")
+		printCookiesHelp(w, rest)
 	case "skills":
 		if firstHelpSubcommand(rest) == "propose" {
 			writeLine(w, skillProposeUsage)
@@ -156,6 +156,35 @@ func firstHelpSubcommand(args []string) string {
 		return ""
 	}
 	return strings.TrimSpace(args[0])
+}
+
+func printCookiesHelp(w io.Writer, args []string) {
+	verb := firstHelpSubcommand(args)
+	switch verb {
+	case "launch":
+		writeLine(w, `usage: mxtp cookies launch [--browser B] [--port N] [--url U] [--headless] [--no-sandbox] [--json]
+
+Options:
+  --browser B      Preferred Chromium sink browser (chrome, chromium, brave, edge, ardia)
+  --port N         Loopback DevTools port (default: [cookies].cdp-port or 9223)
+  --url U          Optional starting http:// or https:// URL
+  --headless       Run headless (--headless=new --disable-gpu --disable-dev-shm-usage)
+  --no-sandbox     Pass --no-sandbox (explicit opt-in for Linux containers only; never enabled by default)
+  --json           Print launch metadata as JSON`)
+	case "browser-mcp":
+		writeLine(w, `usage: mxtp cookies browser-mcp [--cdp-port N] [--state-file PATH] [--listen ADDR] [--auth-token-file PATH] [--hub-host HOST]
+
+Starts a pure-Go cookie-blind, zero-JS-execution MCP server over stdio (default) or HTTP (--listen).
+
+Options:
+  --cdp-port N           Loopback sink DevTools port (default: [cookies].cdp-port or 9223)
+  --state-file PATH      Live cookies.json allowlist file (default: ~/.local/state/mixtape-client/cookies.json)
+  --listen ADDR          Optional HTTP listen address (e.g. 127.0.0.1:9225; empty = stdio)
+  --auth-token-file PATH 0600 regular file with Bearer token (required when --listen is non-loopback)
+  --hub-host HOST        Mixtape Hub hostname to always block (default: derived from client.toml)`)
+	default:
+		writeLine(w, "usage: mxtp cookies enable|disable|status|doctor|sync|discover|launch|browser-mcp|list|revoke|off|revoke-all [--json]")
+	}
 }
 
 func printRoutinesHelp(w io.Writer, args []string) {

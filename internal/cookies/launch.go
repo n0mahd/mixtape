@@ -35,6 +35,7 @@ var chromiumSearchOrder = []Browser{
 	BrowserChromium,
 	BrowserBrave,
 	BrowserEdge,
+	BrowserArdia,
 }
 
 func linuxChromiumBins(browser Browser) []string {
@@ -47,7 +48,9 @@ func linuxChromiumBins(browser Browser) []string {
 		return []string{"brave-browser", "brave"}
 	case BrowserEdge:
 		return []string{"microsoft-edge-stable", "microsoft-edge"}
-	case BrowserArc, BrowserDia, BrowserArdia, BrowserFirefox, BrowserZen, BrowserLibreWolf, BrowserFloorp, BrowserSafari:
+	case BrowserArdia:
+		return []string{"ardia"}
+	case BrowserArc, BrowserDia, BrowserFirefox, BrowserZen, BrowserLibreWolf, BrowserFloorp, BrowserSafari:
 		return nil
 	default:
 		return nil
@@ -64,7 +67,9 @@ func macosChromiumApps(browser Browser) []string {
 		return []string{"Brave Browser.app/Contents/MacOS/Brave Browser"}
 	case BrowserEdge:
 		return []string{"Microsoft Edge.app/Contents/MacOS/Microsoft Edge"}
-	case BrowserArc, BrowserDia, BrowserArdia, BrowserFirefox, BrowserZen, BrowserLibreWolf, BrowserFloorp, BrowserSafari:
+	case BrowserArdia:
+		return []string{"Ardia.app/Contents/MacOS/Ardia"}
+	case BrowserArc, BrowserDia, BrowserFirefox, BrowserZen, BrowserLibreWolf, BrowserFloorp, BrowserSafari:
 		return nil
 	default:
 		return nil
@@ -140,7 +145,7 @@ func PickChromiumBrowser(home string, osKind OS, preferred *Browser, configured 
 	if preferred != nil {
 		b := *preferred
 		if b.Family() != BrowserFamilyChromium || (len(linuxChromiumBins(b)) == 0 && len(macosChromiumApps(b)) == 0) {
-			return "", "", fmt.Errorf("%s can't be launched as a cookie sink; use Chrome, Chromium, Brave or Edge", b.DisplayName())
+			return "", "", fmt.Errorf("%s can't be launched as a cookie sink; use Chrome, Chromium, Brave, Edge or Ardia", b.DisplayName())
 		}
 		bin, ok := FindChromiumBinary(home, osKind, b)
 		if !ok {
@@ -167,7 +172,7 @@ func PickChromiumBrowser(home string, osKind OS, preferred *Browser, configured 
 			return b, bin, nil
 		}
 	}
-	return "", "", errors.New("no Chromium browser (Chrome, Chromium, Brave or Edge) was found on this machine; install one to receive synced cookies")
+	return "", "", errors.New("no Chromium browser (Chrome, Chromium, Brave, Edge or Ardia) was found on this machine; install one to receive synced cookies")
 }
 
 // SinkProfileDir returns the dedicated 0700 profile directory under stateDir for
@@ -200,6 +205,8 @@ type LaunchOptions struct {
 	Preferred    *Browser
 	Configured   []string
 	URL          string
+	Headless     bool
+	NoSandbox    bool
 	ReadyTimeout time.Duration
 	PollStep     time.Duration
 	CDPVersion   func(ctx context.Context, port uint16) (Version, error)
@@ -258,6 +265,12 @@ func LaunchSinkBrowser(ctx context.Context, opts LaunchOptions) (Launched, error
 		fmt.Sprintf("--user-data-dir=%s", opts.ProfileDir),
 		"--no-first-run",
 		"--no-default-browser-check",
+	}
+	if opts.Headless {
+		args = append(args, "--headless=new", "--disable-gpu", "--disable-dev-shm-usage")
+	}
+	if opts.NoSandbox {
+		args = append(args, "--no-sandbox")
 	}
 	if startURL != "" {
 		args = append(args, startURL)
