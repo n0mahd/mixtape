@@ -2199,3 +2199,285 @@ test("Board Quote & Cite (T-157): native T3 citation serialization, summary bloc
     await owner.emulateMedia({ colorScheme: null });
   }
 });
+
+test("Work Board ?embed=1: chromeless mode, strict-origin postMessage bridge, theme toggle, zero CSP violations, and visual proof", async ({
+  owner,
+  browser,
+  world,
+}, testInfo) => {
+  const embedProofDir = "/tmp/t158a-proof";
+  fs.mkdirSync(embedProofDir, { recursive: true });
+
+  const embedBox = await pairMachine(owner, world, "embed-box");
+  const clientToml = fs.readFileSync(path.join(embedBox.machine.home, ".config/mixtape/client.toml"), "utf8");
+  const idMatch = clientToml.match(/^client_id\s*=\s*"([^"]+)"/m);
+  if (!idMatch) throw new Error("missing client_id in client.toml");
+  const embedClientId = idMatch[1];
+
+  const now = Math.floor(Date.now() / 1000);
+  const ctxObj = {
+    thread_id: "thread-embed-1",
+    total_turns: 3,
+    messages: [
+      {
+        id: "em-1",
+        role: "user",
+        text: "Retire the duplicate v1 Shadow-DOM Board and share the unified Work Board via ?embed=1.",
+        created_at: "8m ago",
+      },
+      {
+        id: "em-2",
+        role: "assistant",
+        text: "Extracted `webviews.BuildBoardPage`, wired `/__mixtape__/board` + `/__mixtape__/static/*`, and added `build_id` auto-reload.",
+        created_at: "4m ago",
+      },
+      {
+        id: "em-3",
+        role: "assistant",
+        text: [
+          "### Unified Embedded Work Board Ready",
+          "",
+          "The T3 Code overlay now embeds the **single shared Work Board** directly with full Quote & Cite support and zero duplicate JS view models.",
+          "",
+          "| Surface | Route | Frame Policy |",
+          "| --- | --- | --- |",
+          "| Mixtape Hub | `/board` | `frame-ancestors 'none'` |",
+          "| Local Overlay | `/__mixtape__/board?embed=1` | `t3code://app` + loopback |",
+          "",
+          "Ready to merge Slice 1?",
+        ].join("\n"),
+        created_at: "1m ago",
+      },
+    ],
+  };
+  const ctxRaw = JSON.stringify(ctxObj);
+  const ctxSHA = sha256Hex(ctxRaw);
+
+  const report = {
+    schema_version: 1,
+    machine_id: "embed-box",
+    machine_name: "embed-box",
+    environment_id: "env-embed-1",
+    collected_at: now,
+    remote_actions_enabled: false,
+    projects: [
+      { project_id: "p-embed", title: "mixtape", repo_name: "mixtape", has_board_md: true },
+    ],
+    threads: [
+      {
+        thread_id: "thread-embed-1",
+        project_id: "p-embed",
+        title: "Ship shared embeddable Work Board?",
+        status: "waiting_on_you",
+        branch: "feat/t158a-shared-overlay-work-board",
+        updated_at: "1m ago",
+        subagent_counts: { running: 0, completed: 1, failed: 0, total: 1 },
+        pull_requests: [],
+        blockers: [],
+        previews: [],
+        context_ref: {
+          sha256: ctxSHA,
+          message_count: ctxObj.messages.length,
+          byte_len: Buffer.byteLength(ctxRaw, "utf8"),
+        },
+      },
+    ],
+    waiting_on_you: [
+      {
+        id: "need-embed-1",
+        machine_id: "embed-box",
+        machine_name: "embed-box",
+        environment_id: "env-embed-1",
+        project_title: "mixtape",
+        thread_id: "thread-embed-1",
+        headline: "Ship shared embeddable Work Board?",
+        context_snippet: "Unified Work Board ready for review.",
+        kind: "assistant_question",
+        choices: ["Ship it", "Hold for review"],
+        can_reply_via_cli: true,
+        previews: [],
+        context_ref: {
+          sha256: ctxSHA,
+          message_count: ctxObj.messages.length,
+          byte_len: Buffer.byteLength(ctxRaw, "utf8"),
+        },
+        updated_at: "1m ago",
+        source_priority: 10,
+      },
+    ],
+    workstreams: [
+      {
+        id: "T-158a",
+        project_id: "p-embed",
+        workstream_name: "Unified Board",
+        title: "Shared embeddable Work Board (?embed=1)",
+        phase: "working",
+        thread_ref: "thread-embed-1",
+        branch: "feat/t158a-shared-overlay-work-board",
+      },
+    ],
+    recent_done: [],
+  };
+
+  const postRep = await owner.request.post("/api/board/report", {
+    headers: { Authorization: `Bearer ${embedBox.token}`, "Content-Type": "application/json" },
+    data: JSON.stringify(report),
+  });
+  expect(postRep.status(), await postRep.text()).toBe(200);
+
+  const putCtx = await owner.request.put(`/api/board/contexts/${ctxSHA}`, {
+    headers: { Authorization: `Bearer ${embedBox.token}`, "Content-Type": "application/json" },
+    data: ctxRaw,
+  });
+  expect(putCtx.status(), await putCtx.text()).toBe(200);
+
+  await withContext(
+    browser,
+    {
+      baseURL: world.url,
+      viewport: { width: 1280, height: 800 },
+      userAgent: `Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 MixtapeDesktop/2 MixtapeClient/${embedClientId}`,
+      storageState: await owner.context().storageState(),
+    },
+    async ({ page: emb }) => {
+      const problems = watchConsole(emb);
+      const cspViolations = [];
+      let hubActionPosts = 0;
+      emb.on("request", (req) => {
+        if (req.method() === "POST" && new URL(req.url()).pathname === "/board/action") {
+          hubActionPosts++;
+        }
+      });
+
+      await emb.goto("/board?embed=1&theme=dark&project=mixtape");
+      await emb.evaluate(() => {
+        document.addEventListener("securitypolicyviolation", (e) => {
+          window.__embedCSPViolations = window.__embedCSPViolations || [];
+          window.__embedCSPViolations.push(e.violatedDirective);
+        });
+        return document.fonts.ready;
+      });
+
+      // 1. Chromeless assertions + zero inline styles.
+      await expect(emb.locator("#nav-rail")).toHaveCount(0);
+      await expect(emb.locator(".mobile-bar")).toHaveCount(0);
+      await expect(emb.locator("html.board-embed")).toHaveAttribute("data-theme", "dark");
+      await expect(emb.locator("#board-root")).toHaveAttribute("data-board-embed", "1");
+
+      const card = emb.locator('article[data-need-card][data-need-id="need-embed-1"]');
+      await expect(card).toBeVisible();
+      await expect(card).toHaveAttribute("data-is-this-machine", "1");
+      await expect(emb.locator("[data-board-new-chat]")).toBeVisible();
+      await expect(card.locator("[data-board-open-thread]")).toBeVisible();
+      await expect(card.locator("details.board-earlier-fold")).toBeVisible();
+
+      // Expand Earlier in thread & attach a Quote & Cite chip for full visual proof.
+      await card.locator("details.board-earlier-fold summary").click();
+      await expect(card.locator("details.board-earlier-fold")).toHaveAttribute("open", "");
+      await selectSubstringInLocator(card.locator(".board-md[data-need-body]"), "single shared Work Board");
+      const qPrompt = card.locator("[data-quote-prompt]");
+      await expect(qPrompt).toBeVisible();
+      await qPrompt.locator("[data-quote-comment]").click();
+      const qCommentInput = card.locator("input.board-quote-comment-input").first();
+      await qCommentInput.fill("Looks clean — zero duplicate v1 code");
+      await qCommentInput.blur();
+      await expect(card.locator(".board-quote-chip")).toHaveCount(1);
+
+      const initialMetrics = await emb.evaluate(() => ({
+        inlineStyles: document.querySelectorAll("[style]").length,
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        csp: window.__embedCSPViolations || [],
+      }));
+      expect(initialMetrics.inlineStyles).toBe(0);
+      expect(initialMetrics.scrollWidth).toBeLessThanOrEqual(initialMetrics.innerWidth);
+      expect(initialMetrics.csp).toEqual([]);
+
+      if (testInfo.project.name === "desktop") {
+        await emb.screenshot({ path: path.join(embedProofDir, "embed-dark.png"), fullPage: false });
+      }
+
+      // 2. Theme toggle via strict-origin postMessage (Dark -> Light) with zero el.style.*!
+      await emb.evaluate(() => {
+        window.postMessage({ type: "mixtape-board:theme", theme: "light" }, window.location.origin);
+      });
+      await expect(emb.locator("html.board-embed")).toHaveAttribute("data-theme", "light");
+      await emb.waitForTimeout(150);
+      const lightNonEmptyStyles = await emb.evaluate(() =>
+        Array.from(document.querySelectorAll("[style]"))
+          .map((el) => (el.getAttribute("style") || "").trim())
+          .filter(Boolean),
+      );
+      expect(lightNonEmptyStyles).toEqual([]);
+
+      if (testInfo.project.name === "desktop") {
+        await emb.screenshot({ path: path.join(embedProofDir, "embed-light.png"), fullPage: false });
+      }
+
+      // 3. Narrow overlay pane (760x700 Dark) visual proof.
+      await emb.evaluate(() => {
+        window.postMessage({ type: "mixtape-board:theme", theme: "dark" }, window.location.origin);
+      });
+      await expect(emb.locator("html.board-embed")).toHaveAttribute("data-theme", "dark");
+      await emb.setViewportSize({ width: 760, height: 700 });
+      await emb.waitForTimeout(100);
+      const narrowMetrics = await emb.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+        nonEmptyStyles: Array.from(document.querySelectorAll("[style]"))
+          .map((el) => (el.getAttribute("style") || "").trim())
+          .filter(Boolean),
+        csp: window.__embedCSPViolations || [],
+      }));
+      expect(narrowMetrics.scrollWidth).toBeLessThanOrEqual(narrowMetrics.innerWidth);
+      expect(narrowMetrics.nonEmptyStyles).toEqual([]);
+      expect(narrowMetrics.csp).toEqual([]);
+
+      if (testInfo.project.name === "desktop") {
+        await emb.screenshot({ path: path.join(embedProofDir, "embed-narrow-dark.png"), fullPage: false });
+      }
+
+      // 4. Verify + New chat, Open thread, and local reply postMessage bridge (zero POST /board/action!).
+      await emb.evaluate(() => {
+        window.__capturedBoardMsgs = [];
+        window.addEventListener("message", (event) => {
+          if (event.origin !== window.location.origin) return;
+          const d = event.data;
+          if (!d || typeof d !== "object" || typeof d.type !== "string") return;
+          if (d.type === "mixtape-board:new-chat" || d.type === "mixtape-board:open-thread" || d.type === "mixtape-board:action") {
+            window.__capturedBoardMsgs.push(d);
+          }
+          if (d.type === "mixtape-board:action" && d.requestId) {
+            window.postMessage(
+              { type: "mixtape-board:action-result", requestId: d.requestId, ok: true },
+              window.location.origin,
+            );
+          }
+        });
+      });
+
+      await emb.locator("[data-board-new-chat]").click();
+      await card.locator("[data-board-open-thread]").click();
+      await card.locator("button.board-send-btn").click();
+      await expect(emb.locator("[data-board-calm]")).toBeVisible();
+      await expect(emb.locator("[data-session-sent-log]")).toContainText("single shared Work Board");
+
+      const captured = await emb.evaluate(() => window.__capturedBoardMsgs || []);
+      expect(captured.some((m) => m.type === "mixtape-board:new-chat")).toBe(true);
+      expect(
+        captured.some(
+          (m) => m.type === "mixtape-board:open-thread" && m.envId === "env-embed-1" && m.threadId === "thread-embed-1",
+        ),
+      ).toBe(true);
+      const actionMsg = captured.find((m) => m.type === "mixtape-board:action");
+      expect(actionMsg).toBeTruthy();
+      expect(actionMsg.payload.type).toBe("reply_thread");
+      expect(actionMsg.payload.thread_id).toBe("thread-embed-1");
+      expect(actionMsg.payload.message).toContain("t3-citation://v1/env-embed-1/thread-embed-1/em-3");
+      expect(hubActionPosts).toBe(0);
+
+      expect(cspViolations).toEqual([]);
+      expect(problems).toEqual([]);
+    },
+  );
+});

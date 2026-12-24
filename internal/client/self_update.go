@@ -596,6 +596,7 @@ func settleUpdate(layout UpdateLayout, rec UpdateState, onSettled func()) {
 	if err := rec.Save(layout.State); err == nil {
 		pruneOldBuilds(layout)
 	}
+	refreshHerdrOverlayIfLiveHome(layout)
 	if onSettled != nil {
 		onSettled()
 	}
@@ -626,6 +627,16 @@ func pruneOldBuilds(layout UpdateLayout) {
 		if rmErr := os.RemoveAll(full); rmErr != nil {
 			_ = rmErr
 		}
+	}
+}
+
+func refreshHerdrOverlayIfLiveHome(layout UpdateLayout) {
+	home := os.Getenv("HOME")
+	if home == "" || NewUpdateLayout(home).Lib != layout.Lib {
+		return
+	}
+	if _, err := overlay.RefreshHerdrOverlayIfInstalled(overlay.NewPaths(home)); err != nil {
+		_ = err
 	}
 }
 

@@ -207,6 +207,9 @@ type BoardReplyResult struct {
 // BoardPage is the view model for board.html.
 type BoardPage struct {
 	Page                 Page
+	BoardEmbed           bool
+	EmbedTheme           string
+	BoardEventsURL       string
 	ErrorBanner          string
 	ActiveTab            string
 	ProjectOptions       []BoardFilterOption

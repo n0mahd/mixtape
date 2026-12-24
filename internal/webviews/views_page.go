@@ -153,6 +153,10 @@ type OthersView struct {
 	Names []string
 }
 
+// OverlayBase is the reserved loopback prefix used when serving shared Mixtape
+// views inside the local T3 Code / Herdr overlay (`/__mixtape__/board`).
+const OverlayBase = "/__mixtape__"
+
 // Page holds the shared frame data rendered by base.html on every page.
 type Page struct {
 	Title              string
@@ -181,8 +185,13 @@ type Page struct {
 	UIGen              *uint64
 	RemoteOutsideHooks []RemoteOutsideHookRow
 
+	// Embed renders the page chromeless for same-origin iframe embedding (e.g.
+	// `/board?embed=1` or `/__mixtape__/board?embed=1`).
+	Embed      bool
+	EmbedTheme string
+
 	// LocalMode fields for prefix-safe read-only local serving under LocalOrigin.
-	// Base must be "" or "/<64-lowercase-hex>"; invalid values are ignored.
+	// Base must be "", OverlayBase (`/__mixtape__`), or `/<64-lowercase-hex>`; invalid values are ignored.
 	Base             string
 	LocalMode        bool
 	LocalOnline      bool
@@ -191,9 +200,9 @@ type Page struct {
 	LiveHref         string
 }
 
-// IsValidBase reports whether base is empty or matches `/<64-lowercase-hex>`.
+// IsValidBase reports whether base is empty, OverlayBase (`/__mixtape__`), or matches `/<64-lowercase-hex>`.
 func IsValidBase(base string) bool {
-	if base == "" {
+	if base == "" || base == OverlayBase {
 		return true
 	}
 	if len(base) != 65 || base[0] != '/' {
@@ -208,7 +217,7 @@ func IsValidBase(base string) bool {
 	return true
 }
 
-// NormalizeBase returns base if it matches `/<64-lowercase-hex>`, or "" otherwise.
+// NormalizeBase returns base if it is valid (`/__mixtape__` or `/<64-lowercase-hex>`), or "" otherwise.
 func NormalizeBase(base string) string {
 	if base != "" && IsValidBase(base) {
 		return base

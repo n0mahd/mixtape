@@ -105,6 +105,59 @@ func CollectHerdrStatusWithEnv(ctx context.Context, paths Paths, env ThemeEnv) H
 	}
 }
 
+func writeHerdrOverlayModFiles(env ThemeEnv) ([]string, error) {
+	anchor := safetyAnchor(env.Home, env.HerdrAppHome)
+	modsDir := filepath.Join(env.HerdrAppHome, "mods")
+	targetDir := herdrOverlayModDir(env)
+
+	for _, dir := range []string{env.HerdrAppHome, modsDir, targetDir} {
+		if _, chkErr := rejectSymlinksAlong(anchor, dir, true); chkErr != nil {
+			return nil, chkErr
+		}
+	}
+	for _, f := range HerdrOverlayFiles {
+		if _, chkErr := rejectSymlinksAlong(anchor, filepath.Join(targetDir, f.Name), false); chkErr != nil {
+			return nil, chkErr
+		}
+	}
+
+	if mkErr := os.MkdirAll(targetDir, 0o750); mkErr != nil {
+		return nil, fmt.Errorf("couldn't create %s: %w", targetDir, mkErr)
+	}
+
+	filesWritten := make([]string, 0, len(HerdrOverlayFiles))
+	for _, f := range HerdrOverlayFiles {
+		dest := filepath.Join(targetDir, f.Name)
+		if _, chkErr := rejectSymlinksAlong(anchor, dest, false); chkErr != nil {
+			return nil, chkErr
+		}
+		if writeErr := safefs.WriteAtomicPath(dest, []byte(f.Content), 0o644); writeErr != nil {
+			return nil, fmt.Errorf("couldn't write %s: %w", dest, writeErr)
+		}
+		filesWritten = append(filesWritten, dest)
+	}
+	return filesWritten, nil
+}
+
+// RefreshHerdrOverlayIfInstalled rewrites the installed Herdr overlay mod files
+// (`mod.json`, `main.js`, `overlay-core.js`, `mark.svg`) when Herdr overlay is
+// already enabled for paths, without touching `keys.json` or T3 Code settings.
+func RefreshHerdrOverlayIfInstalled(paths Paths) (bool, error) {
+	return RefreshHerdrOverlayIfInstalledWithEnv(ThemeEnvFromPaths(paths))
+}
+
+// RefreshHerdrOverlayIfInstalledWithEnv is the ThemeEnv-parameterized form of
+// RefreshHerdrOverlayIfInstalled (used in tests and self-update settle hooks).
+func RefreshHerdrOverlayIfInstalledWithEnv(env ThemeEnv) (bool, error) {
+	if !IsHerdrModInstalled(env) {
+		return false, nil
+	}
+	if _, err := writeHerdrOverlayModFiles(env); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // EnableHerdrWith installs mods/mixtape-overlay/, wires the Mixtape panel into Mixtape Look
 // if installed, ensures the persistent ML-DSA-44 overlay keypair exists, and invokes
 // ensureService without touching keys.json or ~/.t3/userdata/desktop-settings.json.
@@ -137,35 +190,9 @@ func EnableHerdrWith(
 		port = updated.OverlayPort
 	}
 
-	anchor := safetyAnchor(env.Home, env.HerdrAppHome)
-	modsDir := filepath.Join(env.HerdrAppHome, "mods")
-	targetDir := herdrOverlayModDir(env)
-
-	for _, dir := range []string{env.HerdrAppHome, modsDir, targetDir} {
-		if _, chkErr := rejectSymlinksAlong(anchor, dir, true); chkErr != nil {
-			return EnableHerdrOutcome{}, chkErr
-		}
-	}
-	for _, f := range HerdrOverlayFiles {
-		if _, chkErr := rejectSymlinksAlong(anchor, filepath.Join(targetDir, f.Name), false); chkErr != nil {
-			return EnableHerdrOutcome{}, chkErr
-		}
-	}
-
-	if mkErr := os.MkdirAll(targetDir, 0o750); mkErr != nil {
-		return EnableHerdrOutcome{}, fmt.Errorf("couldn't create %s: %w", targetDir, mkErr)
-	}
-
-	filesWritten := make([]string, 0, len(HerdrOverlayFiles))
-	for _, f := range HerdrOverlayFiles {
-		dest := filepath.Join(targetDir, f.Name)
-		if _, chkErr := rejectSymlinksAlong(anchor, dest, false); chkErr != nil {
-			return EnableHerdrOutcome{}, chkErr
-		}
-		if writeErr := safefs.WriteAtomicPath(dest, []byte(f.Content), 0o644); writeErr != nil {
-			return EnableHerdrOutcome{}, fmt.Errorf("couldn't write %s: %w", dest, writeErr)
-		}
-		filesWritten = append(filesWritten, dest)
+	filesWritten, err := writeHerdrOverlayModFiles(env)
+	if err != nil {
+		return EnableHerdrOutcome{}, err
 	}
 
 	lookUpdated, err := SyncHerdrLookMixtapePanel(env, true)

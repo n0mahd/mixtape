@@ -689,6 +689,7 @@ func (s *State) buildStatus(ctx context.Context) map[string]any {
 
 	return map[string]any{
 		"state":             statusWord,
+		"build_id":          BuildID(),
 		"release":           release,
 		"latest_update":     hubRelease,
 		"hub_url":           hubURL,
@@ -1711,43 +1712,12 @@ func (s *State) handleOpenHub(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------- /board, /board/action, /board/preview*
 
 func (s *State) handleGetBoard(w http.ResponseWriter, r *http.Request) {
-	s.boardMu.Lock()
-	if s.BoardCacheTTL > 0 && s.boardCache.entry != nil && time.Since(s.boardCache.entry.at) < s.BoardCacheTTL {
-		cached := s.boardCache.entry.report
-		s.boardMu.Unlock()
-		writeJSON(w, http.StatusOK, cached)
-		return
-	}
-	genBefore := s.boardCache.generation
-	s.boardMu.Unlock()
-
-	machineName := "This machine"
-	if cfg, ok := loadClientConfigBasic(s.Paths.Config); ok && strings.TrimSpace(cfg.machine) != "" {
-		machineName = cfg.machine
-	}
-	colCfg := board.DefaultCollectorConfig(s.Paths.Home, machineName)
-	colCfg.T3UserdataDir = s.resolveBoardUserdataDir()
-	colCfg.SQLite3Bin = s.BoardSQLite3BinOverride
-	colCfg.SQLiteTimeout = board.DefaultSQLiteTimeout
-
-	report, err := board.CollectMachineBoard(r.Context(), colCfg)
+	collected, err := s.collectBoardWithContextsCached(r.Context())
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-
-	if s.BoardCacheTTL > 0 {
-		s.boardMu.Lock()
-		if s.boardCache.generation == genBefore {
-			s.boardCache.entry = &boardCacheEntry{
-				at:     time.Now(),
-				report: report,
-			}
-		}
-		s.boardMu.Unlock()
-	}
-
-	writeJSON(w, http.StatusOK, report)
+	writeJSON(w, http.StatusOK, collected.Report)
 }
 
 func (s *State) handlePostBoardAction(w http.ResponseWriter, r *http.Request) {
@@ -1785,7 +1755,9 @@ func (s *State) handlePostBoardAction(w http.ResponseWriter, r *http.Request) {
 	// Invalidate board cache with monotonic generation bump.
 	s.boardMu.Lock()
 	s.boardCache.generation++
+	nextGen := s.boardCache.generation
 	s.boardCache.entry = nil
+	s.notifyBoardSubscribersLocked(nextGen)
 	s.boardMu.Unlock()
 
 	if execErr != nil {
@@ -1861,7 +1833,7 @@ func VerifyPreviewGrantAt(apiToken []byte, grant, file string, nowSecs uint64) b
 	return sigOK && nowSecs < expiresAt
 }
 
-func (s *State) serveBoardPreviewFile(w http.ResponseWriter, file string) {
+func (s *State) serveBoardPreviewFile(w http.ResponseWriter, r *http.Request, file string) {
 	stem, ext, contentType, ok := board.ParsePreviewFilename(file)
 	if !ok {
 		writeJSONError(w, http.StatusBadRequest, "Invalid preview filename.")
@@ -1879,6 +1851,14 @@ func (s *State) serveBoardPreviewFile(w http.ResponseWriter, file string) {
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Referrer-Policy", "no-referrer")
 	h.Set("Cache-Control", "private, no-store")
+	if r != nil {
+		if challenge, hasChallenge := extractChallenge(r.Header); hasChallenge {
+			if proof, err := s.Identity.SignResponse(challenge, r.URL.RequestURI(), http.StatusOK, contentType, data); err == nil {
+				h.Set(DesktopFrontendHeader, s.Identity.Instance())
+				h.Set(DesktopFrontendProof, proof)
+			}
+		}
+	}
 	w.WriteHeader(http.StatusOK)
 	//nolint:gosec // G705: preview attachment bytes are read from validated allowlisted local attachment with strict sandbox CSP (no allow-same-origin) and nosniff.
 	if _, err := w.Write(data); err != nil {
@@ -1887,7 +1867,7 @@ func (s *State) serveBoardPreviewFile(w http.ResponseWriter, file string) {
 }
 
 func (s *State) handleGetBoardPreview(w http.ResponseWriter, r *http.Request) {
-	s.serveBoardPreviewFile(w, r.PathValue("file"))
+	s.serveBoardPreviewFile(w, nil, r.PathValue("file"))
 }
 
 func (s *State) handleGetBoardPreviewGrant(w http.ResponseWriter, r *http.Request) {
@@ -1944,7 +1924,7 @@ func (s *State) handleBoardPreviewGranted(w http.ResponseWriter, r *http.Request
 		writeJSONError(w, http.StatusForbidden, "Invalid or expired preview grant.")
 		return
 	}
-	s.serveBoardPreviewFile(w, file)
+	s.serveBoardPreviewFile(w, r, file)
 }
 
 func unixSecs(t time.Time) uint64 {
