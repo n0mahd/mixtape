@@ -1270,33 +1270,13 @@ func (s *Server) buildNav(section, scope string) []webviews.NavItem {
 		Active: section == "/machines",
 		Sep:    true,
 	})
-	agentsConnected := 0
-	agentsDiscovered := 0
-	if s.state != nil {
-		if cat, err := s.state.Catalog(); err == nil && cat != nil {
-			agentsConnected = len(cat.Workspaces)
-		}
-		agentsDiscovered = len(s.state.DiscoveredAgents())
-	}
-	agentsNav := webviews.NavItem{
-		Stripe:        "",
-		Icon:          webviews.SectionIcon("Agents"),
-		Label:         "Agents",
-		Href:          "/agents",
-		Active:        section == "/agents",
-		Badge:         agentsConnected,
-		BadgeReady:    agentsDiscovered > 0,
-		BadgeShowZero: agentsDiscovered > 0,
-		BadgeMuted:    agentsDiscovered == 0,
-	}
-	if agentsDiscovered > 0 {
-		agentsNav.BadgeAria = fmt.Sprintf("%d connected, %d ready to import", agentsConnected, agentsDiscovered)
-		agentsNav.BadgeTitle = fmt.Sprintf("%d connected · %d ready to import", agentsConnected, agentsDiscovered)
-	} else if agentsConnected > 0 {
-		agentsNav.BadgeAria = fmt.Sprintf("%d connected", agentsConnected)
-		agentsNav.BadgeTitle = fmt.Sprintf("%d connected", agentsConnected)
-	}
-	items = append(items, agentsNav)
+	items = append(items, webviews.NavItem{
+		Stripe: "",
+		Icon:   webviews.SectionIcon("Agents"),
+		Label:  "Agents",
+		Href:   "/agents",
+		Active: section == "/agents",
+	})
 	if s.state != nil && s.state.ArtifactsActive() != nil {
 		items = append(items, webviews.NavItem{
 			Stripe: "",

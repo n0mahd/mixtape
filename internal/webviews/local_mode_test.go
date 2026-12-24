@@ -1975,7 +1975,16 @@ func TestLocalNavNoStandaloneRoutines(t *testing.T) {
 	in := LocalInput{
 		Base:      testHexBase,
 		HubOrigin: testHubOrigin,
-		Catalog:   &catalog.StoreCatalog{},
+		Catalog: &catalog.StoreCatalog{
+			Workspaces: []coreagents.WorkspaceView{
+				{
+					Config: coreagents.WorkspaceConfig{
+						Slug:        kernel.Slug("openbot-ops"),
+						DisplayName: "OpenBot · Ops",
+					},
+				},
+			},
+		},
 	}
 
 	for _, sec := range []string{"/agents", "/settings", "/routines"} {
@@ -1990,6 +1999,9 @@ func TestLocalNavNoStandaloneRoutines(t *testing.T) {
 				wantActive := sec == "/agents"
 				if item.Active != wantActive {
 					t.Fatalf("BuildLocalNav(%q) Agents active=%v, want %v", sec, item.Active, wantActive)
+				}
+				if item.Badge != 0 {
+					t.Fatalf("BuildLocalNav(%q) Agents badge=%d, want 0", sec, item.Badge)
 				}
 			}
 		}

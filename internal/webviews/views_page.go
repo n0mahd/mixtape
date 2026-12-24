@@ -124,18 +124,13 @@ func Stripe(section string) string {
 
 // NavItem is one entry in the left navigation rail.
 type NavItem struct {
-	Stripe        string
-	Icon          template.HTML
-	Label         string
-	Href          string
-	Active        bool
-	Sep           bool
-	Badge         int
-	BadgeReady    bool
-	BadgeMuted    bool
-	BadgeShowZero bool
-	BadgeAria     string
-	BadgeTitle    string
+	Stripe string
+	Icon   template.HTML
+	Label  string
+	Href   string
+	Active bool
+	Sep    bool
+	Badge  int
 }
 
 // Choice is one <option> or selectable choice in scope/machine pickers.
