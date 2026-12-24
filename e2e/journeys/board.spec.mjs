@@ -1751,3 +1751,399 @@ test("Mobile 390x844 Board layout: collapsible filters, scrollable card header, 
     },
   );
 });
+
+async function selectSubstringInLocator(locator, substring) {
+  await locator.evaluate((el, target) => {
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    const nodes = [];
+    let full = "";
+    while (walker.nextNode()) {
+      const n = walker.currentNode;
+      nodes.push({ node: n, start: full.length, end: full.length + n.nodeValue.length });
+      full += n.nodeValue;
+    }
+    const idx = full.indexOf(target);
+    if (idx < 0) throw new Error(`substring ${JSON.stringify(target)} not found in ${JSON.stringify(full)}`);
+    const endIdx = idx + target.length;
+    let startNode = null;
+    let startOffset = 0;
+    let endNode = null;
+    let endOffset = 0;
+    for (const entry of nodes) {
+      if (!startNode && idx >= entry.start && idx <= entry.end) {
+        startNode = entry.node;
+        startOffset = idx - entry.start;
+      }
+      if (endIdx >= entry.start && endIdx <= entry.end) {
+        endNode = entry.node;
+        endOffset = endIdx - entry.start;
+        break;
+      }
+    }
+    if (!startNode || !endNode) throw new Error("could not map range endpoints");
+    const range = document.createRange();
+    range.setStart(startNode, startOffset);
+    range.setEnd(endNode, endOffset);
+    const sel = window.getSelection();
+    sel.removeAllRanges();
+    sel.addRange(range);
+    document.dispatchEvent(new Event("selectionchange"));
+    el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+  }, substring);
+}
+
+test("Board Quote & Cite (T-157): native T3 citation serialization, summary blockquote fallback, XSS-safe rendering, SSE preservation, CSP purity, and mobile viewport lock", async ({
+  owner,
+  browser,
+  world,
+}, testInfo) => {
+  const proofDir = process.env.MIXTAPE_T157_PROOF_DIR || "/tmp/t157-proof";
+  fs.mkdirSync(proofDir, { recursive: true });
+
+  const studio = await pairMachine(owner, world, "studio-cite");
+  const now = Math.floor(Date.now() / 1000);
+
+  const xssComment = `<script>window.__citXSS=1</script><img src=x onerror=alert(1)>`;
+  const existingCitationParams = new URLSearchParams({
+    text: "2-second debounced reader cuts WAL lag to 14ms",
+    start: "0",
+    end: "46",
+    prefix: "",
+    suffix: " with zero drops.",
+    comment: `Keep this safe: ${xssComment}`,
+  });
+  const existingCitationMD = `[Assistant quote](t3-citation://v1/env-studio-1/thread-cite-1/msg-a1?${existingCitationParams.toString()})`;
+
+  const citeContextObj = {
+    thread_id: "thread-cite-1",
+    total_turns: 3,
+    truncated: false,
+    messages: [
+      {
+        id: "msg-a1",
+        role: "assistant",
+        text: "2-second debounced reader cuts WAL lag to 14ms with zero drops.",
+        created_at: "9m ago",
+      },
+      {
+        id: "msg-u2",
+        role: "user",
+        text: `${existingCitationMD}\n\nCan we also verify mobile viewport lock?`,
+        created_at: "5m ago",
+      },
+      {
+        id: "msg-a3",
+        role: "assistant",
+        text: [
+          "### Citation & Viewport Verification",
+          "",
+          "The **2-second debounced reader** keeps peak WAL lag at `14ms` while preserving live SSE updates without reloading iframes.",
+          "",
+          "We also verified that the **mobile reply dock** stays pinned inside the 390x844 viewport even when multiple quotes are attached.",
+        ].join("\n"),
+        created_at: "1m ago",
+      },
+    ],
+  };
+  const citeContextRaw = JSON.stringify(citeContextObj);
+  const citeContextSHA = sha256Hex(citeContextRaw);
+
+  const report = {
+    schema_version: 1,
+    machine_id: "studio-cite",
+    machine_name: "studio-cite",
+    environment_id: "env-studio-1",
+    collected_at: now,
+    remote_actions_enabled: true,
+    projects: [{ project_id: "p-cite", title: "cite-app", repo_name: "cite-app", has_board_md: true }],
+    threads: [
+      {
+        thread_id: "thread-cite-1",
+        project_id: "p-cite",
+        title: "Verify quote and cite workflow",
+        status: "waiting_on_you",
+        branch: "feat/t157-board-quote-and-cite",
+        updated_at: "1m ago",
+        subagent_counts: { running: 0, completed: 1, failed: 0, total: 1 },
+        pull_requests: [],
+        blockers: [],
+        previews: [],
+        context_ref: {
+          sha256: citeContextSHA,
+          message_count: citeContextObj.messages.length,
+          byte_len: Buffer.byteLength(citeContextRaw, "utf8"),
+        },
+      },
+    ],
+    waiting_on_you: [
+      {
+        id: "need-cite-1",
+        machine_id: "studio-cite",
+        machine_name: "studio-cite",
+        environment_id: "env-studio-1",
+        project_title: "cite-app",
+        thread_id: "thread-cite-1",
+        headline: "Approve quote & cite rollout?",
+        context_snippet: "Fallback snippet.",
+        kind: "assistant_question",
+        choices: ["Approve"],
+        can_reply_via_cli: true,
+        previews: [],
+        context_ref: {
+          sha256: citeContextSHA,
+          message_count: citeContextObj.messages.length,
+          byte_len: Buffer.byteLength(citeContextRaw, "utf8"),
+        },
+        updated_at: "1m ago",
+        source_priority: 5,
+      },
+    ],
+    workstreams: [
+      {
+        id: "T-157",
+        project_id: "p-cite",
+        workstream_name: "Work Board",
+        title: "Quote and cite verification summary",
+        phase: "merged_awaiting_deploy",
+        thread_ref: "thread-cite-1",
+        verification: "All 14 citation parser and CSP tests passed with zero inline styles.",
+        notes: "Merged to main and ready for rollout.",
+      },
+    ],
+    recent_done: [],
+  };
+
+  expect((await owner.request.post("/api/board/report", {
+    headers: { Authorization: `Bearer ${studio.token}` },
+    data: report,
+  })).status()).toBe(200);
+  expect((await owner.request.put(`/api/board/contexts/${citeContextSHA}`, {
+    headers: { Authorization: `Bearer ${studio.token}`, "Content-Type": "application/json" },
+    data: Buffer.from(citeContextRaw, "utf8"),
+  })).status()).toBe(200);
+
+  // Track CSP violations & captured /board/action payloads.
+  await owner.addInitScript(() => {
+    window.__t157SPV = [];
+    document.addEventListener("securitypolicyviolation", (e) => {
+      window.__t157SPV.push(e.violatedDirective || e.effectiveDirective || "spv");
+    });
+  });
+
+  const actionPayloads = [];
+  const onRequest = (req) => {
+    if (req.method() === "POST" && new URL(req.url()).pathname === "/board/action") {
+      const params = new URLSearchParams(req.postData() || "");
+      actionPayloads.push(params.get("message") || "");
+    }
+  };
+  owner.on("request", onRequest);
+
+  try {
+    if (testInfo.project.name === "desktop") {
+      await owner.setViewportSize({ width: 1280, height: 800 });
+    }
+    await owner.emulateMedia({ colorScheme: "light" });
+    await owner.goto("/board?project=cite-app");
+    await owner.evaluate(() => document.fonts.ready);
+
+    const card = owner.locator('article[data-need-card][data-need-id="need-cite-1"]');
+    await expect(card).toBeVisible();
+    await expect(card).toHaveAttribute("data-env-id", "env-studio-1");
+    await expect(card).toHaveAttribute("data-thread-id", "thread-cite-1");
+    const latestMd = card.locator(".board-md[data-need-body]");
+    await expect(latestMd).toHaveAttribute("data-message-id", "msg-a3");
+    await expect(latestMd).toHaveAttribute("data-message-role", "assistant");
+
+    // 1. Pre-existing t3-citation:// inside earlier user turn renders as .board-citation with escaped XSS comment.
+    const earlierFold = card.locator("details.board-earlier-fold");
+    await earlierFold.locator("summary").click();
+    const renderedCitation = earlierFold.locator("figure.board-citation");
+    await expect(renderedCitation).toBeVisible();
+    await expect(renderedCitation.locator("blockquote.board-citation-quote")).toContainText(
+      "2-second debounced reader cuts WAL lag to 14ms",
+    );
+    await expect(renderedCitation.locator("figcaption.board-citation-comment")).toContainText(
+      `<script>window.__citXSS=1</script><img src=x onerror=alert(1)>`,
+    );
+    await expect(earlierFold.locator("img")).toHaveCount(0);
+    expect(await owner.evaluate(() => Boolean(window.__citXSS))).toBe(false);
+
+    // 2. Selecting text in agent message reveals docked prompt.
+    await selectSubstringInLocator(latestMd, "2-second debounced reader");
+    const prompt = card.locator("[data-quote-prompt]");
+    await expect(prompt).toBeVisible();
+    await expect(prompt.locator("[data-quote-prompt-text]")).toContainText("2-second debounced reader");
+
+    // Verify zero inline styles before any Playwright screenshot() call.
+    expect(await owner.evaluate(() => document.querySelectorAll("#board-root [style]").length)).toBe(0);
+    if (testInfo.project.name === "desktop") {
+      await owner.waitForTimeout(120);
+      await owner.screenshot({ path: path.join(proofDir, "desktop-light-prompt.png"), fullPage: false, caret: "initial" });
+    }
+
+    // 3. Click "Quote & comment", type a comment, verify chip + focus.
+    await prompt.locator("[data-quote-comment]").click();
+    await expect(prompt).toBeHidden();
+    const quoteList = card.locator("[data-quote-list]");
+    await expect(quoteList).toBeVisible();
+    const commentInput1 = quoteList.locator("input.board-quote-comment-input").first();
+    await expect(commentInput1).toBeFocused();
+    await commentInput1.fill("Confirm this latency under burst writes");
+    await commentInput1.press("Enter");
+    await expect(commentInput1).not.toBeFocused();
+
+    // 4. Select second excerpt and press keyboard shortcut 'q' to attach a second quote chip.
+    await selectSubstringInLocator(latestMd, "mobile reply dock");
+    await expect(prompt).toBeVisible();
+    await owner.keyboard.press("q");
+    await expect(prompt).toBeHidden();
+    await expect(quoteList.locator(".board-quote-chip")).toHaveCount(2);
+
+    // Verify zero inline styles and zero CSP violations with multiple quote chips & comment inputs mounted.
+    expect(await owner.evaluate(() => document.querySelectorAll("#board-root [style]").length)).toBe(0);
+    expect(await owner.evaluate(() => window.__t157SPV || [])).toEqual([]);
+
+    // 5. SSE preservation: push a live report update while quotes + comments are attached (blurred).
+    await card.locator("textarea.board-reply-input").blur();
+    report.collected_at += 5;
+    report.workstreams[0].notes = "Updated via SSE while quotes attached.";
+    expect((await owner.request.post("/api/board/report", {
+      headers: { Authorization: `Bearer ${studio.token}` },
+      data: report,
+    })).status()).toBe(200);
+    await owner.waitForTimeout(500);
+    await expect(quoteList.locator(".board-quote-chip")).toHaveCount(2);
+    await expect(quoteList.locator("input.board-quote-comment-input").first()).toHaveValue(
+      "Confirm this latency under burst writes",
+    );
+    expect(await owner.evaluate(() => document.querySelectorAll("#board-root [style]").length)).toBe(0);
+    expect(await owner.evaluate(() => window.__t157SPV || [])).toEqual([]);
+
+    // Capture desktop dark visual proof showing multiple attached quote chips + rendered .board-citation.
+    if (testInfo.project.name === "desktop") {
+      await owner.emulateMedia({ colorScheme: "dark" });
+      await owner.waitForTimeout(150);
+      await owner.screenshot({ path: path.join(proofDir, "desktop-dark-chips.png"), fullPage: false, caret: "initial" });
+      await owner.emulateMedia({ colorScheme: "light" });
+    }
+
+    // Remove the 2nd quote chip so we test exact single native T3 citation submission with empty main textarea.
+    await quoteList.locator("[data-quote-remove]").nth(1).click();
+    await expect(quoteList.locator(".board-quote-chip")).toHaveCount(1);
+
+    // 6. Submit with EMPTY main textarea -> sends exact t3-citation://v1/... token & renders clean sent log.
+    const mainTa = card.locator("textarea.board-reply-input");
+    await expect(mainTa).toHaveValue("");
+    await card.locator("button.board-send-btn").click();
+    await expect(owner.locator("[data-board-calm]")).toBeVisible();
+
+    expect(actionPayloads.length).toBe(1);
+    const sentPayload = actionPayloads[0];
+    expect(sentPayload).toMatch(
+      /^\[Assistant quote\]\(t3-citation:\/\/v1\/env-studio-1\/thread-cite-1\/msg-a3\?/,
+    );
+    const matchUrl = sentPayload.match(/\((t3-citation:\/\/[^)]+)\)/);
+    expect(matchUrl).not.toBeNull();
+    const parsedUrl = new URL(matchUrl[1]);
+    expect(parsedUrl.searchParams.get("text")).toBe("2-second debounced reader");
+    expect(parsedUrl.searchParams.get("comment")).toBe("Confirm this latency under burst writes");
+    const startNum = Number(parsedUrl.searchParams.get("start"));
+    const endNum = Number(parsedUrl.searchParams.get("end"));
+    expect(endNum - startNum).toBe("2-second debounced reader".length);
+
+    // Session sent log renders clean citation figure (ZERO raw t3-citation:// visible!).
+    const sentLog = owner.locator("[data-session-sent-log]");
+    await expect(sentLog).toBeVisible();
+    await expect(sentLog.locator("figure.board-citation blockquote.board-citation-quote")).toContainText(
+      "2-second debounced reader",
+    );
+    await expect(sentLog.locator("figure.board-citation figcaption.board-citation-comment")).toContainText(
+      "Confirm this latency under burst writes",
+    );
+    await expect(sentLog).not.toContainText("t3-citation://");
+
+    // 7. Summary / verification callout quote fallback -> Markdown `> ...` blockquote.
+    await owner.goto("/board?tab=running&project=cite-app&reader=item:studio-cite:0");
+    const readerSheet = owner.locator('article[data-reader-sheet="item:studio-cite:0"]');
+    await expect(readerSheet).toBeVisible();
+    const verifyCallout = readerSheet.locator('.board-verify-callout[data-quote-source="summary"]');
+    await expect(verifyCallout).toBeVisible();
+    await selectSubstringInLocator(verifyCallout, "All 14 citation parser and CSP tests passed");
+    const readerPrompt = readerSheet.locator("[data-quote-prompt]");
+    await expect(readerPrompt).toBeVisible();
+    await readerPrompt.locator("[data-quote-add]").click();
+    await expect(readerSheet.locator("[data-quote-list] .board-quote-source")).toHaveText("Summary");
+    await readerSheet.locator("button.board-send-btn").click();
+    await expect(owner.locator("[data-board-toast]")).toContainText("Sent to");
+
+    expect(actionPayloads.length).toBe(2);
+    expect(actionPayloads[1]).toBe("> All 14 citation parser and CSP tests passed");
+
+    // 8. Mobile 390x844 viewport lock with multiple quote chips attached.
+    await withContext(
+      browser,
+      {
+        ...devices["Pixel 7"],
+        baseURL: world.url,
+        viewport: { width: 390, height: 844 },
+        storageState: await owner.context().storageState(),
+      },
+      async ({ page: mobile }) => {
+        const mobileProblems = watchConsole(mobile);
+        await mobile.emulateMedia({ colorScheme: "dark" });
+        await mobile.goto("/board?project=cite-app");
+        await mobile.evaluate(() => document.fonts.ready);
+
+        const mCard = mobile.locator('article[data-need-card][data-need-id="need-cite-1"]');
+        const mMd = mCard.locator(".board-md[data-need-body]");
+        await expect(mMd).toBeVisible();
+
+        for (const phrase of [
+          "2-second debounced reader",
+          "peak WAL lag",
+          "mobile reply dock",
+        ]) {
+          await selectSubstringInLocator(mMd, phrase);
+          const mPrompt = mCard.locator("[data-quote-prompt]");
+          await expect(mPrompt).toBeVisible();
+          await mPrompt.locator("[data-quote-comment]").click();
+          const lastInput = mCard.locator("input.board-quote-comment-input").last();
+          await lastInput.fill(`Note on ${phrase}`);
+          await lastInput.blur();
+        }
+        await expect(mCard.locator(".board-quote-chip")).toHaveCount(3);
+        await mobile.waitForTimeout(150);
+
+        const mobMetrics = await mobile.evaluate(() => {
+          const ta = document.querySelector('article[data-need-id="need-cite-1"] textarea.board-reply-input');
+          const r = ta ? ta.getBoundingClientRect() : null;
+          return {
+            scrollWidth: document.documentElement.scrollWidth,
+            innerWidth: window.innerWidth,
+            scrollHeight: document.documentElement.scrollHeight,
+            innerHeight: window.innerHeight,
+            scrollY: window.scrollY,
+            taTop: r ? r.top : -1,
+            taBottom: r ? r.bottom : -1,
+            inlineStyles: document.querySelectorAll("#board-root [style]").length,
+          };
+        });
+        expect(mobMetrics.scrollWidth).toBeLessThanOrEqual(mobMetrics.innerWidth);
+        expect(mobMetrics.scrollHeight).toBeLessThanOrEqual(mobMetrics.innerHeight);
+        expect(mobMetrics.scrollY).toBe(0);
+        expect(mobMetrics.taTop).toBeGreaterThanOrEqual(0);
+        expect(mobMetrics.taBottom).toBeLessThanOrEqual(mobMetrics.innerHeight);
+        expect(mobMetrics.inlineStyles).toBe(0);
+
+        if (testInfo.project.name === "desktop") {
+          await mobile.screenshot({ path: path.join(proofDir, "mobile-dark-chips.png"), fullPage: false });
+        }
+        expect(mobileProblems).toEqual([]);
+      },
+    );
+  } finally {
+    owner.off("request", onRequest);
+    await owner.emulateMedia({ colorScheme: null });
+  }
+});

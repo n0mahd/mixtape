@@ -83,7 +83,7 @@
       <div class="board-card-wrap" data-deck-wrap{{if not .Needs}} hidden{{end}}>
         <div class="board-needs-stack" data-needs-stack>
           {{range $idx, $item := .Needs}}
-          <article class="board-card" data-need-card data-need-id="{{$item.ID}}" data-project="{{$item.ProjectSlug}}" data-feature="{{$item.FeatureSlug}}" data-machine="{{$item.MachineID}}" data-machine-name="{{$item.MachineName}}" data-kind="{{$item.KindLabel}}" data-updated="{{$item.UpdatedLabel}}" data-headline="{{$item.Headline}}"{{if not $item.Hydrated}} data-need-lazy="1"{{end}}{{if ne $item.ID $.ActiveNeedID}} hidden{{end}}>
+          <article class="board-card" data-need-card data-need-id="{{$item.ID}}" data-project="{{$item.ProjectSlug}}" data-feature="{{$item.FeatureSlug}}" data-machine="{{$item.MachineID}}" data-machine-name="{{$item.MachineName}}" data-kind="{{$item.KindLabel}}" data-updated="{{$item.UpdatedLabel}}" data-headline="{{$item.Headline}}"{{if $item.EnvironmentID}} data-env-id="{{$item.EnvironmentID}}"{{end}}{{if $item.ThreadID}} data-thread-id="{{$item.ThreadID}}"{{end}}{{if not $item.Hydrated}} data-need-lazy="1"{{end}}{{if ne $item.ID $.ActiveNeedID}} hidden{{end}}>
             {{if $item.Hydrated}}
             <div class="board-card-scroll">
             <header class="board-card-head">
@@ -109,7 +109,7 @@
                 </summary>
                 <div class="board-earlier-content">
                   {{range $item.EarlierMessages}}
-                  <div class="board-earlier-turn role-{{.RoleClass}}">
+                  <div class="board-earlier-turn role-{{.RoleClass}}"{{if .MessageID}} data-message-id="{{.MessageID}}"{{end}} data-message-role="{{.RoleClass}}">
                     <div class="board-earlier-turn-head">
                       <span class="board-earlier-role role-{{.RoleClass}}">{{.RoleLabel}}</span>
                       {{if .TimeLabel}}<span class="board-earlier-time">{{.TimeLabel}}</span>{{end}}
@@ -122,7 +122,7 @@
               {{end}}
 
               {{if $item.LatestMessageHTML}}
-              <div class="board-md" data-need-body>{{$item.LatestMessageHTML}}</div>
+              <div class="board-md" data-need-body{{if $item.LatestMessageID}} data-message-id="{{$item.LatestMessageID}}"{{end}}{{if $item.LatestMessageRole}} data-message-role="{{$item.LatestMessageRole}}"{{end}}>{{$item.LatestMessageHTML}}</div>
               {{end}}
 
               {{range $item.Previews}}
@@ -219,6 +219,16 @@
               {{end}}
 
               {{if or $item.ThreadID $item.IsWorkflowWait}}
+              <div class="board-quote-prompt" data-quote-prompt hidden>
+                <span class="board-quote-prompt-excerpt" data-quote-prompt-text></span>
+                <div class="board-quote-prompt-actions">
+                  <button type="button" class="board-tactile-btn board-quote-btn" data-quote-add>Quote</button>
+                  <button type="button" class="board-tactile-btn board-quote-btn" data-quote-comment>Quote &amp; comment</button>
+                  <button type="button" class="board-quote-dismiss" data-quote-dismiss aria-label="Dismiss quote prompt" title="Dismiss">×</button>
+                </div>
+              </div>
+              <div class="board-quote-list" data-quote-list hidden aria-label="Attached quotes"></div>
+              <div class="board-quote-error" data-quote-error role="alert" hidden></div>
               <form method="post" action="/board/action" class="board-composer-row" data-board-action data-need-id="{{$item.ID}}" data-project="{{$item.ProjectTitle}}" data-machine-name="{{$item.MachineName}}" data-headline="{{$item.Headline}}">
                 <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
                 <input type="hidden" name="machine" value="{{$item.MachineID}}">
@@ -431,7 +441,7 @@
       <div class="board-card-wrap board-reader-host" data-running-readers{{if not (and (eq .ActiveTab "running") .OpenReaderKey)}} hidden{{end}}>
         {{range .ReadyToDeploy}}
         {{if eq .ReaderKey $.OpenReaderKey}}
-        <article class="board-card board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}">
+        <article class="board-card board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}"{{if .EnvironmentID}} data-env-id="{{.EnvironmentID}}"{{end}}{{if .ThreadID}} data-thread-id="{{.ThreadID}}"{{end}}>
           <div class="board-card-scroll">
           <header class="board-card-head">
             <div class="board-card-meta-row">
@@ -446,7 +456,7 @@
           </header>
           <div class="board-card-body">
             {{if .Verification}}
-            <div class="board-verify-callout">
+            <div class="board-verify-callout" data-quote-source="summary">
               <span class="board-verify-check" aria-hidden="true">✓</span>
               <div class="board-verify-copy">
                 <span class="board-verify-title">Verified</span>
@@ -462,7 +472,7 @@
               </summary>
               <div class="board-earlier-content">
                 {{range .EarlierMessages}}
-                <div class="board-earlier-turn role-{{.RoleClass}}">
+                <div class="board-earlier-turn role-{{.RoleClass}}"{{if .MessageID}} data-message-id="{{.MessageID}}"{{end}} data-message-role="{{.RoleClass}}">
                   <div class="board-earlier-turn-head">
                     <span class="board-earlier-role role-{{.RoleClass}}">{{.RoleLabel}}</span>
                     {{if .TimeLabel}}<span class="board-earlier-time">{{.TimeLabel}}</span>{{end}}
@@ -474,7 +484,7 @@
             </details>
             {{end}}
             {{if .LatestMessageHTML}}
-            <div class="board-md">{{.LatestMessageHTML}}</div>
+            <div class="board-md"{{if .LatestMessageID}} data-message-id="{{.LatestMessageID}}"{{end}}{{if .LatestMessageRole}} data-message-role="{{.LatestMessageRole}}"{{end}}>{{.LatestMessageHTML}}</div>
             {{else}}
             <p class="board-meta-quiet">Merged and waiting to go out in the next update.</p>
             {{end}}
@@ -514,6 +524,16 @@
               <a class="button-plain button-small" href="/signin?next=/board">Sign in to reply</a>
             </div>
             {{else}}
+            <div class="board-quote-prompt" data-quote-prompt hidden>
+              <span class="board-quote-prompt-excerpt" data-quote-prompt-text></span>
+              <div class="board-quote-prompt-actions">
+                <button type="button" class="board-tactile-btn board-quote-btn" data-quote-add>Quote</button>
+                <button type="button" class="board-tactile-btn board-quote-btn" data-quote-comment>Quote &amp; comment</button>
+                <button type="button" class="board-quote-dismiss" data-quote-dismiss aria-label="Dismiss quote prompt" title="Dismiss">×</button>
+              </div>
+            </div>
+            <div class="board-quote-list" data-quote-list hidden aria-label="Attached quotes"></div>
+            <div class="board-quote-error" data-quote-error role="alert" hidden></div>
             <form method="post" action="/board/action" class="board-composer-row" data-board-action data-reader-key="{{.ReaderKey}}" data-project="{{.ProjectTitle}}" data-machine-name="{{.MachineName}}" data-headline="{{.Title}}">
               <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
               <input type="hidden" name="machine" value="{{.MachineID}}">
@@ -535,7 +555,7 @@
 
         {{range .WorkingRows}}
         {{if eq .ReaderKey $.OpenReaderKey}}
-        <article class="board-card board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}">
+        <article class="board-card board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}"{{if .EnvironmentID}} data-env-id="{{.EnvironmentID}}"{{end}}{{if .ThreadID}} data-thread-id="{{.ThreadID}}"{{end}}>
           <div class="board-card-scroll">
           <header class="board-card-head">
             <div class="board-card-meta-row">
@@ -552,7 +572,7 @@
           </header>
           <div class="board-card-body">
             {{if .Verification}}
-            <div class="board-verify-callout">
+            <div class="board-verify-callout" data-quote-source="summary">
               <span class="board-verify-check" aria-hidden="true">✓</span>
               <div class="board-verify-copy">
                 <span class="board-verify-title">Checks</span>
@@ -568,7 +588,7 @@
               </summary>
               <div class="board-earlier-content">
                 {{range .EarlierMessages}}
-                <div class="board-earlier-turn role-{{.RoleClass}}">
+                <div class="board-earlier-turn role-{{.RoleClass}}"{{if .MessageID}} data-message-id="{{.MessageID}}"{{end}} data-message-role="{{.RoleClass}}">
                   <div class="board-earlier-turn-head">
                     <span class="board-earlier-role role-{{.RoleClass}}">{{.RoleLabel}}</span>
                     {{if .TimeLabel}}<span class="board-earlier-time">{{.TimeLabel}}</span>{{end}}
@@ -580,7 +600,7 @@
             </details>
             {{end}}
             {{if .LatestMessageHTML}}
-            <div class="board-md">{{.LatestMessageHTML}}</div>
+            <div class="board-md"{{if .LatestMessageID}} data-message-id="{{.LatestMessageID}}"{{end}}{{if .LatestMessageRole}} data-message-role="{{.LatestMessageRole}}"{{end}}>{{.LatestMessageHTML}}</div>
             {{else}}
             <p class="board-meta-quiet">Currently in progress.</p>
             {{end}}
@@ -620,6 +640,16 @@
               <a class="button-plain button-small" href="/signin?next=/board">Sign in to reply</a>
             </div>
             {{else}}
+            <div class="board-quote-prompt" data-quote-prompt hidden>
+              <span class="board-quote-prompt-excerpt" data-quote-prompt-text></span>
+              <div class="board-quote-prompt-actions">
+                <button type="button" class="board-tactile-btn board-quote-btn" data-quote-add>Quote</button>
+                <button type="button" class="board-tactile-btn board-quote-btn" data-quote-comment>Quote &amp; comment</button>
+                <button type="button" class="board-quote-dismiss" data-quote-dismiss aria-label="Dismiss quote prompt" title="Dismiss">×</button>
+              </div>
+            </div>
+            <div class="board-quote-list" data-quote-list hidden aria-label="Attached quotes"></div>
+            <div class="board-quote-error" data-quote-error role="alert" hidden></div>
             <form method="post" action="/board/action" class="board-composer-row" data-board-action data-reader-key="{{.ReaderKey}}" data-project="{{.ProjectTitle}}" data-machine-name="{{.MachineName}}" data-headline="{{.Title}}">
               <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
               <input type="hidden" name="machine" value="{{.MachineID}}">
@@ -665,7 +695,7 @@
 
         {{range .RunningThreads}}
         {{if eq .ReaderKey $.OpenReaderKey}}
-        <article class="board-card board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}">
+        <article class="board-card board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}"{{if .EnvironmentID}} data-env-id="{{.EnvironmentID}}"{{end}}{{if .ThreadID}} data-thread-id="{{.ThreadID}}"{{end}}>
           <div class="board-card-scroll">
           <header class="board-card-head">
             <div class="board-card-meta-row">
@@ -689,7 +719,7 @@
               </summary>
               <div class="board-earlier-content">
                 {{range .EarlierMessages}}
-                <div class="board-earlier-turn role-{{.RoleClass}}">
+                <div class="board-earlier-turn role-{{.RoleClass}}"{{if .MessageID}} data-message-id="{{.MessageID}}"{{end}} data-message-role="{{.RoleClass}}">
                   <div class="board-earlier-turn-head">
                     <span class="board-earlier-role role-{{.RoleClass}}">{{.RoleLabel}}</span>
                     {{if .TimeLabel}}<span class="board-earlier-time">{{.TimeLabel}}</span>{{end}}
@@ -701,7 +731,7 @@
             </details>
             {{end}}
             {{if .LatestMessageHTML}}
-            <div class="board-md">{{.LatestMessageHTML}}</div>
+            <div class="board-md"{{if .LatestMessageID}} data-message-id="{{.LatestMessageID}}"{{end}}{{if .LatestMessageRole}} data-message-role="{{.LatestMessageRole}}"{{end}}>{{.LatestMessageHTML}}</div>
             {{else}}
             <p class="board-meta-quiet">No updates captured for this thread yet.</p>
             {{end}}
@@ -741,6 +771,16 @@
               <a class="button-plain button-small" href="/signin?next=/board">Sign in to reply</a>
             </div>
             {{else}}
+            <div class="board-quote-prompt" data-quote-prompt hidden>
+              <span class="board-quote-prompt-excerpt" data-quote-prompt-text></span>
+              <div class="board-quote-prompt-actions">
+                <button type="button" class="board-tactile-btn board-quote-btn" data-quote-add>Quote</button>
+                <button type="button" class="board-tactile-btn board-quote-btn" data-quote-comment>Quote &amp; comment</button>
+                <button type="button" class="board-quote-dismiss" data-quote-dismiss aria-label="Dismiss quote prompt" title="Dismiss">×</button>
+              </div>
+            </div>
+            <div class="board-quote-list" data-quote-list hidden aria-label="Attached quotes"></div>
+            <div class="board-quote-error" data-quote-error role="alert" hidden></div>
             <form method="post" action="/board/action" class="board-composer-row" data-board-action data-reader-key="{{.ReaderKey}}" data-project="{{.ProjectTitle}}" data-machine-name="{{.MachineName}}" data-headline="{{.Title}}">
               <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
               <input type="hidden" name="machine" value="{{.MachineID}}">
@@ -874,7 +914,7 @@
           </header>
           <div class="board-card-body">
             {{if .Verification}}
-            <div class="board-verify-callout">
+            <div class="board-verify-callout" data-quote-source="summary">
               <span class="board-verify-check" aria-hidden="true">✓</span>
               <div class="board-verify-copy">
                 <span class="board-verify-title">Verified before shipping</span>
@@ -883,7 +923,7 @@
             </div>
             {{end}}
             {{if .Summary}}
-            <div class="board-md"><p>{{.Summary}}</p></div>
+            <div class="board-md" data-quote-source="summary"><p>{{.Summary}}</p></div>
             {{end}}
             {{if or .PRURL .PROrCommit $.MultiMachine}}
             <div class="board-detail-foot-meta">

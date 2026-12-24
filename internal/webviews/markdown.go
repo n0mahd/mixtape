@@ -172,18 +172,21 @@ func RenderBoardMarkdown(text string) template.HTML {
 	if strings.TrimSpace(text) == "" {
 		return ""
 	}
+	prepared, citations := extractBoardCitations(text)
 	md := getMarkdown()
 	var buf bytes.Buffer
-	buf.Grow(len(text) * 3 / 2)
-	if err := md.engine.Convert([]byte(text), &buf); err != nil {
+	buf.Grow(len(prepared) * 3 / 2)
+	if err := md.engine.Convert([]byte(prepared), &buf); err != nil {
 		return template.HTML(template.HTMLEscapeString(text)) //nolint:gosec // G203: explicitly HTML-escaped fallback.
 	}
 	clean := md.boardSanitizer.Sanitize(buf.String())
 	clean = demoteHeadings(clean)
 	clean = enforceBoardLinkAttrs(clean)
 	clean = wrapBoardTables(clean)
-	// Safe: clean has just passed through the strict board Bluemonday allowlist sanitizer.
-	return template.HTML(clean) //nolint:gosec // G203: output of strict board bluemonday sanitizer; covered by XSS tests.
+	clean = substituteBoardCitations(clean, citations)
+	// Safe: clean has just passed through the strict board Bluemonday allowlist sanitizer,
+	// and substituted citations are strictly HTMLEscapeString-escaped static figure markup.
+	return template.HTML(clean) //nolint:gosec // G203: output of strict board bluemonday sanitizer + escaped citation figures; covered by XSS tests.
 }
 
 // enforceBoardLinkAttrs ensures every sanitized <a> tag with an href carries

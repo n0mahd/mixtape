@@ -3186,6 +3186,51 @@ html:not(.js) .board-root {
   font-size: 13.5px;
 }
 .board-md blockquote p { color: var(--ink); }
+
+/* Native T3 Code assistant-quote citations (.board-citation) */
+.board-citation {
+  margin: 0;
+  border: 1px solid var(--hair-strong);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--rad-sm);
+  background: var(--surface-head);
+  overflow: hidden;
+  max-width: 100%;
+}
+.board-citation-quote,
+.board-md .board-citation-quote {
+  margin: 0;
+  padding: 8px 11px;
+  border: 0;
+  border-left: 0;
+  border-radius: 0;
+  background: var(--accent-soft);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.board-citation-comment {
+  padding: 7px 11px;
+  border-top: 1px solid var(--hair);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.48;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.board-citation-compact .board-citation-quote {
+  padding: 6px 9px;
+  font-size: 12.5px;
+  line-height: 1.44;
+}
+.board-citation-compact .board-citation-comment {
+  padding: 6px 9px;
+  font-size: 12.5px;
+  line-height: 1.44;
+}
 .board-md kbd {
   font-family: var(--mono);
   font-size: 11px;
@@ -3373,6 +3418,173 @@ html:not(.js) .board-root {
   border: 1px solid var(--hair-strong);
 }
 
+/* Docked Quote / Quote & Comment Prompt & Attached Quote Chips */
+.board-quote-prompt {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-radius: var(--rad-sm);
+  background: var(--surface);
+  border: 1px solid var(--accent);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+}
+.board-quote-prompt[hidden] { display: none; }
+.board-quote-prompt-excerpt {
+  flex: 1 1 160px;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--ink-soft);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.board-quote-prompt-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+}
+.board-tactile-btn.board-quote-btn {
+  height: 25px;
+  padding: 0 9px;
+  font-size: 11.5px;
+}
+.board-quote-dismiss {
+  appearance: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--rad-xs);
+  background: transparent;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.board-quote-dismiss:hover {
+  background: var(--well);
+  color: var(--ink);
+}
+
+.board-quote-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 156px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.board-quote-list[hidden] { display: none; }
+.board-quote-chip {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 6px 9px;
+  border-radius: var(--rad-sm);
+  background: var(--surface);
+  border: 1px solid var(--hair-strong);
+  border-left: 3px solid var(--accent);
+  flex: none;
+}
+.board-quote-chip-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+.board-quote-excerpt {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--ink-soft);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.board-quote-source {
+  font-family: var(--mono);
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1.5px 5px;
+  border-radius: var(--rad-xs);
+  background: var(--well);
+  color: var(--muted);
+  flex: none;
+  white-space: nowrap;
+}
+.board-quote-chip-action {
+  appearance: none;
+  border: 1px solid var(--hair-strong);
+  background: var(--surface-head);
+  color: var(--ink-soft);
+  font-family: var(--ui);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: var(--rad-xs);
+  cursor: pointer;
+  white-space: nowrap;
+  flex: none;
+}
+.board-quote-chip-action:hover {
+  border-color: var(--accent);
+  color: var(--ink);
+}
+.board-quote-chip-remove {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--muted);
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: var(--rad-xs);
+  font-size: 15px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex: none;
+}
+.board-quote-chip-remove:hover {
+  background: var(--well);
+  color: var(--ink);
+}
+.board-quote-comment-input {
+  width: 100%;
+  box-sizing: border-box;
+  height: 28px;
+  padding: 3px 8px;
+  border-radius: var(--rad-xs);
+  border: 1px solid var(--hair-strong);
+  background: var(--field);
+  color: var(--ink);
+  font-family: var(--ui);
+  font-size: 12.5px;
+  line-height: 1.35;
+}
+.board-quote-comment-input::placeholder { color: var(--muted); }
+.board-quote-comment-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+.board-quote-error {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--problem);
+  line-height: 1.35;
+}
+.board-quote-error[hidden] { display: none; }
+
 .board-composer-row {
   display: flex;
   align-items: flex-end;
@@ -3515,7 +3727,21 @@ html:not(.js) .board-root {
   gap: 3px;
 }
 .board-sent-log-row:last-child { border-bottom: 0; }
-.board-sent-log-reply { font-size: 13px; color: var(--ink); font-weight: 600; }
+.board-sent-log-reply {
+  font-size: 13px;
+  color: var(--ink);
+  font-weight: 600;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.board-sent-log-text {
+  font-size: 13px;
+  color: var(--ink);
+  font-weight: 500;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 
 /* Running & Done Tab List Sheets */
 .board-list-stack {
@@ -4226,6 +4452,10 @@ html:not(.js) .board-drawer-backdrop { display: none; }
   }
   .board-lb-img { max-height: 100%; }
   .board-reply-dock { padding: 9px 11px 10px; gap: 7px; }
+  .board-quote-list { max-height: 116px; }
+  .board-quote-prompt { padding: 6px 8px; gap: 6px; }
+  .board-quote-prompt-excerpt { flex: 1 1 100%; }
+  .board-quote-prompt-actions { width: 100%; justify-content: flex-end; }
   .board-choice-btn { border-radius: 99px; padding: 5px 11px; font-size: 12px; }
   .board-keycap, .board-send-hint { display: none; }
   .board-list-row { flex-wrap: wrap; align-items: flex-start; gap: 6px 10px; padding: 12px 13px; }

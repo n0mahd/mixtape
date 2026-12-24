@@ -489,21 +489,24 @@ func TestBoardMarkdownCache_ContentAddressedAndBounded(t *testing.T) {
 	}
 
 	ref1 := storeCtx("mac-1", "Answer **version one**")
-	html1, earlier1, turns1, _ := srv.hydrateBoardContext("mac-1", ref1, "")
-	if !strings.Contains(string(html1), "<strong>version one</strong>") || len(earlier1) != 1 || turns1 != 2 {
-		t.Fatalf("unexpected first hydrate: html=%q earlier=%d turns=%d", html1, len(earlier1), turns1)
+	h1 := srv.hydrateBoardContext("mac-1", ref1, "")
+	if !strings.Contains(string(h1.latestHTML), "<strong>version one</strong>") || len(h1.earlier) != 1 || h1.totalTurns != 2 {
+		t.Fatalf("unexpected first hydrate: html=%q earlier=%d turns=%d", h1.latestHTML, len(h1.earlier), h1.totalTurns)
+	}
+	if h1.latestMessageID != "m2" || h1.latestRole != "assistant" || h1.earlier[0].MessageID != "m1" {
+		t.Fatalf("unexpected hydrated message metadata: latest=(%q,%q) earlier0=%q", h1.latestMessageID, h1.latestRole, h1.earlier[0].MessageID)
 	}
 	// Cache hit for same (machineID, sha256).
-	html1b, _, _, _ := srv.hydrateBoardContext("mac-1", ref1, "")
-	if html1b != html1 {
-		t.Fatalf("cached hydrate mismatch: %q vs %q", html1b, html1)
+	h1b := srv.hydrateBoardContext("mac-1", ref1, "")
+	if h1b.latestHTML != h1.latestHTML || h1b.latestMessageID != "m2" || h1b.latestRole != "assistant" {
+		t.Fatalf("cached hydrate mismatch: %+v vs %+v", h1b, h1)
 	}
 
 	// New content -> new SHA-256 -> cache miss with updated rendered HTML.
 	ref2 := storeCtx("mac-1", "Answer **version two**")
-	html2, _, _, _ := srv.hydrateBoardContext("mac-1", ref2, "")
-	if !strings.Contains(string(html2), "<strong>version two</strong>") {
-		t.Fatalf("expected updated markdown HTML on new SHA-256, got %q", html2)
+	h2 := srv.hydrateBoardContext("mac-1", ref2, "")
+	if !strings.Contains(string(h2.latestHTML), "<strong>version two</strong>") {
+		t.Fatalf("expected updated markdown HTML on new SHA-256, got %q", h2.latestHTML)
 	}
 
 	// Bounded cap: inserting > 64 distinct contexts and texts never exceeds 64 entries.
