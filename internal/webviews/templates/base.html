@@ -48,7 +48,7 @@
       </div>
       <ul class="nav">
         {{range .Page.Nav}}
-        <li{{if .Sep}} class="nav-sep"{{end}}><a href="{{$.Page.NavHref .Href}}" title="{{.Label}}" aria-label="{{.Label}}"{{if .Active}} class="active" aria-current="page"{{end}}><span class="stripe{{if .Stripe}} stripe-{{.Stripe}}{{end}}" aria-hidden="true"></span>{{.Icon}}<span class="label">{{.Label}}</span>{{if or (gt .Badge 0) .BadgeShowZero}}<span class="nav-badge{{if .BadgeReady}} ready{{else if .BadgeMuted}} count-badge{{end}}"{{if .BadgeTitle}} title="{{.BadgeTitle}}"{{end}} aria-label="{{if .BadgeAria}}{{.BadgeAria}}{{else}}{{.Badge}} waiting on you{{end}}">{{.Badge}}</span>{{end}}</a></li>
+        <li{{if .Sep}} class="nav-sep"{{end}}><a href="{{$.Page.NavHref .Href}}" title="{{.Label}}" aria-label="{{.Label}}"{{if .Active}} class="active" aria-current="page"{{end}}><span class="stripe{{if .Stripe}} stripe-{{.Stripe}}{{end}}" aria-hidden="true"></span>{{.Icon}}<span class="label">{{.Label}}</span>{{if gt .Badge 0}}<span class="nav-badge" aria-label="{{.Badge}} waiting on you">{{.Badge}}</span>{{end}}</a></li>
         {{end}}
       </ul>
       <div class="rail-foot">

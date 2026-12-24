@@ -305,23 +305,14 @@ func BuildLocalNav(in LocalInput, section, scope string) []NavItem {
 			Sep:    true,
 		})
 	}
-	cat := localCatalog(in)
-	agentsCount := len(cat.Workspaces)
-	agentsItem := NavItem{
-		Stripe:     "",
-		Icon:       SectionIcon("Agents"),
-		Label:      "Agents",
-		Href:       "/agents",
-		Active:     section == "/agents",
-		Sep:        !hasHub,
-		Badge:      agentsCount,
-		BadgeMuted: true,
-	}
-	if agentsCount > 0 {
-		agentsItem.BadgeAria = fmt.Sprintf("%d connected", agentsCount)
-		agentsItem.BadgeTitle = fmt.Sprintf("%d connected", agentsCount)
-	}
-	items = append(items, agentsItem)
+	items = append(items, NavItem{
+		Stripe: "",
+		Icon:   SectionIcon("Agents"),
+		Label:  "Agents",
+		Href:   "/agents",
+		Active: section == "/agents",
+		Sep:    !hasHub,
+	})
 	if in.ArtifactsOn || in.ArtifactMirror != nil {
 		items = append(items, NavItem{
 			Stripe: "",

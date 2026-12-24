@@ -744,7 +744,7 @@ func TestHubAgentsPhase2Flow1ADiscoveryCardRailBadgeAndBatchImport(t *testing.T)
 		t.Fatalf("Record client report: %v", recErr)
 	}
 
-	// 1. GET /agents renders Flow 1A Discovery Card + subtle .ready rail badge + strict CSP hygiene.
+	// 1. GET /agents renders Flow 1A Discovery Card + strict CSP hygiene and no Agents rail badge.
 	resp, body := env.do(http.MethodGet, "/agents", nil, nil)
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /agents: status=%d", resp.StatusCode)
@@ -761,12 +761,14 @@ func TestHubAgentsPhase2Flow1ADiscoveryCardRailBadgeAndBatchImport(t *testing.T)
 		"6 skills",
 		"4 routines",
 		`action="/agents/import-discovered"`,
-		`class="nav-badge ready"`,
 		"Import selected (2)",
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("GET /agents discovery missing %q", want)
 		}
+	}
+	if strings.Contains(body, `class="nav-badge`) {
+		t.Fatalf("GET /agents discovery must not render a .nav-badge pill on the Agents rail item")
 	}
 
 	// 2. GET /agents/import-discovered -> 405; POST with bad CSRF -> 403.
@@ -801,18 +803,18 @@ func TestHubAgentsPhase2Flow1ADiscoveryCardRailBadgeAndBatchImport(t *testing.T)
 	}
 
 	// 4. Redirected /agents shows confirmation banner with Open Alfred CTA, both agents connected,
-	// Discovery Card gone, and rail badge switched from .ready to .count-badge.
+	// Discovery Card gone, and still no Agents rail badge.
 	afterResp, afterBody := env.do(http.MethodGet, loc, nil, nil)
 	if afterResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET %s: status=%d", loc, afterResp.StatusCode)
 	}
-	for _, want := range []string{"Imported 2 agents", "Open Alfred", `href="/agents/alfred"`, `href="/agents/researcher"`, `class="nav-badge count-badge"`} {
+	for _, want := range []string{"Imported 2 agents", "Open Alfred", `href="/agents/alfred"`, `href="/agents/researcher"`} {
 		if !strings.Contains(afterBody, want) {
 			t.Fatalf("GET %s missing %q", loc, want)
 		}
 	}
-	if strings.Contains(afterBody, "2 agents ready") || strings.Contains(afterBody, `class="nav-badge ready"`) {
-		t.Fatalf("GET %s should clear discovery card and .ready badge after importing all discovered agents", loc)
+	if strings.Contains(afterBody, "2 agents ready") || strings.Contains(afterBody, `class="nav-badge`) {
+		t.Fatalf("GET %s should clear discovery card and render no .nav-badge pill on Agents rail item", loc)
 	}
 }
 

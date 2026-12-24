@@ -1164,6 +1164,9 @@ func TestLocalUIAgentsReadOnlyOfflineAndGroupedScopes(t *testing.T) {
 	if strings.Contains(resp.Body, `action="/agents/connect"`) {
 		t.Fatalf("GET /agents in localui must not render write form")
 	}
+	if strings.Contains(resp.Body, `class="nav-badge`) {
+		t.Fatalf("GET /agents in localui must not render a .nav-badge pill on the Agents rail item")
+	}
 
 	// 2. /agents/openbot-ops renders tabbed read-only inspector, metadata, file list, and sanitized Markdown preview.
 	detail := doReq(t, client, http.MethodGet, srv.LocalURL("/agents/openbot-ops"), nil, "")
