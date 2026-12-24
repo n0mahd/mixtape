@@ -1093,3 +1093,483 @@ assert.equal(model.groups.readyForReview.length, 0);
 		t.Fatalf("overlay-core.js groupBoardWork test failed: %v\n%s", err, string(out))
 	}
 }
+
+func TestT3ConfigOverlayFrontendDirRoundTripAndValidation(t *testing.T) {
+	home := t.TempDir()
+
+	// Valid ParseT3Config forms: double-quoted, single-quoted, ~/..., empty.
+	for _, tc := range []struct {
+		name string
+		toml string
+		want string
+	}{
+		{
+			name: "absent",
+			toml: "[t3]\noverlay = true\n",
+			want: "",
+		},
+		{
+			name: "double_quoted_abs",
+			toml: "[t3]\noverlay = true\noverlay_frontend_dir = \"/opt/t3/dist\"\n",
+			want: "/opt/t3/dist",
+		},
+		{
+			name: "single_quoted_tilde",
+			toml: "[t3]\noverlay = true\noverlay_frontend_dir = '~/custom-t3/dist'\n",
+			want: "~/custom-t3/dist",
+		},
+		{
+			name: "empty_string",
+			toml: "[t3]\noverlay = true\noverlay_frontend_dir = \"\"\n",
+			want: "",
+		},
+	} {
+		t.Run("parse/"+tc.name, func(t *testing.T) {
+			cfg, err := ParseT3Config(tc.toml)
+			if err != nil {
+				t.Fatalf("ParseT3Config(%q) unexpected error: %v", tc.name, err)
+			}
+			if cfg.OverlayFrontendDir != tc.want {
+				t.Fatalf("OverlayFrontendDir = %q, want %q", cfg.OverlayFrontendDir, tc.want)
+			}
+		})
+	}
+
+	// Invalid ParseT3Config values must be rejected.
+	for _, bad := range []string{
+		`overlay_frontend_dir = "relative/dist"`,
+		`overlay_frontend_dir = "./dist"`,
+		`overlay_frontend_dir = "/"`,
+		`overlay_frontend_dir = "///"`,
+		`overlay_frontend_dir = "/."`,
+		`overlay_frontend_dir = "~"`,
+		`overlay_frontend_dir = "~/"`,
+		`overlay_frontend_dir = "/opt/../etc"`,
+		`overlay_frontend_dir = "~/a/../b"`,
+		`overlay_frontend_dir = '/opt/a\b'`,
+		`overlay_frontend_dir = "/opt/a\\b"`,
+		"overlay_frontend_dir = \"/opt/a\x00b\"",
+		`overlay_frontend_dir = "/opt/a\nb"`,
+		"overlay_frontend_dir = '/opt/a\tb'",
+		`overlay_frontend_dir = /opt/unquoted`,
+	} {
+		if _, err := ParseT3Config("[t3]\noverlay = true\n" + bad + "\n"); err == nil {
+			t.Fatalf("expected ParseT3Config to reject %q", bad)
+		}
+	}
+
+	// ResolveFrontendDir expansion and rejection checks.
+	if got, err := ResolveFrontendDir(home, ""); err != nil || got != "" {
+		t.Fatalf("ResolveFrontendDir(empty) = (%q, %v)", got, err)
+	}
+	if got, err := ResolveFrontendDir(home, "~/apps/web/dist/"); err != nil || got != filepath.Join(home, "apps", "web", "dist") {
+		t.Fatalf("ResolveFrontendDir(tilde) = (%q, %v)", got, err)
+	}
+	if got, err := ResolveFrontendDir(home, "/opt/t3/dist/"); err != nil || got != "/opt/t3/dist" {
+		t.Fatalf("ResolveFrontendDir(abs) = (%q, %v)", got, err)
+	}
+	for _, bad := range []string{"relative", "./dist", "/", "~", "~/", "/a/../b", "~/a/../b", `/a\b`, "/a\x00b", "/a\nb"} {
+		if got, err := ResolveFrontendDir(home, bad); err == nil {
+			t.Fatalf("ResolveFrontendDir(%q) expected error, got %q", bad, got)
+		}
+	}
+
+	// UpdateT3Config preserves comments, sibling sections, and port while setting/updating/clearing overlay_frontend_dir.
+	cfgPath := filepath.Join(home, ".config", "mixtape", "client.toml")
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	initial := "# top comment\nhub = \"https://hub.example.ts.net:7443\"\n\n[t3]\n# keep this t3 comment\noverlay = true\noverlay_port = 47399\n\n[cookies]\nsource = false\n"
+	if err := os.WriteFile(cfgPath, []byte(initial), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Set overlay_frontend_dir.
+	updated, err := UpdateT3Config(cfgPath, func(c *T3Config) {
+		c.OverlayFrontendDir = "~/custom/dist"
+	})
+	if err != nil {
+		t.Fatalf("UpdateT3Config(set): %v", err)
+	}
+	if updated.OverlayFrontendDir != "~/custom/dist" || updated.OverlayPort != 47399 {
+		t.Fatalf("unexpected updated config: %+v", updated)
+	}
+	raw, err := os.ReadFile(cfgPath) //nolint:gosec // test temp path
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"# top comment", "# keep this t3 comment", "overlay_port = 47399", `overlay_frontend_dir = "~/custom/dist"`, "[cookies]"} {
+		if !strings.Contains(string(raw), want) {
+			t.Fatalf("missing %q after set:\n%s", want, string(raw))
+		}
+	}
+
+	// Toggle overlay without losing overlay_frontend_dir.
+	if _, updErr := UpdateT3Config(cfgPath, func(c *T3Config) { c.Overlay = false }); updErr != nil {
+		t.Fatalf("UpdateT3Config(toggle): %v", updErr)
+	}
+	parsed, err := LoadT3Config(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.Overlay || parsed.OverlayPort != 47399 || parsed.OverlayFrontendDir != "~/custom/dist" {
+		t.Fatalf("LoadT3Config after toggle = %+v", parsed)
+	}
+
+	// Update overlay_frontend_dir to a new path.
+	if _, updErr := UpdateT3Config(cfgPath, func(c *T3Config) { c.OverlayFrontendDir = "/opt/t3-v2/dist" }); updErr != nil {
+		t.Fatalf("UpdateT3Config(update): %v", updErr)
+	}
+	parsed, err = LoadT3Config(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parsed.OverlayFrontendDir != "/opt/t3-v2/dist" {
+		t.Fatalf("LoadT3Config after update = %+v", parsed)
+	}
+
+	// Clear overlay_frontend_dir removes the line cleanly.
+	if _, updErr := UpdateT3Config(cfgPath, func(c *T3Config) { c.OverlayFrontendDir = "" }); updErr != nil {
+		t.Fatalf("UpdateT3Config(clear): %v", updErr)
+	}
+	raw, err = os.ReadFile(cfgPath) //nolint:gosec // test temp path
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "overlay_frontend_dir") {
+		t.Fatalf("expected overlay_frontend_dir removed when cleared:\n%s", string(raw))
+	}
+	if !strings.Contains(string(raw), "# keep this t3 comment") || !strings.Contains(string(raw), "overlay_port = 47399") {
+		t.Fatalf("expected sibling comment and port preserved after clear:\n%s", string(raw))
+	}
+}
+
+func TestFrontendDirLayeringProxy(t *testing.T) {
+	home := t.TempDir()
+	paths := NewPaths(home)
+	frontendDir := filepath.Join(home, "custom-dist")
+	if err := os.MkdirAll(filepath.Join(frontendDir, "assets"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	customIndex := "<!doctype html><html><head><title>Custom T3</title></head><body><div id=\"custom-root\"></div></body></html>"
+	if err := os.WriteFile(filepath.Join(frontendDir, "index.html"), []byte(customIndex), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(frontendDir, "assets", "app.js"), []byte("console.log('custom-app');"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(frontendDir, "page.html"), []byte("<html><body><p>Custom Page</p></body></html>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create outside secret file + directory and symlinks inside frontendDir to test refusal.
+	outsideDir := filepath.Join(home, "outside-secret")
+	if err := os.MkdirAll(outsideDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("TOP_SECRET_OUTSIDE_FRONTEND"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(frontendDir, "leak.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(frontendDir, "sublink")); err != nil {
+		t.Fatal(err)
+	}
+
+	// Live mock T3 upstream server handling HTTP API/assets AND raw WebSocket upgrade.
+	upLn, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeQuietly(upLn)
+
+	var upWG sync.WaitGroup
+	upWG.Add(1)
+	go func() {
+		defer upWG.Done()
+		for {
+			conn, accErr := upLn.Accept()
+			if accErr != nil {
+				return
+			}
+			upWG.Add(1)
+			go func(c net.Conn) {
+				defer upWG.Done()
+				defer closeQuietly(c)
+				br := bufio.NewReader(c)
+				req, rErr := http.ReadRequest(br)
+				if rErr != nil {
+					return
+				}
+				if strings.EqualFold(req.Header.Get("Upgrade"), "websocket") && req.URL.Path == "/ws" {
+					if _, wErr := io.WriteString(c, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: fake\r\n\r\n"); wErr != nil {
+						return
+					}
+					if _, cErr := io.Copy(c, br); cErr != nil {
+						_ = cErr
+					}
+					return
+				}
+				var statusLine, ct, body string
+				switch req.URL.Path {
+				case "/api/version":
+					statusLine = "200 OK"
+					ct = "application/json"
+					body = `{"version":"live-t3-1.2.3"}`
+				case "/custom-endpoint":
+					statusLine = "200 OK"
+					ct = "application/json"
+					body = `{"ok":true,"source":"upstream"}`
+				case "/assets/upstream-only.png":
+					statusLine = "200 OK"
+					ct = "image/png"
+					body = "UPSTREAM_PNG_BYTES"
+				default:
+					statusLine = "404 Not Found"
+					ct = "text/plain"
+					body = "upstream-404"
+				}
+				resp := fmt.Sprintf("HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+					statusLine, ct, len(body), body)
+				if _, wErr := io.WriteString(c, resp); wErr != nil {
+					_ = wErr
+				}
+			}(conn)
+		}
+	}()
+
+	id, err := LoadOrCreateIdentity(paths.T3OverlayKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer id.Zero()
+
+	ovLn, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ovTCPAddr, ok := ovLn.Addr().(*net.TCPAddr)
+	if !ok {
+		t.Fatal("expected TCPAddr")
+	}
+	ovPort := uint16(ovTCPAddr.Port) //nolint:gosec
+
+	state := NewStateWithParts(paths, id, NewFixedUpstream("http://"+upLn.Addr().String(), ovPort), ovPort)
+	state.FrontendDir = frontendDir
+	state.Heartbeat = 50 * time.Millisecond
+	state.StartupRetryBudget = 200 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	srvDone := make(chan error, 1)
+	go func() {
+		srvDone <- state.ServeWithSession(ctx, ovLn)
+	}()
+	time.Sleep(25 * time.Millisecond)
+
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", ovPort)
+	httpClient := &http.Client{Timeout: 5 * time.Second}
+	challenge := "0123456789abcdef0123456789abcdef"
+
+	type capturedResp struct {
+		statusCode int
+		header     http.Header
+		body       []byte
+	}
+
+	verifySigned := func(t *testing.T, resp capturedResp, rawURL string) {
+		t.Helper()
+		proof := resp.header.Get(DesktopFrontendProof)
+		if proof == "" {
+			t.Fatalf("missing %s header for %s", DesktopFrontendProof, rawURL)
+		}
+		if gotInst := resp.header.Get(DesktopFrontendHeader); gotInst != id.Instance() {
+			t.Fatalf("instance header = %q, want %q", gotInst, id.Instance())
+		}
+		if gotCC := resp.header.Get("Cache-Control"); gotCC != "no-store" {
+			t.Fatalf("Cache-Control = %q, want no-store", gotCC)
+		}
+		payload, pErr := crypto.T3ResponseProofPayload(
+			challenge, id.Instance(), rawURL,
+			uint16(resp.statusCode), //nolint:gosec
+			resp.header.Get("Content-Type"),
+			crypto.SHA256Hex(resp.body),
+		)
+		if pErr != nil {
+			t.Fatal(pErr)
+		}
+		if !crypto.VerifyT3OverlayProof(id.PublicKeyB64URL(), payload, proof) {
+			t.Fatalf("ML-DSA-44 proof verification failed for %s", rawURL)
+		}
+	}
+
+	doGET := func(path, accept string) capturedResp {
+		req, rErr := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+path, nil)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		req.Header.Set(DesktopFrontendHeader, challenge)
+		if accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+		resp, dErr := httpClient.Do(req)
+		if dErr != nil {
+			t.Fatalf("GET %s failed: %v", path, dErr)
+		}
+		body, bErr := io.ReadAll(resp.Body)
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			_ = closeErr
+		}
+		if bErr != nil {
+			t.Fatal(bErr)
+		}
+		return capturedResp{
+			statusCode: resp.StatusCode,
+			header:     resp.Header.Clone(),
+			body:       body,
+		}
+	}
+
+	// 1. GET / serves custom index.html with overlay.js injected and valid ML-DSA-44 signature.
+	resp := doGET("/", "text/html")
+	if resp.statusCode != http.StatusOK {
+		t.Fatalf("GET / status = %d, body = %s", resp.statusCode, string(resp.body))
+	}
+	if !strings.Contains(string(resp.body), "custom-root") || !strings.Contains(string(resp.body), `<script type="module" src="/__mixtape__/overlay.js"></script>`) {
+		t.Fatalf("GET / body missing custom root or overlay script: %s", string(resp.body))
+	}
+	verifySigned(t, resp, "/")
+
+	// 2. GET /assets/app.js serves custom static JS with correct MIME type and ML-DSA-44 signature.
+	resp = doGET("/assets/app.js", "*/*")
+	if resp.statusCode != http.StatusOK || string(resp.body) != "console.log('custom-app');" {
+		t.Fatalf("GET /assets/app.js = %d %q", resp.statusCode, string(resp.body))
+	}
+	if ct := resp.header.Get("Content-Type"); !strings.Contains(ct, "javascript") {
+		t.Fatalf("GET /assets/app.js Content-Type = %q, want javascript", ct)
+	}
+	verifySigned(t, resp, "/assets/app.js")
+
+	// 3. GET /page.html injects overlay.js into custom HTML file.
+	resp = doGET("/page.html", "text/html")
+	if resp.statusCode != http.StatusOK || !strings.Contains(string(resp.body), "Custom Page") || !strings.Contains(string(resp.body), OverlayScriptPath) {
+		t.Fatalf("GET /page.html = %d %q", resp.statusCode, string(resp.body))
+	}
+	verifySigned(t, resp, "/page.html")
+
+	// 4. GET /threads/abc with Accept: text/html serves SPA fallback index.html with overlay.js injected.
+	resp = doGET("/threads/abc", "text/html,application/xhtml+xml")
+	if resp.statusCode != http.StatusOK || !strings.Contains(string(resp.body), "custom-root") || !strings.Contains(string(resp.body), OverlayScriptPath) {
+		t.Fatalf("GET /threads/abc SPA fallback = %d %q", resp.statusCode, string(resp.body))
+	}
+	verifySigned(t, resp, "/threads/abc")
+
+	// 5. GET /api/version (even with Accept: text/html) proxies to live T3 upstream.
+	resp = doGET("/api/version", "text/html")
+	if resp.statusCode != http.StatusOK || string(resp.body) != `{"version":"live-t3-1.2.3"}` {
+		t.Fatalf("GET /api/version = %d %q", resp.statusCode, string(resp.body))
+	}
+	verifySigned(t, resp, "/api/version")
+
+	// 6. GET /custom-endpoint with Accept: application/json proxies to live T3 upstream.
+	resp = doGET("/custom-endpoint", "application/json")
+	if resp.statusCode != http.StatusOK || string(resp.body) != `{"ok":true,"source":"upstream"}` {
+		t.Fatalf("GET /custom-endpoint = %d %q", resp.statusCode, string(resp.body))
+	}
+	verifySigned(t, resp, "/custom-endpoint")
+
+	// 7. GET /assets/upstream-only.png proxies to live T3 upstream.
+	resp = doGET("/assets/upstream-only.png", "image/png,*/*")
+	if resp.statusCode != http.StatusOK || string(resp.body) != "UPSTREAM_PNG_BYTES" {
+		t.Fatalf("GET /assets/upstream-only.png = %d %q", resp.statusCode, string(resp.body))
+	}
+	verifySigned(t, resp, "/assets/upstream-only.png")
+
+	// 8. WebSocket upgrade (/ws) proxies bidirectionally to live T3 upstream.
+	wsConn, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(context.Background(), "tcp", ovLn.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, wErr := fmt.Fprintf(wsConn, "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: %s\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", ovPort, T3DesktopOrigin); wErr != nil {
+		t.Fatal(wErr)
+	}
+	wsReader := bufio.NewReader(wsConn)
+	wsResp, err := http.ReadResponse(wsReader, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if closeErr := wsResp.Body.Close(); closeErr != nil {
+		_ = closeErr
+	}
+	if wsResp.StatusCode != http.StatusSwitchingProtocols {
+		t.Fatalf("WS /ws expected 101, got %d", wsResp.StatusCode)
+	}
+	if _, wErr := io.WriteString(wsConn, "ping-ws"); wErr != nil {
+		t.Fatal(wErr)
+	}
+	if tc, okTC := wsConn.(*net.TCPConn); okTC {
+		if cwErr := tc.CloseWrite(); cwErr != nil {
+			t.Fatal(cwErr)
+		}
+	}
+	echoed, err := io.ReadAll(wsReader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	closeQuietly(wsConn)
+	if string(echoed) != "ping-ws" {
+		t.Fatalf("WS echoed = %q, want ping-ws", string(echoed))
+	}
+
+	// 9. Symlink escape (file and symlinked subdir) MUST be refused (403) and never leak outside content.
+	for _, symPath := range []string{"/leak.txt", "/sublink/secret.txt", "/sublink/"} {
+		resp = doGET(symPath, "text/html")
+		if resp.statusCode != http.StatusForbidden {
+			t.Fatalf("symlink path %q status = %d, want 403 (body=%q)", symPath, resp.statusCode, string(resp.body))
+		}
+		if strings.Contains(string(resp.body), "TOP_SECRET_OUTSIDE_FRONTEND") {
+			t.Fatalf("symlink path %q leaked outside secret!", symPath)
+		}
+		verifySigned(t, resp, symPath)
+	}
+
+	// 10. Traversal, %2f, and backslash rejected with 400.
+	for _, rawBad := range []string{"/assets/../index.html", "/%2e%2e/outside-secret/secret.txt", "/assets%2fapp.js", `/assets\app.js`} {
+		conn, dErr := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(context.Background(), "tcp", ovLn.Addr().String())
+		if dErr != nil {
+			t.Fatal(dErr)
+		}
+		if _, wErr := fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nConnection: close\r\n\r\n", rawBad, ovPort); wErr != nil {
+			t.Fatal(wErr)
+		}
+		badResp, rErr := http.ReadResponse(bufio.NewReader(conn), nil)
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		if closeErr := badResp.Body.Close(); closeErr != nil {
+			_ = closeErr
+		}
+		closeQuietly(conn)
+		if badResp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("raw path %q status = %d, want 400", rawBad, badResp.StatusCode)
+		}
+	}
+
+	// 11. Missing index.html returns signed 502 Bad Gateway.
+	if rmErr := os.Remove(filepath.Join(frontendDir, "index.html")); rmErr != nil {
+		t.Fatal(rmErr)
+	}
+	resp = doGET("/", "text/html")
+	if resp.statusCode != http.StatusBadGateway {
+		t.Fatalf("missing index.html expected 502, got %d (%q)", resp.statusCode, string(resp.body))
+	}
+	verifySigned(t, resp, "/")
+
+	cancel()
+	if shutErr := <-srvDone; shutErr != nil {
+		t.Fatalf("shutdown err: %v", shutErr)
+	}
+	closeQuietly(upLn)
+	upWG.Wait()
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
@@ -355,7 +356,7 @@ func RunDaemon(ctx context.Context, paths Paths, out, errOut writerPair) (int, e
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
-			runOverlayInDaemon(daemonCtx, paths, t3.OverlayPort)
+			runOverlayInDaemon(daemonCtx, paths, t3, errOut.w)
 		}()
 	}
 
@@ -470,14 +471,28 @@ func runBoardSyncLoop(ctx context.Context, paths Paths) {
 	})
 }
 
-func runOverlayInDaemon(ctx context.Context, paths Paths, port uint16) {
+func runOverlayInDaemon(ctx context.Context, paths Paths, t3 T3Config, errOut io.Writer) {
 	ovPaths := paths.OverlayPaths()
-	ovState, err := overlay.NewState(ovPaths, port)
+	ovState, err := overlay.NewState(ovPaths, t3.OverlayPort)
 	if err != nil {
 		return
 	}
+	if t3.OverlayFrontendDir != "" {
+		resolved, rErr := overlay.ResolveFrontendDir(paths.Home, t3.OverlayFrontendDir)
+		if rErr != nil {
+			if errOut != nil {
+				writeFmt(errOut, "t3-overlay: ignoring invalid overlay_frontend_dir: %v\n", rErr)
+			}
+		} else if vErr := overlay.ValidateFrontendDirWithIndex(resolved); vErr != nil {
+			if errOut != nil {
+				writeFmt(errOut, "t3-overlay: ignoring overlay_frontend_dir %s: %v\n", resolved, vErr)
+			}
+		} else {
+			ovState.FrontendDir = resolved
+		}
+	}
 	lc := net.ListenConfig{}
-	ln, err := lc.Listen(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	ln, err := lc.Listen(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", t3.OverlayPort))
 	if err != nil {
 		return
 	}

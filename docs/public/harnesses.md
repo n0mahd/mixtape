@@ -89,10 +89,12 @@ Inside the drawer you can import skills directly from public GitHub repositories
 You can also run the proxy manually in the foreground and trust it from T3 Code's menu:
 
 ```sh
-mxtp t3-overlay                  # listens on http://127.0.0.1:47391 (override with --port)
+mxtp t3-overlay                  # listens on http://127.0.0.1:47391 (override with --port or --frontend-dir)
 ```
 
 Then open **View → Use Custom Frontend…** in T3 Code, paste `http://127.0.0.1:47391`, compare the printed **ML-DSA-44** fingerprint, and choose **Trust and Use**. The proxy discovers T3 Code's live stock UI origin from `~/.t3/userdata/server-runtime.json`, mounts an isolated closed Shadow-DOM pill and drawer for Skills, Instructions, Memory, Hooks, and MCP servers, and can also auto-start inside `mxtp daemon` when `[t3] overlay = true` is set in `~/.config/mixtape/client.toml`.
+
+To layer Mixtape's overlay on top of a custom static T3 frontend build (such as a local `apps/web/dist`) while keeping live API, attachment, and WebSocket traffic proxied to T3 Code's server, pass `--frontend-dir <dir>` to `mxtp t3-overlay enable` or `mxtp t3-overlay serve` (stored as `[t3].overlay_frontend_dir` in `~/.config/mixtape/client.toml`; pass `--frontend-dir=""` to return to T3 Code's stock UI).
 
 ## Herdr Desktop Mixtape overlay (`mxtp herdr-overlay`)
 

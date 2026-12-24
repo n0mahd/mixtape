@@ -3366,27 +3366,67 @@ func runLocalBoardCLI(ctx context.Context, paths Paths, args []string, stdout, s
 	return runBoardCLI(ctx, paths, args, stdout, stderr)
 }
 
-const t3OverlayUsage = "usage: mxtp t3-overlay [serve] [--port N] | enable [--configure-t3-desktop] [--port N] | disable | status [--json]"
+const t3OverlayUsage = "usage: mxtp t3-overlay [serve] [--port N] [--frontend-dir DIR] | enable [--configure-t3-desktop] [--port N] [--frontend-dir DIR] | disable | status [--json]"
 
-func parseOverlayServePort(paths Paths, args []string) (uint16, error) {
-	port := DefaultT3OverlayPort
-	if t3, err := LoadT3Config(paths.Config); err == nil && t3.OverlayPort > 0 {
-		port = t3.OverlayPort
+func parseOverlayServeArgs(paths Paths, args []string) (uint16, string, error) {
+	t3, err := LoadT3Config(paths.Config)
+	if err != nil {
+		return 0, "", err
 	}
-	switch {
-	case len(args) == 0:
-		return port, nil
-	case len(args) == 2 && args[0] == "--port":
-		return overlay.ParseOverlayPort(args[1])
-	case len(args) == 1 && strings.HasPrefix(args[0], "--port="):
-		return overlay.ParseOverlayPort(strings.TrimPrefix(args[0], "--port="))
-	default:
-		return 0, errors.New(t3OverlayUsage)
+	port := t3.OverlayPort
+	if port == 0 {
+		port = DefaultT3OverlayPort
 	}
+	rawFrontendDir := t3.OverlayFrontendDir
+
+	rest := args
+	for len(rest) > 0 {
+		arg := rest[0]
+		rest = rest[1:]
+		switch {
+		case arg == "--port":
+			if len(rest) == 0 {
+				return 0, "", errors.New("--port requires a port number between 1 and 65535")
+			}
+			p, pErr := overlay.ParseOverlayPort(rest[0])
+			if pErr != nil {
+				return 0, "", pErr
+			}
+			port = p
+			rest = rest[1:]
+		case strings.HasPrefix(arg, "--port="):
+			p, pErr := overlay.ParseOverlayPort(strings.TrimPrefix(arg, "--port="))
+			if pErr != nil {
+				return 0, "", pErr
+			}
+			port = p
+		case arg == "--frontend-dir":
+			if len(rest) == 0 {
+				return 0, "", errors.New("--frontend-dir requires a directory path")
+			}
+			rawFrontendDir = rest[0]
+			rest = rest[1:]
+		case strings.HasPrefix(arg, "--frontend-dir="):
+			rawFrontendDir = strings.TrimPrefix(arg, "--frontend-dir=")
+		default:
+			return 0, "", errors.New(t3OverlayUsage)
+		}
+	}
+
+	frontendDir, err := overlay.ResolveFrontendDir(paths.Home, rawFrontendDir)
+	if err != nil {
+		return 0, "", err
+	}
+	if frontendDir != "" {
+		if err := overlay.ValidateFrontendDirWithIndex(frontendDir); err != nil {
+			return 0, "", err
+		}
+	}
+	return port, frontendDir, nil
 }
 
 func runT3OverlayServe(ctx context.Context, paths Paths, args []string, stdout io.Writer) error {
-	port, err := parseOverlayServePort(paths, args)
+	port, frontendDir, err := parseOverlayServeArgs(paths, args)
 	if err != nil {
 		return err
 	}
@@ -3394,13 +3434,112 @@ func runT3OverlayServe(ctx context.Context, paths Paths, args []string, stdout i
 	if err != nil {
 		return err
 	}
+	ovState.FrontendDir = frontendDir
 	lc := net.ListenConfig{}
 	ln, err := lc.Listen(ctx, "tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
 		return err
 	}
-	writeFmt(stdout, "Serving T3 overlay at %s\n", overlay.LoopbackURL(port))
+	if frontendDir != "" {
+		writeFmt(stdout, "Serving T3 overlay at %s (frontend: %s)\n", overlay.LoopbackURL(port), frontendDir)
+	} else {
+		writeFmt(stdout, "Serving T3 overlay at %s\n", overlay.LoopbackURL(port))
+	}
 	return ovState.ServeWithSession(ctx, ln)
+}
+
+func runT3OverlayEnableWith(
+	ctx context.Context,
+	paths Paths,
+	rest []string,
+	stdout io.Writer,
+	installSvc func(context.Context, string) error,
+) error {
+	configureDesktop := false
+	var explicitPort *uint16
+	var explicitFrontendDir *string
+	for len(rest) > 0 {
+		arg := rest[0]
+		rest = rest[1:]
+		switch {
+		case arg == "--configure-t3-desktop":
+			configureDesktop = true
+		case arg == "--port":
+			if len(rest) == 0 {
+				return errors.New("--port requires a port number between 1 and 65535")
+			}
+			p, err := overlay.ParseOverlayPort(rest[0])
+			if err != nil {
+				return err
+			}
+			explicitPort = &p
+			rest = rest[1:]
+		case strings.HasPrefix(arg, "--port="):
+			p, err := overlay.ParseOverlayPort(strings.TrimPrefix(arg, "--port="))
+			if err != nil {
+				return err
+			}
+			explicitPort = &p
+		case arg == "--frontend-dir":
+			if len(rest) == 0 {
+				return errors.New(`--frontend-dir requires a directory path (or --frontend-dir="" to clear)`)
+			}
+			v := rest[0]
+			explicitFrontendDir = &v
+			rest = rest[1:]
+		case strings.HasPrefix(arg, "--frontend-dir="):
+			v := strings.TrimPrefix(arg, "--frontend-dir=")
+			explicitFrontendDir = &v
+		default:
+			return fmt.Errorf("unknown option %q for `mxtp t3-overlay enable`\n%s", arg, t3OverlayUsage)
+		}
+	}
+	if explicitFrontendDir != nil && *explicitFrontendDir != "" {
+		resolved, err := overlay.ResolveFrontendDir(paths.Home, *explicitFrontendDir)
+		if err != nil {
+			return err
+		}
+		if err := overlay.ValidateFrontendDirWithIndex(resolved); err != nil {
+			return err
+		}
+	}
+	if _, statErr := os.Lstat(paths.Config); statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return errors.New("pair this machine with Mixtape first (mxtp pair) before turning on the T3 Code overlay")
+		}
+		return fmt.Errorf("can't inspect %s: %w", paths.Config, statErr)
+	}
+	updated, err := UpdateT3Config(paths.Config, func(c *T3Config) {
+		c.Overlay = true
+		if explicitPort != nil {
+			c.OverlayPort = *explicitPort
+		}
+		if explicitFrontendDir != nil {
+			c.OverlayFrontendDir = *explicitFrontendDir
+		}
+	})
+	if err != nil {
+		return err
+	}
+	port := updated.OverlayPort
+	id, err := overlay.LoadOrCreateIdentity(paths.T3OverlayKey)
+	if err != nil {
+		return err
+	}
+	defer id.Zero()
+	if installSvc == nil {
+		installSvc = overlay.InstallAndStartService
+	}
+	if svcErr := installSvc(ctx, paths.Home); svcErr != nil {
+		return svcErr
+	}
+	if configureDesktop {
+		if _, cfgErr := overlay.ConfigureT3Desktop(paths.Home, port, id.PublicKeyB64URL()); cfgErr != nil {
+			return cfgErr
+		}
+	}
+	writeFmt(stdout, "Enabled T3 overlay on %s.\n", overlay.LoopbackURL(port))
+	return nil
 }
 
 func runT3OverlayCLI(ctx context.Context, paths Paths, args []string, stdout io.Writer) error {
@@ -3427,68 +3566,14 @@ func runT3OverlayCLI(ctx context.Context, paths Paths, args []string, stdout io.
 		if asJSON {
 			return writePrettyJSON(stdout, st)
 		}
-		writeFmt(stdout, "T3 overlay: enabled=%v service=%s listening=%v url=%s\n", st.Enabled, st.Service, st.Listening, st.URL)
+		if st.FrontendDir != "" {
+			writeFmt(stdout, "T3 overlay: enabled=%v service=%s listening=%v url=%s frontend_dir=%s\n", st.Enabled, st.Service, st.Listening, st.URL, st.FrontendDir)
+		} else {
+			writeFmt(stdout, "T3 overlay: enabled=%v service=%s listening=%v url=%s\n", st.Enabled, st.Service, st.Listening, st.URL)
+		}
 		return nil
 	case "enable":
-		configureDesktop := false
-		var explicitPort *uint16
-		for len(rest) > 0 {
-			arg := rest[0]
-			rest = rest[1:]
-			switch {
-			case arg == "--configure-t3-desktop":
-				configureDesktop = true
-			case arg == "--port":
-				if len(rest) == 0 {
-					return errors.New("--port requires a port number between 1 and 65535")
-				}
-				p, err := overlay.ParseOverlayPort(rest[0])
-				if err != nil {
-					return err
-				}
-				explicitPort = &p
-				rest = rest[1:]
-			case strings.HasPrefix(arg, "--port="):
-				p, err := overlay.ParseOverlayPort(strings.TrimPrefix(arg, "--port="))
-				if err != nil {
-					return err
-				}
-				explicitPort = &p
-			default:
-				return fmt.Errorf("unknown option %q for `mxtp t3-overlay enable`\n%s", arg, t3OverlayUsage)
-			}
-		}
-		if _, statErr := os.Lstat(paths.Config); statErr != nil {
-			if errors.Is(statErr, os.ErrNotExist) {
-				return errors.New("pair this machine with Mixtape first (mxtp pair) before turning on the T3 Code overlay")
-			}
-			return fmt.Errorf("can't inspect %s: %w", paths.Config, statErr)
-		}
-		updated, err := UpdateT3Config(paths.Config, func(c *T3Config) {
-			c.Overlay = true
-			if explicitPort != nil {
-				c.OverlayPort = *explicitPort
-			}
-		})
-		if err != nil {
-			return err
-		}
-		port := updated.OverlayPort
-		id, err := overlay.LoadOrCreateIdentity(paths.T3OverlayKey)
-		if err != nil {
-			return err
-		}
-		defer id.Zero()
-		if svcErr := overlay.InstallAndStartService(ctx, paths.Home); svcErr != nil {
-			return svcErr
-		}
-		if configureDesktop {
-			if _, cfgErr := overlay.ConfigureT3Desktop(paths.Home, port, id.PublicKeyB64URL()); cfgErr != nil {
-				return cfgErr
-			}
-		}
-		writeFmt(stdout, "Enabled T3 overlay on %s.\n", overlay.LoopbackURL(port))
-		return nil
+		return runT3OverlayEnableWith(ctx, paths, rest, stdout, overlay.InstallAndStartService)
 	case "disable":
 		if len(rest) > 0 {
 			return errors.New("usage: mxtp t3-overlay disable")
@@ -3503,7 +3588,8 @@ func runT3OverlayCLI(ctx context.Context, paths Paths, args []string, stdout io.
 	case "serve":
 		return runT3OverlayServe(ctx, paths, rest, stdout)
 	default:
-		if sub == "--port" || strings.HasPrefix(sub, "--port=") {
+		if sub == "--port" || strings.HasPrefix(sub, "--port=") ||
+			sub == "--frontend-dir" || strings.HasPrefix(sub, "--frontend-dir=") {
 			return runT3OverlayServe(ctx, paths, args, stdout)
 		}
 		return errors.New(t3OverlayUsage)

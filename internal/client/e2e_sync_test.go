@@ -468,7 +468,7 @@ func TestSecurityInvariantsSecretsRedirectsScopeAndConfigComments(t *testing.T) 
 	// 4. Config.Save preserves leading comments and [t3] sections safely via safefs.
 	tmp := t.TempDir()
 	cfgPath := filepath.Join(tmp, "client.toml")
-	initial := "# Custom comment\nhub = \"http://127.0.0.1:7443\"\nclient_id = \"c1\"\ntoken = \"t1\"\nmachine = \"box\"\n\n[t3]\noverlay = true\noverlay_port = 47399\n"
+	initial := "# Custom comment\nhub = \"http://127.0.0.1:7443\"\nclient_id = \"c1\"\ntoken = \"t1\"\nmachine = \"box\"\n\n[t3]\noverlay = true\noverlay_port = 47399\noverlay_frontend_dir = \"/opt/custom-t3/dist\"\n"
 	if wErr := os.WriteFile(cfgPath, []byte(initial), 0o600); wErr != nil {
 		t.Fatal(wErr)
 	}
@@ -484,7 +484,9 @@ func TestSecurityInvariantsSecretsRedirectsScopeAndConfigComments(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(after), "# Custom comment") || !strings.Contains(string(after), "overlay_port = 47399") {
+	if !strings.Contains(string(after), "# Custom comment") ||
+		!strings.Contains(string(after), "overlay_port = 47399") ||
+		!strings.Contains(string(after), `overlay_frontend_dir = "/opt/custom-t3/dist"`) {
 		t.Fatalf("Config.Save dropped comments or [t3] section:\n%s", string(after))
 	}
 
