@@ -157,6 +157,15 @@
               <div class="board-hint-row" data-board-local-hint>
                 <span class="board-meta-quiet">{{$item.LocalOnlyReason}}</span>
               </div>
+              {{else if and $.BoardEmbed (not $item.IsThisMachine)}}
+              <div class="board-hint-row" data-board-remote-hub-link>
+                {{if $item.HubURL}}
+                <span class="board-meta-quiet">On <strong>{{$item.MachineName}}</strong> · reply from Mixtape Hub.</span>
+                <a class="board-tactile-btn" href="{{$item.HubURL}}" target="_blank" rel="noopener noreferrer">Open in Mixtape Hub ↗</a>
+                {{else}}
+                <span class="board-meta-quiet">Open Mixtape Hub to reply.</span>
+                {{end}}
+              </div>
               {{else if and (not $item.RemoteActionsEnabled) (not (and $.BoardEmbed $item.IsThisMachine))}}
               <div class="board-hint-row board-consent-hint">
                 {{if $item.IsThisMachine}}
@@ -517,7 +526,16 @@
           </div>
           {{if .ThreadID}}
           <footer class="board-reply-dock">
-            {{if and (not .RemoteActionsEnabled) (not (and $.BoardEmbed .IsThisMachine))}}
+            {{if and $.BoardEmbed (not .IsThisMachine)}}
+            <div class="board-hint-row" data-board-remote-hub-link>
+              {{if .HubURL}}
+              <span class="board-meta-quiet">On <strong>{{.MachineName}}</strong> · reply from Mixtape Hub.</span>
+              <a class="board-tactile-btn" href="{{.HubURL}}" target="_blank" rel="noopener noreferrer">Open in Mixtape Hub ↗</a>
+              {{else}}
+              <span class="board-meta-quiet">Open Mixtape Hub to reply.</span>
+              {{end}}
+            </div>
+            {{else if and (not .RemoteActionsEnabled) (not (and $.BoardEmbed .IsThisMachine))}}
             <div class="board-hint-row board-consent-hint">
               {{if .IsThisMachine}}
               <span class="board-meta-quiet">Remote replies are off on this machine.</span>
@@ -634,7 +652,16 @@
           </div>
           {{if .ThreadID}}
           <footer class="board-reply-dock">
-            {{if and (not .RemoteActionsEnabled) (not (and $.BoardEmbed .IsThisMachine))}}
+            {{if and $.BoardEmbed (not .IsThisMachine)}}
+            <div class="board-hint-row" data-board-remote-hub-link>
+              {{if .HubURL}}
+              <span class="board-meta-quiet">On <strong>{{.MachineName}}</strong> · reply from Mixtape Hub.</span>
+              <a class="board-tactile-btn" href="{{.HubURL}}" target="_blank" rel="noopener noreferrer">Open in Mixtape Hub ↗</a>
+              {{else}}
+              <span class="board-meta-quiet">Open Mixtape Hub to reply.</span>
+              {{end}}
+            </div>
+            {{else if and (not .RemoteActionsEnabled) (not (and $.BoardEmbed .IsThisMachine))}}
             <div class="board-hint-row board-consent-hint">
               {{if .IsThisMachine}}
               <span class="board-meta-quiet">Remote replies are off on this machine.</span>
@@ -766,7 +793,16 @@
           </div>
           {{if .ThreadID}}
           <footer class="board-reply-dock">
-            {{if and (not .RemoteActionsEnabled) (not (and $.BoardEmbed .IsThisMachine))}}
+            {{if and $.BoardEmbed (not .IsThisMachine)}}
+            <div class="board-hint-row" data-board-remote-hub-link>
+              {{if .HubURL}}
+              <span class="board-meta-quiet">On <strong>{{.MachineName}}</strong> · reply from Mixtape Hub.</span>
+              <a class="board-tactile-btn" href="{{.HubURL}}" target="_blank" rel="noopener noreferrer">Open in Mixtape Hub ↗</a>
+              {{else}}
+              <span class="board-meta-quiet">Open Mixtape Hub to reply.</span>
+              {{end}}
+            </div>
+            {{else if and (not .RemoteActionsEnabled) (not (and $.BoardEmbed .IsThisMachine))}}
             <div class="board-hint-row board-consent-hint">
               {{if .IsThisMachine}}
               <span class="board-meta-quiet">Remote replies are off on this machine.</span>

@@ -96,6 +96,7 @@ type BoardNeedItem struct {
 	ThreadID             string
 	Choices              []string
 	Hydrated             bool
+	HubURL               string
 }
 
 // BoardWorkstreamRow is one active, ready-to-deploy, or up-next row (with full reader sheet data) on board.html.
@@ -131,6 +132,7 @@ type BoardWorkstreamRow struct {
 	Previews             []BoardPreviewCard
 	RemoteActionsEnabled bool
 	IsThisMachine        bool
+	HubURL               string
 }
 
 // BoardThreadItem is one live thread row (with full reader sheet data) on the Running tab.
@@ -163,6 +165,7 @@ type BoardThreadItem struct {
 	Previews             []BoardPreviewCard
 	RemoteActionsEnabled bool
 	IsThisMachine        bool
+	HubURL               string
 }
 
 // BoardDoneItem is one shipped & live item (with compact detail reader sheet) on board.html.
@@ -210,6 +213,7 @@ type BoardPage struct {
 	BoardEmbed           bool
 	EmbedTheme           string
 	BoardEventsURL       string
+	HubBoardOrigin       string
 	ErrorBanner          string
 	ActiveTab            string
 	ProjectOptions       []BoardFilterOption

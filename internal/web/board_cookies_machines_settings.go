@@ -27,6 +27,34 @@ func stripInlineMarkdown(s string) string {
 	return webviews.StripInlineMarkdown(s)
 }
 
+const (
+	// BoardEmbedBaseHeader is the optional exact-match request header accepted on
+	// GET /board?embed=1 when proxied same-origin by the local T3 Code overlay.
+	BoardEmbedBaseHeader = "X-Mixtape-Embed-Base"
+
+	// BoardOverlayMachineHeader identifies the requesting local machine when
+	// proxying GET /board?embed=1 from the local T3 Code overlay.
+	BoardOverlayMachineHeader = "X-Mixtape-Overlay-Machine"
+
+	// BoardOverlayClientHeader identifies the requesting paired client_id when
+	// proxying GET /board?embed=1 from the local T3 Code overlay.
+	BoardOverlayClientHeader = "X-Mixtape-Overlay-Client"
+)
+
+func (s *Server) boardCanonicalMachineForClientID(clientID string) string {
+	clientID = strings.TrimSpace(clientID)
+	if clientID == "" || s.state == nil || s.state.Writer == nil || s.state.Writer.Clients == nil {
+		return ""
+	}
+	clients := s.state.Writer.Clients.List()
+	for _, cl := range clients {
+		if cl.ID == clientID {
+			return hubapi.CanonicalMachineID(clients, cl)
+		}
+	}
+	return ""
+}
+
 func (s *Server) desktopBoardMachineID(h http.Header) string {
 	ua := h.Get("User-Agent")
 	idxD := strings.Index(ua, "MixtapeDesktop/")
@@ -49,17 +77,29 @@ func (s *Server) desktopBoardMachineID(h http.Header) string {
 	if sp := strings.IndexAny(cRest, " \t;"); sp >= 0 {
 		cRest = cRest[:sp]
 	}
-	clientID := strings.TrimSpace(cRest)
-	if clientID == "" || s.state.Writer == nil {
+	return s.boardCanonicalMachineForClientID(cRest)
+}
+
+func (s *Server) boardThisMachineID(h http.Header, boardEmbed bool) string {
+	if mid := s.desktopBoardMachineID(h); mid != "" {
+		return mid
+	}
+	if !boardEmbed {
 		return ""
 	}
-	clients := s.state.Writer.Clients.List()
-	for _, cl := range clients {
-		if cl.ID == clientID {
-			return hubapi.CanonicalMachineID(clients, cl)
+	if cid := strings.TrimSpace(h.Get(BoardOverlayClientHeader)); cid != "" {
+		if mid := s.boardCanonicalMachineForClientID(cid); mid != "" {
+			return mid
 		}
 	}
-	return ""
+	rawMachine := strings.TrimSpace(h.Get(BoardOverlayMachineHeader))
+	if rawMachine == "" || !board.IsValidMachineID(rawMachine) {
+		return ""
+	}
+	if mid := s.boardCanonicalMachineForClientID(rawMachine); mid != "" {
+		return mid
+	}
+	return rawMachine
 }
 
 func (s *Server) renderBoardMarkdownCached(text string) template.HTML {
@@ -90,7 +130,7 @@ func (s *Server) hydrateBoardContext(machineID string, ctxRef *board.ThreadConte
 	}
 }
 
-func (s *Server) buildBoardPreviews(machineID string, refs []board.PreviewRef) []webviews.BoardPreviewCard {
+func (s *Server) buildBoardPreviewsWithBase(base, machineID string, refs []board.PreviewRef) []webviews.BoardPreviewCard {
 	if s.state.Board == nil || len(refs) == 0 {
 		return nil
 	}
@@ -112,7 +152,7 @@ func (s *Server) buildBoardPreviews(machineID string, refs []board.PreviewRef) [
 		out = append(out, webviews.BoardPreviewCard{
 			KindLabel: kindLbl,
 			Title:     title,
-			URL:       fmt.Sprintf("/board/preview/%s/%s", machineID, fn),
+			URL:       webviews.Route(base, fmt.Sprintf("/board/preview/%s/%s", machineID, fn)),
 			IsHTML:    isHTML,
 		})
 	}
@@ -121,8 +161,20 @@ func (s *Server) buildBoardPreviews(machineID string, refs []board.PreviewRef) [
 
 // ---------------------------------------------------------------- Live Work Board
 
+func isBoardEmbedRequest(r *http.Request) bool {
+	embedParam := strings.TrimSpace(r.URL.Query().Get("embed"))
+	return embedParam == "1" || strings.EqualFold(embedParam, "true")
+}
+
 func (s *Server) handleBoardPage(w http.ResponseWriter, r *http.Request) {
 	markFramesSelf(w)
+	if isBoardEmbedRequest(r) ||
+		strings.TrimSpace(r.Header.Get(BoardEmbedBaseHeader)) != "" ||
+		strings.TrimSpace(r.Header.Get(BoardOverlayMachineHeader)) != "" ||
+		strings.TrimSpace(r.Header.Get(BoardOverlayClientHeader)) != "" {
+		s.handleBoardPageInner(w, r)
+		return
+	}
 	s.serveCachedPage(w, r, "/board", "", s.handleBoardPageInner)
 }
 
@@ -141,11 +193,18 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 		markHTMLNoCache(r.Context())
 	}
 
-	embedParam := strings.TrimSpace(q.Get("embed"))
-	boardEmbed := embedParam == "1" || strings.EqualFold(embedParam, "true")
+	boardEmbed := isBoardEmbedRequest(r)
 	embedTheme := ""
+	hubBoardOrigin := ""
 	if boardEmbed {
+		markHTMLNoCache(r.Context())
 		embedTheme = webviews.NormalizeEmbedTheme(q.Get("theme"))
+		if r.Header.Get(BoardEmbedBaseHeader) == webviews.OverlayHubBoardBase {
+			page.Base = webviews.NormalizeBase(webviews.OverlayHubBoardBase)
+		}
+		if s.state != nil && s.state.Writer != nil {
+			hubBoardOrigin = webviews.NormalizeHubOrigin(s.state.Writer.Origin)
+		}
 	}
 
 	var (
@@ -157,6 +216,7 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 		recentResults = s.state.Board.ListRecentResults(20)
 	}
 
+	previewBase := page.Base
 	boardPage := webviews.BuildBoardPage(webviews.BuildBoardPageInput{
 		Page:            page,
 		Reports:         reports,
@@ -167,13 +227,16 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 		SelectedFeature: q.Get("feature"),
 		RequestedNeed:   requestedNeed,
 		OpenReaderKey:   openReaderKey,
-		ThisMachineID:   s.desktopBoardMachineID(r.Header),
+		ThisMachineID:   s.boardThisMachineID(r.Header, boardEmbed),
 		BoardEmbed:      boardEmbed,
 		EmbedTheme:      embedTheme,
+		HubBoardOrigin:  hubBoardOrigin,
 		Now:             time.Now().UTC(),
 		RenderMarkdown:  s.renderBoardMarkdownCached,
 		HydrateContext:  s.hydrateBoardContext,
-		BuildPreviews:   s.buildBoardPreviews,
+		BuildPreviews: func(machineID string, refs []board.PreviewRef) []webviews.BoardPreviewCard {
+			return s.buildBoardPreviewsWithBase(previewBase, machineID, refs)
+		},
 	})
 	markFramesSelf(w)
 	s.renderPageForRequest(w, r, "board.html", boardPage.Page, boardPage)

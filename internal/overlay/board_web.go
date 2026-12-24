@@ -177,19 +177,38 @@ func (s *State) handleBoardPage(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
-	if r.Method != http.MethodGet {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		writeMethodRejected(w, r)
 		return
 	}
+	s.serveBoardPage(w, r)
+}
+
+func (s *State) serveBoardPage(w http.ResponseWriter, r *http.Request) {
 	challenge, hasChallenge := extractChallenge(r.Header)
 	pq := r.URL.RequestURI()
 	if pq == "" {
 		pq = OverlayBoardPath
 	}
 
+	localParam := strings.TrimSpace(r.URL.Query().Get("local"))
+	forceLocal := localParam == "1" || strings.EqualFold(localParam, "true")
+	if !forceLocal {
+		if s.tryProxyHubBoardPage(w, r, challenge, hasChallenge, pq) {
+			return
+		}
+	}
+
+	s.renderLocalBoardPage(w, r, challenge, hasChallenge, pq)
+}
+
+func (s *State) renderLocalBoardPage(w http.ResponseWriter, r *http.Request, challenge string, hasChallenge bool, pq string) {
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set(OverlayBoardSourceHeader, "local")
+
 	collected, err := s.collectBoardWithContextsCached(r.Context())
 	if err != nil {
-		s.writeSignedResponse(w, challenge, hasChallenge, pq, http.StatusInternalServerError, "text/plain; charset=utf-8", OverlayBoardCSP, []byte("Couldn't load local Work Board.\n"))
+		s.writeSignedResponseWithMethod(w, r.Method, challenge, hasChallenge, pq, http.StatusInternalServerError, "text/plain; charset=utf-8", OverlayBoardCSP, []byte("Couldn't load local Work Board.\n"))
 		return
 	}
 
@@ -275,11 +294,11 @@ func (s *State) handleBoardPage(w http.ResponseWriter, r *http.Request) {
 
 	var buf bytes.Buffer
 	if renderErr := webviews.DefaultEngine().RenderPage(&buf, "board.html", boardPage); renderErr != nil {
-		s.writeSignedResponse(w, challenge, hasChallenge, pq, http.StatusInternalServerError, "text/plain; charset=utf-8", OverlayBoardCSP, []byte("Couldn't render Work Board.\n"))
+		s.writeSignedResponseWithMethod(w, r.Method, challenge, hasChallenge, pq, http.StatusInternalServerError, "text/plain; charset=utf-8", OverlayBoardCSP, []byte("Couldn't render Work Board.\n"))
 		return
 	}
 
-	s.writeSignedResponse(w, challenge, hasChallenge, pq, http.StatusOK, "text/html; charset=utf-8", OverlayBoardCSP, buf.Bytes())
+	s.writeSignedResponseWithMethod(w, r.Method, challenge, hasChallenge, pq, http.StatusOK, "text/html; charset=utf-8", OverlayBoardCSP, buf.Bytes())
 }
 
 func (s *State) handleBoardEvents(w http.ResponseWriter, r *http.Request) {

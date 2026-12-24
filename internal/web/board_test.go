@@ -10,6 +10,8 @@ import (
 	"testing"
 
 	"github.com/n0mahd/mixtape/internal/core/board"
+	"github.com/n0mahd/mixtape/internal/web"
+	"github.com/n0mahd/mixtape/internal/webviews"
 )
 
 func strPtr(s string) *string { return &s }
@@ -840,6 +842,178 @@ func TestBoardEmbedModeHidesChromeAndPreservesHubFrameDeny(t *testing.T) {
 	for _, forbid := range []string{`id="nav-rail"`, `class="mobile-bar"`, `style=`} {
 		if strings.Contains(bodyEmb, forbid) {
 			t.Errorf("GET /board?embed=1&theme=dark must not contain %q", forbid)
+		}
+	}
+
+	// Follow-up normal GET /board right after embed=1 must NOT be poisoned by HTML micro-cache.
+	resAfter, bodyAfter := env.do(http.MethodGet, "/board", nil, nil)
+	if resAfter.StatusCode != http.StatusOK {
+		t.Fatalf("follow-up GET /board: %d", resAfter.StatusCode)
+	}
+	if !strings.Contains(bodyAfter, `id="nav-rail"`) {
+		t.Errorf("follow-up GET /board missing nav rail (HTML micro-cache poisoned!)")
+	}
+	for _, forbid := range []string{`class="board-embed"`, `data-board-embed="1"`, `data-theme="dark"`, `/__mixtape__/hub-board`} {
+		if strings.Contains(bodyAfter, forbid) {
+			t.Errorf("follow-up GET /board must not contain %q", forbid)
+		}
+	}
+}
+
+func TestBoardEmbedHubBaseMachineIDAndRemoteHubLinks(t *testing.T) {
+	t.Parallel()
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	// Seed two machines: "local-laptop" (the requesting overlay machine) and "studio-mac" (remote machine)
+	// plus a preview attachment on studio-mac to verify preview URL base prefixing.
+	previewBytes := []byte("<!doctype html><h1>ok</h1>")
+	previewSum := sha256.Sum256(previewBytes)
+	previewSHA := hex.EncodeToString(previewSum[:])
+	if err := env.state.Board.StorePreview("studio-mac", "chart-1.html", previewBytes, previewSHA); err != nil {
+		t.Fatalf("StorePreview: %v", err)
+	}
+	localRep := board.MachineReport{
+		SchemaVersion:        board.SchemaVersion,
+		MachineID:            "local-laptop",
+		MachineName:          "local-laptop",
+		EnvironmentID:        strPtr("env-local"),
+		CollectedAt:          1_800_000_000,
+		RemoteActionsEnabled: false,
+		Projects:             []board.Project{{ProjectID: "p1", Title: "Mixtape", RepoName: "mixtape"}},
+		Threads:              []board.Thread{{ThreadID: "thr-local", ProjectID: "p1", Title: "Local thread", Status: board.ThreadWaitingOnYou, UpdatedAt: "1m ago"}},
+		WaitingOnYou: []board.NeedItem{{
+			ID:             "need-local",
+			MachineID:      "local-laptop",
+			MachineName:    "local-laptop",
+			ProjectTitle:   "Mixtape",
+			ThreadID:       "thr-local",
+			Headline:       "Approve local card?",
+			ContextSnippet: "Local question.",
+			Kind:           board.BlockerAssistantQuestion,
+			CanReplyViaCLI: true,
+			UpdatedAt:      "1m ago",
+			SourcePriority: 10,
+		}},
+	}
+	remoteRep := board.MachineReport{
+		SchemaVersion:        board.SchemaVersion,
+		MachineID:            "studio-mac",
+		MachineName:          "studio-mac",
+		EnvironmentID:        strPtr("env-remote"),
+		CollectedAt:          1_800_000_000,
+		RemoteActionsEnabled: true,
+		Projects:             []board.Project{{ProjectID: "p1", Title: "Mixtape", RepoName: "mixtape"}},
+		Threads: []board.Thread{{
+			ThreadID:  "thr-remote",
+			ProjectID: "p1",
+			Title:     "Remote thread",
+			Status:    board.ThreadWaitingOnYou,
+			UpdatedAt: "2m ago",
+			Previews: []board.PreviewRef{{
+				AttachmentID: "chart-1",
+				Kind:         board.PreviewHTMLRender,
+				Title:        "Bench chart",
+				MIMEType:     strPtr("text/html"),
+				SHA256:       strPtr(previewSHA),
+			}},
+		}},
+		WaitingOnYou: []board.NeedItem{{
+			ID:             "need-remote",
+			MachineID:      "studio-mac",
+			MachineName:    "studio-mac",
+			ProjectTitle:   "Mixtape",
+			ThreadID:       "thr-remote",
+			Headline:       "Approve remote card?",
+			ContextSnippet: "Remote question.",
+			Kind:           board.BlockerAssistantQuestion,
+			CanReplyViaCLI: true,
+			UpdatedAt:      "2m ago",
+			SourcePriority: 20,
+		}},
+	}
+	if _, err := env.state.Board.UpsertReport(localRep); err != nil {
+		t.Fatalf("UpsertReport(local): %v", err)
+	}
+	if _, err := env.state.Board.UpsertReport(remoteRep); err != nil {
+		t.Fatalf("UpsertReport(remote): %v", err)
+	}
+
+	embedHeaders := map[string]string{
+		web.BoardEmbedBaseHeader:      webviews.OverlayHubBoardBase,
+		web.BoardOverlayMachineHeader: "local-laptop",
+	}
+
+	// 1. Local card: gets /__mixtape__/hub-board base, Hub still enforces frame-ancestors 'none',
+	// and local card renders full inline Quote & Reply composer even without a passkey session cookie.
+	resLocal, bodyLocal := env.do(http.MethodGet, "/board?embed=1&theme=dark&need=need-local", nil, embedHeaders)
+	if resLocal.StatusCode != http.StatusOK {
+		t.Fatalf("GET /board embed local: %d", resLocal.StatusCode)
+	}
+	if resLocal.Header.Get("X-Frame-Options") != "DENY" || !strings.Contains(resLocal.Header.Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+		t.Errorf("Hub must still enforce X-Frame-Options: DENY and frame-ancestors 'none'")
+	}
+	for _, want := range []string{
+		`data-base="/__mixtape__/hub-board"`,
+		`/__mixtape__/hub-board/static/`,
+		`action="/__mixtape__/hub-board/board"`,
+		`data-is-this-machine="1"`,
+		`data-board-open-thread`,
+		`data-quote-prompt`,
+		`form method="post" action="/board/action"`,
+	} {
+		if !strings.Contains(bodyLocal, want) {
+			t.Errorf("embedded local card missing %q", want)
+		}
+	}
+
+	// 2. Remote card: renders Open in Mixtape Hub link with canonical Hub origin, prefixed preview URL, and NO passkey form.
+	resRemote, bodyRemote := env.do(http.MethodGet, "/board?embed=1&theme=dark&need=need-remote", nil, embedHeaders)
+	if resRemote.StatusCode != http.StatusOK {
+		t.Fatalf("GET /board embed remote: %d", resRemote.StatusCode)
+	}
+	wantHubLink := `href="` + strings.TrimRight(env.origin, "/") + `/board?need=need-remote"`
+	for _, want := range []string{
+		`data-board-remote-hub-link`,
+		wantHubLink,
+		`Open in Mixtape Hub ↗`,
+		`/__mixtape__/hub-board/board/preview/studio-mac/chart-1.html`,
+	} {
+		if !strings.Contains(bodyRemote, want) {
+			t.Errorf("embedded remote card missing %q", want)
+		}
+	}
+	for _, forbid := range []string{`action="/board/action"`, `/signin?next=/board`, `data-board-open-thread`, `style=`} {
+		if strings.Contains(bodyRemote, forbid) {
+			t.Errorf("embedded remote card must not contain %q", forbid)
+		}
+	}
+
+	// 3. Untrusted X-Mixtape-Embed-Base or invalid X-Mixtape-Overlay-Machine must be strictly ignored.
+	resBadBase, bodyBadBase := env.do(http.MethodGet, "/board?embed=1&need=need-local", nil, map[string]string{
+		web.BoardEmbedBaseHeader:      "/evil/prefix",
+		web.BoardOverlayMachineHeader: "../bad-machine",
+	})
+	if resBadBase.StatusCode != http.StatusOK {
+		t.Fatalf("GET /board bad headers: %d", resBadBase.StatusCode)
+	}
+	for _, forbid := range []string{`/evil/prefix`, `data-base=`, `data-is-this-machine="1"`} {
+		if strings.Contains(bodyBadBase, forbid) {
+			t.Errorf("untrusted embed headers must be ignored; body contained %q", forbid)
+		}
+	}
+
+	// 4. Follow-up normal GET /board right after embed+base request must NOT be poisoned.
+	resNormal, bodyNormal := env.do(http.MethodGet, "/board", nil, nil)
+	if resNormal.StatusCode != http.StatusOK {
+		t.Fatalf("follow-up normal GET /board: %d", resNormal.StatusCode)
+	}
+	if !strings.Contains(bodyNormal, `id="nav-rail"`) {
+		t.Errorf("follow-up normal GET /board missing nav rail")
+	}
+	for _, forbid := range []string{`/__mixtape__/hub-board`, `class="board-embed"`, `data-board-embed="1"`} {
+		if strings.Contains(bodyNormal, forbid) {
+			t.Errorf("follow-up normal GET /board poisoned with %q", forbid)
 		}
 	}
 }
