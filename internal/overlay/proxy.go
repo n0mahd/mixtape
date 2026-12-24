@@ -8,9 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +22,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/board"
 	coreboard "github.com/n0mahd/mixtape/internal/core/board"
 	"github.com/n0mahd/mixtape/internal/crypto"
+	"github.com/n0mahd/mixtape/internal/safefs"
 )
 
 // T3 Code custom-frontend protocol constants matching crates/mixtape-client/src/t3_overlay/proxy.rs.
@@ -36,6 +40,19 @@ const (
 )
 
 var devProxiedPathPrefixes = [...]string{"/api", "/oauth", "/.well-known", "/ws", "/mcp"}
+
+var frontendBackendPrefixes = [...]string{
+	"/api",
+	"/attachments",
+	"/auth",
+	"/rpc",
+	"/trpc",
+	"/health",
+	"/oauth",
+	"/.well-known",
+	"/mcp",
+	"/ws",
+}
 
 // DesktopOpenConfig optionally overrides desktop socket/binary detection for /__mixtape__/api/open-hub.
 type DesktopOpenConfig struct {
@@ -65,6 +82,7 @@ type State struct {
 	Paths                   Paths
 	Identity                *Identity
 	Upstream                *UpstreamOrigin
+	FrontendDir             string
 	HTTPClient              *http.Client
 	Heartbeat               time.Duration
 	StartupRetryBudget      time.Duration
@@ -535,20 +553,41 @@ func (s *State) handleProxy(w http.ResponseWriter, r *http.Request) {
 	if rawPath == "" {
 		rawPath = "/"
 	}
-	if errStatus := ValidateProxyPath(rawPath); errStatus != 0 {
-		w.WriteHeader(errStatus)
-		return
-	}
 	pq := r.URL.RequestURI()
 	if pq == "" {
 		pq = "/"
 	}
 	challenge, hasChallenge := extractChallenge(r.Header)
-	accept := r.Header.Get("Accept")
+	rawAccept := r.Header.Get("Accept")
+	accept := rawAccept
 	if accept == "" {
 		accept = "*/*"
 	}
 
+	if s.FrontendDir != "" {
+		decoded, errStatus := validateFrontendProxyPath(rawPath)
+		if errStatus != 0 {
+			w.WriteHeader(errStatus)
+			return
+		}
+		s.handleFrontendProxy(w, r, decoded, pq, challenge, hasChallenge, rawAccept, accept)
+		return
+	}
+
+	if errStatus := ValidateProxyPath(rawPath); errStatus != 0 {
+		w.WriteHeader(errStatus)
+		return
+	}
+	s.proxyToUpstream(w, r, pq, challenge, hasChallenge, accept)
+}
+
+func (s *State) proxyToUpstream(
+	w http.ResponseWriter,
+	r *http.Request,
+	pq, challenge string,
+	hasChallenge bool,
+	accept string,
+) {
 	status, contentType, upstreamCSP, body, err := s.fetchUpstream(r.Context(), pq, accept)
 	if err != nil {
 		s.writeSignedResponse(
@@ -569,6 +608,302 @@ func (s *State) handleProxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.writeSignedResponse(w, challenge, hasChallenge, pq, status, contentType, upstreamCSP, body)
+}
+
+// ValidateAndOpenFrontendDir validates that dir is an existing, non-symlink
+// absolute directory (not "/") and opens it as a capability-scoped *os.Root.
+func ValidateAndOpenFrontendDir(dir string) (*os.Root, error) {
+	if err := validateRawFrontendDir(dir); err != nil {
+		return nil, fmt.Errorf("invalid frontend directory: %w", err)
+	}
+	if dir == "" || !filepath.IsAbs(dir) {
+		return nil, errors.New("frontend directory must be an absolute path")
+	}
+	clean := filepath.Clean(dir)
+	if clean == "/" {
+		return nil, errors.New("frontend directory must not be filesystem root '/'")
+	}
+	r, err := safefs.OpenRootNoSymlinkAncestors(clean)
+	if err != nil {
+		return nil, fmt.Errorf("can't open frontend directory %s: %w", clean, err)
+	}
+	return r.Raw(), nil
+}
+
+// ValidateFrontendDirWithIndex verifies that dir is an openable frontend
+// directory containing a readable regular non-symlink index.html.
+func ValidateFrontendDirWithIndex(dir string) error {
+	root, err := ValidateAndOpenFrontendDir(dir)
+	if err != nil {
+		return err
+	}
+	defer closeQuietly(root)
+	if _, readErr := safefs.ReadFileCapped(root, "index.html", DesktopFrontendMaxBytes); readErr != nil {
+		return fmt.Errorf("frontend directory %s is missing a readable index.html: %w", dir, readErr)
+	}
+	return nil
+}
+
+func validateFrontendProxyPath(rawPath string) (string, int) {
+	if errStatus := validateBasicPathSafety(rawPath); errStatus != 0 {
+		return "", errStatus
+	}
+	decoded, ok := percentDecodePath(rawPath)
+	if !ok {
+		return "", http.StatusBadRequest
+	}
+	if errStatus := validateBasicPathSafety(decoded); errStatus != 0 {
+		return "", errStatus
+	}
+	parsed, err := url.Parse("http://127.0.0.1" + rawPath)
+	if err != nil {
+		return "", http.StatusBadRequest
+	}
+	norm := parsed.EscapedPath()
+	normDecoded, ok := percentDecodePath(norm)
+	if !ok {
+		return "", http.StatusBadRequest
+	}
+	for _, cand := range []string{rawPath, decoded, norm, normDecoded} {
+		lower := strings.ToLower(cand)
+		if lower == DesktopFrontendWatchPath ||
+			lower == "/__mixtape__" ||
+			strings.HasPrefix(lower, "/__mixtape__/") {
+			return "", http.StatusNotFound
+		}
+	}
+	return decoded, 0
+}
+
+func (s *State) handleFrontendProxy(
+	w http.ResponseWriter,
+	r *http.Request,
+	decoded, pq, challenge string,
+	hasChallenge bool,
+	rawAccept, accept string,
+) {
+	root, err := ValidateAndOpenFrontendDir(s.FrontendDir)
+	if err != nil {
+		s.writeSignedResponse(
+			w, challenge, hasChallenge, pq,
+			http.StatusBadGateway,
+			"text/plain; charset=utf-8",
+			"",
+			[]byte("Couldn't open custom frontend directory.\n"),
+		)
+		return
+	}
+	defer closeQuietly(root)
+
+	maxBytes := int64(s.MaxBytes)
+	if maxBytes <= 0 {
+		maxBytes = DesktopFrontendMaxBytes
+	}
+
+	serveIndex := func() {
+		raw, readErr := safefs.ReadFileCapped(root, "index.html", maxBytes)
+		if readErr != nil {
+			if errors.Is(readErr, safefs.ErrSymlink) || errors.Is(readErr, safefs.ErrPathEscapes) {
+				s.writeSignedResponse(
+					w, challenge, hasChallenge, pq,
+					http.StatusForbidden,
+					"text/plain; charset=utf-8",
+					"",
+					[]byte("Forbidden.\n"),
+				)
+				return
+			}
+			s.writeSignedResponse(
+				w, challenge, hasChallenge, pq,
+				http.StatusBadGateway,
+				"text/plain; charset=utf-8",
+				"",
+				[]byte("Custom frontend index.html is missing or unreadable.\n"),
+			)
+			return
+		}
+		body := []byte(InjectOverlayScript(string(raw), ""))
+		s.writeSignedResponse(w, challenge, hasChallenge, pq, http.StatusOK, "text/html; charset=utf-8", "", body)
+	}
+
+	if decoded == "/" || decoded == "/index.html" {
+		serveIndex()
+		return
+	}
+
+	rel := strings.TrimPrefix(decoded, "/")
+	data, found, readErr := readFrontendStaticFile(root, rel, maxBytes)
+	if readErr != nil {
+		switch {
+		case errors.Is(readErr, safefs.ErrSymlink),
+			errors.Is(readErr, safefs.ErrPathEscapes),
+			errors.Is(readErr, safefs.ErrChanged),
+			errors.Is(readErr, safefs.ErrNotRegular):
+			s.writeSignedResponse(
+				w, challenge, hasChallenge, pq,
+				http.StatusForbidden,
+				"text/plain; charset=utf-8",
+				"",
+				[]byte("Forbidden.\n"),
+			)
+		default:
+			s.writeSignedResponse(
+				w, challenge, hasChallenge, pq,
+				http.StatusBadGateway,
+				"text/plain; charset=utf-8",
+				"",
+				[]byte("Couldn't read custom frontend asset.\n"),
+			)
+		}
+		return
+	}
+
+	if found {
+		ct := mimeTypeForPath(rel, data)
+		if isHTMLContentType(ct) {
+			html := string(data)
+			if lastIndexASCIIFold(html, "</body>") >= 0 {
+				data = []byte(InjectOverlayScript(html, ""))
+			}
+		}
+		s.writeSignedResponse(w, challenge, hasChallenge, pq, http.StatusOK, ct, "", data)
+		return
+	}
+
+	if isBackendOrAssetPath(decoded) || !acceptsHTML(rawAccept) {
+		s.proxyToUpstream(w, r, pq, challenge, hasChallenge, accept)
+		return
+	}
+
+	serveIndex()
+}
+
+func readFrontendStaticFile(root *os.Root, rel string, maxBytes int64) ([]byte, bool, error) {
+	if rel == "" {
+		return nil, false, nil
+	}
+	if strings.HasSuffix(rel, "/") {
+		trimmed := strings.TrimRight(rel, "/")
+		if trimmed == "" {
+			return nil, false, nil
+		}
+		if err := checkNoSymlinkComponents(root, trimmed); err != nil {
+			return nil, false, err
+		}
+		return nil, false, nil
+	}
+	data, err := safefs.ReadFileCapped(root, rel, maxBytes)
+	if err == nil {
+		return data, true, nil
+	}
+	switch {
+	case errors.Is(err, safefs.ErrSymlink),
+		errors.Is(err, safefs.ErrPathEscapes),
+		errors.Is(err, safefs.ErrChanged),
+		errors.Is(err, safefs.ErrTooLarge):
+		return nil, false, err
+	case errors.Is(err, os.ErrNotExist),
+		errors.Is(err, safefs.ErrNotDir),
+		errors.Is(err, safefs.ErrInvalidPath):
+		return nil, false, nil
+	case errors.Is(err, safefs.ErrNotRegular):
+		if info, lerr := root.Lstat(rel); lerr == nil && info.IsDir() {
+			return nil, false, nil
+		}
+		return nil, false, err
+	default:
+		return nil, false, err
+	}
+}
+
+func checkNoSymlinkComponents(root *os.Root, rel string) error {
+	parts := strings.Split(rel, "/")
+	for i := range parts {
+		if parts[i] == "" || parts[i] == "." || parts[i] == ".." {
+			return nil
+		}
+		prefix := strings.Join(parts[:i+1], "/")
+		info, err := root.Lstat(prefix)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %s", safefs.ErrSymlink, prefix)
+		}
+	}
+	return nil
+}
+
+func mimeTypeForPath(rel string, data []byte) string {
+	ext := strings.ToLower(filepath.Ext(rel))
+	if ct := mime.TypeByExtension(ext); ct != "" {
+		return ct
+	}
+	switch ext {
+	case ".js", ".mjs", ".cjs":
+		return "text/javascript; charset=utf-8"
+	case ".css":
+		return "text/css; charset=utf-8"
+	case ".json", ".map":
+		return "application/json; charset=utf-8"
+	case ".svg":
+		return "image/svg+xml"
+	case ".ico":
+		return "image/x-icon"
+	case ".woff2":
+		return "font/woff2"
+	case ".woff":
+		return "font/woff"
+	case ".wasm":
+		return "application/wasm"
+	case ".webmanifest":
+		return "application/manifest+json"
+	case ".txt":
+		return "text/plain; charset=utf-8"
+	}
+	return http.DetectContentType(data)
+}
+
+func isBackendOrAssetPath(decoded string) bool {
+	lower := strings.ToLower(decoded)
+	for _, prefix := range frontendBackendPrefixes {
+		if lower == prefix || strings.HasPrefix(lower, prefix+"/") {
+			return true
+		}
+	}
+	lastSlash := strings.LastIndexByte(decoded, '/')
+	lastSeg := decoded
+	if lastSlash >= 0 {
+		lastSeg = decoded[lastSlash+1:]
+	}
+	dot := strings.LastIndexByte(lastSeg, '.')
+	if dot > 0 && dot < len(lastSeg)-1 {
+		ext := lastSeg[dot+1:]
+		if len(ext) <= 16 && isASCIIAlnum(ext) {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIIAlnum(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		b := s[i]
+		if (b < 'a' || b > 'z') && (b < 'A' || b > 'Z') && (b < '0' || b > '9') {
+			return false
+		}
+	}
+	return true
+}
+
+func acceptsHTML(accept string) bool {
+	return strings.Contains(strings.ToLower(accept), "text/html")
 }
 
 func writeMethodRejected(w http.ResponseWriter, r *http.Request) {

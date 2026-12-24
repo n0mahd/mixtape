@@ -121,6 +121,7 @@ type T3OverlayStatus struct {
 	Listening         bool                 `json:"listening"`
 	Port              uint16               `json:"port"`
 	URL               string               `json:"url"`
+	FrontendDir       string               `json:"frontend_dir,omitempty"`
 	Fingerprint       *string              `json:"fingerprint"`
 	DesktopConfigured bool                 `json:"desktop_configured"`
 }

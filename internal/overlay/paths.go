@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/crypto"
@@ -123,8 +124,9 @@ func (p Paths) StateDir() string {
 
 // T3Config holds the optional `[t3]` section of `~/.config/mixtape/client.toml`.
 type T3Config struct {
-	Overlay     bool
-	OverlayPort uint16
+	Overlay            bool
+	OverlayPort        uint16
+	OverlayFrontendDir string
 }
 
 // DefaultT3Config returns the default `[t3]` settings (disabled, port 47391).
@@ -133,6 +135,85 @@ func DefaultT3Config() T3Config {
 		Overlay:     false,
 		OverlayPort: DefaultPort,
 	}
+}
+
+func validateRawFrontendDir(raw string) error {
+	if raw == "" {
+		return nil
+	}
+	for i := range len(raw) {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return errors.New("must not contain control characters")
+		}
+	}
+	for _, r := range raw {
+		if unicode.IsControl(r) {
+			return errors.New("must not contain control characters")
+		}
+	}
+	if strings.ContainsRune(raw, '\\') {
+		return errors.New("must not contain backslashes")
+	}
+	for seg := range strings.SplitSeq(raw, "/") {
+		if seg == ".." {
+			return errors.New("must not contain '..' path segments")
+		}
+	}
+	switch {
+	case strings.HasPrefix(raw, "~/"):
+		rest := strings.TrimPrefix(raw, "~/")
+		if strings.Trim(rest, "/") == "" || filepath.Clean(rest) == "." {
+			return errors.New("must name a subdirectory under ~/")
+		}
+		return nil
+	case strings.HasPrefix(raw, "/"):
+		if filepath.Clean(raw) == "/" {
+			return errors.New("must not be filesystem root '/'")
+		}
+		return nil
+	default:
+		return errors.New("must be an absolute path or start with '~/'")
+	}
+}
+
+// ResolveFrontendDir validates raw and expands a leading "~/" against home.
+// Returns "" when raw is empty.
+func ResolveFrontendDir(home, raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if err := validateRawFrontendDir(raw); err != nil {
+		return "", fmt.Errorf("invalid frontend directory: %w", err)
+	}
+	if strings.HasPrefix(raw, "~/") {
+		if home == "" || !filepath.IsAbs(home) {
+			return "", errors.New("invalid frontend directory: home directory must be an absolute path")
+		}
+		for i := range len(home) {
+			if home[i] < 0x20 || home[i] == 0x7f {
+				return "", errors.New("invalid frontend directory: home directory contains control characters")
+			}
+		}
+		if strings.ContainsRune(home, '\\') {
+			return "", errors.New("invalid frontend directory: home directory contains backslashes")
+		}
+		for seg := range strings.SplitSeq(home, "/") {
+			if seg == ".." {
+				return "", errors.New("invalid frontend directory: home directory contains '..'")
+			}
+		}
+		rest := strings.TrimPrefix(raw, "~/")
+		cleaned := filepath.Clean(filepath.Join(home, rest))
+		if !filepath.IsAbs(cleaned) || cleaned == "/" {
+			return "", errors.New("invalid frontend directory: resolved path must be an absolute non-root directory")
+		}
+		return cleaned, nil
+	}
+	cleaned := filepath.Clean(raw)
+	if !filepath.IsAbs(cleaned) || cleaned == "/" {
+		return "", errors.New("invalid frontend directory: must be an absolute non-root directory")
+	}
+	return cleaned, nil
 }
 
 // ParseT3Config parses the optional `[t3]` table from a client.toml string.
@@ -174,6 +255,15 @@ func ParseT3Config(tomlText string) (T3Config, error) {
 				return T3Config{}, fmt.Errorf("isn't valid: [t3].overlay_port must be between 1 and 65535")
 			}
 			cfg.OverlayPort = uint16(n)
+		case "overlay_frontend_dir":
+			s, okStr := unquoteTOML(v)
+			if !okStr {
+				return T3Config{}, fmt.Errorf("isn't valid: [t3].overlay_frontend_dir must be a quoted string")
+			}
+			if err := validateRawFrontendDir(s); err != nil {
+				return T3Config{}, fmt.Errorf("isn't valid: [t3].overlay_frontend_dir %w", err)
+			}
+			cfg.OverlayFrontendDir = s
 		}
 	}
 	return cfg, nil
@@ -220,6 +310,9 @@ func UpdateT3Config(configPath string, mutate func(*T3Config)) (T3Config, error)
 	if cfg.OverlayPort == 0 {
 		return T3Config{}, errors.New("[t3].overlay_port must be between 1 and 65535")
 	}
+	if err := validateRawFrontendDir(cfg.OverlayFrontendDir); err != nil {
+		return T3Config{}, fmt.Errorf("[t3].overlay_frontend_dir %w", err)
+	}
 
 	next := upsertT3Section(existing, cfg)
 	if existed && next == existing {
@@ -259,6 +352,10 @@ func upsertT3Section(existing string, cfg T3Config) string {
 
 	overlayLine := fmt.Sprintf("overlay = %t", cfg.Overlay)
 	portLine := fmt.Sprintf("overlay_port = %d", cfg.OverlayPort)
+	frontendDirLine := ""
+	if cfg.OverlayFrontendDir != "" {
+		frontendDirLine = "overlay_frontend_dir = " + strconv.Quote(cfg.OverlayFrontendDir)
+	}
 
 	if t3Start < 0 {
 		var out []string
@@ -273,12 +370,16 @@ func upsertT3Section(existing string, cfg T3Config) string {
 		if cfg.OverlayPort != DefaultPort {
 			out = append(out, portLine)
 		}
+		if frontendDirLine != "" {
+			out = append(out, frontendDirLine)
+		}
 		return strings.Join(out, "\n") + "\n"
 	}
 
-	section := make([]string, 0, t3End-t3Start+2)
+	section := make([]string, 0, t3End-t3Start+3)
 	sawOverlay := false
 	sawPort := false
+	sawFrontendDir := false
 	for i := t3Start; i < t3End; i++ {
 		trimmed := strings.TrimSpace(stripTOMLComment(lines[i]))
 		if k, _, ok := strings.Cut(trimmed, "="); ok && i > t3Start {
@@ -290,6 +391,12 @@ func upsertT3Section(existing string, cfg T3Config) string {
 			case "overlay_port":
 				section = append(section, portLine)
 				sawPort = true
+				continue
+			case "overlay_frontend_dir":
+				if frontendDirLine != "" {
+					section = append(section, frontendDirLine)
+				}
+				sawFrontendDir = true
 				continue
 			}
 		}
@@ -306,6 +413,9 @@ func upsertT3Section(existing string, cfg T3Config) string {
 	}
 	if !sawPort && cfg.OverlayPort != DefaultPort {
 		section = append(section, portLine)
+	}
+	if !sawFrontendDir && frontendDirLine != "" {
+		section = append(section, frontendDirLine)
 	}
 	section = append(section, trailingBlanks...)
 

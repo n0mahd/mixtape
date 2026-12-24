@@ -35,7 +35,7 @@ const ClientUsage = `usage:
   mxtp mcp-proxy [server|all]
   mxtp sandbox-paths
   mxtp ui [--print]
-  mxtp t3-overlay [enable [--configure-t3-desktop] [--port 47391] | disable | status [--json] | serve [--port 47391]]
+  mxtp t3-overlay [enable [--configure-t3-desktop] [--port 47391] [--frontend-dir DIR] | disable | status [--json] | serve [--port 47391] [--frontend-dir DIR]]
   mxtp herdr-overlay [enable [--port 47391] | disable | status [--json]]
   mxtp themes [status [--json] | apply <herdr-desktop|t3> | remove <herdr-desktop|t3>]
   mxtp dream [status [--json] | configure ... | run [--light|--deep] [--agent A] [--dry-run]]

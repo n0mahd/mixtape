@@ -116,6 +116,14 @@ func CollectT3Status(ctx context.Context, paths Paths) catalog.T3OverlayStatus {
 	installed, svcStatus := probeOverlayService(ctx, paths.Home)
 	listening := isLoopbackListening(ctx, port)
 	desktopConfigured := IsT3DesktopConfigured(paths.Home, port, pubKey)
+	frontendDir := ""
+	if t3Cfg.OverlayFrontendDir != "" {
+		if resolved, rErr := ResolveFrontendDir(paths.Home, t3Cfg.OverlayFrontendDir); rErr == nil {
+			frontendDir = resolved
+		} else {
+			frontendDir = t3Cfg.OverlayFrontendDir
+		}
+	}
 
 	return catalog.T3OverlayStatus{
 		T3Detected:        IsT3Detected(paths.Home),
@@ -125,6 +133,7 @@ func CollectT3Status(ctx context.Context, paths Paths) catalog.T3OverlayStatus {
 		Listening:         listening,
 		Port:              port,
 		URL:               u,
+		FrontendDir:       frontendDir,
 		Fingerprint:       fingerprint,
 		DesktopConfigured: desktopConfigured,
 	}
