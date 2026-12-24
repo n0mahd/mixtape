@@ -717,6 +717,9 @@ main[data-stripe="cookies"] { --page-stripe: var(--stripe-cookies); }
 .diff-stat-add { color: var(--accent); font-weight: 500; }
 .diff-stat-del { color: var(--problem); font-weight: 500; }
 .proposal-actions { gap: 8px 12px; }
+.drawer-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 12px; align-items: flex-start; padding-bottom: 10px; border-bottom: 1px solid var(--hair); }
+.proposal-actions > .proposal-reject { margin-left: auto; }
+.proposal-actions .inline-form > [data-error], .proposal-actions .inline-form > [data-handoff] { flex-basis: 100%; margin: 4px 0 0; }
 .drawer-foot { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 6px 16px; align-items: center; }
 .chips { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
 .chip {
