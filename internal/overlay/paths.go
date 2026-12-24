@@ -427,8 +427,9 @@ func upsertT3Section(existing string, cfg T3Config) string {
 }
 
 type clientConfigBasic struct {
-	hub     string
-	machine string
+	hub      string
+	clientID string
+	machine  string
 }
 
 func loadClientConfigBasic(configPath string) (clientConfigBasic, bool) {
@@ -460,6 +461,10 @@ func loadClientConfigBasic(configPath string) (clientConfigBasic, bool) {
 		case "hub":
 			if s, okStr := unquoteTOML(v); okStr {
 				out.hub = strings.TrimRight(s, "/")
+			}
+		case "client_id":
+			if s, okStr := unquoteTOML(v); okStr {
+				out.clientID = strings.TrimSpace(s)
 			}
 		case "machine":
 			if s, okStr := unquoteTOML(v); okStr {

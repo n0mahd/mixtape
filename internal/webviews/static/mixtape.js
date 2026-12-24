@@ -1,6 +1,6 @@
 // Mixtape page behaviour. Loaded from /static so the CSP needs no inline script.
 (function () {
-  var BASE_RE = /^(?:\/[0-9a-f]{64}|\/__mixtape__)$/;
+  var BASE_RE = /^(?:\/[0-9a-f]{64}|\/__mixtape__(?:\/hub-board)?)$/;
 
   function readBase(doc) {
     var d = doc || document;

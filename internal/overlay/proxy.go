@@ -94,15 +94,20 @@ type State struct {
 	BoardSQLite3BinOverride string
 	BoardCacheTTL           time.Duration
 	BoardPreviewGrantTTL    time.Duration
+	HubBoardBaseURLOverride string
+	HubBoardHTTPClient      *http.Client
+	HubBoardProbeTimeout    time.Duration
 	Now                     func() time.Time
 
-	port       atomic.Uint32
-	syncing    atomic.Bool
-	boardMu    sync.Mutex
-	boardCache boardCacheState
-	boardSubs  map[chan uint64]struct{}
-	shutdownCh chan struct{}
-	closeOnce  sync.Once
+	port               atomic.Uint32
+	syncing            atomic.Bool
+	boardMu            sync.Mutex
+	boardCache         boardCacheState
+	boardSubs          map[chan uint64]struct{}
+	hubBoardClientOnce sync.Once
+	hubBoardTransport  *http.Transport
+	shutdownCh         chan struct{}
+	closeOnce          sync.Once
 }
 
 // NewState initializes production overlay state for paths bound on 127.0.0.1:<port>.
@@ -197,6 +202,8 @@ func (s *State) Handler() http.Handler {
 			s.handleBoardPage(w, r)
 		case p == OverlayBoardEventsPath:
 			s.handleBoardEvents(w, r)
+		case p == OverlayHubBoardPrefix || strings.HasPrefix(p, OverlayHubBoardPrefix+"/"):
+			s.handleHubBoardProxy(w, r)
 		case strings.HasPrefix(p, "/__mixtape__/board-preview/"):
 			s.handleBoardPreviewGranted(w, r)
 		case p == "/__mixtape__/api" || strings.HasPrefix(p, "/__mixtape__/api/"):
@@ -1181,6 +1188,10 @@ func InjectOverlayScript(html, upstreamCSP string) string {
 }
 
 func (s *State) writeSignedResponse(w http.ResponseWriter, challenge string, hasChallenge bool, rawURL string, status int, contentType, upstreamCSP string, body []byte) {
+	s.writeSignedResponseWithMethod(w, http.MethodGet, challenge, hasChallenge, rawURL, status, contentType, upstreamCSP, body)
+}
+
+func (s *State) writeSignedResponseWithMethod(w http.ResponseWriter, method, challenge string, hasChallenge bool, rawURL string, status int, contentType, upstreamCSP string, body []byte) {
 	h := w.Header()
 	applySecurityHeaders(h)
 	if contentType != "" {
@@ -1196,6 +1207,9 @@ func (s *State) writeSignedResponse(w http.ResponseWriter, challenge string, has
 		}
 	}
 	w.WriteHeader(status)
+	if method == http.MethodHead {
+		return
+	}
 	//nolint:gosec // G705: signed reverse proxy intentionally relays validated loopback upstream asset bytes with nosniff and same-origin CORP.
 	if _, err := w.Write(body); err != nil {
 		_ = err

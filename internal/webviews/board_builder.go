@@ -3,6 +3,7 @@ package webviews
 import (
 	"fmt"
 	"html/template"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -41,6 +42,7 @@ type BuildBoardPageInput struct {
 	BoardEmbed      bool
 	EmbedTheme      string
 	BoardEventsURL  string
+	HubBoardOrigin  string
 	ErrorBanner     string
 	Now             time.Time
 
@@ -183,6 +185,7 @@ func BuildBoardPage(in BuildBoardPageInput) BoardPage {
 	selectedFeature := board.SlugifyWorkstream(strings.TrimSpace(in.SelectedFeature))
 	requestedNeed := strings.TrimSpace(in.RequestedNeed)
 	openReaderKey := strings.TrimSpace(in.OpenReaderKey)
+	hubBoardOrigin := NormalizeHubOrigin(in.HubBoardOrigin)
 
 	renderMD := in.RenderMarkdown
 	if renderMD == nil {
@@ -473,6 +476,7 @@ func BuildBoardPage(in BuildBoardPageInput) BoardPage {
 				Previews:             previews,
 				RemoteActionsEnabled: rep.RemoteActionsEnabled,
 				IsThisMachine:        isThisMachine,
+				HubURL:               boardHubReaderURL(hubBoardOrigin, readerKey),
 			}
 			switch ws.Phase {
 			case board.WorkstreamMergedAwaitingDeploy:
@@ -565,6 +569,7 @@ func BuildBoardPage(in BuildBoardPageInput) BoardPage {
 				Previews:             previews,
 				RemoteActionsEnabled: rep.RemoteActionsEnabled,
 				IsThisMachine:        isThisMachine,
+				HubURL:               boardHubReaderURL(hubBoardOrigin, readerKey),
 			})
 		}
 
@@ -724,6 +729,7 @@ func BuildBoardPage(in BuildBoardPageInput) BoardPage {
 					IsThisMachine:        isThisMachine,
 					ThreadID:             item.ThreadID,
 					Choices:              item.Choices,
+					HubURL:               boardHubNeedURL(hubBoardOrigin, item.ID),
 				},
 			})
 		}
@@ -847,6 +853,7 @@ func BuildBoardPage(in BuildBoardPageInput) BoardPage {
 		BoardEmbed:           in.BoardEmbed,
 		EmbedTheme:           embedTheme,
 		BoardEventsURL:       strings.TrimSpace(in.BoardEventsURL),
+		HubBoardOrigin:       hubBoardOrigin,
 		ErrorBanner:          strings.TrimSpace(in.ErrorBanner),
 		ActiveTab:            activeTab,
 		ProjectOptions:       projOptions,
@@ -873,6 +880,20 @@ func BuildBoardPage(in BuildBoardPageInput) BoardPage {
 		Machines:             machineRows,
 		RecentResults:        recentResults,
 	}
+}
+
+func boardHubNeedURL(hubOrigin, needID string) string {
+	if hubOrigin == "" || strings.TrimSpace(needID) == "" {
+		return ""
+	}
+	return hubOrigin + "/board?need=" + url.QueryEscape(strings.TrimSpace(needID))
+}
+
+func boardHubReaderURL(hubOrigin, readerKey string) string {
+	if hubOrigin == "" || strings.TrimSpace(readerKey) == "" {
+		return ""
+	}
+	return hubOrigin + "/board?tab=running&reader=" + url.QueryEscape(strings.TrimSpace(readerKey))
 }
 
 func isItalicOpenBoundary(s string, i int) bool {

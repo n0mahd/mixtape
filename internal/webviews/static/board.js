@@ -1322,8 +1322,9 @@
   function isValidPreviewURL(url) {
     if (typeof url !== "string") return false;
     var isHubPreview = /^\/board\/preview\/[^/?#\\]+\/[^/?#\\]+$/.test(url);
+    var isHubProxyPreview = /^\/__mixtape__\/hub-board\/board\/preview\/[^/?#\\]+\/[^/?#\\]+$/.test(url);
     var isOverlayPreview = /^\/__mixtape__\/board-preview\/~[0-9]+\.[A-Za-z0-9_-]+\/[^/?#\\]+$/.test(url);
-    if (!isHubPreview && !isOverlayPreview) return false;
+    if (!isHubPreview && !isHubProxyPreview && !isOverlayPreview) return false;
     if (/%2e|%2f|%5c/i.test(url)) return false;
     var parts = url.split("/");
     for (var i = 1; i < parts.length; i++) {
@@ -2742,6 +2743,7 @@
   if (isEmbed) {
     window.addEventListener("message", function (event) {
       if (!root.isConnected) return;
+      if (event.source !== window.parent) return;
       if (event.origin !== window.location.origin) return;
       var msg = event.data;
       if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;

@@ -9,6 +9,7 @@
 // in-place patching (0 iframe reloads, draft & focus preservation), zero overflow & zero
 // top-strip overlap at 1280px, 728px, and 390px, plus Light & Dark visual proof PNGs.
 
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -16,7 +17,7 @@ import { test, expect, withContext, watchConsole } from "../lib/owner.mjs";
 import { devices, webkit } from "@playwright/test";
 import { noSideScroll } from "../lib/day.mjs";
 import { gotoPage, pairCode } from "../lib/distribute.mjs";
-import { machine } from "../lib/world.mjs";
+import { BIN, freePort, machine, sandboxEnv } from "../lib/world.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
 const EVIDENCE_DIR = path.join(REPO_ROOT, "target", "verify", "board-proof");
@@ -2349,7 +2350,7 @@ test("Work Board ?embed=1: chromeless mode, strict-origin postMessage bridge, th
         }
       });
 
-      await emb.goto("/board?embed=1&theme=dark&project=mixtape");
+      await emb.goto("/board?embed=1&theme=dark&project=mixtape&machine=embed-box");
       await emb.evaluate(() => {
         document.addEventListener("securitypolicyviolation", (e) => {
           window.__embedCSPViolations = window.__embedCSPViolations || [];
@@ -2480,4 +2481,368 @@ test("Work Board ?embed=1: chromeless mode, strict-origin postMessage bridge, th
       expect(problems).toEqual([]);
     },
   );
+});
+
+test("T-158b: mxtp t3-overlay live Hub /board?embed=1 loopback proxy, multi-machine remote Open in Mixtape Hub link, and offline fallback", async ({
+  owner,
+  browser,
+  world,
+}, testInfo) => {
+  const proofDir = "/tmp/t158b-proof";
+  fs.mkdirSync(proofDir, { recursive: true });
+
+  const localBox = await pairMachine(owner, world, "local-laptop");
+  const remoteBox = await pairMachine(owner, world, "remote-studio");
+  const now = Math.floor(Date.now() / 1000);
+
+  const localCtxObj = {
+    thread_id: "thread-local-158b",
+    total_turns: 2,
+    messages: [
+      {
+        id: "loc-1",
+        role: "user",
+        text: "Wire the live Hub /board?embed=1 same-origin proxy with automatic local fallback.",
+        created_at: "6m ago",
+      },
+      {
+        id: "loc-2",
+        role: "assistant",
+        text: [
+          "### Live Hub Proxy Ready on `local-laptop`",
+          "",
+          "The overlay now proxies **live Hub `/board?embed=1`** over a cookie-less, read-only loopback bridge and falls back instantly when offline.",
+          "",
+          "- Local machine cards keep inline **Quote & Cite** + Reply composer",
+          "- Remote machine cards link directly to **Mixtape Hub** without a passkey form",
+          "",
+          "Approve rolling out Slice 2?",
+        ].join("\n"),
+        created_at: "1m ago",
+      },
+    ],
+  };
+  const localCtxRaw = JSON.stringify(localCtxObj);
+  const localCtxSHA = sha256Hex(localCtxRaw);
+
+  const remoteCtxObj = {
+    thread_id: "thread-remote-158b",
+    total_turns: 2,
+    messages: [
+      {
+        id: "rem-1",
+        role: "user",
+        text: "Run the staging canary benchmark on remote-studio and attach the latency preview.",
+        created_at: "10m ago",
+      },
+      {
+        id: "rem-2",
+        role: "assistant",
+        text: [
+          "### Staging Canary Ready on `remote-studio`",
+          "",
+          "Canary passed all **12/12** checks with peak WAL lag down to **14 ms**. Review the attached HTML preview and approve production rollout from Mixtape Hub.",
+        ].join("\n"),
+        created_at: "2m ago",
+      },
+    ],
+  };
+  const remoteCtxRaw = JSON.stringify(remoteCtxObj);
+  const remoteCtxSHA = sha256Hex(remoteCtxRaw);
+  const remotePrevSHA = sha256Hex(SAMPLE_HTML_PREVIEW);
+
+  const localReport = {
+    schema_version: 1,
+    machine_id: "local-laptop",
+    machine_name: "local-laptop",
+    environment_id: "env-local-158b",
+    collected_at: now,
+    remote_actions_enabled: false,
+    projects: [{ project_id: "p-overlay-live", title: "overlay-live", repo_name: "mixtape", has_board_md: true }],
+    threads: [
+      {
+        thread_id: "thread-local-158b",
+        project_id: "p-overlay-live",
+        title: "Approve live Hub proxy rollout?",
+        status: "waiting_on_you",
+        branch: "feat/t158b-overlay-live-hub-board-proxy",
+        updated_at: "1m ago",
+        subagent_counts: { running: 0, completed: 2, failed: 0, total: 2 },
+        pull_requests: [],
+        blockers: [],
+        previews: [],
+        context_ref: {
+          sha256: localCtxSHA,
+          message_count: localCtxObj.messages.length,
+          byte_len: Buffer.byteLength(localCtxRaw, "utf8"),
+        },
+      },
+    ],
+    waiting_on_you: [
+      {
+        id: "need-local-158b",
+        machine_id: "local-laptop",
+        machine_name: "local-laptop",
+        environment_id: "env-local-158b",
+        project_title: "overlay-live",
+        thread_id: "thread-local-158b",
+        headline: "Approve live Hub proxy rollout?",
+        context_snippet: "Live Hub proxy ready on local-laptop.",
+        kind: "assistant_question",
+        choices: ["Ship Slice 2", "Inspect diff"],
+        can_reply_via_cli: true,
+        previews: [],
+        context_ref: {
+          sha256: localCtxSHA,
+          message_count: localCtxObj.messages.length,
+          byte_len: Buffer.byteLength(localCtxRaw, "utf8"),
+        },
+        updated_at: "1m ago",
+        source_priority: 10,
+      },
+    ],
+    workstreams: [],
+    recent_done: [],
+  };
+
+  const remoteReport = {
+    schema_version: 1,
+    machine_id: "remote-studio",
+    machine_name: "remote-studio",
+    environment_id: "env-remote-158b",
+    collected_at: now,
+    remote_actions_enabled: true,
+    projects: [{ project_id: "p-overlay-live", title: "overlay-live", repo_name: "mixtape", has_board_md: true }],
+    threads: [
+      {
+        thread_id: "thread-remote-158b",
+        project_id: "p-overlay-live",
+        title: "Approve production canary deploy?",
+        status: "waiting_on_you",
+        branch: "feat/canary-bench",
+        updated_at: "2m ago",
+        subagent_counts: { running: 1, completed: 1, failed: 0, total: 2 },
+        pull_requests: [],
+        blockers: [],
+        previews: [
+          {
+            attachment_id: "remote-chart",
+            kind: "html_render",
+            title: "Canary latency chart",
+            mime_type: "text/html",
+            sha256: remotePrevSHA,
+            size_bytes: Buffer.byteLength(SAMPLE_HTML_PREVIEW, "utf8"),
+          },
+        ],
+        context_ref: {
+          sha256: remoteCtxSHA,
+          message_count: remoteCtxObj.messages.length,
+          byte_len: Buffer.byteLength(remoteCtxRaw, "utf8"),
+        },
+      },
+    ],
+    waiting_on_you: [
+      {
+        id: "need-remote-158b",
+        machine_id: "remote-studio",
+        machine_name: "remote-studio",
+        environment_id: "env-remote-158b",
+        project_title: "overlay-live",
+        thread_id: "thread-remote-158b",
+        headline: "Approve production canary deploy?",
+        context_snippet: "Canary ready on remote-studio.",
+        kind: "assistant_question",
+        choices: ["Deploy canary"],
+        can_reply_via_cli: true,
+        previews: [
+          {
+            attachment_id: "remote-chart",
+            kind: "html_render",
+            title: "Canary latency chart",
+            mime_type: "text/html",
+            sha256: remotePrevSHA,
+            size_bytes: Buffer.byteLength(SAMPLE_HTML_PREVIEW, "utf8"),
+          },
+        ],
+        context_ref: {
+          sha256: remoteCtxSHA,
+          message_count: remoteCtxObj.messages.length,
+          byte_len: Buffer.byteLength(remoteCtxRaw, "utf8"),
+        },
+        updated_at: "2m ago",
+        source_priority: 20,
+      },
+    ],
+    workstreams: [],
+    recent_done: [],
+  };
+
+  for (const [tok, rep, ctxSHA, ctxRaw] of [
+    [localBox.token, localReport, localCtxSHA, localCtxRaw],
+    [remoteBox.token, remoteReport, remoteCtxSHA, remoteCtxRaw],
+  ]) {
+    const rRep = await owner.request.post("/api/board/report", {
+      headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
+      data: JSON.stringify(rep),
+    });
+    expect(rRep.status(), await rRep.text()).toBe(200);
+    const rCtx = await owner.request.put(`/api/board/contexts/${ctxSHA}`, {
+      headers: { Authorization: `Bearer ${tok}`, "Content-Type": "application/json" },
+      data: ctxRaw,
+    });
+    expect(rCtx.status(), await rCtx.text()).toBe(200);
+  }
+  const rPrev = await owner.request.put("/api/board/previews/remote-chart.html", {
+    headers: {
+      Authorization: `Bearer ${remoteBox.token}`,
+      "Content-Type": "text/html; charset=utf-8",
+      "X-Mixtape-SHA256": remotePrevSHA,
+    },
+    data: SAMPLE_HTML_PREVIEW,
+  });
+  expect(rPrev.status(), await rPrev.text()).toBe(200);
+
+  const overlayPort = await freePort();
+  const overlayURL = `http://127.0.0.1:${overlayPort}`;
+  const overlayProc = spawn(path.join(BIN, "mxtp"), ["t3-overlay", "serve", "--port", String(overlayPort)], {
+    env: sandboxEnv(localBox.machine.home),
+    stdio: "pipe",
+  });
+
+  try {
+    // Wait for overlay to listen.
+    const deadline = Date.now() + 10000;
+    let ready = false;
+    while (Date.now() < deadline) {
+      try {
+        const res = await fetch(`${overlayURL}/__mixtape__/board?embed=1&theme=dark`);
+        if (res.status === 200) {
+          ready = true;
+          break;
+        }
+      } catch {}
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    expect(ready, "mxtp t3-overlay failed to start").toBe(true);
+
+    // Verify local=1 forces local fallback.
+    const localRes = await fetch(`${overlayURL}/__mixtape__/board?embed=1&local=1`);
+    expect(localRes.status).toBe(200);
+    expect(localRes.headers.get("x-mixtape-board-source")).toBe("local");
+
+    // Verify disallowed path is strictly 404 and mutation is 405.
+    const badPathRes = await fetch(`${overlayURL}/__mixtape__/hub-board/settings`);
+    expect(badPathRes.status).toBe(404);
+    const badMethodRes = await fetch(`${overlayURL}/__mixtape__/hub-board/board`, { method: "POST" });
+    expect(badMethodRes.status).toBe(405);
+
+    await withContext(
+      browser,
+      {
+        baseURL: overlayURL,
+        viewport: { width: 760, height: 780 },
+      },
+      async ({ page: ovPage }) => {
+        const problems = watchConsole(ovPage);
+        const cspViolations = [];
+        ovPage.on("pageerror", (e) => problems.push(`pageerror: ${e.message}`));
+
+        const mainResp = await ovPage.goto("/__mixtape__/board?embed=1&theme=dark&project=overlay-live");
+        expect(mainResp.status()).toBe(200);
+        expect(mainResp.headers()["x-mixtape-board-source"]).toBe("hub");
+        expect(mainResp.headers()["set-cookie"]).toBeUndefined();
+
+        await ovPage.evaluate(() => {
+          document.addEventListener("securitypolicyviolation", (e) => {
+            window.__ovCSPViolations = window.__ovCSPViolations || [];
+            window.__ovCSPViolations.push(e.violatedDirective);
+          });
+          return document.fonts.ready;
+        });
+
+        await expect(ovPage.locator("body")).toHaveAttribute("data-base", "/__mixtape__/hub-board");
+        await expect(ovPage.locator("html.board-embed")).toHaveAttribute("data-theme", "dark");
+
+        // Card 1: local-laptop -> inline Quote & Cite + Reply composer + Open thread.
+        const localCard = ovPage.locator('article[data-need-card][data-need-id="need-local-158b"]');
+        await expect(localCard).toBeVisible();
+        await expect(localCard).toHaveAttribute("data-is-this-machine", "1");
+        await expect(localCard.locator("[data-board-open-thread]")).toBeVisible();
+        await expect(localCard.locator('form[action="/board/action"]')).toHaveCount(3); // 2 quick choices + composer
+
+        await selectSubstringInLocator(localCard.locator(".board-md[data-need-body]"), "cookie-less, read-only loopback bridge");
+        await expect(localCard.locator("[data-quote-prompt]")).toBeVisible();
+        await localCard.locator("[data-quote-prompt] [data-quote-comment]").click();
+        const qInput = localCard.locator("input.board-quote-comment-input").first();
+        await qInput.fill("Verified live Hub proxy + offline fallback");
+        await qInput.blur();
+        await expect(localCard.locator(".board-quote-chip")).toHaveCount(1);
+
+        let localShotB64 = "";
+        if (testInfo.project.name === "desktop") {
+          const buf = await ovPage.screenshot({ fullPage: false });
+          localShotB64 = buf.toString("base64");
+        }
+
+        // Card 2: remote-studio -> Open in Mixtape Hub link, zero passkey form, proxied preview iframe.
+        await ovPage.locator("[data-deck-next]").click();
+        const remoteCard = ovPage.locator('article[data-need-card][data-need-id="need-remote-158b"]');
+        await expect(remoteCard).toBeVisible();
+        await expect(remoteCard.locator("[data-board-remote-hub-link]")).toBeVisible();
+        const hubLink = remoteCard.locator('[data-board-remote-hub-link] a[target="_blank"]');
+        await expect(hubLink).toContainText("Open in Mixtape Hub");
+        await expect(hubLink).toHaveAttribute("rel", "noopener noreferrer");
+        const href = await hubLink.getAttribute("href");
+        expect(href).toBe(`${world.url.replace(/\/+$/, "")}/board?need=need-remote-158b`);
+        await expect(remoteCard.locator('form[action="/board/action"]')).toHaveCount(0);
+        await expect(remoteCard.locator("[data-board-open-thread]")).toHaveCount(0);
+
+        const prevFrame = remoteCard.locator("iframe.board-preview-frame");
+        await expect(prevFrame).toHaveAttribute(
+          "src",
+          "/__mixtape__/hub-board/board/preview/remote-studio/remote-chart.html",
+        );
+        await expect(prevFrame).toHaveAttribute("sandbox", "allow-scripts allow-forms");
+
+        const metrics = await ovPage.evaluate(() => ({
+          nonEmptyStyles: Array.from(document.querySelectorAll("[style]"))
+            .map((el) => (el.getAttribute("style") || "").trim())
+            .filter(Boolean),
+          scrollWidth: document.documentElement.scrollWidth,
+          innerWidth: window.innerWidth,
+          csp: window.__ovCSPViolations || [],
+        }));
+        expect(metrics.nonEmptyStyles).toEqual([]);
+        expect(metrics.scrollWidth).toBeLessThanOrEqual(metrics.innerWidth);
+        expect(metrics.csp).toEqual([]);
+
+        if (testInfo.project.name === "desktop") {
+          const remoteBuf = await ovPage.screenshot({ fullPage: false });
+          const remoteShotB64 = remoteBuf.toString("base64");
+          // Compose both real live screenshots side-by-side into /tmp/t158b-proof/live-hub-embed-dark.png
+          const compPage = await ovPage.context().newPage();
+          await compPage.setViewportSize({ width: 1560, height: 830 });
+          await compPage.setContent(`<!doctype html><html><body style="margin:0;padding:16px;background:#0F0F13;font-family:system-ui,sans-serif;color:#EDEAE4">
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
+              <div>
+                <div style="font-size:12px;color:#A29DAA;margin:0 0 8px 2px">Local machine card (local-laptop) — Inline Quote &amp; Cite + Reply composer</div>
+                <img src="data:image/png;base64,${localShotB64}" style="width:100%;display:block;border-radius:10px;border:1px solid #2B2930">
+              </div>
+              <div>
+                <div style="font-size:12px;color:#A29DAA;margin:0 0 8px 2px">Remote machine card (remote-studio) — Proxied preview + Open in Mixtape Hub ↗</div>
+                <img src="data:image/png;base64,${remoteShotB64}" style="width:100%;display:block;border-radius:10px;border:1px solid #2B2930">
+              </div>
+            </div>
+          </body></html>`);
+          await compPage.screenshot({ path: path.join(proofDir, "live-hub-embed-dark.png"), fullPage: false });
+          await compPage.close();
+        }
+
+        expect(cspViolations).toEqual([]);
+        expect(problems).toEqual([]);
+      },
+    );
+  } finally {
+    overlayProc.kill("SIGTERM");
+  }
 });
