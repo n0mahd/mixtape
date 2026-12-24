@@ -762,4 +762,34 @@ func TestBoardQuoteMetadataAndCitations(t *testing.T) {
 			t.Errorf("GET /board reader missing %q", want)
 		}
 	}
+
+	// POST /board/action must refuse URL-encoded secrets inside t3-citation://v1/... quotes/comments with 400.
+	secretParams := url.Values{
+		"text":    {"safe quote"},
+		"start":   {"0"},
+		"end":     {"10"},
+		"prefix":  {""},
+		"suffix":  {""},
+		"comment": {"OPENAI_API_KEY=sk-proj-1234567890abcdef1234567890abcdef12345678"}, // pre-commit:allow-secret
+	}
+	secretCitation := "[Assistant quote](t3-citation://v1/env-report/thr-q1/msg-a3?" +
+		strings.ReplaceAll(secretParams.Encode(), "+", "%20") + ")"
+	badForm := url.Values{
+		"csrf":        {env.csrf},
+		"machine":     {"studio-mac"},
+		"action_type": {"reply_thread"},
+		"thread_id":   {"thr-q1"},
+		"message":     {secretCitation},
+	}
+	badRes, badBody := env.do(http.MethodPost, "/board/action", strings.NewReader(badForm.Encode()), map[string]string{
+		"Content-Type":     "application/x-www-form-urlencoded",
+		"Origin":           env.origin,
+		"X-Requested-With": "XMLHttpRequest",
+	})
+	if badRes.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST /board/action with encoded secret citation expected 400, got %d body=%s", badRes.StatusCode, badBody)
+	}
+	if !strings.Contains(strings.ToLower(badBody), "secret") {
+		t.Errorf("expected secret refusal error message in body, got %q", badBody)
+	}
 }

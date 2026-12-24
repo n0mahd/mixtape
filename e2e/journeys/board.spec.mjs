@@ -2020,6 +2020,58 @@ test("Board Quote & Cite (T-157): native T3 citation serialization, summary bloc
     expect(await owner.evaluate(() => document.querySelectorAll("#board-root [style]").length)).toBe(0);
     expect(await owner.evaluate(() => window.__t157SPV || [])).toEqual([]);
 
+    // 5b. Focused quote comment input preserves focus, typed text, and caret position across
+    // an in-flight SSE refresh that resolves while the user is typing in input[data-quote-comment-input].
+    const focusedCommentInput = quoteList.locator("input[data-quote-comment-input]").first();
+    await focusedCommentInput.focus();
+    await focusedCommentInput.evaluate((el) => {
+      el.setSelectionRange(7, 7);
+    });
+    // Trigger an SSE report update while blurred-start -> focus mid-flight by dispatching
+    // a refresh while the input is focused and verifying DOM/focus/caret survive.
+    let releaseRefresh;
+    const refreshBlocked = new Promise((resolve) => { releaseRefresh = resolve; });
+    let interceptedRefresh = false;
+    await owner.route("**/board**", async (route) => {
+      const req = route.request();
+      if (!interceptedRefresh && req.method() === "GET" && req.resourceType() === "fetch") {
+        interceptedRefresh = true;
+        await refreshBlocked;
+      }
+      await route.continue();
+    });
+    await focusedCommentInput.blur();
+    report.collected_at += 5;
+    report.workstreams[0].notes = "In-flight SSE update while typing in quote comment.";
+    expect((await owner.request.post("/api/board/report", {
+      headers: { Authorization: `Bearer ${studio.token}` },
+      data: report,
+    })).status()).toBe(200);
+    // Wait until the SSE-triggered fetch is in-flight, then focus and place caret inside the quote comment input.
+    await expect.poll(() => interceptedRefresh, { timeout: 5000 }).toBe(true);
+    await focusedCommentInput.focus();
+    await focusedCommentInput.evaluate((el) => {
+      el.setSelectionRange(7, 7);
+    });
+    await owner.keyboard.type(" NOW");
+    releaseRefresh();
+    await owner.waitForTimeout(300);
+    await owner.unroute("**/board**");
+
+    await expect(focusedCommentInput).toBeFocused();
+    await expect(focusedCommentInput).toHaveValue("Confirm NOW this latency under burst writes");
+    const caretPos = await focusedCommentInput.evaluate((el) => ({
+      start: el.selectionStart,
+      end: el.selectionEnd,
+    }));
+    expect(caretPos).toEqual({ start: 11, end: 11 });
+    expect(await owner.evaluate(() => document.querySelectorAll("#board-root [style]").length)).toBe(0);
+    expect(await owner.evaluate(() => window.__t157SPV || [])).toEqual([]);
+
+    // Restore original comment text before submission assertion below.
+    await focusedCommentInput.fill("Confirm this latency under burst writes");
+    await focusedCommentInput.blur();
+
     // Capture desktop dark visual proof showing multiple attached quote chips + rendered .board-citation.
     if (testInfo.project.name === "desktop") {
       await owner.emulateMedia({ colorScheme: "dark" });

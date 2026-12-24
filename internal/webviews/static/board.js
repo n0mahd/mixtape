@@ -593,6 +593,7 @@
     pendingQuotes[key].push(attached);
 
     hideAllQuotePrompts();
+    clearQuoteError(card);
     try {
       var sel = window.getSelection ? window.getSelection() : null;
       if (sel && typeof sel.removeAllRanges === "function") sel.removeAllRanges();
@@ -1894,7 +1895,11 @@
     }).then(function (out) {
       if (submitBtn) submitBtn.disabled = false;
       if (!out.ok) {
-        showToast(out.data.error || "Could not send reply.");
+        var errMsg = out.data.error || "Could not send reply.";
+        showToast(errMsg);
+        if (attachedQuotes.length > 0 && card && card.isConnected) {
+          showQuoteError(card, errMsg);
+        }
         return;
       }
 
@@ -1949,7 +1954,11 @@
     }).catch(function () {
       if (submitBtn) submitBtn.disabled = false;
       if (attachedQuotes.length > 0) {
-        showToast("Could not send reply.");
+        var netErr = "Could not send reply.";
+        showToast(netErr);
+        if (card && card.isConnected) {
+          showQuoteError(card, netErr);
+        }
         return;
       }
       form.submit();
@@ -2181,6 +2190,22 @@
     var drafts = {};
     var openFolds = {};
     var upNextOpen = false;
+    var activeQuoteComment = null;
+    var activeEl = document.activeElement;
+    if (activeEl && activeEl.matches && activeEl.matches("input[data-quote-comment-input]")) {
+      var activeList = activeEl.closest("[data-quote-list]");
+      var activeCard = activeEl.closest(".board-card");
+      var activeKey = cardQuoteKey(activeCard);
+      var activeQId = activeEl.getAttribute("data-quote-comment-input") || "";
+      if (activeList && activeKey && activeQId) {
+        activeQuoteComment = {
+          cardKey: activeKey,
+          quoteId: activeQId,
+          selectionStart: typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null,
+          selectionEnd: typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null
+        };
+      }
+    }
     root.querySelectorAll("[data-need-card]").forEach(function (card) {
       var id = card.getAttribute("data-need-id");
       if (!id) return;
@@ -2216,7 +2241,40 @@
     });
     var upFold = root.querySelector("details[data-up-next-fold]");
     if (upFold && upFold.open) upNextOpen = true;
-    return { drafts: drafts, openFolds: openFolds, upNextOpen: upNextOpen };
+    return {
+      drafts: drafts,
+      openFolds: openFolds,
+      upNextOpen: upNextOpen,
+      activeQuoteComment: activeQuoteComment
+    };
+  }
+
+  function restoreCardQuotesPreservingFocus(card, key, activeQuoteComment) {
+    if (!key || !pendingQuotes[key] || pendingQuotes[key].length === 0) return;
+    var list = card.querySelector("[data-quote-list]");
+    if (list && document.activeElement && list.contains(document.activeElement)) {
+      return;
+    }
+    renderCardQuotes(card);
+    if (activeQuoteComment && activeQuoteComment.cardKey === key && activeQuoteComment.quoteId) {
+      var restoredList = card.querySelector("[data-quote-list]");
+      var inputs = restoredList ? restoredList.querySelectorAll("input[data-quote-comment-input]") : [];
+      for (var i = 0; i < inputs.length; i++) {
+        if (inputs[i].getAttribute("data-quote-comment-input") === activeQuoteComment.quoteId) {
+          inputs[i].focus();
+          if (
+            typeof activeQuoteComment.selectionStart === "number" &&
+            typeof activeQuoteComment.selectionEnd === "number" &&
+            typeof inputs[i].setSelectionRange === "function"
+          ) {
+            try {
+              inputs[i].setSelectionRange(activeQuoteComment.selectionStart, activeQuoteComment.selectionEnd);
+            } catch (_) {}
+          }
+          break;
+        }
+      }
+    }
   }
 
   function restoreDraftsAndFolds(saved) {
@@ -2230,9 +2288,7 @@
           autoGrowTextarea(ta);
         }
       }
-      if (key && pendingQuotes[key] && pendingQuotes[key].length > 0) {
-        renderCardQuotes(card);
-      }
+      restoreCardQuotesPreservingFocus(card, key, saved.activeQuoteComment);
     });
     root.querySelectorAll("[data-reader-sheet]").forEach(function (sheet) {
       var rKey = sheet.getAttribute("data-reader-sheet");
@@ -2244,9 +2300,7 @@
           autoGrowTextarea(ta);
         }
       }
-      if (key && pendingQuotes[key] && pendingQuotes[key].length > 0) {
-        renderCardQuotes(sheet);
-      }
+      restoreCardQuotesPreservingFocus(sheet, key, saved.activeQuoteComment);
     });
     root.querySelectorAll("details[data-earlier-fold]").forEach(function (d) {
       if (saved.openFolds[d.getAttribute("data-earlier-fold")]) d.open = true;

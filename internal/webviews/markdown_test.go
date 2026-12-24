@@ -1,6 +1,7 @@
 package webviews
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -640,6 +641,69 @@ func TestBoardCitations(t *testing.T) {
 		}
 		if !strings.Contains(got, `<figure class="board-citation"><blockquote class="board-citation-quote">Quoted line</blockquote></figure>`) {
 			t.Errorf("real citation missing alongside literal placeholder:\n%s", got)
+		}
+	})
+
+	t.Run("encoded placeholder collision inside citation text is never re-scanned or nested", func(t *testing.T) {
+		t.Parallel()
+		c0 := "[Assistant quote](t3-citation://v1/env-1/thr-2/msg-1?text=%4DIXTAPECIT1END&start=0&end=14&prefix=&suffix=)"
+		c1 := "[Assistant quote](t3-citation://v1/env-1/thr-2/msg-2?text=Second+citation&start=0&end=15&prefix=&suffix=)"
+		got := string(RenderBoardMarkdown(c0 + "\n\n" + c1))
+		if strings.Count(got, "<figure ") != 2 {
+			t.Fatalf("expected exactly 2 <figure> elements with zero nesting, got %d:\n%s", strings.Count(got, "<figure "), got)
+		}
+		want0 := `<figure class="board-citation"><blockquote class="board-citation-quote">MIXTAPECIT1END</blockquote></figure>`
+		want1 := `<figure class="board-citation"><blockquote class="board-citation-quote">Second citation</blockquote></figure>`
+		if !strings.Contains(got, want0) || !strings.Contains(got, want1) {
+			t.Fatalf("expected literal MIXTAPECIT1END in first blockquote and separate second citation:\n%s", got)
+		}
+	})
+
+	t.Run("chained encoded placeholder amplification attempt stays strictly linear", func(t *testing.T) {
+		t.Parallel()
+		const n = 20
+		const k = 10
+		parts := make([]string, 0, n)
+		for i := range n {
+			var payload string
+			if i < n-1 {
+				// %4D decodes to 'M', producing MIXTAPECIT<i+1>END after URL decoding.
+				nextTok := "%4DIXTAPECIT" + strconv.Itoa(i+1) + "END"
+				payload = strings.Repeat(nextTok+"+", k)
+			} else {
+				payload = "leaf+payload"
+			}
+			parts = append(parts, "[Assistant quote](t3-citation://v1/env-1/thr-2/msg-x?text="+payload+"&start=0&end=200&prefix=&suffix=)")
+		}
+		src := strings.Join(parts, "\n\n")
+		got := string(RenderBoardMarkdown(src))
+		if strings.Count(got, "<figure ") != n {
+			t.Fatalf("expected exactly %d figures (zero amplification), got %d", n, strings.Count(got, "<figure "))
+		}
+		// Without single-pass replacement, K^N would be 10^19 bytes; linear output is well under 16 KB.
+		if len(got) > 16*1024 {
+			t.Fatalf("output unexpectedly large (%d bytes), possible amplification", len(got))
+		}
+	})
+
+	t.Run("leaves citations inside 4-space and tab indented code blocks untouched", func(t *testing.T) {
+		t.Parallel()
+		cit := "[Assistant quote](t3-citation://v1/env-1/thr-2/msg-3?text=indented&start=0&end=8&prefix=&suffix=)"
+		src := strings.Join([]string{
+			"Four-space indented block:",
+			"",
+			"    " + cit,
+			"",
+			"Tab indented block:",
+			"",
+			"\t" + cit,
+		}, "\n")
+		got := string(RenderBoardMarkdown(src))
+		if strings.Contains(got, `class="board-citation"`) {
+			t.Fatalf("indented code blocks must not render citation cards:\n%s", got)
+		}
+		if strings.Count(got, "t3-citation://v1/env-1/thr-2/msg-3") != 2 {
+			t.Errorf("expected both literal indented code examples preserved, got:\n%s", got)
 		}
 	})
 }
