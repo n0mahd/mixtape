@@ -658,3 +658,138 @@ func TestBoardMarkdownStrippingSharedThreadDedupAndSingleH1(t *testing.T) {
 		t.Errorf("GET /board?need=need-shared-b did not isolate Track B copy")
 	}
 }
+
+func TestBoardQuoteMetadataAndCitations(t *testing.T) {
+	t.Parallel()
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	citText := "[Assistant quote](t3-citation://v1/env-report/thr-q1/msg-a1?text=2-second+debounce&start=0&end=17&prefix=&suffix=&comment=Ship+this+%3Cb%3Esafely%3C%2Fb%3E)"
+	ctxObj := board.ThreadContext{
+		ThreadID:   "thr-q1",
+		TotalTurns: 3,
+		Messages: []board.ThreadContextMessage{
+			{ID: "msg-a1", Role: "assistant", Text: "2-second debounce cuts WAL lag.", CreatedAt: "8m ago"},
+			{ID: "msg-u2", Role: "user", Text: citText, CreatedAt: "5m ago"},
+			{ID: "msg-a3", Role: "assistant", Text: "Confirmed and ready to deploy.", CreatedAt: "1m ago"},
+		},
+	}
+	ctxBytes, err := json.Marshal(ctxObj)
+	if err != nil {
+		t.Fatalf("marshal context: %v", err)
+	}
+	sum := sha256.Sum256(ctxBytes)
+	ctxSHA := hex.EncodeToString(sum[:])
+
+	rep := board.MachineReport{
+		SchemaVersion:        board.SchemaVersion,
+		MachineID:            "studio-mac",
+		MachineName:          "studio-mac",
+		EnvironmentID:        strPtr("env-report"),
+		CollectedAt:          1_800_000_000,
+		RemoteActionsEnabled: true,
+		Projects:             []board.Project{{ProjectID: "p-1", Title: "mixtape", RepoName: "mixtape", HasBoardMd: true}},
+		Threads: []board.Thread{{
+			ThreadID:   "thr-q1",
+			ProjectID:  "p-1",
+			Title:      "Quote thread",
+			Status:     board.ThreadWaitingOnYou,
+			UpdatedAt:  "1m ago",
+			ContextRef: &board.ThreadContextRef{SHA256: ctxSHA, MessageCount: 3, ByteLen: len(ctxBytes)},
+		}},
+		WaitingOnYou: []board.NeedItem{{
+			ID:             "need-q1",
+			MachineID:      "studio-mac",
+			MachineName:    "studio-mac",
+			ProjectTitle:   "mixtape",
+			ThreadID:       "thr-q1",
+			EnvironmentID:  strPtr("env-item-override"),
+			Headline:       "Confirm quote metadata?",
+			ContextSnippet: "Fallback",
+			Kind:           board.BlockerAssistantQuestion,
+			CanReplyViaCLI: true,
+			ContextRef:     &board.ThreadContextRef{SHA256: ctxSHA, MessageCount: 3, ByteLen: len(ctxBytes)},
+			UpdatedAt:      "1m ago",
+			SourcePriority: 10,
+		}},
+		Workstreams: []board.Workstream{{
+			ID:           "T-157",
+			ProjectID:    "p-1",
+			Title:        "Ready item with thread",
+			Phase:        board.WorkstreamMergedAwaitingDeploy,
+			ThreadRef:    strPtr("thr-q1"),
+			Verification: strPtr("All citation checks passed"),
+		}},
+	}
+	if _, err := env.state.Board.UpsertReport(rep); err != nil {
+		t.Fatalf("UpsertReport: %v", err)
+	}
+	if err := env.state.Board.StoreContext("studio-mac", ctxSHA, ctxBytes); err != nil {
+		t.Fatalf("StoreContext: %v", err)
+	}
+
+	res, body := env.do(http.MethodGet, "/board", nil, map[string]string{"Accept": "text/html"})
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("GET /board status = %d", res.StatusCode)
+	}
+	for _, want := range []string{
+		`data-env-id="env-item-override"`,
+		`data-thread-id="thr-q1"`,
+		`data-message-id="msg-a3"`,
+		`data-message-role="assistant"`,
+		`data-message-id="msg-a1"`,
+		`data-message-id="msg-u2"`,
+		`data-quote-prompt`,
+		`data-quote-list`,
+		`<figure class="board-citation"><blockquote class="board-citation-quote">2-second debounce</blockquote><figcaption class="board-citation-comment">Ship this &lt;b&gt;safely&lt;/b&gt;</figcaption></figure>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET /board missing %q", want)
+		}
+	}
+
+	resR, bodyR := env.do(http.MethodGet, "/board?tab=running&reader=item:studio-mac:0", nil, map[string]string{"Accept": "text/html"})
+	if resR.StatusCode != http.StatusOK {
+		t.Fatalf("GET /board reader status = %d", resR.StatusCode)
+	}
+	for _, want := range []string{
+		`data-env-id="env-report"`,
+		`data-thread-id="thr-q1"`,
+		`data-quote-source="summary"`,
+		`data-message-id="msg-a3"`,
+	} {
+		if !strings.Contains(bodyR, want) {
+			t.Errorf("GET /board reader missing %q", want)
+		}
+	}
+
+	// POST /board/action must refuse URL-encoded secrets inside t3-citation://v1/... quotes/comments with 400.
+	secretParams := url.Values{
+		"text":    {"safe quote"},
+		"start":   {"0"},
+		"end":     {"10"},
+		"prefix":  {""},
+		"suffix":  {""},
+		"comment": {"OPENAI_API_KEY=sk-proj-1234567890abcdef1234567890abcdef12345678"}, // pre-commit:allow-secret
+	}
+	secretCitation := "[Assistant quote](t3-citation://v1/env-report/thr-q1/msg-a3?" +
+		strings.ReplaceAll(secretParams.Encode(), "+", "%20") + ")"
+	badForm := url.Values{
+		"csrf":        {env.csrf},
+		"machine":     {"studio-mac"},
+		"action_type": {"reply_thread"},
+		"thread_id":   {"thr-q1"},
+		"message":     {secretCitation},
+	}
+	badRes, badBody := env.do(http.MethodPost, "/board/action", strings.NewReader(badForm.Encode()), map[string]string{
+		"Content-Type":     "application/x-www-form-urlencoded",
+		"Origin":           env.origin,
+		"X-Requested-With": "XMLHttpRequest",
+	})
+	if badRes.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST /board/action with encoded secret citation expected 400, got %d body=%s", badRes.StatusCode, badBody)
+	}
+	if !strings.Contains(strings.ToLower(badBody), "secret") {
+		t.Errorf("expected secret refusal error message in body, got %q", badBody)
+	}
+}

@@ -45,6 +45,7 @@ type BoardAgentNote struct {
 
 // BoardThreadTurn is one prior user or assistant turn in a thread's collapsible history.
 type BoardThreadTurn struct {
+	MessageID string
 	RoleLabel string
 	RoleClass string
 	TimeLabel string
@@ -73,6 +74,9 @@ type BoardNeedItem struct {
 	UpdatedLabel         string
 	Headline             string
 	ContextSnippet       string
+	EnvironmentID        string
+	LatestMessageID      string
+	LatestMessageRole    string
 	LatestMessageHTML    template.HTML
 	EarlierMessages      []BoardThreadTurn
 	TotalTurns           int
@@ -117,6 +121,9 @@ type BoardWorkstreamRow struct {
 	SubagentsLabel       string
 	UpdatedLabel         string
 	ThreadID             string
+	EnvironmentID        string
+	LatestMessageID      string
+	LatestMessageRole    string
 	LatestMessageHTML    template.HTML
 	EarlierMessages      []BoardThreadTurn
 	TotalTurns           int
@@ -146,6 +153,9 @@ type BoardThreadItem struct {
 	PRURL                string
 	PRNumber             *int
 	SubagentsLabel       string
+	EnvironmentID        string
+	LatestMessageID      string
+	LatestMessageRole    string
 	LatestMessageHTML    template.HTML
 	EarlierMessages      []BoardThreadTurn
 	TotalTurns           int

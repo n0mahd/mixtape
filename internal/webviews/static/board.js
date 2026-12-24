@@ -21,6 +21,590 @@
   var needCache = {};
   var needInFlight = {};
   var readerInFlight = {};
+  var pendingQuotes = {};
+  var activeSelectionQuote = null;
+  var interactingWithQuotePrompt = false;
+  var quoteSeq = 0;
+
+  var MAX_BOARD_ACTION_BYTES = 16000;
+  var MAX_T3_CIT_TEXT = 8000;
+  var MAX_T3_CIT_SEG = 4096;
+  var MAX_T3_CIT_AFFIX = 32;
+  var MAX_T3_CIT_SAFE_INT = 9007199254740991;
+  var MAX_T3_CIT_URL = 9 * (MAX_T3_CIT_TEXT + MAX_T3_CIT_TEXT + 3 * MAX_T3_CIT_SEG + 2 * MAX_T3_CIT_AFFIX) + 1000;
+
+  function cardQuoteKey(card) {
+    if (!card) return "";
+    var needId = card.getAttribute("data-need-id");
+    if (needId) return "need:" + needId;
+    var readerKey = card.getAttribute("data-reader-sheet");
+    if (readerKey) return "reader:" + readerKey;
+    return "";
+  }
+
+  function isHighSurrogate(code) { return code >= 0xD800 && code <= 0xDBFF; }
+  function isLowSurrogate(code) { return code >= 0xDC00 && code <= 0xDFFF; }
+
+  function truncateQuoteExcerpt(text, maxLen) {
+    var clean = String(text || "").replace(/\s+/g, " ").trim();
+    if (clean.length <= maxLen) return clean;
+    var cut = maxLen - 1;
+    if (cut > 0 && isHighSurrogate(clean.charCodeAt(cut - 1))) cut--;
+    return clean.slice(0, cut).trimEnd() + "\u2026";
+  }
+
+  function utf8ByteLength(str) {
+    if (typeof window.TextEncoder === "function") {
+      return new window.TextEncoder().encode(str).length;
+    }
+    var bytes = 0;
+    for (var i = 0; i < str.length; i++) {
+      var code = str.charCodeAt(i);
+      if (code < 0x80) bytes += 1;
+      else if (code < 0x800) bytes += 2;
+      else if (code >= 0xD800 && code <= 0xDBFF && i + 1 < str.length) {
+        bytes += 4;
+        i++;
+      } else bytes += 3;
+    }
+    return bytes;
+  }
+
+  function encodeT3Seg(s) {
+    return encodeURIComponent(s).replace(/[!'()*]/g, function (c) {
+      return "%" + c.charCodeAt(0).toString(16).toUpperCase();
+    });
+  }
+
+  function serializeBoardQuote(q) {
+    var comment = (q.comment || "").trim();
+    if (
+      q.isT3Citation &&
+      q.envId && q.threadId && q.messageId &&
+      q.text && q.text.trim().length > 0 && q.text.length <= MAX_T3_CIT_TEXT &&
+      comment.length <= MAX_T3_CIT_TEXT &&
+      typeof q.start === "number" && typeof q.end === "number" &&
+      q.end > q.start && q.start >= 0 && q.end <= MAX_T3_CIT_SAFE_INT
+    ) {
+      var params = new URLSearchParams({
+        text: q.text,
+        start: String(q.start),
+        end: String(q.end),
+        prefix: q.prefix || "",
+        suffix: q.suffix || ""
+      });
+      if (comment) params.set("comment", comment);
+      return "[Assistant quote](t3-citation://v1/" +
+        encodeT3Seg(q.envId) + "/" +
+        encodeT3Seg(q.threadId) + "/" +
+        encodeT3Seg(q.messageId) + "?" +
+        params.toString().replace(/\+/g, "%20") + ")";
+    }
+    var lines = String(q.text || "").trim().split(/\r?\n/);
+    var quoted = lines.map(function (ln) { return ln ? ("> " + ln) : ">"; }).join("\n");
+    return comment ? (quoted + "\n\n" + comment) : quoted;
+  }
+
+  function parseT3CitationURL(rawUrl) {
+    if (typeof rawUrl !== "string" || !rawUrl || rawUrl.length > MAX_T3_CIT_URL) return null;
+    if (rawUrl.indexOf("t3-citation://v1/") !== 0 || rawUrl.indexOf("#") !== -1) return null;
+    if (/[\x00-\x20\x7f]/.test(rawUrl)) return null;
+    var qIdx = rawUrl.indexOf("?");
+    if (qIdx < 0) return null;
+    var pathPart = rawUrl.slice("t3-citation://v1/".length, qIdx);
+    var queryPart = rawUrl.slice(qIdx + 1);
+    if (!pathPart || !queryPart) return null;
+    var rawSegs = pathPart.split("/");
+    if (rawSegs.length !== 3) return null;
+    for (var si = 0; si < 3; si++) {
+      if (!rawSegs[si]) return null;
+      try {
+        var decSeg = decodeURIComponent(rawSegs[si]);
+        if (!decSeg || decSeg.length > MAX_T3_CIT_SEG) return null;
+      } catch (_) {
+        return null;
+      }
+    }
+    var seen = {};
+    var vals = {};
+    var pairs = queryPart.split("&");
+    for (var pi = 0; pi < pairs.length; pi++) {
+      var eq = pairs[pi].indexOf("=");
+      if (eq < 0) return null;
+      var kRaw = pairs[pi].slice(0, eq);
+      var vRaw = pairs[pi].slice(eq + 1);
+      var k, v;
+      try {
+        k = decodeURIComponent(kRaw.replace(/\+/g, " "));
+        v = decodeURIComponent(vRaw.replace(/\+/g, " "));
+      } catch (_) {
+        return null;
+      }
+      if (k !== "text" && k !== "start" && k !== "end" && k !== "prefix" && k !== "suffix" && k !== "comment") {
+        return null;
+      }
+      if (Object.prototype.hasOwnProperty.call(seen, k)) return null;
+      seen[k] = true;
+      vals[k] = v;
+    }
+    if (!seen.text || !seen.start || !seen.end || !seen.prefix || !seen.suffix) return null;
+    if (!vals.text.trim() || vals.text.length > MAX_T3_CIT_TEXT) return null;
+    if (seen.comment && vals.comment.length > MAX_T3_CIT_TEXT) return null;
+    if (vals.prefix.length > MAX_T3_CIT_AFFIX || vals.suffix.length > MAX_T3_CIT_AFFIX) return null;
+    if (!/^\d{1,16}$/.test(vals.start) || !/^\d{1,16}$/.test(vals.end)) return null;
+    var startNum = Number(vals.start);
+    var endNum = Number(vals.end);
+    if (!isFinite(startNum) || !isFinite(endNum) || startNum > MAX_T3_CIT_SAFE_INT || endNum > MAX_T3_CIT_SAFE_INT || endNum <= startNum) {
+      return null;
+    }
+    return {
+      text: vals.text.trim(),
+      comment: (vals.comment || "").trim()
+    };
+  }
+
+  function renderReplyPayloadInto(container, payloadText) {
+    container.textContent = "";
+    var text = String(payloadText || "");
+    var prefix = "[Assistant quote](t3-citation://";
+    if (text.indexOf(prefix) === -1) {
+      container.textContent = "\u201c" + text + "\u201d";
+      return;
+    }
+    var pos = 0;
+    var n = text.length;
+    var renderedAnyCitation = false;
+    var buf = "";
+
+    function flushBuf() {
+      var trimmed = buf.trim();
+      buf = "";
+      if (!trimmed) return;
+      var p = document.createElement("div");
+      p.className = "board-sent-log-text";
+      p.textContent = trimmed;
+      container.appendChild(p);
+    }
+
+    while (pos < n) {
+      var idx = text.indexOf(prefix, pos);
+      if (idx < 0) {
+        buf += text.slice(pos);
+        break;
+      }
+      buf += text.slice(pos, idx);
+      var urlStart = idx + "[Assistant quote](".length;
+      var closeIdx = text.indexOf(")", urlStart);
+      if (closeIdx > urlStart) {
+        var parsed = parseT3CitationURL(text.slice(urlStart, closeIdx));
+        if (parsed) {
+          flushBuf();
+          renderedAnyCitation = true;
+          var fig = document.createElement("figure");
+          fig.className = "board-citation board-citation-compact";
+          var bq = document.createElement("blockquote");
+          bq.className = "board-citation-quote";
+          bq.textContent = parsed.text;
+          fig.appendChild(bq);
+          if (parsed.comment) {
+            var cap = document.createElement("figcaption");
+            cap.className = "board-citation-comment";
+            cap.textContent = parsed.comment;
+            fig.appendChild(cap);
+          }
+          container.appendChild(fig);
+          pos = closeIdx + 1;
+          continue;
+        }
+      }
+      buf += text.charAt(idx);
+      pos = idx + 1;
+    }
+    if (!renderedAnyCitation) {
+      container.textContent = "\u201c" + text + "\u201d";
+      return;
+    }
+    flushBuf();
+  }
+
+  function computeCollapsedRangeMetrics(msgRoot, range) {
+    try {
+      var fullRange = document.createRange();
+      fullRange.selectNodeContents(msgRoot);
+      var rawFull = fullRange.toString();
+      if (!rawFull) return null;
+
+      var preRange = document.createRange();
+      preRange.selectNodeContents(msgRoot);
+      preRange.setEnd(range.startContainer, range.startOffset);
+      var rawStart = preRange.toString().length;
+
+      var endRange = document.createRange();
+      endRange.selectNodeContents(msgRoot);
+      endRange.setEnd(range.endContainer, range.endOffset);
+      var rawEnd = endRange.toString().length;
+
+      if (rawEnd <= rawStart || rawEnd > rawFull.length) return null;
+
+      var outChars = [];
+      var inSpace = false;
+      var cStart = -1;
+      var cEnd = -1;
+      for (var i = 0; i <= rawFull.length; i++) {
+        if (i === rawStart) cStart = outChars.length;
+        if (i === rawEnd) cEnd = outChars.length;
+        if (i === rawFull.length) break;
+        var ch = rawFull.charAt(i);
+        if (/\s/.test(ch)) {
+          if (!inSpace) {
+            outChars.push(" ");
+            inSpace = true;
+          }
+        } else {
+          outChars.push(ch);
+          inSpace = false;
+        }
+      }
+
+      var collapsed = outChars.join("");
+      var leadTrim = 0;
+      while (leadTrim < collapsed.length && collapsed.charAt(leadTrim) === " ") leadTrim++;
+      var trailEnd = collapsed.length;
+      while (trailEnd > leadTrim && collapsed.charAt(trailEnd - 1) === " ") trailEnd--;
+      collapsed = collapsed.slice(leadTrim, trailEnd);
+      cStart = Math.max(0, Math.min(collapsed.length, cStart - leadTrim));
+      cEnd = Math.max(0, Math.min(collapsed.length, cEnd - leadTrim));
+
+      while (cStart < cEnd && collapsed.charAt(cStart) === " ") cStart++;
+      while (cEnd > cStart && collapsed.charAt(cEnd - 1) === " ") cEnd--;
+
+      if (
+        cStart > 0 && cStart < collapsed.length &&
+        isLowSurrogate(collapsed.charCodeAt(cStart)) &&
+        isHighSurrogate(collapsed.charCodeAt(cStart - 1))
+      ) {
+        cStart--;
+      }
+      if (
+        cEnd > 0 && cEnd < collapsed.length &&
+        isLowSurrogate(collapsed.charCodeAt(cEnd)) &&
+        isHighSurrogate(collapsed.charCodeAt(cEnd - 1))
+      ) {
+        cEnd++;
+      }
+
+      if (cEnd <= cStart) return null;
+      var selected = collapsed.slice(cStart, cEnd);
+      if (!selected.trim() || selected.length > MAX_T3_CIT_TEXT) return null;
+
+      var prefStart = Math.max(0, cStart - MAX_T3_CIT_AFFIX);
+      if (
+        prefStart > 0 && prefStart < cStart &&
+        isLowSurrogate(collapsed.charCodeAt(prefStart)) &&
+        isHighSurrogate(collapsed.charCodeAt(prefStart - 1))
+      ) {
+        prefStart++;
+      }
+      var sufEnd = Math.min(collapsed.length, cEnd + MAX_T3_CIT_AFFIX);
+      if (
+        sufEnd > cEnd && sufEnd < collapsed.length &&
+        isLowSurrogate(collapsed.charCodeAt(sufEnd)) &&
+        isHighSurrogate(collapsed.charCodeAt(sufEnd - 1))
+      ) {
+        sufEnd--;
+      }
+      return {
+        text: selected,
+        start: cStart,
+        end: cEnd,
+        prefix: collapsed.slice(prefStart, cStart),
+        suffix: collapsed.slice(cEnd, sufEnd)
+      };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function hideAllQuotePrompts() {
+    activeSelectionQuote = null;
+    root.querySelectorAll("[data-quote-prompt]").forEach(function (el) {
+      el.hidden = true;
+    });
+  }
+
+  function showQuoteError(card, msg) {
+    if (!card) return;
+    var errEl = card.querySelector("[data-quote-error]");
+    if (!errEl) {
+      showToast(msg);
+      return;
+    }
+    errEl.textContent = msg;
+    errEl.hidden = false;
+  }
+
+  function clearQuoteError(card) {
+    if (!card) return;
+    var errEl = card.querySelector("[data-quote-error]");
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.hidden = true;
+    }
+  }
+
+  function renderCardQuotes(card, focusCommentId) {
+    if (!card) return;
+    var key = cardQuoteKey(card);
+    if (!key) return;
+    var list = card.querySelector("[data-quote-list]");
+    var ta = card.querySelector("textarea.board-reply-input");
+    var quotes = pendingQuotes[key] || [];
+    if (!list) return;
+
+    list.textContent = "";
+    if (quotes.length === 0) {
+      list.hidden = true;
+      if (ta) ta.required = true;
+      clearQuoteError(card);
+      return;
+    }
+
+    if (ta) ta.required = false;
+    list.hidden = false;
+    var toFocus = null;
+
+    quotes.forEach(function (q) {
+      var chip = document.createElement("div");
+      chip.className = "board-quote-chip";
+      chip.setAttribute("data-quote-chip-id", q.id);
+
+      var top = document.createElement("div");
+      top.className = "board-quote-chip-top";
+
+      var excerpt = document.createElement("span");
+      excerpt.className = "board-quote-excerpt";
+      excerpt.textContent = "\u201c" + truncateQuoteExcerpt(q.text, 160) + "\u201d";
+      top.appendChild(excerpt);
+
+      var src = document.createElement("span");
+      src.className = "board-quote-source";
+      src.textContent = q.sourceLabel || "Message";
+      top.appendChild(src);
+
+      if (!q.commentOpen && !q.comment) {
+        var addCommentBtn = document.createElement("button");
+        addCommentBtn.type = "button";
+        addCommentBtn.className = "board-quote-chip-action";
+        addCommentBtn.setAttribute("data-quote-open-comment", q.id);
+        addCommentBtn.textContent = "Add comment";
+        top.appendChild(addCommentBtn);
+      }
+
+      var rmBtn = document.createElement("button");
+      rmBtn.type = "button";
+      rmBtn.className = "board-quote-chip-remove";
+      rmBtn.setAttribute("data-quote-remove", q.id);
+      rmBtn.setAttribute("aria-label", "Remove quote");
+      rmBtn.setAttribute("title", "Remove quote");
+      rmBtn.textContent = "\u00d7";
+      top.appendChild(rmBtn);
+
+      chip.appendChild(top);
+
+      if (q.commentOpen || q.comment) {
+        var inp = document.createElement("input");
+        inp.type = "text";
+        inp.className = "board-quote-comment-input";
+        inp.setAttribute("data-quote-comment-input", q.id);
+        inp.setAttribute("placeholder", "Comment on this quote");
+        inp.setAttribute("aria-label", "Comment on quoted text");
+        inp.setAttribute("autocomplete", "off");
+        inp.value = q.comment || "";
+        chip.appendChild(inp);
+        if (focusCommentId && q.id === focusCommentId) {
+          toFocus = inp;
+        }
+      }
+
+      list.appendChild(chip);
+    });
+
+    if (toFocus) {
+      toFocus.focus();
+    }
+  }
+
+  function elementOfNode(node) {
+    if (!node) return null;
+    if (node.nodeType === 1) return node;
+    return node.parentElement || null;
+  }
+
+  function isSelectableQuoteZone(el, cardBody) {
+    if (!el || !cardBody || !cardBody.contains(el)) return false;
+    if (el.closest("input, textarea, select, button, .board-reply-dock, .board-card-head, .board-embed-head, .board-earlier-turn-head")) {
+      return false;
+    }
+    var summary = el.closest("summary");
+    if (summary && summary.parentElement && summary.parentElement.classList.contains("board-earlier-fold")) {
+      return false;
+    }
+    return !!el.closest(".board-md, .board-earlier-content, .board-verify-callout");
+  }
+
+  function inspectSelection() {
+    if (!root.isConnected) return;
+    if (interactingWithQuotePrompt) return;
+    var sel = window.getSelection ? window.getSelection() : null;
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      hideAllQuotePrompts();
+      return;
+    }
+    var rawSelText = sel.toString().trim();
+    if (!rawSelText) {
+      hideAllQuotePrompts();
+      return;
+    }
+    var range = sel.getRangeAt(0);
+    var startEl = elementOfNode(range.startContainer);
+    var endEl = elementOfNode(range.endContainer);
+    if (!startEl || !endEl || !root.contains(startEl) || !root.contains(endEl)) {
+      hideAllQuotePrompts();
+      return;
+    }
+    var startCard = startEl.closest(".board-card");
+    var endCard = endEl.closest(".board-card");
+    if (!startCard || startCard !== endCard || startCard.hidden) {
+      hideAllQuotePrompts();
+      return;
+    }
+    var dock = startCard.querySelector(".board-reply-dock");
+    var ta = dock && dock.querySelector("form[data-board-action] textarea.board-reply-input");
+    var prompt = dock && dock.querySelector("[data-quote-prompt]");
+    if (!dock || !ta || ta.disabled || !prompt) {
+      hideAllQuotePrompts();
+      return;
+    }
+    var cardBody = startCard.querySelector(".board-card-body");
+    if (!isSelectableQuoteZone(startEl, cardBody) || !isSelectableQuoteZone(endEl, cardBody)) {
+      hideAllQuotePrompts();
+      return;
+    }
+
+    var key = cardQuoteKey(startCard);
+    if (!key) {
+      hideAllQuotePrompts();
+      return;
+    }
+
+    var envId = (startCard.getAttribute("data-env-id") || "").trim();
+    var threadId = (startCard.getAttribute("data-thread-id") || "").trim();
+    var startMsg = startEl.closest("[data-message-id]");
+    var endMsg = endEl.closest("[data-message-id]");
+
+    var quote = {
+      id: "",
+      text: rawSelText,
+      sourceLabel: "Message",
+      isT3Citation: false,
+      envId: "",
+      threadId: "",
+      messageId: "",
+      start: 0,
+      end: 0,
+      prefix: "",
+      suffix: "",
+      comment: "",
+      commentOpen: false
+    };
+
+    if (startMsg && startMsg === endMsg && startCard.contains(startMsg)) {
+      var msgId = (startMsg.getAttribute("data-message-id") || "").trim();
+      var msgRole = (startMsg.getAttribute("data-message-role") || "").trim().toLowerCase();
+      var isAssistant = msgRole === "agent" || msgRole === "assistant";
+      var msgRoot = startMsg.classList.contains("board-earlier-turn")
+        ? startMsg.querySelector(".board-md")
+        : startMsg;
+      if (isAssistant) {
+        quote.sourceLabel = "Agent";
+      }
+      if (isAssistant && envId && threadId && msgId && msgRoot && msgRoot.contains(startEl) && msgRoot.contains(endEl)) {
+        var metrics = computeCollapsedRangeMetrics(msgRoot, range);
+        if (metrics) {
+          quote.isT3Citation = true;
+          quote.envId = envId;
+          quote.threadId = threadId;
+          quote.messageId = msgId;
+          quote.text = metrics.text;
+          quote.start = metrics.start;
+          quote.end = metrics.end;
+          quote.prefix = metrics.prefix;
+          quote.suffix = metrics.suffix;
+          quote.sourceLabel = "Agent";
+        }
+      }
+    }
+
+    if (!quote.isT3Citation) {
+      if (startEl.closest('[data-quote-source="summary"], .board-verify-callout') &&
+          endEl.closest('[data-quote-source="summary"], .board-verify-callout')) {
+        quote.sourceLabel = "Summary";
+      } else if (startEl.closest('[data-message-role="agent"], [data-message-role="assistant"]')) {
+        quote.sourceLabel = "Agent";
+      }
+    }
+
+    root.querySelectorAll("[data-quote-prompt]").forEach(function (el) {
+      if (el !== prompt) el.hidden = true;
+    });
+    var promptText = prompt.querySelector("[data-quote-prompt-text]");
+    if (promptText) {
+      promptText.textContent = "\u201c" + truncateQuoteExcerpt(quote.text, 110) + "\u201d";
+    }
+    prompt.hidden = false;
+    activeSelectionQuote = { cardKey: key, card: startCard, quote: quote };
+  }
+
+  function addQuoteFromSelection(openComment) {
+    if (!activeSelectionQuote || !activeSelectionQuote.card || !activeSelectionQuote.card.isConnected) {
+      hideAllQuotePrompts();
+      return;
+    }
+    var card = activeSelectionQuote.card;
+    var key = activeSelectionQuote.cardKey;
+    var q = activeSelectionQuote.quote;
+    quoteSeq += 1;
+    var attached = {
+      id: "q-" + quoteSeq,
+      text: q.text,
+      sourceLabel: q.sourceLabel,
+      isT3Citation: q.isT3Citation,
+      envId: q.envId,
+      threadId: q.threadId,
+      messageId: q.messageId,
+      start: q.start,
+      end: q.end,
+      prefix: q.prefix,
+      suffix: q.suffix,
+      comment: "",
+      commentOpen: !!openComment
+    };
+    if (!pendingQuotes[key]) pendingQuotes[key] = [];
+    pendingQuotes[key].push(attached);
+
+    hideAllQuotePrompts();
+    clearQuoteError(card);
+    try {
+      var sel = window.getSelection ? window.getSelection() : null;
+      if (sel && typeof sel.removeAllRanges === "function") sel.removeAllRanges();
+    } catch (_) {}
+
+    renderCardQuotes(card, openComment ? attached.id : null);
+    if (!openComment) {
+      var ta = card.querySelector("textarea.board-reply-input");
+      if (ta) ta.focus();
+    }
+  }
 
   function resetCardScroll(card) {
     if (!card) return;
@@ -184,7 +768,7 @@
 
       var reply = document.createElement("div");
       reply.className = "board-sent-log-reply";
-      reply.textContent = "\u201c" + entry.reply + "\u201d";
+      renderReplyPayloadInto(reply, entry.reply);
 
       row.appendChild(meta);
       if (entry.headline) row.appendChild(headline);
@@ -382,6 +966,7 @@
       var ta = imported.querySelector("textarea.board-reply-input");
       if (ta) autoGrowTextarea(ta);
     }
+    renderCardQuotes(imported);
   }
 
   function fetchNeedCard(needId, hydrateImmediately) {
@@ -506,6 +1091,7 @@
       if (existing) existing.replaceWith(imported);
       else host.appendChild(imported);
       syncReaderState();
+      renderCardQuotes(imported);
       resetCardScroll(imported);
     }).catch(function () {
       delete readerInFlight[flightKey];
@@ -801,6 +1387,42 @@
     flushPendingRefresh();
   }
 
+  // Selection listeners for Quote / Quote & comment prompt
+  document.addEventListener("selectionchange", function () {
+    if (!root.isConnected) return;
+    inspectSelection();
+  });
+  root.addEventListener("mouseup", function () {
+    inspectSelection();
+  });
+  root.addEventListener("keyup", function () {
+    inspectSelection();
+  });
+  root.addEventListener("touchend", function () {
+    inspectSelection();
+  });
+  root.addEventListener("mousedown", function (event) {
+    var target = event.target;
+    if (!target || !target.closest) return;
+    if (target.closest("[data-quote-prompt]")) {
+      interactingWithQuotePrompt = true;
+      event.preventDefault();
+    }
+  });
+  root.addEventListener("pointerdown", function (event) {
+    var target = event.target;
+    if (!target || !target.closest) return;
+    if (target.closest("[data-quote-prompt]")) {
+      interactingWithQuotePrompt = true;
+    }
+  });
+  document.addEventListener("pointerup", function () {
+    if (!interactingWithQuotePrompt) return;
+    window.setTimeout(function () {
+      interactingWithQuotePrompt = false;
+    }, 0);
+  });
+
   // Click delegation
   document.addEventListener("click", function (event) {
     if (!root.isConnected) { pendingRefresh = false; return; }
@@ -811,6 +1433,63 @@
       closeQueuePopover();
     }
     if (!root.contains(target)) return;
+
+    if (target.closest("[data-quote-add]")) {
+      event.preventDefault();
+      interactingWithQuotePrompt = false;
+      addQuoteFromSelection(false);
+      return;
+    }
+
+    if (target.closest("[data-quote-comment]")) {
+      event.preventDefault();
+      interactingWithQuotePrompt = false;
+      addQuoteFromSelection(true);
+      return;
+    }
+
+    if (target.closest("[data-quote-dismiss]")) {
+      event.preventDefault();
+      interactingWithQuotePrompt = false;
+      hideAllQuotePrompts();
+      try {
+        var dSel = window.getSelection ? window.getSelection() : null;
+        if (dSel && typeof dSel.removeAllRanges === "function") dSel.removeAllRanges();
+      } catch (_) {}
+      return;
+    }
+
+    var openCommentBtn = target.closest("[data-quote-open-comment]");
+    if (openCommentBtn) {
+      event.preventDefault();
+      var openCard = openCommentBtn.closest(".board-card");
+      var openKey = cardQuoteKey(openCard);
+      var openQId = openCommentBtn.getAttribute("data-quote-open-comment") || "";
+      var openList = pendingQuotes[openKey] || [];
+      for (var oqi = 0; oqi < openList.length; oqi++) {
+        if (openList[oqi].id === openQId) {
+          openList[oqi].commentOpen = true;
+          break;
+        }
+      }
+      renderCardQuotes(openCard, openQId);
+      return;
+    }
+
+    var removeQuoteBtn = target.closest("[data-quote-remove]");
+    if (removeQuoteBtn) {
+      event.preventDefault();
+      var rmCard = removeQuoteBtn.closest(".board-card");
+      var rmKey = cardQuoteKey(rmCard);
+      var rmQId = removeQuoteBtn.getAttribute("data-quote-remove") || "";
+      if (pendingQuotes[rmKey]) {
+        pendingQuotes[rmKey] = pendingQuotes[rmKey].filter(function (q) { return q.id !== rmQId; });
+        if (pendingQuotes[rmKey].length === 0) delete pendingQuotes[rmKey];
+      }
+      renderCardQuotes(rmCard);
+      clearQuoteError(rmCard);
+      return;
+    }
 
     var tabBtn = target.closest("[data-board-tab], [data-jump-tab]");
     if (tabBtn) {
@@ -1009,11 +1688,26 @@
     refreshBoardInPlace(true);
   });
 
-  // Auto-grow reply textareas
+  // Auto-grow reply textareas & sync per-quote comments
   root.addEventListener("input", function (event) {
     var ta = event.target;
     if (ta && ta.matches && ta.matches("textarea.board-reply-input")) {
       autoGrowTextarea(ta);
+      clearQuoteError(ta.closest(".board-card"));
+      return;
+    }
+    if (ta && ta.matches && ta.matches("input[data-quote-comment-input]")) {
+      var card = ta.closest(".board-card");
+      var key = cardQuoteKey(card);
+      var qId = ta.getAttribute("data-quote-comment-input") || "";
+      var list = pendingQuotes[key] || [];
+      for (var i = 0; i < list.length; i++) {
+        if (list[i].id === qId) {
+          list[i].comment = ta.value;
+          break;
+        }
+      }
+      clearQuoteError(card);
     }
   });
 
@@ -1051,6 +1745,25 @@
     }
 
     var target = event.target;
+    if (target && target.matches && target.matches("input[data-quote-comment-input]")) {
+      if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+        var qCard = target.closest(".board-card");
+        var qForm = qCard && qCard.querySelector(".board-reply-dock form.board-composer-row[data-board-action]");
+        if (qForm) {
+          event.preventDefault();
+          if (typeof qForm.requestSubmit === "function") qForm.requestSubmit();
+          else qForm.dispatchEvent(new Event("submit", { cancelable: true, bubbles: true }));
+        }
+      } else if (event.key === "Enter") {
+        event.preventDefault();
+        target.blur();
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        target.blur();
+      }
+      return;
+    }
+
     if (target && target.matches && target.matches("textarea.board-reply-input")) {
       if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
         var form = target.closest("form[data-board-action]");
@@ -1065,6 +1778,14 @@
 
     if (target && (target.tagName === "TEXTAREA" || target.tagName === "INPUT" || target.tagName === "SELECT" || target.isContentEditable)) {
       return;
+    }
+    if (!lightboxOpen && !activityOpen && !event.metaKey && !event.ctrlKey && !event.altKey && event.key === "q") {
+      inspectSelection();
+      if (activeSelectionQuote) {
+        event.preventDefault();
+        addQuoteFromSelection(false);
+        return;
+      }
     }
     if (activeTab !== "needs" || lightboxOpen || activityOpen) return;
 
@@ -1117,9 +1838,32 @@
     event.preventDefault();
 
     var textarea = form.querySelector("textarea.board-reply-input");
-    if (textarea && textarea.value.trim() === "") {
-      textarea.focus();
-      return;
+    var card = form.closest(".board-card");
+    var cardKey = cardQuoteKey(card);
+    var attachedQuotes = (textarea && cardKey && pendingQuotes[cardKey]) ? pendingQuotes[cardKey].slice() : [];
+    var payload = "";
+
+    if (textarea) {
+      var mainText = textarea.value.trim();
+      if (mainText === "" && attachedQuotes.length === 0) {
+        textarea.focus();
+        return;
+      }
+      if (attachedQuotes.length > 0) {
+        var parts = [];
+        for (var qi = 0; qi < attachedQuotes.length; qi++) {
+          parts.push(serializeBoardQuote(attachedQuotes[qi]));
+        }
+        if (mainText !== "") parts.push(mainText);
+        payload = parts.join("\n\n");
+      } else {
+        payload = mainText;
+      }
+      if (utf8ByteLength(payload) > MAX_BOARD_ACTION_BYTES) {
+        showQuoteError(card, "Message with quotes is too long \u2014 shorten or remove a quote.");
+        return;
+      }
+      clearQuoteError(card);
     }
 
     var submitBtn = form.querySelector('button[type="submit"]');
@@ -1129,9 +1873,12 @@
     var project = form.getAttribute("data-project") || "";
     var machineName = form.getAttribute("data-machine-name") || "";
     var headline = form.getAttribute("data-headline") || "";
-    var replyText = textarea ? textarea.value.trim() : (form.getAttribute("data-reply-label") || "");
+    var replyText = textarea ? payload : (form.getAttribute("data-reply-label") || "");
 
     var body = new URLSearchParams(new FormData(form));
+    if (textarea) {
+      body.set("message", payload);
+    }
     fetch(form.action, {
       method: "POST",
       credentials: "same-origin",
@@ -1148,13 +1895,24 @@
     }).then(function (out) {
       if (submitBtn) submitBtn.disabled = false;
       if (!out.ok) {
-        showToast(out.data.error || "Could not send reply.");
+        var errMsg = out.data.error || "Could not send reply.";
+        showToast(errMsg);
+        if (attachedQuotes.length > 0 && card && card.isConnected) {
+          showQuoteError(card, errMsg);
+        }
         return;
       }
 
       if (textarea) {
         textarea.value = "";
         autoGrowTextarea(textarea);
+        if (cardKey && pendingQuotes[cardKey]) {
+          delete pendingQuotes[cardKey];
+          renderCardQuotes(card);
+        }
+        if (activeSelectionQuote && activeSelectionQuote.cardKey === cardKey) {
+          hideAllQuotePrompts();
+        }
       }
 
       var targetLabel = project && machineName ? (project + " \u00b7 " + machineName) : (out.data.target_machine_id || "machine");
@@ -1195,6 +1953,14 @@
       refreshBoardInPlace(false);
     }).catch(function () {
       if (submitBtn) submitBtn.disabled = false;
+      if (attachedQuotes.length > 0) {
+        var netErr = "Could not send reply.";
+        showToast(netErr);
+        if (card && card.isConnected) {
+          showQuoteError(card, netErr);
+        }
+        return;
+      }
       form.submit();
     });
   });
@@ -1229,10 +1995,20 @@
       if (isDetails && attr.name === "open") continue;
       if (isDynamicHidden && attr.name === "hidden") continue;
       if (el.hasAttribute("data-feature-card") && attr.name === "aria-pressed") continue;
-      if (el.tagName === "TEXTAREA" && attr.name === "style") continue;
+      if (el.tagName === "TEXTAREA" && (attr.name === "style" || attr.name === "required")) continue;
       map[attr.name] = attr.value;
     }
     return map;
+  }
+
+  function isClientQuoteContainer(el) {
+    return (
+      el &&
+      el.nodeType === 1 &&
+      (el.hasAttribute("data-quote-prompt") ||
+        el.hasAttribute("data-quote-list") ||
+        el.hasAttribute("data-quote-error"))
+    );
   }
 
   function nodesEqualIgnoringDynamic(a, b) {
@@ -1242,6 +2018,13 @@
     if (a.nodeType !== 1) return a.nodeValue === b.nodeValue;
     if (a.tagName !== b.tagName) return false;
     if (isCsrfInput(a)) return isCsrfInput(b);
+    if (isClientQuoteContainer(a) && isClientQuoteContainer(b)) {
+      return (
+        a.hasAttribute("data-quote-prompt") === b.hasAttribute("data-quote-prompt") &&
+        a.hasAttribute("data-quote-list") === b.hasAttribute("data-quote-list") &&
+        a.hasAttribute("data-quote-error") === b.hasAttribute("data-quote-error")
+      );
+    }
 
     var attrsA = collectComparableAttrs(a);
     var attrsB = collectComparableAttrs(b);
@@ -1387,8 +2170,11 @@
 
     var curDock = curCard.querySelector(":scope > .board-reply-dock");
     var nextDock = nextCard.querySelector(":scope > .board-reply-dock");
+    var dockCardKey = cardQuoteKey(curCard);
+    var dockHasQuotes = !!(dockCardKey && pendingQuotes[dockCardKey] && pendingQuotes[dockCardKey].length > 0);
+    var dockHasFocus = !!(curDock && document.activeElement && curDock.contains(document.activeElement));
     if (curDock && nextDock) {
-      if (nodesEqualIgnoringDynamic(curDock, nextDock)) {
+      if (nodesEqualIgnoringDynamic(curDock, nextDock) || dockHasQuotes || dockHasFocus) {
         syncCsrfInputs(curDock, nextDock);
       } else {
         curDock.replaceWith(document.importNode(nextDock, true));
@@ -1404,46 +2190,117 @@
     var drafts = {};
     var openFolds = {};
     var upNextOpen = false;
+    var activeQuoteComment = null;
+    var activeEl = document.activeElement;
+    if (activeEl && activeEl.matches && activeEl.matches("input[data-quote-comment-input]")) {
+      var activeList = activeEl.closest("[data-quote-list]");
+      var activeCard = activeEl.closest(".board-card");
+      var activeKey = cardQuoteKey(activeCard);
+      var activeQId = activeEl.getAttribute("data-quote-comment-input") || "";
+      if (activeList && activeKey && activeQId) {
+        activeQuoteComment = {
+          cardKey: activeKey,
+          quoteId: activeQId,
+          selectionStart: typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null,
+          selectionEnd: typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null
+        };
+      }
+    }
     root.querySelectorAll("[data-need-card]").forEach(function (card) {
       var id = card.getAttribute("data-need-id");
       if (!id) return;
       var ta = card.querySelector("textarea.board-reply-input");
       if (ta && ta.value !== "") drafts["need:" + id] = ta.value;
+      var key = "need:" + id;
+      if (pendingQuotes[key]) {
+        card.querySelectorAll("input[data-quote-comment-input]").forEach(function (inp) {
+          var qId = inp.getAttribute("data-quote-comment-input") || "";
+          pendingQuotes[key].forEach(function (q) {
+            if (q.id === qId) q.comment = inp.value;
+          });
+        });
+      }
     });
     root.querySelectorAll("[data-reader-sheet]").forEach(function (sheet) {
       var key = sheet.getAttribute("data-reader-sheet");
       if (!key) return;
       var ta = sheet.querySelector("textarea.board-reply-input");
       if (ta && ta.value !== "") drafts["reader:" + key] = ta.value;
+      var qKey = "reader:" + key;
+      if (pendingQuotes[qKey]) {
+        sheet.querySelectorAll("input[data-quote-comment-input]").forEach(function (inp) {
+          var qId = inp.getAttribute("data-quote-comment-input") || "";
+          pendingQuotes[qKey].forEach(function (q) {
+            if (q.id === qId) q.comment = inp.value;
+          });
+        });
+      }
     });
     root.querySelectorAll("details[data-earlier-fold][open]").forEach(function (d) {
       openFolds[d.getAttribute("data-earlier-fold")] = true;
     });
     var upFold = root.querySelector("details[data-up-next-fold]");
     if (upFold && upFold.open) upNextOpen = true;
-    return { drafts: drafts, openFolds: openFolds, upNextOpen: upNextOpen };
+    return {
+      drafts: drafts,
+      openFolds: openFolds,
+      upNextOpen: upNextOpen,
+      activeQuoteComment: activeQuoteComment
+    };
+  }
+
+  function restoreCardQuotesPreservingFocus(card, key, activeQuoteComment) {
+    if (!key || !pendingQuotes[key] || pendingQuotes[key].length === 0) return;
+    var list = card.querySelector("[data-quote-list]");
+    if (list && document.activeElement && list.contains(document.activeElement)) {
+      return;
+    }
+    renderCardQuotes(card);
+    if (activeQuoteComment && activeQuoteComment.cardKey === key && activeQuoteComment.quoteId) {
+      var restoredList = card.querySelector("[data-quote-list]");
+      var inputs = restoredList ? restoredList.querySelectorAll("input[data-quote-comment-input]") : [];
+      for (var i = 0; i < inputs.length; i++) {
+        if (inputs[i].getAttribute("data-quote-comment-input") === activeQuoteComment.quoteId) {
+          inputs[i].focus();
+          if (
+            typeof activeQuoteComment.selectionStart === "number" &&
+            typeof activeQuoteComment.selectionEnd === "number" &&
+            typeof inputs[i].setSelectionRange === "function"
+          ) {
+            try {
+              inputs[i].setSelectionRange(activeQuoteComment.selectionStart, activeQuoteComment.selectionEnd);
+            } catch (_) {}
+          }
+          break;
+        }
+      }
+    }
   }
 
   function restoreDraftsAndFolds(saved) {
     root.querySelectorAll("[data-need-card]").forEach(function (card) {
       var id = card.getAttribute("data-need-id");
       var key = id ? ("need:" + id) : "";
-      if (!key || !Object.prototype.hasOwnProperty.call(saved.drafts, key)) return;
-      var ta = card.querySelector("textarea.board-reply-input");
-      if (ta && ta.value !== saved.drafts[key]) {
-        ta.value = saved.drafts[key];
-        autoGrowTextarea(ta);
+      if (key && Object.prototype.hasOwnProperty.call(saved.drafts, key)) {
+        var ta = card.querySelector("textarea.board-reply-input");
+        if (ta && ta.value !== saved.drafts[key]) {
+          ta.value = saved.drafts[key];
+          autoGrowTextarea(ta);
+        }
       }
+      restoreCardQuotesPreservingFocus(card, key, saved.activeQuoteComment);
     });
     root.querySelectorAll("[data-reader-sheet]").forEach(function (sheet) {
       var rKey = sheet.getAttribute("data-reader-sheet");
       var key = rKey ? ("reader:" + rKey) : "";
-      if (!key || !Object.prototype.hasOwnProperty.call(saved.drafts, key)) return;
-      var ta = sheet.querySelector("textarea.board-reply-input");
-      if (ta && ta.value !== saved.drafts[key]) {
-        ta.value = saved.drafts[key];
-        autoGrowTextarea(ta);
+      if (key && Object.prototype.hasOwnProperty.call(saved.drafts, key)) {
+        var ta = sheet.querySelector("textarea.board-reply-input");
+        if (ta && ta.value !== saved.drafts[key]) {
+          ta.value = saved.drafts[key];
+          autoGrowTextarea(ta);
+        }
       }
+      restoreCardQuotesPreservingFocus(sheet, key, saved.activeQuoteComment);
     });
     root.querySelectorAll("details[data-earlier-fold]").forEach(function (d) {
       if (saved.openFolds[d.getAttribute("data-earlier-fold")]) d.open = true;

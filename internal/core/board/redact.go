@@ -175,12 +175,19 @@ func (snap ActionsSnapshot) Redacted() ActionsSnapshot {
 // RedactText redacts secrets from arbitrary free text while keeping safe surrounding
 // prose intact, guaranteeing secret.FirstLine(RedactText(input)) returns (_, false).
 func RedactText(input string) string {
+	return redactTextDepth(input, 0)
+}
+
+func redactTextDepth(input string, depth int) string {
 	if input == "" {
 		return ""
 	}
 	bounded := input
 	if len(bounded) > MaxReportBytes {
 		bounded = TruncateUTF8(bounded, MaxReportBytes)
+	}
+	if depth <= 2 && strings.Contains(bounded, T3CitationURLPrefix) {
+		bounded = redactCitationURLs(bounded, depth)
 	}
 
 	var outLines []string
@@ -200,7 +207,7 @@ func RedactText(input string) string {
 	}
 
 	joined := strings.Join(outLines, "\n")
-	if textHasSecret(joined) {
+	if textHasSecretDepth(joined, depth) {
 		lines := splitLines(joined)
 		for i, l := range lines {
 			if lineHasSecret(l) {
@@ -208,11 +215,57 @@ func RedactText(input string) string {
 			}
 		}
 		joined = strings.Join(lines, "\n")
-		if textHasSecret(joined) {
+		if textHasSecretDepth(joined, depth) {
 			return secret.Hidden
 		}
 	}
 	return joined
+}
+
+func citationURLHasSecret(rawURL string, depth int) bool {
+	if depth > 2 {
+		return false
+	}
+	for _, field := range ExtractT3CitationDecodedFields(rawURL) {
+		if field == "" {
+			continue
+		}
+		if textHasSecretDepth(field, depth+1) {
+			return true
+		}
+		redacted := redactTextDepth(field, depth+1)
+		if strings.Count(redacted, secret.Hidden) > strings.Count(field, secret.Hidden) {
+			return true
+		}
+	}
+	return false
+}
+
+func redactCitationURLs(text string, depth int) string {
+	spans := FindT3CitationURLSpans(text)
+	if len(spans) == 0 {
+		return text
+	}
+	var b strings.Builder
+	last := 0
+	changed := false
+	for _, sp := range spans {
+		if !citationURLHasSecret(text[sp.Start:sp.End], depth) {
+			continue
+		}
+		if !changed {
+			b.Grow(len(text))
+			changed = true
+		}
+		b.WriteString(text[last:sp.Start])
+		b.WriteString(secret.Hidden)
+		last = sp.End
+	}
+	if !changed {
+		return text
+	}
+	b.WriteString(text[last:])
+	return b.String()
 }
 
 func stripCommentAndMDPrefixes(line string) string {
@@ -299,8 +352,19 @@ func lineHasSecret(line string) bool {
 }
 
 func textHasSecret(text string) bool {
+	return textHasSecretDepth(text, 0)
+}
+
+func textHasSecretDepth(text string, depth int) bool {
 	if _, ok := secret.FirstLine(text); ok {
 		return true
+	}
+	if depth <= 2 && strings.Contains(text, T3CitationURLPrefix) {
+		for _, sp := range FindT3CitationURLSpans(text) {
+			if citationURLHasSecret(text[sp.Start:sp.End], depth) {
+				return true
+			}
+		}
 	}
 	for _, l := range splitLines(text) {
 		if lineHasSecret(l) {

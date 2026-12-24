@@ -458,7 +458,7 @@ func (s *Server) renderBoardMarkdownCached(text string) template.HTML {
 	return webviews.RenderBoardMarkdown(text)
 }
 
-func (s *Server) hydrateBoardContext(machineID string, ctxRef *board.ThreadContextRef, fallbackText string) (template.HTML, []webviews.BoardThreadTurn, int, bool) {
+func (s *Server) hydrateBoardContext(machineID string, ctxRef *board.ThreadContextRef, fallbackText string) hydratedBoardContext {
 	if s.state.Board != nil && ctxRef != nil && board.IsValidSHA256Hex(ctxRef.SHA256) {
 		if s.boardMarkdown != nil {
 			if cached, ok := s.boardMarkdown.getContext(machineID, ctxRef.SHA256); ok {
@@ -474,7 +474,9 @@ func (s *Server) hydrateBoardContext(machineID string, ctxRef *board.ThreadConte
 			return renderCachedBoardContext(cached)
 		}
 	}
-	return s.renderBoardMarkdownCached(fallbackText), nil, 0, false
+	return hydratedBoardContext{
+		latestHTML: s.renderBoardMarkdownCached(fallbackText),
+	}
 }
 
 func (s *Server) buildBoardPreviews(machineID string, refs []board.PreviewRef) []webviews.BoardPreviewCard {
@@ -635,6 +637,10 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 				liveMachines++
 			}
 			isThisMachine := desktopMachineID != "" && desktopMachineID == rep.MachineID
+			repEnvID := ""
+			if rep.EnvironmentID != nil {
+				repEnvID = strings.TrimSpace(*rep.EnvironmentID)
+			}
 			machOptions = append(machOptions, webviews.BoardFilterOption{
 				Value:    rep.MachineID,
 				Label:    rep.MachineName,
@@ -804,10 +810,7 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 					threadID     string
 					subagentsLbl string
 					updatedLbl   string
-					latestHTML   template.HTML
-					earlier      []webviews.BoardThreadTurn
-					totalTurns   int
-					truncated    bool
+					hydrated     hydratedBoardContext
 					previews     []webviews.BoardPreviewCard
 				)
 				if ws.ThreadRef != nil {
@@ -826,13 +829,13 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 							if th.LastAssistantSnippet != nil && strings.TrimSpace(*th.LastAssistantSnippet) != "" {
 								fallback = *th.LastAssistantSnippet
 							}
-							latestHTML, earlier, totalTurns, truncated = s.hydrateBoardContext(rep.MachineID, th.ContextRef, fallback)
+							hydrated = s.hydrateBoardContext(rep.MachineID, th.ContextRef, fallback)
 							previews = s.buildBoardPreviews(rep.MachineID, th.Previews)
 						}
 					}
 				}
-				if hydrateThisReader && latestHTML == "" && notes != "" {
-					latestHTML = s.renderBoardMarkdownCached(notes)
+				if hydrateThisReader && hydrated.latestHTML == "" && notes != "" {
+					hydrated.latestHTML = s.renderBoardMarkdownCached(notes)
 				}
 
 				row := webviews.BoardWorkstreamRow{
@@ -857,10 +860,13 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 					SubagentsLabel:       subagentsLbl,
 					UpdatedLabel:         updatedLbl,
 					ThreadID:             threadID,
-					LatestMessageHTML:    latestHTML,
-					EarlierMessages:      earlier,
-					TotalTurns:           totalTurns,
-					Truncated:            truncated,
+					EnvironmentID:        repEnvID,
+					LatestMessageID:      hydrated.latestMessageID,
+					LatestMessageRole:    hydrated.latestRole,
+					LatestMessageHTML:    hydrated.latestHTML,
+					EarlierMessages:      hydrated.earlier,
+					TotalTurns:           hydrated.totalTurns,
+					Truncated:            hydrated.truncated,
 					Previews:             previews,
 					RemoteActionsEnabled: rep.RemoteActionsEnabled,
 					IsThisMachine:        isThisMachine,
@@ -917,18 +923,15 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 				prURL, prNum := boardFirstPR(th.PullRequests)
 				readerKey := fmt.Sprintf("thr:%s:%s", rep.MachineID, th.ThreadID)
 				var (
-					latestHTML template.HTML
-					earlier    []webviews.BoardThreadTurn
-					totalTurns int
-					truncated  bool
-					previews   []webviews.BoardPreviewCard
+					hydrated hydratedBoardContext
+					previews []webviews.BoardPreviewCard
 				)
 				if openReaderKey != "" && openReaderKey == readerKey {
 					fallback := ""
 					if th.LastAssistantSnippet != nil {
 						fallback = *th.LastAssistantSnippet
 					}
-					latestHTML, earlier, totalTurns, truncated = s.hydrateBoardContext(rep.MachineID, th.ContextRef, fallback)
+					hydrated = s.hydrateBoardContext(rep.MachineID, th.ContextRef, fallback)
 					previews = s.buildBoardPreviews(rep.MachineID, th.Previews)
 				}
 				statusClass, ledClass, tone, statusLabel := boardThreadStatusMeta(effectiveBoardThreadStatus(th))
@@ -949,10 +952,13 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 					PRURL:                prURL,
 					PRNumber:             prNum,
 					SubagentsLabel:       formatBoardSubagents(th.SubagentCounts),
-					LatestMessageHTML:    latestHTML,
-					EarlierMessages:      earlier,
-					TotalTurns:           totalTurns,
-					Truncated:            truncated,
+					EnvironmentID:        repEnvID,
+					LatestMessageID:      hydrated.latestMessageID,
+					LatestMessageRole:    hydrated.latestRole,
+					LatestMessageHTML:    hydrated.latestHTML,
+					EarlierMessages:      hydrated.earlier,
+					TotalTurns:           hydrated.totalTurns,
+					Truncated:            hydrated.truncated,
 					Previews:             previews,
 					RemoteActionsEnabled: rep.RemoteActionsEnabled,
 					IsThisMachine:        isThisMachine,
@@ -1078,6 +1084,11 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 					featureSlug = board.SlugifyWorkstream(featureTitle)
 				}
 
+				envID := repEnvID
+				if item.EnvironmentID != nil && strings.TrimSpace(*item.EnvironmentID) != "" {
+					envID = strings.TrimSpace(*item.EnvironmentID)
+				}
+
 				needItems = append(needItems, needSortable{
 					priority:     item.SourcePriority,
 					ctxRef:       ctxRef,
@@ -1096,6 +1107,7 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 						UpdatedLabel:         formatBoardTimestamp(item.UpdatedAt),
 						Headline:             stripInlineMarkdown(item.Headline),
 						ContextSnippet:       item.ContextSnippet,
+						EnvironmentID:        envID,
 						Branch:               branch,
 						PRURL:                prURL,
 						PRNumber:             prNum,
@@ -1160,28 +1172,33 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 			activeNeedID = n.item.ID
 			n.item.Hydrated = true
 			n.item.Previews = s.buildBoardPreviews(n.item.MachineID, n.previewRefs)
-			latestHTML, earlier, totalTurns, truncated := s.hydrateBoardContext(n.item.MachineID, n.ctxRef, n.item.ContextSnippet)
+			hydrated := s.hydrateBoardContext(n.item.MachineID, n.ctxRef, n.item.ContextSnippet)
 			// When multiple Needs-you items share one thread, prioritize this specific
 			// item's own snippet as the primary prompt and tuck the shared thread's
 			// messages into Earlier in thread so cards never look like duplicate copies.
 			if n.sharedThread && strings.TrimSpace(n.item.ContextSnippet) != "" {
 				snippetHTML := s.renderBoardMarkdownCached(n.item.ContextSnippet)
-				if snippetHTML != latestHTML {
-					if latestHTML != "" {
-						earlier = append(earlier, webviews.BoardThreadTurn{
+				if snippetHTML != hydrated.latestHTML {
+					if hydrated.latestHTML != "" {
+						hydrated.earlier = append(hydrated.earlier, webviews.BoardThreadTurn{
+							MessageID: hydrated.latestMessageID,
 							RoleLabel: "Thread context",
 							RoleClass: "assistant",
 							TimeLabel: n.item.UpdatedLabel,
-							BodyHTML:  latestHTML,
+							BodyHTML:  hydrated.latestHTML,
 						})
 					}
-					latestHTML = snippetHTML
+					hydrated.latestHTML = snippetHTML
+					hydrated.latestMessageID = ""
+					hydrated.latestRole = ""
 				}
 			}
-			n.item.LatestMessageHTML = latestHTML
-			n.item.EarlierMessages = earlier
-			n.item.TotalTurns = totalTurns
-			n.item.Truncated = truncated
+			n.item.LatestMessageID = hydrated.latestMessageID
+			n.item.LatestMessageRole = hydrated.latestRole
+			n.item.LatestMessageHTML = hydrated.latestHTML
+			n.item.EarlierMessages = hydrated.earlier
+			n.item.TotalTurns = hydrated.totalTurns
+			n.item.Truncated = hydrated.truncated
 		}
 		needs = append(needs, n.item)
 	}

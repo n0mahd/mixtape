@@ -840,6 +840,7 @@ type boardCtxCacheKey struct {
 }
 
 type cachedBoardTurn struct {
+	MessageID    string
 	RoleLabel    string
 	RoleClass    string
 	RawCreatedAt string
@@ -847,10 +848,12 @@ type cachedBoardTurn struct {
 }
 
 type cachedBoardContext struct {
-	latestHTML template.HTML
-	earlierRaw []cachedBoardTurn
-	totalTurns int
-	truncated  bool
+	latestHTML      template.HTML
+	latestMessageID string
+	latestRole      string
+	earlierRaw      []cachedBoardTurn
+	totalTurns      int
+	truncated       bool
 }
 
 type boardCtxEntry struct {
@@ -967,12 +970,22 @@ func (c *boardMarkdownCache) counts() (ctxCount, textCount int) {
 	return len(c.ctxMap), len(c.textMap)
 }
 
-func renderCachedBoardContext(cached cachedBoardContext) (template.HTML, []webviews.BoardThreadTurn, int, bool) {
+type hydratedBoardContext struct {
+	latestHTML      template.HTML
+	latestMessageID string
+	latestRole      string
+	earlier         []webviews.BoardThreadTurn
+	totalTurns      int
+	truncated       bool
+}
+
+func renderCachedBoardContext(cached cachedBoardContext) hydratedBoardContext {
 	var earlier []webviews.BoardThreadTurn
 	if len(cached.earlierRaw) > 0 {
 		earlier = make([]webviews.BoardThreadTurn, len(cached.earlierRaw))
 		for i, t := range cached.earlierRaw {
 			earlier[i] = webviews.BoardThreadTurn{
+				MessageID: t.MessageID,
 				RoleLabel: t.RoleLabel,
 				RoleClass: t.RoleClass,
 				TimeLabel: formatBoardTimestamp(t.RawCreatedAt),
@@ -980,7 +993,14 @@ func renderCachedBoardContext(cached cachedBoardContext) (template.HTML, []webvi
 			}
 		}
 	}
-	return cached.latestHTML, earlier, cached.totalTurns, cached.truncated
+	return hydratedBoardContext{
+		latestHTML:      cached.latestHTML,
+		latestMessageID: cached.latestMessageID,
+		latestRole:      cached.latestRole,
+		earlier:         earlier,
+		totalTurns:      cached.totalTurns,
+		truncated:       cached.truncated,
+	}
 }
 
 func buildCachedBoardContext(ctx *board.ThreadContext) cachedBoardContext {
@@ -991,7 +1011,8 @@ func buildCachedBoardContext(ctx *board.ThreadContext) cachedBoardContext {
 			break
 		}
 	}
-	latestHTML := webviews.RenderBoardMarkdown(ctx.Messages[latestIdx].Text)
+	latestMsg := ctx.Messages[latestIdx]
+	latestHTML := webviews.RenderBoardMarkdown(latestMsg.Text)
 	var earlierRaw []cachedBoardTurn
 	for i, msg := range ctx.Messages {
 		if i == latestIdx {
@@ -1004,6 +1025,7 @@ func buildCachedBoardContext(ctx *board.ThreadContext) cachedBoardContext {
 			roleClass = "user"
 		}
 		earlierRaw = append(earlierRaw, cachedBoardTurn{
+			MessageID:    msg.ID,
 			RoleLabel:    roleLabel,
 			RoleClass:    roleClass,
 			RawCreatedAt: msg.CreatedAt,
@@ -1015,9 +1037,11 @@ func buildCachedBoardContext(ctx *board.ThreadContext) cachedBoardContext {
 		totalTurns = len(ctx.Messages)
 	}
 	return cachedBoardContext{
-		latestHTML: latestHTML,
-		earlierRaw: earlierRaw,
-		totalTurns: totalTurns,
-		truncated:  ctx.Truncated,
+		latestHTML:      latestHTML,
+		latestMessageID: latestMsg.ID,
+		latestRole:      latestMsg.Role,
+		earlierRaw:      earlierRaw,
+		totalTurns:      totalTurns,
+		truncated:       ctx.Truncated,
 	}
 }

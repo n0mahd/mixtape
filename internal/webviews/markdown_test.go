@@ -1,6 +1,7 @@
 package webviews
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -489,6 +490,220 @@ func TestWrapBoardTables(t *testing.T) {
 		want := `<tablet>x</tablet><div class="board-md-table-wrap"><TABLE border="1"><tr><td>a</td></tr></TABLE></div>`
 		if got != want {
 			t.Fatalf("wrapBoardTables case/boundary mismatch:\ngot:  %q\nwant: %q", got, want)
+		}
+	})
+}
+
+func TestBoardCitations(t *testing.T) {
+	t.Parallel()
+
+	t.Run("renders valid T3 citation without comment and omits figcaption", func(t *testing.T) {
+		t.Parallel()
+		src := "[Assistant quote](t3-citation://v1/env-1/thr-2/msg-3?text=Peak+WAL+lag+14ms&start=10&end=27&prefix=before+&suffix=+after)"
+		got := string(RenderBoardMarkdown(src))
+		want := `<figure class="board-citation"><blockquote class="board-citation-quote">Peak WAL lag 14ms</blockquote></figure>`
+		if !strings.Contains(got, want) {
+			t.Fatalf("expected citation figure without figcaption:\ngot:  %s\nwant: %s", got, want)
+		}
+		if strings.Contains(got, "<figcaption") {
+			t.Errorf("unexpected figcaption when comment omitted: %s", got)
+		}
+		if strings.Contains(got, "<p><figure") {
+			t.Errorf("standalone citation must not be wrapped inside <p>: %s", got)
+		}
+	})
+
+	t.Run("renders valid T3 citation with comment and multiple citations in one message", func(t *testing.T) {
+		t.Parallel()
+		c1 := "[Assistant quote](t3-citation://v1/env%2F1/thr-2/msg-3?text=First+quote&start=0&end=11&prefix=&suffix=+next&comment=Looks+solid)"
+		c2 := "[Assistant quote](t3-citation://v1/env-1/thr-2/msg-4?text=Second+quote&start=5&end=17&prefix=pre&suffix=suf&comment=Please+double+check)"
+		src := c1 + "\n\n" + c2 + "\n\nFollow-up **note**."
+		got := string(RenderBoardMarkdown(src))
+		wantParts := []string{
+			`<figure class="board-citation"><blockquote class="board-citation-quote">First quote</blockquote><figcaption class="board-citation-comment">Looks solid</figcaption></figure>`,
+			`<figure class="board-citation"><blockquote class="board-citation-quote">Second quote</blockquote><figcaption class="board-citation-comment">Please double check</figcaption></figure>`,
+			`<p>Follow-up <strong>note</strong>.</p>`,
+		}
+		for _, want := range wantParts {
+			if !strings.Contains(got, want) {
+				t.Errorf("missing %q in:\n%s", want, got)
+			}
+		}
+	})
+
+	t.Run("leaves citations inside fenced code blocks and inline code spans untouched", func(t *testing.T) {
+		t.Parallel()
+		cit := "[Assistant quote](t3-citation://v1/env-1/thr-2/msg-3?text=hello&start=0&end=5&prefix=&suffix=)"
+		src := strings.Join([]string{
+			"Inline: `" + cit + "` and ``" + cit + "``.",
+			"",
+			"```md",
+			cit,
+			"```",
+			"",
+			"~~~text",
+			cit,
+			"~~~",
+		}, "\n")
+		got := string(RenderBoardMarkdown(src))
+		if strings.Contains(got, `class="board-citation"`) {
+			t.Fatalf("code spans and code fences must not render citation cards:\n%s", got)
+		}
+		if strings.Count(got, "t3-citation://v1/env-1/thr-2/msg-3") != 4 {
+			t.Errorf("expected all 4 literal code examples preserved, got:\n%s", got)
+		}
+	})
+
+	t.Run("escapes XSS payloads in both text and comment", func(t *testing.T) {
+		t.Parallel()
+		rawURL := "t3-citation://v1/env-1/thr-2/msg-3" +
+			"?text=%3Cscript%3Ealert%281%29%3C%2Fscript%3E+%3Cimg+src%3Dx+onerror%3Dalert%281%29%3E" +
+			"&start=0&end=42&prefix=&suffix=" +
+			"&comment=%3Cp+style%3D%22color%3Ared%22%3Ejavascript%3Aalert%281%29%3C%2Fp%3E"
+		got := string(RenderBoardMarkdown("[Assistant quote](" + rawURL + ")"))
+		if !strings.Contains(got, `class="board-citation"`) {
+			t.Fatalf("expected citation card rendered, got:\n%s", got)
+		}
+		for _, want := range []string{
+			"&lt;script&gt;alert(1)&lt;/script&gt;",
+			"&lt;img src=x onerror=alert(1)&gt;",
+			"&lt;p style=&#34;color:red&#34;&gt;javascript:alert(1)&lt;/p&gt;",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("expected escaped payload %q in:\n%s", want, got)
+			}
+		}
+		for _, bad := range []string{"<script", "<img", `style="`, "onerror=alert(1)>"} {
+			if strings.Contains(strings.ToLower(got), strings.ToLower(bad)) {
+				t.Errorf("unescaped HTML/attr %q leaked into:\n%s", bad, got)
+			}
+		}
+	})
+
+	t.Run("rejects malformed, oversized, extra-param, userinfo, port, hash, and bad-range citation URLs", func(t *testing.T) {
+		t.Parallel()
+		longText := strings.Repeat("a", 8001)
+		longSeg := strings.Repeat("s", 4097)
+		longAffix := strings.Repeat("p", 33)
+		badURLs := []string{
+			// Wrong host
+			"t3-citation://v2/e/t/m?text=hi&start=0&end=2&prefix=&suffix=",
+			// Userinfo
+			"t3-citation://user@v1/e/t/m?text=hi&start=0&end=2&prefix=&suffix=",
+			// Port
+			"t3-citation://v1:8080/e/t/m?text=hi&start=0&end=2&prefix=&suffix=",
+			// Fragment / trailing hash
+			"t3-citation://v1/e/t/m?text=hi&start=0&end=2&prefix=&suffix=#frag",
+			"t3-citation://v1/e/t/m?text=hi&start=0&end=2&prefix=&suffix=#",
+			// Wrong path segment counts / empty segment
+			"t3-citation://v1/e/t?text=hi&start=0&end=2&prefix=&suffix=",
+			"t3-citation://v1/e/t/m/extra?text=hi&start=0&end=2&prefix=&suffix=",
+			"t3-citation://v1/e//m?text=hi&start=0&end=2&prefix=&suffix=",
+			// Extra or duplicate or missing query param
+			"t3-citation://v1/e/t/m?text=hi&start=0&end=2&prefix=&suffix=&evil=1",
+			"t3-citation://v1/e/t/m?text=hi&text=hi2&start=0&end=2&prefix=&suffix=",
+			"t3-citation://v1/e/t/m?text=hi&start=0&end=2&prefix=",
+			// Bad start/end
+			"t3-citation://v1/e/t/m?text=hi&start=2&end=2&prefix=&suffix=",
+			"t3-citation://v1/e/t/m?text=hi&start=5&end=2&prefix=&suffix=",
+			"t3-citation://v1/e/t/m?text=hi&start=-1&end=2&prefix=&suffix=",
+			"t3-citation://v1/e/t/m?text=hi&start=0&end=9007199254740992&prefix=&suffix=",
+			"t3-citation://v1/e/t/m?text=hi&start=0&end=12345678901234567&prefix=&suffix=",
+			// Empty/whitespace text
+			"t3-citation://v1/e/t/m?text=+++&start=0&end=2&prefix=&suffix=",
+			// Oversized fields
+			"t3-citation://v1/e/t/m?text=" + longText + "&start=0&end=8001&prefix=&suffix=",
+			"t3-citation://v1/e/t/m?text=hi&start=0&end=2&prefix=&suffix=&comment=" + longText,
+			"t3-citation://v1/" + longSeg + "/t/m?text=hi&start=0&end=2&prefix=&suffix=",
+			"t3-citation://v1/e/t/m?text=hi&start=0&end=2&prefix=" + longAffix + "&suffix=",
+			"t3-citation://v1/e/t/m?text=hi&start=0&end=2&prefix=&suffix=" + longAffix,
+		}
+		for _, bad := range badURLs {
+			if _, ok := ParseT3CitationURL(bad); ok {
+				t.Errorf("ParseT3CitationURL unexpectedly accepted %q", bad)
+			}
+			got := string(RenderBoardMarkdown("[Assistant quote](" + bad + ")"))
+			if strings.Contains(got, `class="board-citation"`) {
+				t.Errorf("RenderBoardMarkdown unexpectedly rendered citation for %q: %s", bad, got)
+			}
+			if strings.Contains(got, `href="t3-citation:`) {
+				t.Errorf("boardSanitizer must strip t3-citation: href for invalid link %q: %s", bad, got)
+			}
+		}
+	})
+
+	t.Run("placeholder collision safety preserves literal candidate tokens", func(t *testing.T) {
+		t.Parallel()
+		src := "Literal MIXTAPECIT0END stays text.\n\n[Assistant quote](t3-citation://v1/env-1/thr-2/msg-3?text=Quoted+line&start=0&end=11&prefix=&suffix=)"
+		got := string(RenderBoardMarkdown(src))
+		if !strings.Contains(got, "Literal MIXTAPECIT0END stays text.") {
+			t.Errorf("literal placeholder text was corrupted:\n%s", got)
+		}
+		if !strings.Contains(got, `<figure class="board-citation"><blockquote class="board-citation-quote">Quoted line</blockquote></figure>`) {
+			t.Errorf("real citation missing alongside literal placeholder:\n%s", got)
+		}
+	})
+
+	t.Run("encoded placeholder collision inside citation text is never re-scanned or nested", func(t *testing.T) {
+		t.Parallel()
+		c0 := "[Assistant quote](t3-citation://v1/env-1/thr-2/msg-1?text=%4DIXTAPECIT1END&start=0&end=14&prefix=&suffix=)"
+		c1 := "[Assistant quote](t3-citation://v1/env-1/thr-2/msg-2?text=Second+citation&start=0&end=15&prefix=&suffix=)"
+		got := string(RenderBoardMarkdown(c0 + "\n\n" + c1))
+		if strings.Count(got, "<figure ") != 2 {
+			t.Fatalf("expected exactly 2 <figure> elements with zero nesting, got %d:\n%s", strings.Count(got, "<figure "), got)
+		}
+		want0 := `<figure class="board-citation"><blockquote class="board-citation-quote">MIXTAPECIT1END</blockquote></figure>`
+		want1 := `<figure class="board-citation"><blockquote class="board-citation-quote">Second citation</blockquote></figure>`
+		if !strings.Contains(got, want0) || !strings.Contains(got, want1) {
+			t.Fatalf("expected literal MIXTAPECIT1END in first blockquote and separate second citation:\n%s", got)
+		}
+	})
+
+	t.Run("chained encoded placeholder amplification attempt stays strictly linear", func(t *testing.T) {
+		t.Parallel()
+		const n = 20
+		const k = 10
+		parts := make([]string, 0, n)
+		for i := range n {
+			var payload string
+			if i < n-1 {
+				// %4D decodes to 'M', producing MIXTAPECIT<i+1>END after URL decoding.
+				nextTok := "%4DIXTAPECIT" + strconv.Itoa(i+1) + "END"
+				payload = strings.Repeat(nextTok+"+", k)
+			} else {
+				payload = "leaf+payload"
+			}
+			parts = append(parts, "[Assistant quote](t3-citation://v1/env-1/thr-2/msg-x?text="+payload+"&start=0&end=200&prefix=&suffix=)")
+		}
+		src := strings.Join(parts, "\n\n")
+		got := string(RenderBoardMarkdown(src))
+		if strings.Count(got, "<figure ") != n {
+			t.Fatalf("expected exactly %d figures (zero amplification), got %d", n, strings.Count(got, "<figure "))
+		}
+		// Without single-pass replacement, K^N would be 10^19 bytes; linear output is well under 16 KB.
+		if len(got) > 16*1024 {
+			t.Fatalf("output unexpectedly large (%d bytes), possible amplification", len(got))
+		}
+	})
+
+	t.Run("leaves citations inside 4-space and tab indented code blocks untouched", func(t *testing.T) {
+		t.Parallel()
+		cit := "[Assistant quote](t3-citation://v1/env-1/thr-2/msg-3?text=indented&start=0&end=8&prefix=&suffix=)"
+		src := strings.Join([]string{
+			"Four-space indented block:",
+			"",
+			"    " + cit,
+			"",
+			"Tab indented block:",
+			"",
+			"\t" + cit,
+		}, "\n")
+		got := string(RenderBoardMarkdown(src))
+		if strings.Contains(got, `class="board-citation"`) {
+			t.Fatalf("indented code blocks must not render citation cards:\n%s", got)
+		}
+		if strings.Count(got, "t3-citation://v1/env-1/thr-2/msg-3") != 2 {
+			t.Errorf("expected both literal indented code examples preserved, got:\n%s", got)
 		}
 	})
 }
