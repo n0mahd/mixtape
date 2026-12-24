@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="en"{{if .Page.Embed}} class="board-embed"{{end}}{{if .Page.EmbedTheme}} data-theme="{{.Page.EmbedTheme}}"{{end}}>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -7,7 +7,7 @@
 <title>{{if eq .Page.Section "/"}}Mixtape{{else}}{{.Page.Title}} · Mixtape{{end}}</title>
 <link rel="icon" href="{{assetURL "favicon.png" .Page.Base}}" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="{{assetURL "logo.png" .Page.Base}}">
-{{if not .Page.LocalMode}}<link rel="manifest" href="{{route .Page.Base "/static/manifest.webmanifest"}}">
+{{if and (not .Page.LocalMode) (not .Page.Embed)}}<link rel="manifest" href="{{route .Page.Base "/static/manifest.webmanifest"}}">
 {{end}}<meta name="application-name" content="Mixtape">
 <meta name="theme-color" content="#E8E6E0" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#19191E" media="(prefers-color-scheme: dark)">
@@ -22,7 +22,7 @@
 <body data-signed-in="{{if .Page.SignedIn}}1{{else}}0{{end}}"{{if .Page.SafeBase}} data-base="{{.Page.SafeBase}}"{{end}}{{if .Page.UIGen}} data-ui-gen="{{.Page.UIGen}}"{{end}}>
 <a class="skip" href="#main">Skip to content</a>
 <div class="frame">
-  <header class="mobile-bar">
+{{if not .Page.Embed}}  <header class="mobile-bar">
     <button type="button" class="rail-toggle" aria-label="Open navigation" aria-expanded="false" aria-controls="nav-rail" title="Open navigation"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg></button>
     <a class="brand{{if eq .Page.Section "/"}} active{{end}}" href="{{route .Page.Base "/"}}" aria-label="Mixtape home"{{if eq .Page.Section "/"}} aria-current="page"{{end}}>
       <img class="brand-mark" src="{{assetURL "mark.svg" .Page.Base}}" alt="" width="24" height="24">
@@ -95,7 +95,7 @@
     </div>
   </nav>
   <div class="rail-update-pop" id="rail-update-pop" data-update-pop role="dialog" aria-label="Mixtape updates" hidden></div>
-  <main id="main"{{if .Page.PageStripe}} data-stripe="{{.Page.PageStripe}}"{{end}}>
+{{end}}  <main id="main"{{if .Page.PageStripe}} data-stripe="{{.Page.PageStripe}}"{{end}}>
     <div class="page-inner">
     {{block "masthead" .}}
     {{if ne .Page.Section "/"}}

@@ -1403,10 +1403,11 @@ func u64Ptr(v uint64) *uint64 {
 
 // Manager coordinates single-flight update checks, installs, and relaunch state.
 type Manager struct {
-	home       string
-	transport  http.RoundTripper
-	inFlight   atomic.Bool
-	restarting atomic.Bool
+	home             string
+	transport        http.RoundTripper
+	onOverlayRestart func(home string)
+	inFlight         atomic.Bool
+	restarting       atomic.Bool
 
 	mu              sync.Mutex
 	status          UpdateStatus
@@ -1697,10 +1698,91 @@ func (m *Manager) InstallUpdate(ctx context.Context, onChange func(UpdateStatus)
 	rt := outcome.RelaunchTarget
 	m.relaunchTarget = &rt
 	m.mu.Unlock()
+	m.triggerOverlayRestart()
 	if onChange != nil {
 		onChange(ready)
 	}
 	return ready, nil
+}
+
+func (m *Manager) triggerOverlayRestart() {
+	if m.onOverlayRestart != nil {
+		m.onOverlayRestart(m.home)
+		return
+	}
+	home := m.home
+	go RestartOverlayServiceIfActiveBestEffort(home)
+}
+
+type overlayCmdRunner func(ctx context.Context, name string, args ...string) (int, string, error)
+
+func runOverlayCmd(ctx context.Context, name string, args ...string) (int, string, error) {
+	// #nosec G204 -- fixed allowlisted service manager binary/arguments (systemctl/launchctl/id)
+	cmd := exec.CommandContext(ctx, name, args...)
+	out, err := cmd.Output()
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return exitErr.ExitCode(), strings.TrimSpace(string(out)), nil
+		}
+		return -1, "", err
+	}
+	return 0, strings.TrimSpace(string(out)), nil
+}
+
+// RestartOverlayServiceIfActiveBestEffort triggers a best-effort, non-blocking
+// restart of the local mxtp overlay background service when installed and active.
+// Kept self-contained here so mixtape-desktop never imports internal/overlay.
+func RestartOverlayServiceIfActiveBestEffort(home string) bool {
+	if _, skip := os.LookupEnv("MIXTAPE_SKIP_SERVICE_RESTART"); skip {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return restartOverlayServiceIfActiveWith(ctx, home, runtime.GOOS, runOverlayCmd)
+}
+
+func restartOverlayServiceIfActiveWith(ctx context.Context, home, goos string, run overlayCmdRunner) bool {
+	if strings.TrimSpace(home) == "" || run == nil {
+		return false
+	}
+	if goos == "darwin" {
+		plist := filepath.Join(home, "Library", "LaunchAgents", "dev.mxtp.t3-overlay.plist")
+		if _, err := os.Stat(plist); err != nil {
+			return false
+		}
+		code, uid, err := run(ctx, "id", "-u")
+		if err != nil || code != 0 || uid == "" {
+			return false
+		}
+		for i := range len(uid) {
+			if uid[i] < '0' || uid[i] > '9' {
+				return false
+			}
+		}
+		for _, domain := range []string{"gui", "user"} {
+			target := fmt.Sprintf("%s/%s/dev.mxtp.t3-overlay", domain, uid)
+			c, out, rErr := run(ctx, "launchctl", "print", target)
+			if rErr != nil {
+				return false
+			}
+			if c == 0 && strings.Contains(out, "state = running") {
+				kc, _, kErr := run(ctx, "launchctl", "kickstart", "-k", target)
+				return kErr == nil && kc == 0
+			}
+		}
+		return false
+	}
+	unitPath := filepath.Join(home, ".config", "systemd", "user", "mxtp-t3-overlay.service")
+	if _, err := os.Stat(unitPath); err != nil {
+		return false
+	}
+	code, _, err := run(ctx, "systemctl", "--user", "is-active", "--quiet", "mxtp-t3-overlay.service")
+	if err != nil || code != 0 {
+		return false
+	}
+	code2, _, err2 := run(ctx, "systemctl", "--user", "try-restart", "--no-block", "mxtp-t3-overlay.service")
+	return err2 == nil && code2 == 0
 }
 
 // BeginRestart validates that an update is staged and claims the single-flight restart lock.

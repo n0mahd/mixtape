@@ -11,6 +11,8 @@
   var initialReaderKey = root.getAttribute("data-open-reader-key") || null;
   var openReaderKey = (activeTab === "running" && initialReaderKey) ? initialReaderKey : null;
   var openDoneReaderKey = (activeTab === "done" && initialReaderKey) ? initialReaderKey : null;
+  var isEmbed = root.getAttribute("data-board-embed") === "1";
+  var boardEventsURL = root.getAttribute("data-board-events-url") || "";
   var activityOpen = false;
   var mobileFiltersOpen = false;
   var answeredIds = {};
@@ -25,6 +27,8 @@
   var activeSelectionQuote = null;
   var interactingWithQuotePrompt = false;
   var quoteSeq = 0;
+  var embedActionSeq = 0;
+  var pendingEmbedActions = {};
 
   var MAX_BOARD_ACTION_BYTES = 16000;
   var MAX_T3_CIT_TEXT = 8000;
@@ -1317,10 +1321,12 @@
 
   function isValidPreviewURL(url) {
     if (typeof url !== "string") return false;
-    if (!/^\/board\/preview\/[^/?#\\]+\/[^/?#\\]+$/.test(url)) return false;
+    var isHubPreview = /^\/board\/preview\/[^/?#\\]+\/[^/?#\\]+$/.test(url);
+    var isOverlayPreview = /^\/__mixtape__\/board-preview\/~[0-9]+\.[A-Za-z0-9_-]+\/[^/?#\\]+$/.test(url);
+    if (!isHubPreview && !isOverlayPreview) return false;
     if (/%2e|%2f|%5c/i.test(url)) return false;
     var parts = url.split("/");
-    for (var i = 3; i < parts.length; i++) {
+    for (var i = 1; i < parts.length; i++) {
       var seg = parts[i];
       if (seg === "." || seg === "..") return false;
       try {
@@ -1488,6 +1494,27 @@
       }
       renderCardQuotes(rmCard);
       clearQuoteError(rmCard);
+      return;
+    }
+
+    if (target.closest("[data-board-new-chat]")) {
+      event.preventDefault();
+      if (isEmbed && window.parent && typeof window.parent.postMessage === "function") {
+        window.parent.postMessage({ type: "mixtape-board:new-chat" }, window.location.origin);
+      }
+      return;
+    }
+
+    var openThreadBtn = target.closest("[data-board-open-thread]");
+    if (openThreadBtn) {
+      event.preventDefault();
+      if (isEmbed && window.parent && typeof window.parent.postMessage === "function") {
+        window.parent.postMessage({
+          type: "mixtape-board:open-thread",
+          envId: openThreadBtn.getAttribute("data-env-id") || "",
+          threadId: openThreadBtn.getAttribute("data-thread-id") || ""
+        }, window.location.origin);
+      }
       return;
     }
 
@@ -1830,6 +1857,69 @@
     });
   }
 
+  function buildEmbedActionPayload(form, textarea, payload) {
+    var fd = new FormData(form);
+    var actionType = String(fd.get("action_type") || "reply_thread").trim();
+    var msg = textarea ? payload : String(fd.get("message") || "").trim();
+    if (actionType === "signal_workflow") {
+      var valJson = String(fd.get("value_json") || "").trim();
+      if (!valJson) valJson = JSON.stringify(msg);
+      return {
+        type: "signal_workflow",
+        run_id: String(fd.get("run_id") || "").trim(),
+        wait_name: String(fd.get("wait_name") || "").trim(),
+        value_json: valJson
+      };
+    }
+    if (actionType === "resume_workflow") {
+      return {
+        type: "resume_workflow",
+        run_id: String(fd.get("run_id") || "").trim()
+      };
+    }
+    if (actionType === "withdraw_workflow") {
+      var out = {
+        type: "withdraw_workflow",
+        run_id: String(fd.get("run_id") || "").trim(),
+        wait_name: String(fd.get("wait_name") || "").trim()
+      };
+      var reason = String(fd.get("reason") || "").trim();
+      if (reason) out.reason = reason;
+      return out;
+    }
+    return {
+      type: "reply_thread",
+      thread_id: String(fd.get("thread_id") || "").trim(),
+      message: msg
+    };
+  }
+
+  function postEmbedBoardAction(actionPayload) {
+    return new Promise(function (resolve) {
+      if (!window.parent || typeof window.parent.postMessage !== "function") {
+        resolve({ ok: false, error: "Host bridge unavailable." });
+        return;
+      }
+      embedActionSeq += 1;
+      var reqId = "ba-" + embedActionSeq + "-" + Date.now();
+      var timer = window.setTimeout(function () {
+        if (Object.prototype.hasOwnProperty.call(pendingEmbedActions, reqId)) {
+          delete pendingEmbedActions[reqId];
+          resolve({ ok: false, error: "Timed out waiting for host to deliver reply." });
+        }
+      }, 30000);
+      pendingEmbedActions[reqId] = function (res) {
+        window.clearTimeout(timer);
+        resolve(res);
+      };
+      window.parent.postMessage({
+        type: "mixtape-board:action",
+        requestId: reqId,
+        payload: actionPayload
+      }, window.location.origin);
+    });
+  }
+
   // Optimistic Send -> Auto-Advance for board action forms
   root.addEventListener("submit", function (event) {
     var form = event.target;
@@ -1875,27 +1965,10 @@
     var headline = form.getAttribute("data-headline") || "";
     var replyText = textarea ? payload : (form.getAttribute("data-reply-label") || "");
 
-    var body = new URLSearchParams(new FormData(form));
-    if (textarea) {
-      body.set("message", payload);
-    }
-    fetch(form.action, {
-      method: "POST",
-      credentials: "same-origin",
-      headers: {
-        "Accept": "application/json",
-        "X-Requested-With": "XMLHttpRequest",
-        "Content-Type": "application/x-www-form-urlencoded"
-      },
-      body: body.toString()
-    }).then(function (res) {
-      return res.json().catch(function () { return {}; }).then(function (data) {
-        return { ok: res.ok, data: data };
-      });
-    }).then(function (out) {
+    function handleActionResult(ok, data) {
       if (submitBtn) submitBtn.disabled = false;
-      if (!out.ok) {
-        var errMsg = out.data.error || "Could not send reply.";
+      if (!ok) {
+        var errMsg = (data && data.error) || "Could not send reply.";
         showToast(errMsg);
         if (attachedQuotes.length > 0 && card && card.isConnected) {
           showQuoteError(card, errMsg);
@@ -1915,7 +1988,7 @@
         }
       }
 
-      var targetLabel = project && machineName ? (project + " \u00b7 " + machineName) : (out.data.target_machine_id || "machine");
+      var targetLabel = project && machineName ? (project + " \u00b7 " + machineName) : ((data && data.target_machine_id) || "machine");
       if (needId) {
         var curCards = visibleNeedCards();
         var curIdx = -1;
@@ -1951,6 +2024,36 @@
         showToast("Sent to " + targetLabel);
       }
       refreshBoardInPlace(false);
+    }
+
+    var isLocalEmbedded = isEmbed && card && card.getAttribute("data-is-this-machine") === "1";
+    if (isLocalEmbedded) {
+      var embedAction = buildEmbedActionPayload(form, textarea, payload);
+      postEmbedBoardAction(embedAction).then(function (res) {
+        handleActionResult(!!(res && res.ok), { error: res && res.error });
+      });
+      return;
+    }
+
+    var body = new URLSearchParams(new FormData(form));
+    if (textarea) {
+      body.set("message", payload);
+    }
+    fetch(form.action, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Accept": "application/json",
+        "X-Requested-With": "XMLHttpRequest",
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      body: body.toString()
+    }).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        return { ok: res.ok, data: data };
+      });
+    }).then(function (out) {
+      handleActionResult(out.ok, out.data);
     }).catch(function () {
       if (submitBtn) submitBtn.disabled = false;
       if (attachedQuotes.length > 0) {
@@ -2635,6 +2738,97 @@
     if (!root.isConnected) { pendingRefresh = false; return; }
     refreshBoardInPlace(false);
   });
+
+  if (isEmbed) {
+    window.addEventListener("message", function (event) {
+      if (!root.isConnected) return;
+      if (event.origin !== window.location.origin) return;
+      var msg = event.data;
+      if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;
+
+      if (msg.type === "mixtape-board:theme") {
+        if (msg.theme === "light" || msg.theme === "dark") {
+          document.documentElement.dataset.theme = msg.theme;
+        }
+        return;
+      }
+      if (msg.type === "mixtape-board:refresh") {
+        refreshBoardInPlace(false);
+        return;
+      }
+      if (msg.type === "mixtape-board:action-result") {
+        var reqId = typeof msg.requestId === "string" ? msg.requestId : "";
+        if (reqId && Object.prototype.hasOwnProperty.call(pendingEmbedActions, reqId)) {
+          var cb = pendingEmbedActions[reqId];
+          delete pendingEmbedActions[reqId];
+          cb({
+            ok: !!msg.ok,
+            error: typeof msg.error === "string" ? msg.error : ""
+          });
+        }
+      }
+    });
+  }
+
+  if (boardEventsURL && typeof window.EventSource === "function" && boardEventsURL.charAt(0) === "/") {
+    var boardES = null;
+    var boardLastGen = null;
+    var boardRetryTimer = 0;
+    var boardRetries = 0;
+
+    function closeBoardES() {
+      if (boardRetryTimer) {
+        window.clearTimeout(boardRetryTimer);
+        boardRetryTimer = 0;
+      }
+      if (boardES) {
+        boardES.close();
+        boardES = null;
+      }
+    }
+
+    function connectBoardES() {
+      if (!root.isConnected || document.hidden || boardES) return;
+      try {
+        boardES = new window.EventSource(boardEventsURL);
+      } catch (_) {
+        boardES = null;
+        return;
+      }
+      boardES.addEventListener("state", function (ev) {
+        boardRetries = 0;
+        var parsed = null;
+        try { parsed = JSON.parse(ev.data || "{}"); } catch (_) { return; }
+        if (!parsed || typeof parsed.gen !== "number") return;
+        if (boardLastGen === null) {
+          boardLastGen = parsed.gen;
+          return;
+        }
+        if (parsed.gen !== boardLastGen) {
+          boardLastGen = parsed.gen;
+          refreshBoardInPlace(false);
+        }
+      });
+      boardES.onerror = function () {
+        closeBoardES();
+        if (!root.isConnected || document.hidden) return;
+        boardRetries = Math.min(boardRetries + 1, 6);
+        var delay = Math.min(30000, 1500 * Math.pow(2, boardRetries - 1));
+        boardRetryTimer = window.setTimeout(function () {
+          boardRetryTimer = 0;
+          connectBoardES();
+        }, delay);
+      };
+    }
+
+    document.addEventListener("visibilitychange", function () {
+      if (!root.isConnected) { closeBoardES(); return; }
+      if (document.hidden) closeBoardES();
+      else connectBoardES();
+    });
+    window.addEventListener("pagehide", closeBoardES);
+    if (!document.hidden) connectBoardES();
+  }
 
   var ttlInterval = window.setInterval(function () {
     if (!root.isConnected) {

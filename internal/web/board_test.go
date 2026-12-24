@@ -793,3 +793,53 @@ func TestBoardQuoteMetadataAndCitations(t *testing.T) {
 		t.Errorf("expected secret refusal error message in body, got %q", badBody)
 	}
 }
+
+func TestBoardEmbedModeHidesChromeAndPreservesHubFrameDeny(t *testing.T) {
+	t.Parallel()
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	// Non-embed Hub /board renders nav rail and has no embed markers.
+	resFull, bodyFull := env.do(http.MethodGet, "/board", nil, nil)
+	if resFull.StatusCode != http.StatusOK {
+		t.Fatalf("GET /board: %d", resFull.StatusCode)
+	}
+	if !strings.Contains(bodyFull, `id="nav-rail"`) {
+		t.Errorf("non-embed /board missing nav rail")
+	}
+	if strings.Contains(bodyFull, `data-board-embed="1"`) || strings.Contains(bodyFull, `data-board-new-chat`) {
+		t.Errorf("non-embed /board must not emit embed-only attributes or + New chat")
+	}
+	if resFull.Header.Get("X-Frame-Options") != "DENY" {
+		t.Errorf("non-embed /board X-Frame-Options = %q, want DENY", resFull.Header.Get("X-Frame-Options"))
+	}
+	if !strings.Contains(resFull.Header.Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+		t.Errorf("non-embed /board CSP missing frame-ancestors 'none': %q", resFull.Header.Get("Content-Security-Policy"))
+	}
+
+	// Embedded Hub /board?embed=1&theme=dark hides chrome while strictly preserving Hub frame-ancestors 'none' & X-Frame-Options: DENY.
+	resEmb, bodyEmb := env.do(http.MethodGet, "/board?embed=1&theme=dark", nil, nil)
+	if resEmb.StatusCode != http.StatusOK {
+		t.Fatalf("GET /board?embed=1&theme=dark: %d", resEmb.StatusCode)
+	}
+	if resEmb.Header.Get("X-Frame-Options") != "DENY" {
+		t.Errorf("Hub /board?embed=1 X-Frame-Options = %q, want DENY", resEmb.Header.Get("X-Frame-Options"))
+	}
+	if !strings.Contains(resEmb.Header.Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+		t.Errorf("Hub /board?embed=1 CSP must preserve frame-ancestors 'none': %q", resEmb.Header.Get("Content-Security-Policy"))
+	}
+	for _, want := range []string{
+		`<html lang="en" class="board-embed" data-theme="dark">`,
+		`data-board-embed="1"`,
+		`data-board-new-chat`,
+	} {
+		if !strings.Contains(bodyEmb, want) {
+			t.Errorf("GET /board?embed=1&theme=dark missing %q", want)
+		}
+	}
+	for _, forbid := range []string{`id="nav-rail"`, `class="mobile-bar"`, `style=`} {
+		if strings.Contains(bodyEmb, forbid) {
+			t.Errorf("GET /board?embed=1&theme=dark must not contain %q", forbid)
+		}
+	}
+}

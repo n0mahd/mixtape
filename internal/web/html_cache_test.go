@@ -490,23 +490,23 @@ func TestBoardMarkdownCache_ContentAddressedAndBounded(t *testing.T) {
 
 	ref1 := storeCtx("mac-1", "Answer **version one**")
 	h1 := srv.hydrateBoardContext("mac-1", ref1, "")
-	if !strings.Contains(string(h1.latestHTML), "<strong>version one</strong>") || len(h1.earlier) != 1 || h1.totalTurns != 2 {
-		t.Fatalf("unexpected first hydrate: html=%q earlier=%d turns=%d", h1.latestHTML, len(h1.earlier), h1.totalTurns)
+	if !strings.Contains(string(h1.LatestHTML), "<strong>version one</strong>") || len(h1.Earlier) != 1 || h1.TotalTurns != 2 {
+		t.Fatalf("unexpected first hydrate: html=%q earlier=%d turns=%d", h1.LatestHTML, len(h1.Earlier), h1.TotalTurns)
 	}
-	if h1.latestMessageID != "m2" || h1.latestRole != "assistant" || h1.earlier[0].MessageID != "m1" {
-		t.Fatalf("unexpected hydrated message metadata: latest=(%q,%q) earlier0=%q", h1.latestMessageID, h1.latestRole, h1.earlier[0].MessageID)
+	if h1.LatestMessageID != "m2" || h1.LatestRole != "assistant" || h1.Earlier[0].MessageID != "m1" {
+		t.Fatalf("unexpected hydrated message metadata: latest=(%q,%q) earlier0=%q", h1.LatestMessageID, h1.LatestRole, h1.Earlier[0].MessageID)
 	}
 	// Cache hit for same (machineID, sha256).
 	h1b := srv.hydrateBoardContext("mac-1", ref1, "")
-	if h1b.latestHTML != h1.latestHTML || h1b.latestMessageID != "m2" || h1b.latestRole != "assistant" {
+	if h1b.LatestHTML != h1.LatestHTML || h1b.LatestMessageID != "m2" || h1b.LatestRole != "assistant" {
 		t.Fatalf("cached hydrate mismatch: %+v vs %+v", h1b, h1)
 	}
 
 	// New content -> new SHA-256 -> cache miss with updated rendered HTML.
 	ref2 := storeCtx("mac-1", "Answer **version two**")
 	h2 := srv.hydrateBoardContext("mac-1", ref2, "")
-	if !strings.Contains(string(h2.latestHTML), "<strong>version two</strong>") {
-		t.Fatalf("expected updated markdown HTML on new SHA-256, got %q", h2.latestHTML)
+	if !strings.Contains(string(h2.LatestHTML), "<strong>version two</strong>") {
+		t.Fatalf("expected updated markdown HTML on new SHA-256, got %q", h2.LatestHTML)
 	}
 
 	// Bounded cap: inserting > 64 distinct contexts and texts never exceeds 64 entries.

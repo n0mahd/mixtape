@@ -970,16 +970,8 @@ func (c *boardMarkdownCache) counts() (ctxCount, textCount int) {
 	return len(c.ctxMap), len(c.textMap)
 }
 
-type hydratedBoardContext struct {
-	latestHTML      template.HTML
-	latestMessageID string
-	latestRole      string
-	earlier         []webviews.BoardThreadTurn
-	totalTurns      int
-	truncated       bool
-}
-
-func renderCachedBoardContext(cached cachedBoardContext) hydratedBoardContext {
+func renderCachedBoardContext(cached cachedBoardContext) webviews.HydratedBoardContext {
+	now := time.Now().UTC()
 	var earlier []webviews.BoardThreadTurn
 	if len(cached.earlierRaw) > 0 {
 		earlier = make([]webviews.BoardThreadTurn, len(cached.earlierRaw))
@@ -988,18 +980,18 @@ func renderCachedBoardContext(cached cachedBoardContext) hydratedBoardContext {
 				MessageID: t.MessageID,
 				RoleLabel: t.RoleLabel,
 				RoleClass: t.RoleClass,
-				TimeLabel: formatBoardTimestamp(t.RawCreatedAt),
+				TimeLabel: webviews.FormatBoardTimestamp(t.RawCreatedAt, now),
 				BodyHTML:  t.BodyHTML,
 			}
 		}
 	}
-	return hydratedBoardContext{
-		latestHTML:      cached.latestHTML,
-		latestMessageID: cached.latestMessageID,
-		latestRole:      cached.latestRole,
-		earlier:         earlier,
-		totalTurns:      cached.totalTurns,
-		truncated:       cached.truncated,
+	return webviews.HydratedBoardContext{
+		LatestHTML:      cached.latestHTML,
+		LatestMessageID: cached.latestMessageID,
+		LatestRole:      cached.latestRole,
+		Earlier:         earlier,
+		TotalTurns:      cached.totalTurns,
+		Truncated:       cached.truncated,
 	}
 }
 

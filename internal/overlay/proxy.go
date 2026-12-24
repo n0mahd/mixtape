@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/n0mahd/mixtape/internal/board"
-	coreboard "github.com/n0mahd/mixtape/internal/core/board"
 	"github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/safefs"
 )
@@ -68,8 +67,8 @@ type GatewayOverride struct {
 }
 
 type boardCacheEntry struct {
-	at     time.Time
-	report coreboard.MachineReport
+	at        time.Time
+	collected board.CollectedBoard
 }
 
 type boardCacheState struct {
@@ -101,6 +100,7 @@ type State struct {
 	syncing    atomic.Bool
 	boardMu    sync.Mutex
 	boardCache boardCacheState
+	boardSubs  map[chan uint64]struct{}
 	shutdownCh chan struct{}
 	closeOnce  sync.Once
 }
@@ -191,6 +191,12 @@ func (s *State) Handler() http.Handler {
 			s.handleOverlayCoreJS(w, r)
 		case p == OverlayFontPath:
 			s.handleOverlayFont(w, r)
+		case strings.HasPrefix(p, OverlayStaticPrefix):
+			s.handleStaticAsset(w, r)
+		case p == OverlayBoardPath:
+			s.handleBoardPage(w, r)
+		case p == OverlayBoardEventsPath:
+			s.handleBoardEvents(w, r)
 		case strings.HasPrefix(p, "/__mixtape__/board-preview/"):
 			s.handleBoardPreviewGranted(w, r)
 		case p == "/__mixtape__/api" || strings.HasPrefix(p, "/__mixtape__/api/"):
@@ -436,7 +442,7 @@ func (s *State) handleWatch(w http.ResponseWriter, r *http.Request) {
 	if !okFlush {
 		flusher = nil
 	}
-	if _, writeErr := io.WriteString(w, ": connected\n\n"); writeErr != nil {
+	if _, writeErr := io.WriteString(w, fmt.Sprintf(": connected\n\nevent: ready\ndata: {\"build_id\":%q}\n\n", BuildID())); writeErr != nil {
 		return
 	}
 	if flusher != nil {
@@ -500,6 +506,7 @@ func (s *State) handleOverlayJS(w http.ResponseWriter, r *http.Request) {
 	apiBase := fmt.Sprintf("http://127.0.0.1:%d/__mixtape__/api", s.Port())
 	script := strings.ReplaceAll(OverlayJSTemplate, "__MIXTAPE_API_BASE__", apiBase)
 	script = strings.ReplaceAll(script, "__MIXTAPE_API_TOKEN__", s.Identity.APIToken().Expose())
+	script = strings.ReplaceAll(script, "__MIXTAPE_BUILD_ID__", BuildID())
 	s.writeSignedResponse(w, challenge, hasChallenge, pq, http.StatusOK, "application/javascript; charset=utf-8", "", []byte(script))
 }
 

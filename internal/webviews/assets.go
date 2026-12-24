@@ -344,15 +344,16 @@ func serveAsset(w http.ResponseWriter, r *http.Request, a *Asset, cacheControl s
 	}
 }
 
-// ServeStatic handles GET/HEAD `/static/<version>/<name>` (immutable when current,
-// including `fonts/*` under `mixtape.css`'s version) and `/static/<name>` (ETag revalidated).
-func ServeStatic(w http.ResponseWriter, r *http.Request) {
-	path := strings.TrimPrefix(r.URL.Path, "/static/")
+// ResolveStatic resolves a `/static/...` URL path to its embedded Asset and
+// appropriate Cache-Control header (`CacheImmutable` when versioned & current,
+// including `fonts/*` under `mixtape.css`'s version; `CacheNoCache` otherwise).
+func ResolveStatic(urlPath string) (asset *Asset, cacheControl string, ok bool) {
+	path := strings.TrimPrefix(urlPath, "/static/")
 	store := getAssets()
-	if version, name, ok := strings.Cut(path, "/"); ok && isHex8(version) {
+	if version, name, hasSlash := strings.Cut(path, "/"); hasSlash && isHex8(version) {
 		if a, found := store.byName[name]; found {
 			cssVer := ""
-			if css, ok := store.byName["mixtape.css"]; ok {
+			if css, hasCSS := store.byName["mixtape.css"]; hasCSS {
 				cssVer = css.Version
 			}
 			current := version == a.Version || (strings.HasPrefix(name, "fonts/") && version == cssVer)
@@ -360,12 +361,20 @@ func ServeStatic(w http.ResponseWriter, r *http.Request) {
 			if current {
 				cc = CacheImmutable
 			}
-			serveAsset(w, r, a, cc)
-			return
+			return a, cc, true
 		}
 	}
 	if a, found := store.byName[path]; found {
-		serveAsset(w, r, a, CacheNoCache)
+		return a, CacheNoCache, true
+	}
+	return nil, "", false
+}
+
+// ServeStatic handles GET/HEAD `/static/<version>/<name>` (immutable when current,
+// including `fonts/*` under `mixtape.css`'s version) and `/static/<name>` (ETag revalidated).
+func ServeStatic(w http.ResponseWriter, r *http.Request) {
+	if a, cc, ok := ResolveStatic(r.URL.Path); ok {
+		serveAsset(w, r, a, cc)
 		return
 	}
 	http.Error(w, "Not in the mixtape.", http.StatusNotFound)

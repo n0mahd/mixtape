@@ -726,3 +726,91 @@ func TestRewriteDesktopEntryAndLinuxMetadataUpdate(t *testing.T) {
 		t.Fatalf("fallback home mixtape.png missing: %v", err)
 	}
 }
+
+func TestRestartOverlayServiceIfActiveBestEffort(t *testing.T) {
+	ctx := context.Background()
+
+	// 1. Linux: missing unit file -> no command invoked.
+	emptyHome := t.TempDir()
+	called := 0
+	if ok := restartOverlayServiceIfActiveWith(ctx, emptyHome, "linux", func(_ context.Context, _ string, _ ...string) (int, string, error) {
+		called++
+		return 0, "", nil
+	}); ok || called != 0 {
+		t.Fatalf("missing systemd unit: ok=%v called=%d, want false/0", ok, called)
+	}
+
+	// 2. Linux: unit exists and is active -> invokes try-restart --no-block.
+	linuxHome := t.TempDir()
+	unitPath := filepath.Join(linuxHome, ".config", "systemd", "user", "mxtp-t3-overlay.service")
+	if err := os.MkdirAll(filepath.Dir(unitPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(unitPath, []byte("[Unit]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var linuxCalls []string
+	ok := restartOverlayServiceIfActiveWith(ctx, linuxHome, "linux", func(_ context.Context, name string, args ...string) (int, string, error) {
+		linuxCalls = append(linuxCalls, name+" "+strings.Join(args, " "))
+		return 0, "", nil
+	})
+	if !ok {
+		t.Fatalf("expected active linux overlay service restart to return true")
+	}
+	if len(linuxCalls) != 2 ||
+		linuxCalls[0] != "systemctl --user is-active --quiet mxtp-t3-overlay.service" ||
+		linuxCalls[1] != "systemctl --user try-restart --no-block mxtp-t3-overlay.service" {
+		t.Fatalf("unexpected linux calls: %v", linuxCalls)
+	}
+
+	// 3. Linux: unit exists but inactive (exit 3) -> does not restart.
+	linuxCalls = nil
+	ok = restartOverlayServiceIfActiveWith(ctx, linuxHome, "linux", func(_ context.Context, name string, args ...string) (int, string, error) {
+		linuxCalls = append(linuxCalls, name+" "+strings.Join(args, " "))
+		return 3, "", nil
+	})
+	if ok || len(linuxCalls) != 1 {
+		t.Fatalf("inactive linux unit should not restart: ok=%v calls=%v", ok, linuxCalls)
+	}
+
+	// 4. macOS: plist exists and launchctl print reports running -> invokes launchctl kickstart -k.
+	macHome := t.TempDir()
+	plistPath := filepath.Join(macHome, "Library", "LaunchAgents", "dev.mxtp.t3-overlay.plist")
+	if err := os.MkdirAll(filepath.Dir(plistPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(plistPath, []byte("<plist/>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var macCalls []string
+	ok = restartOverlayServiceIfActiveWith(ctx, macHome, "darwin", func(_ context.Context, name string, args ...string) (int, string, error) {
+		cmdLine := name + " " + strings.Join(args, " ")
+		macCalls = append(macCalls, cmdLine)
+		switch name {
+		case "id":
+			return 0, "501", nil
+		case "launchctl":
+			if len(args) > 0 && args[0] == "print" {
+				return 0, "state = running\n", nil
+			}
+			return 0, "", nil
+		default:
+			return 1, "", nil
+		}
+	})
+	if !ok {
+		t.Fatalf("expected active macOS overlay service restart to return true")
+	}
+	if len(macCalls) != 3 || macCalls[2] != "launchctl kickstart -k gui/501/dev.mxtp.t3-overlay" {
+		t.Fatalf("unexpected macOS calls: %v", macCalls)
+	}
+
+	// 5. Manager.triggerOverlayRestart calls injectable hook cleanly.
+	var hookHome string
+	mgr := NewManager(linuxHome)
+	mgr.onOverlayRestart = func(h string) { hookHome = h }
+	mgr.triggerOverlayRestart()
+	if hookHome != linuxHome {
+		t.Fatalf("triggerOverlayRestart hook home = %q, want %q", hookHome, linuxHome)
+	}
+}

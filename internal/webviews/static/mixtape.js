@@ -1,6 +1,6 @@
 // Mixtape page behaviour. Loaded from /static so the CSP needs no inline script.
 (function () {
-  var BASE_RE = /^\/[0-9a-f]{64}$/;
+  var BASE_RE = /^(?:\/[0-9a-f]{64}|\/__mixtape__)$/;
 
   function readBase(doc) {
     var d = doc || document;
@@ -42,9 +42,14 @@
   }
 
   // Apply the remembered theme state and desktop-app marker before first paint.
+  // In embedded Work Board mode (?embed=1), honor any server-provided data-theme
+  // attribute so the host app theme stays authoritative over localStorage.
   // Only MixtapeDesktop/2+ loads the native /_desktop/this-machine bridge, so older v1
   // desktop builds never see a link they can't handle.
-  applyTheme(currentTheme());
+  var initialEmbedTheme = root.classList.contains("board-embed") ? root.getAttribute("data-theme") : "";
+  if (initialEmbedTheme !== "light" && initialEmbedTheme !== "dark") {
+    applyTheme(currentTheme());
+  }
   root.classList.add("js");
   if (/\bMixtapeDesktop\/([2-9]|\d{2,})\b/.test(navigator.userAgent)) root.classList.add("in-desktop-app");
 
@@ -883,7 +888,10 @@
   });
 
   document.addEventListener("DOMContentLoaded", function () {
-    applyTheme(currentTheme());
+    var curEmbedTheme = root.classList.contains("board-embed") ? root.getAttribute("data-theme") : "";
+    if (curEmbedTheme !== "light" && curEmbedTheme !== "dark") {
+      applyTheme(currentTheme());
+    }
     settle(document);
     syncNavInert();
   });

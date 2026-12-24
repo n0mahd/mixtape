@@ -1,8 +1,8 @@
-{{define "scripts"}}<script src="{{assetURL "board.js"}}" defer></script>
+{{define "scripts"}}<script src="{{assetURL "board.js" .Page.Base}}" defer></script>
 {{end}}
 {{define "masthead"}}<h1 class="sr">Work Board</h1><span id="page-totals" class="sr">{{.Page.Totals}}</span>{{end}}
 {{define "content"}}
-<div id="board-root" class="board-root" data-board-live data-active-tab="{{.ActiveTab}}" data-active-feature="{{.SelectedFeature}}"{{if .ActiveNeedID}} data-active-need="{{.ActiveNeedID}}"{{end}}{{if .OpenReaderKey}} data-open-reader-key="{{.OpenReaderKey}}"{{end}}>
+<div id="board-root" class="board-root" data-board-live data-active-tab="{{.ActiveTab}}" data-active-feature="{{.SelectedFeature}}"{{if .ActiveNeedID}} data-active-need="{{.ActiveNeedID}}"{{end}}{{if .OpenReaderKey}} data-open-reader-key="{{.OpenReaderKey}}"{{end}}{{if .BoardEmbed}} data-board-embed="1"{{end}}{{if .BoardEventsURL}} data-board-events-url="{{.BoardEventsURL}}"{{end}}>
 
   <header class="board-top-strip" aria-label="Work Board controls">
     <div class="board-seg-well" role="tablist" aria-label="Work queue views">
@@ -21,8 +21,9 @@
     </div>
 
     {{if or .ShowProjectFilter .ShowMachineFilter}}
-    <form id="board-filter-form" class="board-filter-form" method="get" action="/board" data-board-filters>
+    <form id="board-filter-form" class="board-filter-form" method="get" action="{{route .Page.Base "/board"}}" data-board-filters>
       <input type="hidden" name="tab" value="{{.ActiveTab}}" data-filter-tab-input>
+      {{if .BoardEmbed}}<input type="hidden" name="embed" value="1">{{if .EmbedTheme}}<input type="hidden" name="theme" value="{{.EmbedTheme}}">{{end}}{{end}}
       {{if .ShowProjectFilter}}
       <label class="sr" for="board-filter-project">Project</label>
       <select id="board-filter-project" class="board-filter-select" name="project" aria-label="Filter by project" data-board-filter="project">
@@ -67,6 +68,10 @@
           {{if .HasBusyLocks}}<span class="board-activity-busy-sep" aria-hidden="true">·</span><span class="board-activity-busy-text">{{.ActivityBusyLabel}}</span>{{end}}
         </button>
         {{end}}
+
+        {{if .BoardEmbed}}
+        <button type="button" class="board-tactile-btn board-new-chat-btn" data-board-new-chat>+ New chat</button>
+        {{end}}
       </div>
     </div>
   </header>
@@ -83,7 +88,7 @@
       <div class="board-card-wrap" data-deck-wrap{{if not .Needs}} hidden{{end}}>
         <div class="board-needs-stack" data-needs-stack>
           {{range $idx, $item := .Needs}}
-          <article class="board-card" data-need-card data-need-id="{{$item.ID}}" data-project="{{$item.ProjectSlug}}" data-feature="{{$item.FeatureSlug}}" data-machine="{{$item.MachineID}}" data-machine-name="{{$item.MachineName}}" data-kind="{{$item.KindLabel}}" data-updated="{{$item.UpdatedLabel}}" data-headline="{{$item.Headline}}"{{if $item.EnvironmentID}} data-env-id="{{$item.EnvironmentID}}"{{end}}{{if $item.ThreadID}} data-thread-id="{{$item.ThreadID}}"{{end}}{{if not $item.Hydrated}} data-need-lazy="1"{{end}}{{if ne $item.ID $.ActiveNeedID}} hidden{{end}}>
+          <article class="board-card" data-need-card data-need-id="{{$item.ID}}" data-project="{{$item.ProjectSlug}}" data-feature="{{$item.FeatureSlug}}" data-machine="{{$item.MachineID}}" data-machine-name="{{$item.MachineName}}" data-kind="{{$item.KindLabel}}" data-updated="{{$item.UpdatedLabel}}" data-headline="{{$item.Headline}}"{{if $item.EnvironmentID}} data-env-id="{{$item.EnvironmentID}}"{{end}}{{if $item.ThreadID}} data-thread-id="{{$item.ThreadID}}"{{end}}{{if $item.IsThisMachine}} data-is-this-machine="1"{{end}}{{if not $item.Hydrated}} data-need-lazy="1"{{end}}{{if ne $item.ID $.ActiveNeedID}} hidden{{end}}>
             {{if $item.Hydrated}}
             <div class="board-card-scroll">
             <header class="board-card-head">
@@ -96,6 +101,7 @@
                 {{if $item.PRURL}}<a class="board-meta-pr mono" href="{{$item.PRURL}}" target="_blank" rel="noopener noreferrer">{{if $item.PRNumber}}PR #{{$item.PRNumber}}{{else}}PR{{end}} ↗</a>{{end}}
                 {{if $item.SubagentsLabel}}<span class="board-meta-sub">{{$item.SubagentsLabel}}</span>{{end}}
                 {{if $item.UpdatedLabel}}<span class="board-meta-time">{{$item.UpdatedLabel}}</span>{{end}}
+                {{if and $.BoardEmbed $item.IsThisMachine $item.ThreadID}}<button type="button" class="board-tactile-btn board-open-thread-btn" data-board-open-thread data-env-id="{{$item.EnvironmentID}}" data-thread-id="{{$item.ThreadID}}">Open thread ↗</button>{{end}}
               </div>
               <h2 class="board-card-title">{{$item.Headline}}</h2>
             </header>
@@ -151,7 +157,7 @@
               <div class="board-hint-row" data-board-local-hint>
                 <span class="board-meta-quiet">{{$item.LocalOnlyReason}}</span>
               </div>
-              {{else if not $item.RemoteActionsEnabled}}
+              {{else if and (not $item.RemoteActionsEnabled) (not (and $.BoardEmbed $item.IsThisMachine))}}
               <div class="board-hint-row board-consent-hint">
                 {{if $item.IsThisMachine}}
                 <span class="board-meta-quiet">Remote replies are off on this machine.</span>
@@ -170,7 +176,7 @@
                 </details>
                 {{end}}
               </div>
-              {{else if not $.Page.SignedIn}}
+              {{else if and (not $.Page.SignedIn) (not (and $.BoardEmbed $item.IsThisMachine))}}
               <div class="board-hint-row">
                 <a class="button-plain button-small" href="/signin?next=/board">Sign in to reply</a>
               </div>
@@ -267,7 +273,7 @@
           </div>
         </div>
         <div class="board-calm-actions">
-          <a class="board-tactile-btn" href="/board">Show all</a>
+          <a class="board-tactile-btn" href="{{route .Page.Base "/board"}}{{if .BoardEmbed}}?embed=1{{if .EmbedTheme}}&amp;theme={{.EmbedTheme}}{{end}}{{end}}">Show all</a>
         </div>
         {{else}}
         <div class="board-calm-head">
@@ -441,7 +447,7 @@
       <div class="board-card-wrap board-reader-host" data-running-readers{{if not (and (eq .ActiveTab "running") .OpenReaderKey)}} hidden{{end}}>
         {{range .ReadyToDeploy}}
         {{if eq .ReaderKey $.OpenReaderKey}}
-        <article class="board-card board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}"{{if .EnvironmentID}} data-env-id="{{.EnvironmentID}}"{{end}}{{if .ThreadID}} data-thread-id="{{.ThreadID}}"{{end}}>
+        <article class="board-card board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}"{{if .EnvironmentID}} data-env-id="{{.EnvironmentID}}"{{end}}{{if .ThreadID}} data-thread-id="{{.ThreadID}}"{{end}}{{if .IsThisMachine}} data-is-this-machine="1"{{end}}>
           <div class="board-card-scroll">
           <header class="board-card-head">
             <div class="board-card-meta-row">
@@ -451,6 +457,7 @@
               {{if $.MultiMachine}}<span class="meta-host">{{.MachineName}}</span>{{end}}
               {{if .PRURL}}<a class="board-meta-pr mono" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">{{if .PRNumber}}PR #{{.PRNumber}}{{else}}View PR{{end}} ↗</a>{{end}}
               {{if .UpdatedLabel}}<span class="board-meta-time">{{.UpdatedLabel}}</span>{{end}}
+              {{if and $.BoardEmbed .IsThisMachine .ThreadID}}<button type="button" class="board-tactile-btn board-open-thread-btn" data-board-open-thread data-env-id="{{.EnvironmentID}}" data-thread-id="{{.ThreadID}}">Open thread ↗</button>{{end}}
             </div>
             <h2 class="board-card-title">{{.Title}}</h2>
           </header>
@@ -510,7 +517,7 @@
           </div>
           {{if .ThreadID}}
           <footer class="board-reply-dock">
-            {{if not .RemoteActionsEnabled}}
+            {{if and (not .RemoteActionsEnabled) (not (and $.BoardEmbed .IsThisMachine))}}
             <div class="board-hint-row board-consent-hint">
               {{if .IsThisMachine}}
               <span class="board-meta-quiet">Remote replies are off on this machine.</span>
@@ -519,7 +526,7 @@
               <span class="board-meta-quiet">Enable remote replies on <strong>{{.MachineName}}</strong> in Mixtape Desktop → This machine to send a follow-up.</span>
               {{end}}
             </div>
-            {{else if not $.Page.SignedIn}}
+            {{else if and (not $.Page.SignedIn) (not (and $.BoardEmbed .IsThisMachine))}}
             <div class="board-hint-row">
               <a class="button-plain button-small" href="/signin?next=/board">Sign in to reply</a>
             </div>
@@ -555,7 +562,7 @@
 
         {{range .WorkingRows}}
         {{if eq .ReaderKey $.OpenReaderKey}}
-        <article class="board-card board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}"{{if .EnvironmentID}} data-env-id="{{.EnvironmentID}}"{{end}}{{if .ThreadID}} data-thread-id="{{.ThreadID}}"{{end}}>
+        <article class="board-card board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}"{{if .EnvironmentID}} data-env-id="{{.EnvironmentID}}"{{end}}{{if .ThreadID}} data-thread-id="{{.ThreadID}}"{{end}}{{if .IsThisMachine}} data-is-this-machine="1"{{end}}>
           <div class="board-card-scroll">
           <header class="board-card-head">
             <div class="board-card-meta-row">
@@ -567,6 +574,7 @@
               {{if .PRURL}}<a class="board-meta-pr mono" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">{{if .PRNumber}}PR #{{.PRNumber}}{{else}}View PR{{end}} ↗</a>{{end}}
               {{if .SubagentsLabel}}<span class="board-meta-sub">{{.SubagentsLabel}}</span>{{end}}
               {{if .UpdatedLabel}}<span class="board-meta-time">{{.UpdatedLabel}}</span>{{end}}
+              {{if and $.BoardEmbed .IsThisMachine .ThreadID}}<button type="button" class="board-tactile-btn board-open-thread-btn" data-board-open-thread data-env-id="{{.EnvironmentID}}" data-thread-id="{{.ThreadID}}">Open thread ↗</button>{{end}}
             </div>
             <h2 class="board-card-title">{{.Title}}</h2>
           </header>
@@ -626,7 +634,7 @@
           </div>
           {{if .ThreadID}}
           <footer class="board-reply-dock">
-            {{if not .RemoteActionsEnabled}}
+            {{if and (not .RemoteActionsEnabled) (not (and $.BoardEmbed .IsThisMachine))}}
             <div class="board-hint-row board-consent-hint">
               {{if .IsThisMachine}}
               <span class="board-meta-quiet">Remote replies are off on this machine.</span>
@@ -635,7 +643,7 @@
               <span class="board-meta-quiet">Enable remote replies on <strong>{{.MachineName}}</strong> in Mixtape Desktop → This machine to send a follow-up.</span>
               {{end}}
             </div>
-            {{else if not $.Page.SignedIn}}
+            {{else if and (not $.Page.SignedIn) (not (and $.BoardEmbed .IsThisMachine))}}
             <div class="board-hint-row">
               <a class="button-plain button-small" href="/signin?next=/board">Sign in to reply</a>
             </div>
@@ -695,7 +703,7 @@
 
         {{range .RunningThreads}}
         {{if eq .ReaderKey $.OpenReaderKey}}
-        <article class="board-card board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}"{{if .EnvironmentID}} data-env-id="{{.EnvironmentID}}"{{end}}{{if .ThreadID}} data-thread-id="{{.ThreadID}}"{{end}}>
+        <article class="board-card board-reader-sheet" data-reader-sheet="{{.ReaderKey}}" data-project="{{.ProjectSlug}}" data-machine="{{.MachineID}}"{{if .EnvironmentID}} data-env-id="{{.EnvironmentID}}"{{end}}{{if .ThreadID}} data-thread-id="{{.ThreadID}}"{{end}}{{if .IsThisMachine}} data-is-this-machine="1"{{end}}>
           <div class="board-card-scroll">
           <header class="board-card-head">
             <div class="board-card-meta-row">
@@ -707,6 +715,7 @@
               {{if .PRURL}}<a class="board-meta-pr mono" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">{{if .PRNumber}}PR #{{.PRNumber}}{{else}}View PR{{end}} ↗</a>{{end}}
               {{if .SubagentsLabel}}<span class="board-meta-sub">{{.SubagentsLabel}}</span>{{end}}
               {{if .UpdatedLabel}}<span class="board-meta-time">{{.UpdatedLabel}}</span>{{end}}
+              {{if and $.BoardEmbed .IsThisMachine .ThreadID}}<button type="button" class="board-tactile-btn board-open-thread-btn" data-board-open-thread data-env-id="{{.EnvironmentID}}" data-thread-id="{{.ThreadID}}">Open thread ↗</button>{{end}}
             </div>
             <h2 class="board-card-title">{{.Title}}</h2>
           </header>
@@ -757,7 +766,7 @@
           </div>
           {{if .ThreadID}}
           <footer class="board-reply-dock">
-            {{if not .RemoteActionsEnabled}}
+            {{if and (not .RemoteActionsEnabled) (not (and $.BoardEmbed .IsThisMachine))}}
             <div class="board-hint-row board-consent-hint">
               {{if .IsThisMachine}}
               <span class="board-meta-quiet">Remote replies are off on this machine.</span>
@@ -766,7 +775,7 @@
               <span class="board-meta-quiet">Enable remote replies on <strong>{{.MachineName}}</strong> in Mixtape Desktop → This machine to send a follow-up.</span>
               {{end}}
             </div>
-            {{else if not $.Page.SignedIn}}
+            {{else if and (not $.Page.SignedIn) (not (and $.BoardEmbed .IsThisMachine))}}
             <div class="board-hint-row">
               <a class="button-plain button-small" href="/signin?next=/board">Sign in to reply</a>
             </div>

@@ -16,7 +16,6 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -27,6 +26,7 @@ import (
 
 	"github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/harness"
+	"github.com/n0mahd/mixtape/internal/webviews"
 )
 
 type t3OverlayParityVector struct {
@@ -991,106 +991,209 @@ func TestDuplicateOriginAndWebSocketURIValidation(t *testing.T) {
 	}
 }
 
-func TestOverlayCoreGroupBoardWorkWaitingAndSubagents(t *testing.T) {
-	nodeBin, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed in test environment")
-	}
-
-	absCore, err := filepath.Abs(filepath.Join("assets", "overlay-core.js"))
+func TestOverlaySharedEmbeddedWorkBoardAndBuildID(t *testing.T) {
+	home := t.TempDir()
+	paths := NewPaths(home)
+	id, err := LoadOrCreateIdentity(paths.T3OverlayKey)
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer id.Zero()
 
-	script := `
-import assert from "node:assert/strict";
-import { pathToFileURL } from "node:url";
-const { groupBoardWork } = await import(pathToFileURL(process.argv[1]).href);
+	st := NewStateWithParts(paths, id, NewUpstreamFromHome(home, 47391), 47391)
+	st.Heartbeat = 50 * time.Millisecond
+	handler := st.Handler()
 
-const board = {
-  machine_name: "devbox",
-  environment_id: "env-1",
-  collected_at: 1800000000,
-  projects: [{ project_id: "p1", title: "Mixtape", repo_name: "mixtape" }],
-  threads: [
-    {
-      thread_id: "thr-completed-subagents",
-      project_id: "p1",
-      title: "Coordinator with running subagents",
-      status: "completed",
-      unsettled: true,
-      updated_at: "2026-12-20T01:10:00Z",
-      subagent_counts: { running: 2, completed: 1, failed: 0, total: 3 },
-      pull_requests: [{ number: 101, state: "open", url: "https://github.com/n0mahd/mixtape/pull/101" }],
-    },
-    {
-      thread_id: "thr-waiting",
-      project_id: "p1",
-      title: "Waiting thread",
-      status: "WAITING",
-      updated_at: "2026-12-20T01:11:00Z",
-    },
-    {
-      thread_id: "thr-waiting-children",
-      project_id: "p1",
-      title: "Waiting for children thread",
-      status: "Waiting_For_Children",
-      updated_at: "2026-12-20T01:12:00Z",
-    },
-    {
-      thread_id: "thr-unsettled-idle",
-      project_id: "p1",
-      title: "Unsettled idle thread",
-      status: "idle",
-      unsettled: true,
-      updated_at: "2026-12-20T01:20:00Z",
-    },
-    {
-      thread_id: "thr-completed-clean",
-      project_id: "p1",
-      title: "Completed clean thread",
-      status: "completed",
-      updated_at: "2026-12-20T01:05:00Z",
-      subagent_counts: { running: 0, completed: 2, failed: 0, total: 2 },
-    },
-    {
-      thread_id: "thr-merged-unsettled",
-      project_id: "p1",
-      title: "Merged awaiting deploy",
-      status: "completed",
-      unsettled: true,
-      updated_at: "2026-12-20T01:15:00Z",
-      subagent_counts: { running: 1, completed: 0, failed: 0, total: 1 },
-      pull_requests: [{ number: 102, state: "merged", url: "https://github.com/n0mahd/mixtape/pull/102" }],
-    },
-  ],
-};
+	// 1. Deterministic build_id on /__mixtape__/api/status and /@t3code/desktop-frontend watch SSE.
+	buildID := BuildID()
+	if len(buildID) != 16 {
+		t.Fatalf("BuildID() = %q, want 16-char hex", buildID)
+	}
+	if BuildID() != buildID {
+		t.Fatalf("BuildID() must be deterministic")
+	}
 
-const model = groupBoardWork(board, { nowMs: Date.parse("2026-12-20T02:00:00Z") });
-const workingIds = model.groups.working.map((it) => it.threadId);
-assert.deepEqual(
-  workingIds,
-  ["thr-waiting-children", "thr-waiting", "thr-completed-subagents", "thr-unsettled-idle"],
-  "waiting/waiting_for_children/running-subagents threads must land in groups.working at rank 2 ahead of unsettled idle rank 3",
-);
-assert.deepEqual(
-  model.groups.done.map((it) => it.threadId),
-  ["thr-completed-clean"],
-  "completed thread without running subagents must remain in groups.done",
-);
-assert.deepEqual(
-  model.groups.mergedAwaitingDeploy.map((it) => it.threadId),
-  ["thr-merged-unsettled"],
-  "Merged != Done invariant must still hold for merged PR threads",
-);
-assert.equal(model.groups.readyForReview.length, 0);
-`
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	//nolint:gosec // G204: test invokes local node binary with fixed inline module script and checked-in asset path.
-	cmd := exec.CommandContext(ctx, nodeBin, "--input-type=module", "-e", script, absCore)
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("overlay-core.js groupBoardWork test failed: %v\n%s", err, string(out))
+	stReq := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "http://127.0.0.1:47391/__mixtape__/api/status", nil)
+	stReq.Host = "127.0.0.1:47391"
+	stReq.Header.Set("Origin", T3DesktopOrigin)
+	stReq.Header.Set("Authorization", "Bearer "+id.APIToken().Expose())
+	stRec := httptest.NewRecorder()
+	handler.ServeHTTP(stRec, stReq)
+	if stRec.Code != http.StatusOK {
+		t.Fatalf("GET /__mixtape__/api/status: %d %s", stRec.Code, stRec.Body.String())
+	}
+	var stJSON map[string]any
+	if unmErr := json.Unmarshal(stRec.Body.Bytes(), &stJSON); unmErr != nil {
+		t.Fatalf("unmarshal status: %v", unmErr)
+	}
+	if stJSON["build_id"] != buildID {
+		t.Fatalf("status build_id = %v, want %q", stJSON["build_id"], buildID)
+	}
+
+	// Watch SSE includes build_id in ready event.
+	srv := httptest.NewServer(handler)
+	defer srv.Close()
+	_, portStr, splitErr := net.SplitHostPort(srv.Listener.Addr().String())
+	if splitErr != nil {
+		t.Fatalf("split host/port: %v", splitErr)
+	}
+	var boundPort uint16
+	if _, scanErr := fmt.Sscanf(portStr, "%d", &boundPort); scanErr != nil {
+		t.Fatalf("parse port: %v", scanErr)
+	}
+	st.SetPort(boundPort)
+
+	watchCtx, watchCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer watchCancel()
+	watchReq, err := http.NewRequestWithContext(watchCtx, http.MethodGet, srv.URL+DesktopFrontendWatchPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	watchReq.Header.Set(DesktopFrontendHeader, strings.Repeat("a", 32))
+	watchResp, err := http.DefaultClient.Do(watchReq)
+	if err != nil {
+		t.Fatalf("watch GET: %v", err)
+	}
+	defer closeQuietly(watchResp.Body)
+	scanner := bufio.NewScanner(watchResp.Body)
+	var watchLines []string
+	for scanner.Scan() {
+		line := scanner.Text()
+		watchLines = append(watchLines, line)
+		if strings.Contains(line, buildID) {
+			break
+		}
+		if len(watchLines) > 10 {
+			break
+		}
+	}
+	watchCancel()
+	if !strings.Contains(strings.Join(watchLines, "\n"), buildID) {
+		t.Fatalf("watch SSE missing build_id %q, got:\n%s", buildID, strings.Join(watchLines, "\n"))
+	}
+
+	// 2. GET /__mixtape__/board renders full v2 Work Board HTML (chromeless, strict CSP + frame-ancestors, signed).
+	challenge := strings.Repeat("b", 32)
+	boardReq := httptest.NewRequestWithContext(context.Background(), http.MethodGet, fmt.Sprintf("http://127.0.0.1:%d/__mixtape__/board?embed=1&theme=dark", boundPort), nil)
+	boardReq.Host = fmt.Sprintf("127.0.0.1:%d", boundPort)
+	boardReq.Header.Set(DesktopFrontendHeader, challenge)
+	boardRec := httptest.NewRecorder()
+	handler.ServeHTTP(boardRec, boardReq)
+	if boardRec.Code != http.StatusOK {
+		t.Fatalf("GET /__mixtape__/board: %d %s", boardRec.Code, boardRec.Body.String())
+	}
+	body := boardRec.Body.String()
+	csp := boardRec.Header().Get("Content-Security-Policy")
+	for _, wantCSP := range []string{
+		"style-src 'self'",
+		"script-src 'self'",
+		"frame-ancestors 'self' t3code://app t3code-dev://app http://127.0.0.1:* http://localhost:*",
+	} {
+		if !strings.Contains(csp, wantCSP) {
+			t.Errorf("/__mixtape__/board CSP missing %q, got %q", wantCSP, csp)
+		}
+	}
+	if boardRec.Header().Get(DesktopFrontendProof) == "" {
+		t.Errorf("expected ML-DSA-44 response proof header on /__mixtape__/board")
+	}
+	for _, wantHTML := range []string{
+		`<html lang="en" class="board-embed" data-theme="dark">`,
+		`data-board-embed="1"`,
+		`data-board-events-url="/__mixtape__/board/events"`,
+		`Needs you`,
+		`Running`,
+		`Done`,
+		`data-board-new-chat`,
+		`/__mixtape__/static/`,
+	} {
+		if !strings.Contains(body, wantHTML) {
+			t.Errorf("/__mixtape__/board HTML missing %q", wantHTML)
+		}
+	}
+	for _, forbid := range []string{`id="nav-rail"`, `class="mobile-bar"`, `style=`} {
+		if strings.Contains(body, forbid) {
+			t.Errorf("/__mixtape__/board HTML must not contain %q", forbid)
+		}
+	}
+
+	// 3. GET /__mixtape__/static/<ver>/board.js serves immutable embedded webviews assets.
+	boardJSAsset := webviews.LookupAsset("board.js")
+	if boardJSAsset == nil {
+		t.Fatalf("missing board.js asset")
+	}
+	staticURL := fmt.Sprintf("http://127.0.0.1:%d/__mixtape__%s", boundPort, boardJSAsset.URL)
+	staticReq := httptest.NewRequestWithContext(context.Background(), http.MethodGet, staticURL, nil)
+	staticReq.Host = fmt.Sprintf("127.0.0.1:%d", boundPort)
+	staticRec := httptest.NewRecorder()
+	handler.ServeHTTP(staticRec, staticReq)
+	if staticRec.Code != http.StatusOK {
+		t.Fatalf("GET %s: %d", staticURL, staticRec.Code)
+	}
+	if cc := staticRec.Header().Get("Cache-Control"); cc != webviews.CacheImmutable {
+		t.Errorf("static Cache-Control = %q, want %q", cc, webviews.CacheImmutable)
+	}
+	if !strings.Contains(staticRec.Body.String(), "mixtape-board:action") {
+		t.Errorf("served board.js missing postMessage bridge")
+	}
+
+	// 4. GET /__mixtape__/board/events emits state frame with gen and build_id.
+	evCtx, evCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer evCancel()
+	evReq, err := http.NewRequestWithContext(evCtx, http.MethodGet, srv.URL+OverlayBoardEventsPath, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evResp, err := http.DefaultClient.Do(evReq)
+	if err != nil {
+		t.Fatalf("board events GET: %v", err)
+	}
+	defer closeQuietly(evResp.Body)
+	evScan := bufio.NewScanner(evResp.Body)
+	var evLines []string
+	for evScan.Scan() {
+		line := evScan.Text()
+		evLines = append(evLines, line)
+		if strings.HasPrefix(line, "data:") {
+			break
+		}
+	}
+	evCancel()
+	evJoined := strings.Join(evLines, "\n")
+	if !strings.Contains(evJoined, "event: state") || !strings.Contains(evJoined, buildID) {
+		t.Fatalf("board events SSE missing state/build_id, got:\n%s", evJoined)
+	}
+
+	// 5. RefreshHerdrOverlayIfInstalledWithEnv refreshes stale files when installed, no-ops when absent.
+	env := ThemeEnv{
+		Home:         home,
+		HerdrAppHome: filepath.Join(home, ".config", "herdr-app"),
+	}
+	if refreshed, rErr := RefreshHerdrOverlayIfInstalledWithEnv(env); rErr != nil || refreshed {
+		t.Fatalf("expected no-op when Herdr overlay not installed, got (%v, %v)", refreshed, rErr)
+	}
+	modDir := herdrOverlayModDir(env)
+	if mkErr := os.MkdirAll(modDir, 0o750); mkErr != nil {
+		t.Fatal(mkErr)
+	}
+	for _, f := range HerdrOverlayFiles {
+		if wErr := os.WriteFile(filepath.Join(modDir, f.Name), []byte("old"), 0o600); wErr != nil {
+			t.Fatal(wErr)
+		}
+	}
+	if refreshed, rErr := RefreshHerdrOverlayIfInstalledWithEnv(env); rErr != nil || !refreshed {
+		t.Fatalf("expected Herdr overlay refresh to succeed, got (%v, %v)", refreshed, rErr)
+	}
+	gotCore, err := os.ReadFile(filepath.Join(modDir, "overlay-core.js")) // #nosec G304 -- test temp dir path
+	if err != nil || string(gotCore) != OverlayCoreJS {
+		t.Fatalf("expected refreshed overlay-core.js to match embedded asset")
+	}
+
+	// 6. Verify overlay.js mounts the shared iframe host (retired duplicate v1 board renderer).
+	if !strings.Contains(OverlayJSTemplate, "/__mixtape__/board?embed=1") {
+		t.Errorf("overlay.js must embed /__mixtape__/board?embed=1")
+	}
+	if strings.Contains(OverlayJSTemplate, "groupBoardWork") {
+		t.Errorf("overlay.js must not reference retired v1 groupBoardWork helper")
 	}
 }
 
