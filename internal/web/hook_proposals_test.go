@@ -157,6 +157,86 @@ func TestPendingHookProposalsRenderAndModeApproval(t *testing.T) {
 		if strings.Contains(body, `aria-label="Approve and enable hook broken-guard"`) {
 			t.Errorf("GET %s should not render Approve button for blocked proposal broken-guard", route)
 		}
+
+		// Verify top-of-drawer action placement and zero duplicate bottom buttons for each proposal.
+		extractDrawer := func(propID string) string {
+			t.Helper()
+			marker := `data-proposal-id="` + propID + `"`
+			start := strings.Index(body, marker)
+			if start < 0 {
+				t.Fatalf("GET %s missing proposal %s", route, propID)
+			}
+			rest := body[start:]
+			drawerStart := strings.Index(rest, `<div class="drawer">`)
+			drawerEnd := strings.Index(rest, `</details>`)
+			if drawerStart < 0 || drawerEnd < 0 || drawerEnd <= drawerStart {
+				t.Fatalf("GET %s malformed drawer for proposal %s", route, propID)
+			}
+			return rest[drawerStart:drawerEnd]
+		}
+
+		for _, tc := range []struct {
+			id      string
+			name    string
+			hasDiff bool
+		}{
+			{id: newProp.ID, name: "fresh-guard", hasDiff: false},
+			{id: editProp.ID, name: "existing-guard", hasDiff: true},
+		} {
+			drawer := extractDrawer(tc.id)
+			if strings.Contains(drawer, `drawer-foot`) {
+				t.Errorf("GET %s %s drawer must not contain bottom drawer-foot", route, tc.name)
+			}
+			if got := strings.Count(drawer, `drawer-head proposal-actions`); got != 1 {
+				t.Errorf("GET %s %s drawer-head count = %d, want 1", route, tc.name, got)
+			}
+			if got := strings.Count(drawer, `Approve &amp; Enable`); got != 1 {
+				t.Errorf("GET %s %s Approve & Enable count = %d, want 1", route, tc.name, got)
+			}
+			if got := strings.Count(drawer, `Approve Paused`); got != 1 {
+				t.Errorf("GET %s %s Approve Paused count = %d, want 1", route, tc.name, got)
+			}
+			if got := strings.Count(drawer, `aria-label="Reject hook `+tc.name+`"`); got != 1 {
+				t.Errorf("GET %s %s Reject count = %d, want 1", route, tc.name, got)
+			}
+			idxHead := strings.Index(drawer, `<div class="drawer-head proposal-actions">`)
+			idxEnable := strings.Index(drawer, `Approve &amp; Enable`)
+			idxPaused := strings.Index(drawer, `Approve Paused`)
+			idxReject := strings.Index(drawer, `aria-label="Reject hook `+tc.name+`"`)
+			idxFacts := strings.Index(drawer, `<dl class="facts">`)
+			idxCode := strings.Index(drawer, `class="ink-block wrap proposal-code"`)
+			if idxHead < 0 || idxHead >= idxEnable || idxEnable >= idxPaused || idxPaused >= idxReject || idxReject >= idxFacts || idxFacts >= idxCode {
+				t.Errorf("GET %s %s action ordering invalid: head=%d enable=%d paused=%d reject=%d facts=%d code=%d",
+					route, tc.name, idxHead, idxEnable, idxPaused, idxReject, idxFacts, idxCode)
+			}
+			if tc.hasDiff {
+				idxDiff := strings.Index(drawer, `Changes against live hook`)
+				if idxReject >= idxFacts || idxFacts >= idxDiff || idxDiff >= idxCode {
+					t.Errorf("GET %s %s diff ordering invalid: reject=%d facts=%d diff=%d code=%d",
+						route, tc.name, idxReject, idxFacts, idxDiff, idxCode)
+				}
+			}
+		}
+
+		brokenDrawer := extractDrawer(brokenProp.ID)
+		if strings.Contains(brokenDrawer, `drawer-foot`) {
+			t.Errorf("GET %s broken-guard drawer must not contain bottom drawer-foot", route)
+		}
+		if strings.Contains(brokenDrawer, `<div class="row-actions">`) {
+			t.Errorf("GET %s broken-guard blocked drawer must not render empty row-actions", route)
+		}
+		if got := strings.Count(brokenDrawer, `aria-label="Reject hook broken-guard"`); got != 1 {
+			t.Errorf("GET %s broken-guard Reject count = %d, want 1", route, got)
+		}
+		idxHead := strings.Index(brokenDrawer, `<div class="drawer-head proposal-actions">`)
+		idxReject := strings.Index(brokenDrawer, `aria-label="Reject hook broken-guard"`)
+		idxBlocked := strings.Index(brokenDrawer, `hook.toml isn&#39;t valid`)
+		idxFacts := strings.Index(brokenDrawer, `<dl class="facts">`)
+		idxCode := strings.Index(brokenDrawer, `class="ink-block wrap proposal-code"`)
+		if idxHead < 0 || idxHead >= idxReject || idxReject >= idxBlocked || idxBlocked >= idxFacts || idxFacts >= idxCode {
+			t.Errorf("GET %s broken-guard ordering invalid: head=%d reject=%d blocked=%d facts=%d code=%d",
+				route, idxHead, idxReject, idxBlocked, idxFacts, idxCode)
+		}
 	}
 
 	// Invalid mode must return 400 Bad Request and leave proposal untouched.

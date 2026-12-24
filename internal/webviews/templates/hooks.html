@@ -44,19 +44,19 @@
               <span class="chev" aria-hidden="true"></span>
             </summary>
             <div class="drawer">
-              <p class="problem-line">{{template "problem_icon.html" $}}<span>{{if .Blocked}}{{.Blocked}}{{else}}Hook details could not be parsed.{{end}}</span></p>
-              {{range .Code}}
-              <p class="drawer-note mono">{{breakable .Path}}</p>
-              <pre class="ink-block wrap proposal-code">{{.Text}}</pre>
-              {{end}}
               {{if $.Page.SignedIn}}
-              <div class="drawer-foot proposal-actions">
-                <form class="inline-form" method="post" action="/proposals/{{.ID}}/decline">
+              <div class="drawer-head proposal-actions">
+                <form class="inline-form proposal-reject" method="post" action="/proposals/{{.ID}}/decline">
                   <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
                   <input type="hidden" name="back" value="{{$.PendingHooks.Back}}">
                   <button class="button-plain button-small danger" type="submit" aria-label="Reject hook {{.Title}}">Reject</button>
                 </form>
               </div>
+              {{end}}
+              <p class="problem-line">{{template "problem_icon.html" $}}<span>{{if .Blocked}}{{.Blocked}}{{else}}Hook details could not be parsed.{{end}}</span></p>
+              {{range .Code}}
+              <p class="drawer-note mono">{{breakable .Path}}</p>
+              <pre class="ink-block wrap proposal-code">{{.Text}}</pre>
               {{end}}
             </div>
           </details>
