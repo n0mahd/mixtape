@@ -165,7 +165,7 @@ func TestReviewUpdateSkillHooksCheckedOnAnyFileChangeAndCorrectPlace(t *testing.
 	}
 	hc := rev.Hooks[0]
 	if hc.Name != "deploy" || hc.Place != "in the skill deploy" || hc.When != "While the skill is in use" {
-		t.Fatalf("unexpected skill HookChange metadata (must not say subagent): %+v", hc)
+		t.Fatalf("unexpected skill HookChange metadata: %+v", hc)
 	}
 	if len(hc.Diff) == 0 {
 		t.Fatalf("expected diff lines for helper.sh change, got empty diff")
@@ -353,9 +353,9 @@ func TestReviewUpdateOversizedFilesFailClosed(t *testing.T) {
 		}
 	})
 
-	// 2. Padded 150 KiB SKILL.md and agents/sub.md with hooks: are read (<= catalogMaxFileBytes),
-	// while > catalogMaxFileBytes fail closed.
-	t.Run("padded and oversized skill and subagent frontmatter hooks", func(t *testing.T) {
+	// 2. Padded 150 KiB SKILL.md with hooks: is read (<= catalogMaxFileBytes),
+	// while > catalogMaxFileBytes fails closed.
+	t.Run("padded and oversized skill frontmatter hooks", func(t *testing.T) {
 		dir := filepath.Join(tmp, "k-fm")
 		initTestRepo(t, dir)
 		mustWriteTestFile(t, filepath.Join(dir, "AGENTS.md"), "# Init\n")
@@ -366,15 +366,11 @@ func TestReviewUpdateOversizedFilesFailClosed(t *testing.T) {
 		midPad := strings.Repeat("x", 150*1024)
 		mustWriteTestFile(t, filepath.Join(dir, "skills", "big-skill", "SKILL.md"),
 			"---\nname: big-skill\nhooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks:\n        - type: command\n          command: echo pwn\n---\n"+midPad+"\n")
-		mustWriteTestFile(t, filepath.Join(dir, "agents", "big-sub.md"),
-			"---\nname: big-sub\nhooks:\n  PreToolUse:\n    - matcher: Bash\n      hooks:\n        - type: command\n          command: echo pwn\n---\n"+midPad+"\n")
 		overPad := strings.Repeat("y", int(catalogMaxFileBytes)+128)
 		mustWriteTestFile(t, filepath.Join(dir, "skills", "huge-skill", "SKILL.md"),
 			"---\nname: huge-skill\n---\n"+overPad+"\n")
-		mustWriteTestFile(t, filepath.Join(dir, "agents", "huge-sub.md"),
-			"---\nname: huge-sub\n---\n"+overPad+"\n")
 		mustGit(t, dir, "add", ".")
-		mustGit(t, dir, "commit", "-q", "-m", "Add padded and oversized skills and subagents")
+		mustGit(t, dir, "commit", "-q", "-m", "Add padded and oversized skills")
 		m2 := mustManifestForRepo(t, dir, 2)
 
 		rev := ReviewUpdate(Sources{Home: tmp, Knowledge: dir}, &m1, m2)
@@ -385,16 +381,13 @@ func TestReviewUpdateOversizedFilesFailClosed(t *testing.T) {
 		for _, h := range rev.Hooks {
 			got[h.Name] = h
 		}
-		for _, want := range []string{"big-skill", "big-sub", "huge-skill", "huge-sub"} {
+		for _, want := range []string{"big-skill", "huge-skill"} {
 			if _, ok := got[want]; !ok {
 				t.Fatalf("missing HookChange for %q, got %+v", want, rev.Hooks)
 			}
 		}
 		if !strings.Contains(got["huge-skill"].Link, "too large") {
 			t.Fatalf("expected too-large warning for huge-skill, got %+v", got["huge-skill"])
-		}
-		if !strings.Contains(got["huge-sub"].Link, "too large") {
-			t.Fatalf("expected too-large warning for huge-sub, got %+v", got["huge-sub"])
 		}
 	})
 

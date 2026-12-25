@@ -76,15 +76,6 @@ func (s *Server) handleOverviewInner(w http.ResponseWriter, r *http.Request) {
 			Href:   "/mcp",
 		},
 	}
-	if s.state.SubagentsEnabled() {
-		tiles = append(tiles, webviews.Tile{
-			Stripe: webviews.Stripe("/subagents"),
-			Label:  "Subagents",
-			Count:  len(store.ListSubagents(s.state.Sources.Knowledge)),
-			Detail: "Specialized helpers",
-			Href:   "/subagents",
-		})
-	}
 	if len(cat.Workspaces) > 0 {
 		tiles = append(tiles, webviews.Tile{
 			Stripe: "",
@@ -696,8 +687,6 @@ func buildProposalHomeNotices(waiting []hubapi.StoredProposal) []webviews.Notice
 					href = "/hooks#hook-proposals"
 				case "skill":
 					href = "/skills#skill-proposals"
-				case "subagent":
-					href = "/subagents#subagent-proposals"
 				case "instruction":
 					href = "/instructions#instruction-proposals"
 				}

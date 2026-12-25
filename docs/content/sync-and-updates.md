@@ -66,7 +66,7 @@ Mixtape checks quietly in the background for newer versions of Mixtape Desktop a
 
 Every paired machine keeps read-only local copies of its synced trees under `~/.local/share/mixtape/sources/`. If the hub is unreachable or your laptop is offline:
 
-- **Mixtape Desktop stays browsable offline:** paired Mixtape Desktop opens **Home**, **Skills**, **Instructions**, **Memory**, **Hooks**, **MCP**, **Subagents**, **Artifacts**, and **This machine** straight from local synced files. Trying to open a live-only page or edit while disconnected shows a calm **Back to Local Mixtape** recovery card instead of a dead error page, and open local views refresh automatically as soon as `mxtp` syncs again.
+- **Mixtape Desktop stays browsable offline:** paired Mixtape Desktop opens **Home**, **Skills**, **Instructions**, **Memory**, **Hooks**, **MCP**, **Artifacts**, and **This machine** straight from local synced files. Trying to open a live-only page or edit while disconnected shows a calm **Back to Local Mixtape** recovery card instead of a dead error page, and open local views refresh automatically as soon as `mxtp` syncs again.
 - All installed agents keep using their linked skills, instructions, hooks, and local MCP servers without interruption.
 - `mxtp` makes no changes and prints nothing once an outage has been reported.
 - Proposals made via Local Mixtape wait in `~/.local/state/mixtape-client/outbox/` and flush automatically when connectivity returns.

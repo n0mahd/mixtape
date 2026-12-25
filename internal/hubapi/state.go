@@ -89,7 +89,6 @@ func (a Access) AllowsTailscale(r *http.Request) (bool, error) {
 type Settings struct {
 	PushAfterSave bool `json:"push_after_save"`
 	Cookies       bool `json:"cookies"`
-	Subagents     bool `json:"subagents"`
 }
 
 // Writer holds everything a writable hub needs (passkeys, sessions, CLI tokens,
@@ -701,11 +700,6 @@ func (s *State) ArtifactsActive() artifacts.ArtifactStore {
 		return nil
 	}
 	return s.Artifacts
-}
-
-// SubagentsEnabled reports whether the opt-in Subagents feature is turned on.
-func (s *State) SubagentsEnabled() bool {
-	return s != nil && s.Writer != nil && s.Writer.Settings().Subagents
 }
 
 // LoadGateway reloads the MCP gateway's servers strictly from the latest stored

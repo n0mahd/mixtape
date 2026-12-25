@@ -121,36 +121,17 @@ func TestMemoryWikiLinksAndPage(t *testing.T) {
 }
 
 func TestDefinitionRunsByItself(t *testing.T) {
-	def := Definition{
-		Fields: map[string]string{
-			"name":        "helper",
-			"description": "Runs shell commands",
-		},
-		Tools: map[string][]string{
-			"tools": {"Bash", "Read"},
-		},
-	}
-	reasons := def.RunsByItself(DefAgent)
-	if len(reasons) == 0 {
-		t.Fatalf("expected agent with Bash tool to report runs-by-itself reason")
-	}
-	safe := Definition{
-		Fields: map[string]string{
-			"name":        "reader",
-			"description": "Read-only",
-		},
-		Tools: map[string][]string{
-			"tools": {"Read"},
-		},
-	}
-	if got := safe.RunsByItself(DefAgent); len(got) != 0 {
-		t.Fatalf("expected safe agent to have no runs-by-itself reasons, got %+v", got)
-	}
 	cmd := Definition{
 		Body: "Run !`git status` right now.\n",
 	}
 	if got := cmd.RunsByItself(DefCommand); len(got) == 0 {
 		t.Fatalf("expected command with !`...` to report runs-by-itself reason")
+	}
+	safe := Definition{
+		Body: "Plain prompt without shell commands.\n",
+	}
+	if got := safe.RunsByItself(DefCommand); len(got) != 0 {
+		t.Fatalf("expected safe command to have no runs-by-itself reasons, got %+v", got)
 	}
 }
 
@@ -958,5 +939,53 @@ func TestReportUnmarshalAgentsDiscoveredSanitizationAndForwardCompat(t *testing.
 	}
 	if len(repMany.AgentsDiscovered) != agents.MaxDiscoveredAgentsPerMachine {
 		t.Fatalf("len(AgentsDiscovered) = %d, want cap %d", len(repMany.AgentsDiscovered), agents.MaxDiscoveredAgentsPerMachine)
+	}
+}
+
+func TestRetiredSubagentsCompat(t *testing.T) {
+	// 1. Keep.UnmarshalJSON silently drops legacy subagent:* and agent:* entries while keeping valid ones.
+	var keep Keep
+	if err := json.Unmarshal([]byte(`{"items":["subagent:~/.claude/agents/a.md","agent:~/.codex/agents/b.toml","skill:~/.claude/skills/keep-me"]}`), &keep); err != nil {
+		t.Fatalf("Keep.UnmarshalJSON: %v", err)
+	}
+	if len(keep.Items) != 1 || keep.Items[0] != "skill:~/.claude/skills/keep-me" {
+		t.Fatalf("Keep.Items = %v, want only skill:~/.claude/skills/keep-me", keep.Items)
+	}
+
+	// 2. ProposalKind.UnmarshalJSON rejects retired "subagent".
+	var kind ProposalKind
+	if err := json.Unmarshal([]byte(`"subagent"`), &kind); err == nil {
+		t.Fatalf("ProposalKind.UnmarshalJSON accepted retired kind %q", kind)
+	}
+
+	// 3. Report.UnmarshalJSON silently ignores legacy agents_from_mixtape and subagents_outside.
+	legacyReport := `{
+		"release": 4,
+		"at": 1700000123,
+		"harnesses": [{
+			"kind": "claude-code",
+			"present": true,
+			"skills_from_mixtape": 2,
+			"skills_outside": 0,
+			"broken": 0,
+			"instructions": "linked",
+			"agents_from_mixtape": 3,
+			"subagents_outside": [{"key":"subagent:~/.claude/agents/r.md","name":"r","shown":"~/.claude/agents/r.md"}]
+		}],
+		"problems": []
+	}`
+	var rep Report
+	if err := json.Unmarshal([]byte(legacyReport), &rep); err != nil {
+		t.Fatalf("Report.UnmarshalJSON with legacy subagent fields: %v", err)
+	}
+	if len(rep.Harnesses) != 1 || rep.Harnesses[0].SkillsFromMixtape != 2 {
+		t.Fatalf("unexpected decoded report: %+v", rep.Harnesses)
+	}
+	reEncoded, err := json.Marshal(rep)
+	if err != nil {
+		t.Fatalf("marshal report: %v", err)
+	}
+	if strings.Contains(string(reEncoded), "subagents_outside") || strings.Contains(string(reEncoded), "agents_from_mixtape") {
+		t.Fatalf("re-encoded report leaked retired subagent fields: %s", string(reEncoded))
 	}
 }

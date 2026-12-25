@@ -154,14 +154,11 @@ for (const width of [412, 390, 360, 320]) {
   });
 }
 
-test("the mobile drawer shows all 12 items cleanly (Subagents + Cookies + Artifacts enabled) at 390px and 320px", async ({ owner }, info) => {
+test("the mobile drawer shows all 13 items cleanly (Cookies + Artifacts enabled) at 390px and 320px", async ({ owner }, info) => {
   test.skip(info.project.name !== "phone", "mobile drawer full-menu check");
   const full = info.project.use.viewport;
   try {
-    // Turn on Subagents, Cookies (passkey confirm), and Artifacts in Settings so all optional sections appear.
-    await owner.goto("/settings#subagents");
-    await owner.locator("#subagents").getByRole("switch", { name: /Subagents/ }).click();
-    await expect(owner.locator("#subagents").getByRole("switch", { name: /Subagents/ })).toHaveAttribute("aria-checked", "true");
+    // Turn on Cookies (passkey confirm) and Artifacts in Settings so all optional sections appear.
     await owner.goto("/cookies");
     await owner.getByRole("button", { name: "Turn on…" }).click();
     await expect(owner.getByRole("heading", { name: "Machines", level: 2 })).toBeVisible();
@@ -172,7 +169,7 @@ test("the mobile drawer shows all 12 items cleanly (Subagents + Cookies + Artifa
     await owner.goto("/skills");
     await settle(owner);
     const rail = owner.locator("#nav-rail");
-    await expect(rail.locator(".nav > li")).toHaveCount(9);
+    await expect(rail.locator(".nav > li")).toHaveCount(10);
 
     for (const [width, height] of [
       [390, 844],
@@ -189,7 +186,7 @@ test("the mobile drawer shows all 12 items cleanly (Subagents + Cookies + Artifa
       await toggle.click();
       await expect(rail).toBeVisible();
       await expect.poll(() => rail.evaluate((el) => el.getBoundingClientRect().left)).toBeGreaterThanOrEqual(-1);
-      for (const name of ["Mixtape home", "Skills", "Instructions", "Memory", "Hooks", "MCP", "Subagents", "Cookies", "Machines", "Artifacts", "Settings", "Sign out"]) {
+      for (const name of ["Mixtape home", "Skills", "Instructions", "Memory", "Hooks", "MCP", "Cookies", "Machines", "Artifacts", "Settings", "Sign out"]) {
         const target = rail.getByRole(name === "Sign out" ? "button" : "link", { name });
         await target.scrollIntoViewIfNeeded();
         await expect(target, `${name} in drawer at ${width}px`).toBeVisible();

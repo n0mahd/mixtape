@@ -123,25 +123,6 @@ func (b *localUIBackend) MachineView(ctx context.Context) ui.MachineView {
 		})
 	}
 
-	for _, oa := range store.OutsideSubagentsForMachine(b.paths.Home, knowledgeDir, keep, machine) {
-		if oa.Kept || oa.State.Kind == store.SubagentStateSame {
-			continue
-		}
-		blocked := ""
-		if oa.State.Kind == store.SubagentStateBlocked {
-			blocked = oa.State.Reason
-		} else if oa.HasSecret {
-			blocked = "Holds what looks like a secret; remove the secret first"
-		}
-		mv.Found = append(mv.Found, ui.FoundRow{
-			Kind:    "Subagent",
-			Name:    oa.Name,
-			Detail:  oa.Shown,
-			Key:     oa.Key,
-			Blocked: blocked,
-		})
-	}
-
 	for _, oh := range store.ScanOutsideHooks(srcs, keep, machine) {
 		if oh.Kept || oh.Owner.Kind == store.HookOwnerMixtape {
 			continue

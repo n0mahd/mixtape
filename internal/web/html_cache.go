@@ -260,9 +260,6 @@ func (s *Server) buildHTMLCacheKey(r *http.Request, route string, signedIn bool,
 		if ws.Cookies {
 			bits |= 1 << 1
 		}
-		if ws.Subagents {
-			bits |= 1 << 2
-		}
 		if s.state.Writer.Signer != nil && s.state.Writer.Signer.HasKeys() {
 			bits |= 1 << 3
 		}

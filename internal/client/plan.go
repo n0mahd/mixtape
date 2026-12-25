@@ -786,7 +786,6 @@ func planDefs(home string, present []harness.Layout, desired Desired, plan *Plan
 		}
 	}
 	planDefSet(harness.DefKindCommand, harness.ReachCommands, desired.Commands, func(l harness.Layout) []string { return l.CommandDirs })
-	planDefSet(harness.DefKindAgent, harness.ReachAgents, desired.Subagents, func(l harness.Layout) []string { return l.AgentDirs })
 }
 
 func planMCP(home string, present []harness.Layout, mcp MCPDesired, managedRoots []string, stateDir string, cfgEdits *configComposer, plan *Plan) {

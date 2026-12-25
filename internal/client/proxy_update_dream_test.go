@@ -350,7 +350,6 @@ func TestAdminNounsDispatch(t *testing.T) {
 		{"memory", "list"},
 		{"hooks", "list"},
 		{"mcp", "list"},
-		{"subagents", "list"},
 		{"artifacts", "list"},
 		{"review", "list"},
 		{"proposals", "list"},

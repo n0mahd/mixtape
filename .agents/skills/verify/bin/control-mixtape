@@ -23,7 +23,6 @@ const DOCTOR_SCREENS = [
   "/hooks",
   "/mcp",
   "/mcp/activity",
-  "/subagents",
   "/agents",
   "/routines",
   "/cookies",

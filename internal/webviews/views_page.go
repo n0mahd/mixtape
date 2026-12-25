@@ -105,8 +105,6 @@ func Stripe(section string) string {
 		return "board"
 	case "/skills":
 		return "skills"
-	case "/subagents":
-		return "subagents"
 	case "/instructions":
 		return "instructions"
 	case "/memory":
@@ -434,8 +432,7 @@ func (p Page) TitleStripe() string {
 			return n.Stripe
 		}
 	}
-	if (p.Section == "/cookies" && p.Title == "Cookies") ||
-		(p.Section == "/subagents" && p.Title == "Subagents") {
+	if p.Section == "/cookies" && p.Title == "Cookies" {
 		return Stripe(p.Section)
 	}
 	return ""

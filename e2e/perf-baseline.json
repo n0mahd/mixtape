@@ -66,21 +66,6 @@
         "fcp": 27,
         "load": 30
       },
-      "/subagents": {
-        "ttfb": 8,
-        "fcp": 64,
-        "load": 35
-      },
-      "/subagents/reviewer": {
-        "ttfb": 8,
-        "fcp": 30,
-        "load": 32
-      },
-      "/subagents/new": {
-        "ttfb": 4,
-        "fcp": 16,
-        "load": 18
-      },
       "/mcp": {
         "ttfb": 4,
         "fcp": 32,
@@ -187,21 +172,6 @@
         "ttfb": 3,
         "fcp": 32,
         "load": 20
-      },
-      "/subagents": {
-        "ttfb": 3,
-        "fcp": 28,
-        "load": 19
-      },
-      "/subagents/reviewer": {
-        "ttfb": 4,
-        "fcp": 18,
-        "load": 20
-      },
-      "/subagents/new": {
-        "ttfb": 4,
-        "fcp": 17,
-        "load": 19
       },
       "/mcp": {
         "ttfb": 3,

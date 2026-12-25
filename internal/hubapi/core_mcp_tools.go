@@ -119,14 +119,6 @@ func (s *State) DispatchCoreMCPTool(ctx context.Context, machine, name string, a
 		return s.toolListArtifactComments(machine, args)
 	case "reply_artifact_comment":
 		return s.toolReplyArtifactComment(machine, args)
-	case "list_subagents":
-		return s.toolListSubagents()
-	case "read_subagent":
-		return s.toolReadSubagent(args)
-	case "upsert_subagent":
-		return s.wrapWriteTool(s.opUpsertSubagent(agent, args))
-	case "delete_subagent":
-		return s.wrapWriteTool(s.opDeleteSubagent(agent, args))
 	case "board_status", "board_read_context", "board_actions", "board_reply", "board_workflow_action":
 		return s.dispatchBoardMCPTool(name, args)
 	default:
@@ -380,17 +372,11 @@ func (s *State) toolMixtapeStatus() ToolOutcome {
 			latestUpdate = &n
 		}
 	}
-	subEnabled := s.SubagentsEnabled()
-	subCount := 0
-	if subEnabled {
-		subCount = len(store.ListSubagents(s.Sources.Knowledge))
-	}
 	return toolOK(map[string]any{
 		"hub_name":          s.HubName,
 		"hub_url":           origin,
 		"latest_update":     latestUpdate,
 		"artifacts_enabled": s.ArtifactsActive() != nil,
-		"subagents_enabled": subEnabled,
 		"counts": map[string]any{
 			"skills": map[string]any{
 				"total":   len(cat.Skills),
@@ -401,7 +387,6 @@ func (s *State) toolMixtapeStatus() ToolOutcome {
 			"instructions": len(cat.Instructions),
 			"memory":       storeMem,
 			"hooks":        len(cat.Hooks),
-			"subagents":    subCount,
 			"mcp_servers": map[string]any{
 				"local":   len(cat.MCPServers),
 				"gateway": len(cat.MCPGateway),
@@ -1122,51 +1107,6 @@ func (s *State) toolListReviewItems() ToolOutcome {
 		})
 	}
 
-	for _, sa := range snap.Outside.Subagents {
-		if sa.Kept || sa.State.Kind == store.SubagentStateSame {
-			continue
-		}
-		fix := "bring_in"
-		how := "bring_in copies it into Mixtape for every agent that has subagents."
-		var id any = "subagent:" + sa.Name
-		switch sa.State.Kind {
-		case store.SubagentStateNew:
-			if sa.HasSecret {
-				fix = "owner"
-				how = "Holds what looks like a secret; secrets never go in git."
-				id = nil
-			} else if text, rerr := store.OutsideSubagentText(sa); rerr != nil {
-				fix = "owner"
-				how = rerr.Error()
-				id = nil
-			} else if _, msg, ok := checkAgentScan(AgentActor(s.HubName), sa.Shown, text); !ok {
-				fix = "owner"
-				how = msg
-				id = nil
-			}
-		case store.SubagentStateDiffers:
-			fix = "owner"
-			how = "Mixtape has a subagent of that name with other text; the owner compares them."
-			id = nil
-		case store.SubagentStateSame, store.SubagentStateBlocked:
-			fix = "owner"
-			how = sa.State.Reason
-			id = nil
-		default:
-			fix = "owner"
-			how = sa.State.Reason
-			id = nil
-		}
-		items = append(items, map[string]any{
-			"id":    id,
-			"kind":  "outside_subagent",
-			"name":  sa.Name,
-			"fix":   fix,
-			"where": sa.Shown,
-			"how":   how,
-		})
-	}
-
 	mixtapeMCP := s.reviewMixtapeMCPNames(snap.Catalog)
 	mcpByName := map[string][]store.OutsideServer{}
 	var mcpNames []string
@@ -1242,46 +1182,6 @@ func (s *State) toolListProposals() ToolOutcome {
 		})
 	}
 	return toolOK(map[string]any{"count": len(rows), "proposals": rows})
-}
-
-func (s *State) toolListSubagents() ToolOutcome {
-	if !s.SubagentsEnabled() {
-		return toolErr("subagents off", "Subagents is off on this hub; the owner can turn it on in Settings.")
-	}
-	list := store.ListSubagents(s.Sources.Knowledge)
-	rows := make([]map[string]any, 0, len(list))
-	for _, sa := range list {
-		desc := ""
-		if sa.Header != nil {
-			desc = sa.Header.Description
-		}
-		rows = append(rows, map[string]any{
-			"name":        sa.Name,
-			"description": desc,
-			"path":        sa.File,
-			"problem":     sa.Problem,
-		})
-	}
-	return toolOK(map[string]any{"count": len(rows), "subagents": rows})
-}
-
-func (s *State) toolReadSubagent(args map[string]any) ToolOutcome {
-	if !s.SubagentsEnabled() {
-		return toolErr("subagents off", "Subagents is off on this hub; the owner can turn it on in Settings.")
-	}
-	slug, err := kernel.NewSlug(strings.TrimSpace(strArg(args, "name")))
-	if err != nil {
-		return toolErr("invalid input", "Subagent name must be a valid slug.")
-	}
-	text, err := store.ReadSubagent(s.Sources.Knowledge, slug)
-	if err != nil {
-		return toolErr("not found", fmt.Sprintf("Subagent %s was not found.", slug))
-	}
-	return toolOK(map[string]any{
-		"name":    string(slug),
-		"path":    store.SubagentRel(slug),
-		"content": text,
-	})
 }
 
 // ---------------------------------------------------------------- Write & Proposal Tools (16)
@@ -1781,76 +1681,6 @@ func (s *State) opUpsertMemory(actor Actor, args map[string]any) (writeOpResult,
 	}}
 	outcome, cerr := CommitAs(s, actor, repos, func() error {
 		return store.WriteFileMode(root, rel, []byte(prepared), false)
-	})
-	if cerr != nil {
-		return writeOpResult{}, refusalFromChangeErr(cerr)
-	}
-	return writeOpResult{outcome: outcome, repo: "knowledge", files: []string{rel}}, nil
-}
-
-func (s *State) opUpsertSubagent(actor Actor, args map[string]any) (writeOpResult, *writeOpRefusal) {
-	if !s.SubagentsEnabled() {
-		return writeOpResult{}, &writeOpRefusal{reason: "subagents off", message: "Subagents is off on this hub; the owner can turn it on in Settings."}
-	}
-	slug, err := kernel.NewSlug(strings.TrimSpace(strArg(args, "name")))
-	if err != nil {
-		return writeOpResult{}, &writeOpRefusal{reason: "invalid input", message: "Subagent name must be a valid slug."}
-	}
-	contentRaw, hasContent := args["content"].(string)
-	if !hasContent {
-		return writeOpResult{}, &writeOpRefusal{reason: "invalid arguments", message: "`content` is required."}
-	}
-	prepared, err := catalog.PrepareEdit(contentRaw, true)
-	if err != nil {
-		return writeOpResult{}, &writeOpRefusal{reason: "invalid input", message: fmt.Sprintf("Invalid subagent content: %v.", err)}
-	}
-	if _, err := store.CheckSubagent(string(slug), prepared); err != nil {
-		return writeOpResult{}, &writeOpRefusal{reason: "invalid input", message: err.Error()}
-	}
-	rel := store.SubagentRel(slug)
-	if err := NoSecret(rel, prepared); err != nil {
-		return writeOpResult{}, &writeOpRefusal{reason: "secret detected", message: err.Error()}
-	}
-	if reason, msg, ok := checkAgentScan(actor, rel, prepared); !ok {
-		return writeOpResult{}, &writeOpRefusal{reason: reason, message: msg}
-	}
-	root := s.Sources.Knowledge
-	repos := []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    root,
-		Paths:   []string{rel},
-		Message: fmt.Sprintf("Update subagent %s", slug),
-	}}
-	outcome, cerr := CommitAs(s, actor, repos, func() error {
-		return store.WriteFileMode(root, rel, []byte(prepared), false)
-	})
-	if cerr != nil {
-		return writeOpResult{}, refusalFromChangeErr(cerr)
-	}
-	return writeOpResult{outcome: outcome, repo: "knowledge", files: []string{rel}}, nil
-}
-
-func (s *State) opDeleteSubagent(actor Actor, args map[string]any) (writeOpResult, *writeOpRefusal) {
-	if !s.SubagentsEnabled() {
-		return writeOpResult{}, &writeOpRefusal{reason: "subagents off", message: "Subagents is off on this hub; the owner can turn it on in Settings."}
-	}
-	slug, err := kernel.NewSlug(strings.TrimSpace(strArg(args, "name")))
-	if err != nil {
-		return writeOpResult{}, &writeOpRefusal{reason: "invalid input", message: "Subagent name must be a valid slug."}
-	}
-	rel := store.SubagentRel(slug)
-	if !store.SubagentExists(s.Sources.Knowledge, slug) {
-		return writeOpResult{}, &writeOpRefusal{reason: "not found", message: fmt.Sprintf("Subagent %s was not found.", slug)}
-	}
-	root := s.Sources.Knowledge
-	repos := []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    root,
-		Paths:   []string{rel},
-		Message: fmt.Sprintf("Delete subagent %s", slug),
-	}}
-	outcome, cerr := CommitAs(s, actor, repos, func() error {
-		return store.RemoveFile(root, rel)
 	})
 	if cerr != nil {
 		return writeOpResult{}, refusalFromChangeErr(cerr)
@@ -3616,45 +3446,6 @@ func (s *State) bringInOneStrayNote(actor Actor, snap *Snapshot, rest string) (s
 	return "", fmt.Sprintf("stray-note:%s isn't outside Mixtape any more, or can't come in plainly.", rest)
 }
 
-func (s *State) bringInOneSubagent(actor Actor, snap *Snapshot, name string) (string, string) {
-	for _, sa := range snap.Outside.Subagents {
-		if sa.Kept || sa.Name != name || sa.State.Kind != store.SubagentStateNew {
-			continue
-		}
-		if sa.HasSecret {
-			return "", "Holds what looks like a secret; secrets never go in git."
-		}
-		slug, serr := kernel.NewSlug(sa.Name)
-		if serr != nil {
-			return "", "Subagent name is not a valid slug."
-		}
-		text, rerr := store.OutsideSubagentText(sa)
-		if rerr != nil {
-			return "", rerr.Error()
-		}
-		if nerr := NoSecret(sa.Shown, text); nerr != nil {
-			return "", nerr.Error()
-		}
-		if _, msg, okScan := checkAgentScan(actor, sa.Shown, text); !okScan {
-			return "", msg
-		}
-		rel := store.SubagentRel(slug)
-		outcome, cerr := CommitAs(s, actor, []store.RepoChange{{
-			Kind:    catalog.RepoKnowledge{},
-			Root:    s.Sources.Knowledge,
-			Paths:   []string{rel},
-			Message: fmt.Sprintf("Bring subagent %s into Mixtape via MCP", slug),
-		}}, func() error {
-			return store.WriteFileMode(s.Sources.Knowledge, rel, []byte(text), false)
-		})
-		if cerr != nil {
-			return "", cerr.Error()
-		}
-		return outcome.SHA, ""
-	}
-	return "", fmt.Sprintf("subagent:%s isn't outside Mixtape any more, or can't come in plainly.", name)
-}
-
 func (s *State) bringInOneMCP(actor Actor, snap *Snapshot, name string) (string, string) {
 	mixtapeMCP := s.reviewMixtapeMCPNames(snap.Catalog)
 	if _, exists := mixtapeMCP[name]; exists {
@@ -3778,9 +3569,6 @@ func (s *State) toolBringIn(machine string, args map[string]any) ToolOutcome {
 			recordBring(id, sha, why)
 		case "stray-note":
 			sha, why := s.bringInOneStrayNote(actor, snap, rest)
-			recordBring(id, sha, why)
-		case "subagent":
-			sha, why := s.bringInOneSubagent(actor, snap, rest)
 			recordBring(id, sha, why)
 		case "mcp":
 			sha, why := s.bringInOneMCP(actor, snap, rest)

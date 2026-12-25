@@ -17,7 +17,7 @@ Mixtape runs as a single binary (`mxtp`): a private web hub (`mxtp hub`) over Ta
 
 ## Using Mixtape
 
-- [Skills, Subagents & Commands](https://docs.mxtp.dev/skills.md): Manage Global private, public, and project skills, per-agent switches, GitHub imports and auto-updates, subagents, and slash commands.
+- [Skills & Commands](https://docs.mxtp.dev/skills.md): Manage Global private, public, and project skills, per-agent switches, GitHub imports and auto-updates, and slash commands.
 - [Instruction Files](https://docs.mxtp.dev/instructions.md): Maintain one global AGENTS.md and per-project instruction files linked to each agent's native path without overwriting hand edits.
 - [Memory & Proposals](https://docs.mxtp.dev/memory.md): Store git-backed memory notes in your knowledge repo and bring notes written on other machines back through reviewed proposals.
 - [Hooks](https://docs.mxtp.dev/hooks.md): Define event-driven agent hooks once, carry their executable scripts safely across machines, and keep every front end under the same validation rules.
@@ -37,6 +37,6 @@ Mixtape runs as a single binary (`mxtp`): a private web hub (`mxtp hub`) over Ta
 ## Reference
 
 - [CLI Reference](https://docs.mxtp.dev/cli.md): Complete command reference for mxtp (local sync, Local Mixtape, remote hub management, and hub server commands).
-- [Supported Agents & File Paths](https://docs.mxtp.dev/harnesses.md): Exact home paths, skill folders, instruction files, hook formats, skill switches, MCP configs, and subagent/command support for every harness.
+- [Supported Agents & File Paths](https://docs.mxtp.dev/harnesses.md): Exact home paths, skill folders, instruction files, hook formats, skill switches, MCP configs, and slash command support for every harness.
 - [Security & Trust Model](https://docs.mxtp.dev/security.md): How Mixtape protects your agents, passkeys, git repos, MCP secrets, and client machines — and what its boundaries are.
 - [Troubleshooting](https://docs.mxtp.dev/troubleshooting.md): Practical fixes for hub installation, pairing errors, passkey issues, sync delays, saving refusals, and MCP sandbox problems.

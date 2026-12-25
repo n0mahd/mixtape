@@ -19,7 +19,7 @@ run the hub, so some of its safety is yours to provide (see "What you provide").
   passphrase (scrypt) or to an age recipient you hold elsewhere. Restoring needs that.
 - **No key goes in git.** One detector (`internal/core/secret/`) checks every value
   and every file Mixtape is asked to commit: `mcp.toml`, hooks and their scripts, skills
-  and their files, instruction files, memory notes and subagents, whether they come from
+  and their files, instruction files and memory notes, whether they come from
   the hub's pages, the `mxtp` CLI, the built-in MCP server or a machine's proposal. A
   line that looks like a key is refused, named by its line number, never repeated. It knows
   the shapes of the common providers' keys (GitHub, GitLab, Slack, AWS, Google, OpenAI,

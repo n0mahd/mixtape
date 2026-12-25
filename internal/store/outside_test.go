@@ -95,7 +95,7 @@ func TestSyncProjectInstructionBridgesPreservesUserClaudeMDAndAllInvariants(t *t
 	}
 }
 
-func TestOutsideSkillsHooksSubagentsAndT3Antigravity(t *testing.T) {
+func TestOutsideSkillsHooksAndT3Antigravity(t *testing.T) {
 	tmp := t.TempDir()
 	home := filepath.Join(tmp, "home")
 	knowledge := filepath.Join(home, "Knowledge")
@@ -473,9 +473,8 @@ func TestOutsideHooksLocalProjectReplacesMuseDefsNonSkillDirsAndT3Validation(t *
 	mustWriteTestFile(t, filepath.Join(projRoot, ".claude", "settings.local.json"), `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo proj-claude-local"}]}]}}`)
 	mustWriteTestFile(t, filepath.Join(projRoot, ".codex", "hooks.json"), `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo proj-codex"}]}]}}`)
 
-	// 5. Outside defs (slash command + subagent + managed command symlink that must be skipped).
+	// 5. Outside defs (slash command + managed command symlink that must be skipped).
 	mustWriteTestFile(t, filepath.Join(home, ".claude", "commands", "review.md"), "---\ndescription: Review\n---\nCheck diff.\n")
-	mustWriteTestFile(t, filepath.Join(home, ".codex", "agents", "auditor.toml"), "name = \"auditor\"\ndescription = \"Audit\"\ndeveloper_instructions = \"Check.\"\n")
 	if err := os.Symlink(filepath.Join(knowledge, "commands", "managed-cmd.md"), filepath.Join(home, ".claude", "commands", "managed-cmd.md")); err != nil {
 		t.Fatal(err)
 	}
@@ -574,15 +573,12 @@ func TestOutsideHooksLocalProjectReplacesMuseDefsNonSkillDirsAndT3Validation(t *
 		t.Fatalf("expected 6 outside hooks, got %d: %+v", len(out.Hooks), out.Hooks)
 	}
 
-	// Check Outside.Defs populated (review command + auditor agent; managed-cmd skipped).
-	if len(out.Defs) != 2 {
-		t.Fatalf("expected 2 outside defs, got %+v", out.Defs)
+	// Check Outside.Defs populated (review command; managed-cmd skipped).
+	if len(out.Defs) != 1 {
+		t.Fatalf("expected 1 outside def, got %+v", out.Defs)
 	}
 	if out.Defs[0].Kind != catalog.DefCommand || out.Defs[0].Name != "review" {
 		t.Fatalf("Defs[0] = %+v, want command review", out.Defs[0])
-	}
-	if out.Defs[1].Kind != catalog.DefAgent || out.Defs[1].Name != "auditor" {
-		t.Fatalf("Defs[1] = %+v, want agent auditor", out.Defs[1])
 	}
 
 	// Check IsClaudeNonSkillDir applied in both ScanOutside and ScanHarnesses.

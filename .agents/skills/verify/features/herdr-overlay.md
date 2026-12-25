@@ -14,7 +14,7 @@ None (client-side GPUI mod in `~/.config/herdr-app/mods/mixtape-overlay/` talkin
   - `mxtp herdr-overlay status [--json]` — strictly read-only; reports `herdr_detected`, `enabled`, `mod_installed`, `service`, `service_installed`, `listening`, `session_present`, `port`, `url`, and `look_integrated`.
 - **Shared runtime, tabs & security (`overlay-session.json` + `overlay-core.js`)**:
   - Reads the shared `0600` session file `~/.local/state/mixtape-client/run/overlay-session.json` (port + bearer token, retrying once on 401/network rotation) rather than storing any hub token in Herdr config.
-  - Shares `internal/overlay/assets/overlay-core.js` (single source of truth with T3 Code's `/__mixtape__/overlay-core.js`) and exposes up to **8 tabs** (`Skills` with per-agent and per-project `only_projects` toggles, `Instructions`, `Memory` with kind pills, `Hooks`, `MCP` with OAuth/secret connect links, feature-gated `Subagents` & `Artifacts` with `Promote vN`, and `Review` single/batch import), Markdown detail views, header `Sync` / `Hub ↗`, and an offline **"Start Mixtape overlay"** recovery action.
+  - Shares `internal/overlay/assets/overlay-core.js` (single source of truth with T3 Code's `/__mixtape__/overlay-core.js`) and exposes up to **7 tabs** (`Skills` with per-agent and per-project `only_projects` toggles, `Instructions`, `Memory` with kind pills, `Hooks`, `MCP` with OAuth/secret connect links, feature-gated `Artifacts` with `Promote vN`, and `Review` single/batch import), Markdown detail views, header `Sync` / `Hub ↗`, and an offline **"Start Mixtape overlay"** recovery action.
   - Never modifies `~/.config/herdr-app/keys.json` or `~/.t3/userdata/desktop-settings.json`.
 - **Standalone vs Mixtape Look docked panel**:
   - Standalone (`mods/mixtape-overlay/`): opens on any Herdr layout from the Command Palette (`"Mixtape"`) or `herdr-app do mod.open --name mixtape-overlay`.
@@ -68,7 +68,7 @@ herdr-app shot "$OUT/look-panel-dark.png"
 Open **every** captured PNG via `read_file` and verify:
 - Zero JS/mod errors in `herdr-app check`.
 - Matte Tactile Studio surface parity (no glass sheen, checkerboard grain, or veil) in both Light and Dark themes.
-- Live tabs (Skills, Instructions, Memory, Hooks, MCP, optional Subagents/Artifacts, Review), counts, and cassette mark (`mark.svg`) render crisply with no clipped text or broken tab highlights.
+- Live tabs (Skills, Instructions, Memory, Hooks, MCP, optional Artifacts, Review), counts, and cassette mark (`mark.svg`) render crisply with no clipped text or broken tab highlights.
 - Disabling Herdr overlay while T3 Code overlay is enabled prints plain-text confirmation that the shared loopback service stayed running (backed internally by `DisableHerdrOutcome.kept_shared_service == true`; `disable` has no `--json` flag).
 
 ## Honesty fallback (no Herdr Desktop / no display)

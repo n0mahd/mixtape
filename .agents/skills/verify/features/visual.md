@@ -25,9 +25,6 @@ For non-Hub visual gates (all equally mandatory before marking a PR Ready or mer
 - `GET /hooks/new`
 - `GET /hooks/{scope}/{name}/edit`
 - `GET /mcp`
-- `GET /subagents`
-- `GET /subagents/{name}`
-- `GET /subagents/new`
 - `GET /machines`
 - `POST /machines/pair`
 - `GET /settings`
@@ -40,21 +37,20 @@ For non-Hub visual gates (all equally mandatory before marking a PR Ready or mer
 - Each screen in light and dark: front (Get started at 2 of 3), front on a new hub with no
   passkey (`front-first-run`), skills list, skills with a drawer open, skill detail,
   instructions list and detail, memory list, memory with Select on, the memory confirm page
-  (two notes), memory detail, hooks, `hook-new`, `hook-edit`, MCP, `subagents`,
-  `subagent-detail`, `subagent-new`, machines, machines with a pairing command, settings,
+  (two notes), memory detail, hooks, `hook-new`, `hook-edit`, MCP, machines, machines with a pairing command, settings,
   the edit page, Tidy up (shop's copy of pdf-tools), plus `/board` + `/` `.board-overview-banner` (`e2e/journeys/board.spec.mjs`) and the styled Tactile Studio **Not found** (`404`, `templates/not_found.html`) page (`internal/web/` + `control-mixtape` Light/Dark inspection).
 - Sign-in in each mode: passkey sign-in, setup link (`mxtp hub setup`), first run (no
   passkey, window open), closed (no passkey, window over).
 - Mobile top bar + collapsible left drawer (`<= 720px`, PR #81): collapsed by default on narrow
   viewports, full labels and theme switch inside the drawer when opened (plus Settings' phone-only `.segmented` Appearance switcher).
 - The System / Light / Dark switch: uses CSS `light-dark()` tokens alongside paired `@media (prefers-color-scheme: dark)` + `:root[data-theme="dark"]` overrides for `--ground` and `--*-shadow` tokens; each press sets `data-theme` on `<html>` (System removes it) and `aria-pressed`, the ground really changes (`#F5F2EB` ↔ `#0D0C10`), and the choice survives a reload and other pages (`localStorage` `mixtape.theme`). Dark picked and a dark device give identical colour tokens.
-- Structure: the Tactile Studio design's fixed points (204px brushed-plate left side banner with persistent cassette mark + `Alfa Slab One` wordmark, 3px five-colour top trim, 8 spectral nav stripe tokens `--stripe-{board,skills,instructions,memory,hooks,mcp,subagents,cookies}`, warm paper `#F5F2EB` / dark `#0D0C10` ground, `24px` uppercase `Alfa Slab One` mastheads / `24px` calm `Inter` `h1.detail-title`, beveled `linear-gradient` hardware-key buttons, 8px sheets, pill switches, segmented filters, red `!`) as computed styles at 1280px, plus zero machine-identity leaks.
+- Structure: the Tactile Studio design's fixed points (204px brushed-plate left side banner with persistent cassette mark + `Alfa Slab One` wordmark, 3px five-colour top trim, 7 spectral nav stripe tokens `--stripe-{board,skills,instructions,memory,hooks,mcp,cookies}`, warm paper `#F5F2EB` / dark `#0D0C10` ground, `24px` uppercase `Alfa Slab One` mastheads / `24px` calm `Inter` `h1.detail-title`, beveled `linear-gradient` hardware-key buttons, 8px sheets, pill switches, segmented filters, red `!`) as computed styles at 1280px, plus zero machine-identity leaks.
 
 ## How to get to it (user POV)
 The 204px left side banner (desktop) or collapsible left drawer opened from the mobile top bar (phone) for each section; Add a machine on Machines; `/signin` signed out; the setup link the hub prints; any unmatched browser URL for styled 404.
 
 ## Journeys
-- `e2e/journeys/visual/screens.spec.mjs`: `<screen> (<scheme>)` (covering all 20 screens including `hook-new`, `hook-edit`, `subagents`, `subagent-detail`, `subagent-new`), `front: first run (<scheme>)`, `skills with a drawer open`, `machines with a pairing command`, `sign-in: passkey`, `sign-in: setup link`, `sign-in: first run`, `sign-in: closed`.
+- `e2e/journeys/visual/screens.spec.mjs`: `<screen> (<scheme>)` (covering all 17 screens including `hook-new`, `hook-edit`), `front: first run (<scheme>)`, `skills with a drawer open`, `machines with a pairing command`, `sign-in: passkey`, `sign-in: setup link`, `sign-in: first run`, `sign-in: closed`.
 - `e2e/journeys/visual/theme.spec.mjs`: `System, Light and Dark each apply and are remembered (device in <light|dark>)`, `the theme switch is reachable and named on every width`, `Dark picked and a dark device give the same colours`.
 - `e2e/journeys/visual/structure.spec.mjs`: `the stylesheet has no @media nested in @media`, `desktop styles apply and no baselined screen leaks machine identity` (computed styles of known controls at 1280px in light mode — 204px brushed-plate left side banner, persistent rail `.brand-word` in `Alfa Slab One`, `24px` uppercase `Alfa Slab One` section `h1` and calm `Inter` `h1.detail-title`, beveled `linear-gradient` buttons, 8px sheets, pill switches, segmented filters, red `!`, plain notices — plus assertion that no screen leaks host/user/home/`world.root`).
 - `e2e/journeys/board.spec.mjs`: 5 non-baselined visual proof PNGs (`overview-banner-desktop-light.png` + `board-{desktop,phone}-{light,dark}.png`).

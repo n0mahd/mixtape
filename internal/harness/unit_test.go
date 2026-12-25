@@ -33,7 +33,6 @@ func TestLayoutAndClaudeProjectMemory(t *testing.T) {
 			all = append(all, l.HookConfig)
 		}
 		all = append(all, l.CommandDirs...)
-		all = append(all, l.AgentDirs...)
 		all = append(all, l.ProjectSkillDirs...)
 		all = append(all, l.ProjectInstructions...)
 		all = append(all, l.Marker)
@@ -50,7 +49,6 @@ func TestLayoutAndClaudeProjectMemory(t *testing.T) {
 			homePaths = append(homePaths, l.HookConfig)
 		}
 		homePaths = append(homePaths, l.CommandDirs...)
-		homePaths = append(homePaths, l.AgentDirs...)
 		for _, p := range homePaths {
 			if !strings.Contains(doc, "`"+p+"`") {
 				t.Fatalf("HARNESSES.md lacks %q", p)
@@ -240,7 +238,6 @@ func TestPlacementUnitSuite(t *testing.T) {
 
 	all5 := []Kind{HarnessClaudeCode, HarnessCodex, HarnessOpenCode, HarnessPi, HarnessAntigravity}
 	cmd4 := []Kind{HarnessClaudeCode, HarnessGrok, HarnessOpenCode, HarnessPi}
-	ag3 := []Kind{HarnessClaudeCode, HarnessCodex, HarnessGrok}
 	check(all5, all5, ReachHome, []string{".claude/skills", ".agents/skills", ".gemini/config/skills"}, nil)
 	check([]Kind{HarnessCodex, HarnessOpenCode}, []Kind{HarnessCodex}, ReachHome, []string{".codex/skills"}, nil)
 	check([]Kind{HarnessCodex, HarnessAmp}, []Kind{HarnessAmp}, ReachProject, []string{".claude/skills"}, nil)
@@ -249,7 +246,6 @@ func TestPlacementUnitSuite(t *testing.T) {
 	check(cmd4, cmd4, ReachCommands, []string{".claude/commands", ".config/opencode/commands", ".pi/agent/prompts"}, nil)
 	check(cmd4, []Kind{HarnessGrok}, ReachCommands, []string{".grok/commands"}, nil)
 	check(cmd4, []Kind{HarnessClaudeCode}, ReachCommands, []string{".claude/commands"}, []Kind{HarnessGrok})
-	check(ag3, ag3, ReachAgents, []string{".claude/agents", ".codex/agents"}, nil)
 
 	// Switch-off & own-dir cases.
 	p1 := presentLayouts(HarnessClaudeCode, HarnessCodex, HarnessAntigravity)

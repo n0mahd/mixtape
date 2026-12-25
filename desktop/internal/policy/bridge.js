@@ -501,14 +501,6 @@
       if (section === "hooks") {
         return n === 1;
       }
-      if (section === "subagents") {
-        if (n === 1) return true;
-        if (n === 2) {
-          var sub1 = asciiLower(parts[1]);
-          return sub1 !== "new" && sub1 !== "edit" && sub1 !== "delete" && sub1 !== "import";
-        }
-        return false;
-      }
       if (section === "agents") {
         if (n === 1) return true;
         if (n === 2) {

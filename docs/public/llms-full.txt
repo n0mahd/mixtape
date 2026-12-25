@@ -184,7 +184,6 @@ Your setup lives in one plain git repository (default `~/Knowledge`). You can ed
 | `skills/<name>/SKILL.md` | Global skills, one folder each, with any supporting files |
 | `memory/**/*.md` | Memory notes your agents read and write |
 | `hooks/<name>/` | Global hooks: `hook.toml`, `run.sh`, and carried scripts |
-| `agents/<name>.md` | Subagent definitions |
 | `commands/<name>.md` | Slash command definitions |
 | `mcp.toml` | Managed MCP server definitions (`local`, `hub`, `remote`) |
 | `mixtape/placements.toml` | Managed by Mixtape: per-agent switches, project limits, and skill auto-update settings |
@@ -594,7 +593,7 @@ It shuts down automatically after an hour of inactivity. Pass `--print` to print
 
 Mixtape Desktop (`Mixtape.app` on macOS, `mixtape-desktop` on Linux — shipped in every GitHub release and installed alongside `mxtp` by `https://mxtp.dev/install.sh`) gives you instant local-first browsing and seamless access to your Hub in a single native window with a persistent navigation rail and tray icon (**Synced**, **Syncing**, **Waiting**, **Attention**, **Not paired**). When paired, **This machine** (`/_desktop/this-machine`) renders natively inside the same window over a strictly origin- and path-scoped IPC bridge, and drives the real `mxtp` binary for every action on this machine.
 
-- **Instant local-first offline browsing**: once paired, Mixtape Desktop opens read-only synced pages (**Home**, **Skills**, **Instructions**, **Memory**, **Hooks**, **MCP**, **Subagents**, **Artifacts**, and **This machine**) directly from your machine's synced local copies — loading instantaneously and working 100% offline. Whenever `mxtp` finishes a sync in the background, open local pages refresh automatically.
+- **Instant local-first offline browsing**: once paired, Mixtape Desktop opens read-only synced pages (**Home**, **Skills**, **Instructions**, **Memory**, **Hooks**, **MCP**, **Artifacts**, and **This machine**) directly from your machine's synced local copies — loading instantaneously and working 100% offline. Whenever `mxtp` finishes a sync in the background, open local pages refresh automatically.
 - **Seamless switching to your Hub**: clicking a live-only page (**Board**, **Machines**, **Cookies**, or **Settings**), any **Edit** / **New** / **Manage** action, or **View live on Hub** switches smoothly inside the same window to your live Hub. If the Hub is unreachable or you are offline, Desktop shows a calm **Back to Local Mixtape** recovery card so you can return to browsing your local copies right away.
 - **Zero-terminal onboarding**: paste a `mixtape://pair?...` link or enter your Hub URL and pairing code, then press **Connect & Set Up**. If `mxtp` is not installed yet, Desktop downloads the verified binary from your Hub (SHA-256 checked), pairs this machine, runs the first sync, and enables background sync automatically.
 - **Guided Hub setup (macOS & Linux)**: on an unpaired Mac or Linux computer, choose **Set up this computer as my Hub** to pick Tailscale, Cloudflare Tunnel, or local-only mode, download `mxtp` if needed, start the Hub service, and open passkey setup directly inside Desktop.
@@ -653,9 +652,9 @@ What stays behind until you clean it up:
 
 ---
 
-# Skills, Subagents & Commands
+# Skills & Commands
 
-> Manage Global private, public, and project skills, per-agent switches, GitHub imports and auto-updates, subagents, and slash commands.
+> Manage Global private, public, and project skills, per-agent switches, GitHub imports and auto-updates, and slash commands.
 
 Source: https://docs.mxtp.dev/skills/
 
@@ -780,15 +779,13 @@ mxtp skills updates apply --all
 mxtp skills updates apply --all --overwrite-conflicts
 ```
 
-## Subagents and slash commands
+## Slash commands
 
-Mixtape also stores cross-agent subagents and slash commands once in Claude Code's markdown format inside your knowledge repo:
+Mixtape also stores cross-agent slash commands once in Claude Code's markdown format inside your knowledge repo:
 
-- **Subagents:** `<knowledge>/agents/<name>.md` (YAML frontmatter requiring `name` matching the filename and a `description`, plus the system prompt body). Enable **Settings → Subagents** on the hub to show the **Subagents** section below **MCP** in the navigation rail and on Home; while off, visiting `/subagents` offers a one-click button to turn it on, and existing definitions stay untouched.
-- **Outside subagent discovery & cross-machine import:** `/subagents` discovers outside subagents across every subagent-capable harness (Claude Code `.md`, Codex `.toml`, OpenCode `.md`, and Grok Build `.md`) on both the hub and paired remote machines. Paired machines report zero-secret metadata (`subagents_outside`, never prompt bodies or secrets) and automatically stage new secret-clean outside subagents as pending proposals under `/subagents#subagent-proposals`. Use 1-click **Import**, **Import all**, or **Leave it outside** (machine-scoped so leaving an item outside on one machine never hides another machine's copy), or manage them from the terminal with `mxtp subagents list|outside|import|propose`.
 - **Slash commands:** `<knowledge>/commands/<name>.md`.
 
-`mxtp` links them directly for harnesses that read Claude Code's format (Claude Code, Grok Build, and Pi for commands) and renders native files into `~/.local/share/mixtape/sources/rendered/` for others (such as Codex `.toml` subagents and OpenCode `.md` subagents). See [Supported Agents & File Paths](/harnesses/#slash-commands-and-subagents) for exact details.
+`mxtp` links them directly for harnesses that read Claude Code's format (Claude Code, Grok Build, and Pi) and renders native files into `~/.local/share/mixtape/sources/rendered/` where needed (such as OpenCode). See [Supported Agents & File Paths](/harnesses/#slash-commands) for exact details.
 
 ## Built-in Mixtape skills
 
@@ -987,7 +984,7 @@ Open **Settings → Dreaming** (`/settings#dreaming`, also linked directly from 
   - **Weekly or by session count** (default: 15 sessions) — runs whenever 7 days have passed *or* at least N new agent sessions occurred since the last dream.
   - **Daily** — every 24 hours.
   - **Weekly** — every 7 days.
-  - **By session count** — triggers by local session count (`1`–`500`), counting both top-level and subagent transcripts across Claude Code, Codex, Pi, Antigravity CLI, and Antigravity / T3 using file timestamps only (never reading transcript contents).
+  - **By session count** — triggers by local session count (`1`–`500`), counting both top-level and child-agent transcripts across Claude Code, Codex, Pi, Antigravity CLI, and Antigravity / T3 using file timestamps only (never reading transcript contents).
   - **Manual only** — disables automatic background runs while keeping your policy saved for manual `mxtp dream run` passes.
 - **Light vs. Deep passes:** Routine runs execute a **Light** pass (last 7–14 days of agent transcripts, pending proposals, and outside notes). Every 30 days by default (`deep_interval_days`, configurable `1`–`365`), Mixtape automatically recommends a **Deep** pass that audits active areas broadly across global (`memory/*.md`), host (`memory/hosts/<host>/*.md`), and project (`memory/projects/<project>/*.md`) tiers.
 - **Machine & agent assignment:** Pick one paired machine and one allowlisted headless CLI agent (`claude-code`, `codex`, `opencode`, `antigravity`, or `pi`). After a normal `mxtp` sync pass succeeds on that machine, `mxtp` checks whether a pass is due and spawns a detached background pass protected by an exclusive lock (`dream.lock`) and a 60-minute failure backoff (`dream-last-attempt`). Summaries are secret-masked and posted to `POST /api/dream/report`. Headless runs fail closed (preserving backoff without advancing the last-dream timestamp) if an agent exits `0` without producing a summary or hits a headless permission denial.
@@ -1545,7 +1542,7 @@ Mixtape checks quietly in the background for newer versions of Mixtape Desktop a
 
 Every paired machine keeps read-only local copies of its synced trees under `~/.local/share/mixtape/sources/`. If the hub is unreachable or your laptop is offline:
 
-- **Mixtape Desktop stays browsable offline:** paired Mixtape Desktop opens **Home**, **Skills**, **Instructions**, **Memory**, **Hooks**, **MCP**, **Subagents**, **Artifacts**, and **This machine** straight from local synced files. Trying to open a live-only page or edit while disconnected shows a calm **Back to Local Mixtape** recovery card instead of a dead error page, and open local views refresh automatically as soon as `mxtp` syncs again.
+- **Mixtape Desktop stays browsable offline:** paired Mixtape Desktop opens **Home**, **Skills**, **Instructions**, **Memory**, **Hooks**, **MCP**, **Artifacts**, and **This machine** straight from local synced files. Trying to open a live-only page or edit while disconnected shows a calm **Back to Local Mixtape** recovery card instead of a dead error page, and open local views refresh automatically as soon as `mxtp` syncs again.
 - All installed agents keep using their linked skills, instructions, hooks, and local MCP servers without interruption.
 - `mxtp` makes no changes and prints nothing once an outage has been reported.
 - Proposals made via Local Mixtape wait in `~/.local/state/mixtape-client/outbox/` and flush automatically when connectivity returns.
@@ -1817,12 +1814,11 @@ Source: https://docs.mxtp.dev/agent-workspaces/
 
 In **Phase 1 (Read-Only Backup & Visibility)** and **Phase 2 (Discovery, Remote Probing, Migration, Portable Bundles & Opt-In Two-Way Sync)**, external agents stay safe by default (`mode = "backup"`) while Mixtape discovers local agents automatically across paired machines, probes remote endpoints with strict SSRF/Tailnet/redirect guards, migrates workspaces cleanly with compensating git undo, exports deterministic secret-free `.zip` bundles, and supports explicit, owner-confirmed two-way push when opted in.
 
-## Persistent agents vs. coding harnesses & subagents
+## Persistent agents vs. coding harnesses
 
-Mixtape distinguishes three kinds of agent concepts so nothing overlaps:
+Mixtape distinguishes two kinds of agent concepts so nothing overlaps:
 
 - **Coding harnesses** (Claude Code, Codex, OpenCode, Pi, Antigravity, Cursor, and others) run on your machines and read the global and project skills, instructions, memory, hooks, and MCP servers that `mxtp` links into their config folders.
-- **Subagents** (`<knowledge>/agents/<name>.md`, opt-in in **Settings**) are reusable specialist prompt definitions that Mixtape renders into coding harnesses.
 - **Persistent external agents** (`/agents`, `<knowledge>/workspaces/<slug>/`) are always-on bots or personal assistants that maintain their own identity, long-term memory, and channel context on a server or paired machine. Mixtape backs up their workspace files into your knowledge repository without patching their runtime.
 
 ## Guided zero-terminal setup on the Hub
@@ -2220,7 +2216,7 @@ Lists configured MCP servers (`local`, `hub`, `remote`, and the built-in `mixtap
 
 ### `list_review_items`
 
-Lists everything the hub flags, each item with its fix: Home's To review (active content-scanner flags as read-only `content-flag` entries, store problems, notices), what sits outside Mixtape on the hub's machine (skills, Claude Code notes, hooks, subagents, MCP servers), hooks that run a script outside Mixtape, MCP servers set up twice, machines' faults and machines' waiting proposals. Never file contents or key values.
+Lists everything the hub flags, each item with its fix: Home's To review (active content-scanner flags as read-only `content-flag` entries, store problems, notices), what sits outside Mixtape on the hub's machine (skills, Claude Code notes, hooks, MCP servers), hooks that run a script outside Mixtape, MCP servers set up twice, machines' faults and machines' waiting proposals. Never file contents or key values.
 
 - **Arguments:** none (`{}`).
 - **Each item:** `id` (set only when `bring_in` can fix it), `kind`, `title`, `fix` and `how`, plus `machine`, `agent`, `file`, `href` or `path` where they apply. `fix` is one of:
@@ -2321,7 +2317,7 @@ Creates or updates a store memory note under `memory/` in the Knowledge repo in 
 
 ### `bring_in`
 
-Folds items from `list_review_items` into Mixtape by id: outside skills, instructions (`instruction:<agent>`), project and Global stray notes (`note:<project>/<file>`, `stray-note:<folder>/<file>`), subagents, local MCP servers, and clean non-replacing non-hook/non-subagent proposals commit directly in as few commits as possible (one for the knowledge repo's files, one for `mcp.toml`, one per subagent and per proposal; background sync sends them to every machine). Hub-local outside hooks (`hook:*`) and hook script repairs (`hook-script:*`) are never committed live by an agent — `bring_in` validates them through Mixtape's hook checks and stages each one as a non-executable `Kind::Hook` proposal in `<state_dir>/proposals.json` (mode `0600`, out of git) for owner passkey review at `/hooks#hook-proposals`. Scanner-flagged, secret-holding, script-bearing skill, or replacing proposals are always refused for agents and left for owner passkey review (decision 0109).
+Folds items from `list_review_items` into Mixtape by id: outside skills, instructions (`instruction:<agent>`), project and Global stray notes (`note:<project>/<file>`, `stray-note:<folder>/<file>`), local MCP servers, and clean non-replacing non-hook proposals commit directly in as few commits as possible (one for the knowledge repo's files, one for `mcp.toml`, one per proposal; background sync sends them to every machine). Hub-local outside hooks (`hook:*`) and hook script repairs (`hook-script:*`) are never committed live by an agent — `bring_in` validates them through Mixtape's hook checks and stages each one as a non-executable `Kind::Hook` proposal in `<state_dir>/proposals.json` (mode `0600`, out of git) for owner passkey review at `/hooks#hook-proposals`. Scanner-flagged, secret-holding, script-bearing skill, or replacing proposals are always refused for agents and left for owner passkey review (decision 0109).
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
@@ -2442,41 +2438,6 @@ Replies to a comment on an artifact, such as "Fixed in v4". Only the owner resol
 | `comment_id` | `string` | Yes | The comment to answer. |
 | `body` | `string` | Yes | The reply. |
 | `resolve` | `boolean` | No | Refused for agents. |
-
-## Subagent tools
-
-These four tools appear only while **Subagents** is turned on in the hub's Settings. Subagent definitions live as plain markdown files with YAML frontmatter under `<knowledge>/agents/<name>.md` and follow the same secret-refusal and content-scanner rules as skills.
-
-### `list_subagents`
-
-Lists subagent definitions in Mixtape: name, description, frontmatter fields, and any problem.
-
-- **Arguments:** none (`{}`).
-
-### `read_subagent`
-
-Reads a subagent definition from Mixtape (`<knowledge>/agents/<name>.md`), including frontmatter and prompt body.
-
-| Argument | Type | Required | Description |
-|---|---|---|---|
-| `name` | `string` | Yes | Subagent slug (lowercase letters, digits, single hyphens). |
-
-### `upsert_subagent`
-
-Creates or updates a subagent definition (`<knowledge>/agents/<name>.md`) in one git commit. Must have YAML frontmatter with matching `name` and a non-empty `description`. Secrets and text flagged by the content scanner are refused.
-
-| Argument | Type | Required | Description |
-|---|---|---|---|
-| `name` | `string` | Yes | Subagent slug (lowercase `a-z`, `0-9`, single hyphens). |
-| `content` | `string` | Yes | Full markdown text of `agents/<name>.md` (YAML frontmatter + prompt body). |
-
-### `delete_subagent`
-
-Deletes a subagent definition (`<knowledge>/agents/<name>.md`) in one git commit.
-
-| Argument | Type | Required | Description |
-|---|---|---|---|
-| `name` | `string` | Yes | Subagent slug to delete. |
 
 ## Live Work Board tools
 
@@ -2680,17 +2641,6 @@ mxtp mcp-proxy [server|all]      # stdio-to-HTTP bridge to <hub>/gateway/<server
 
 `mxtp mcp import` without arguments lists outside MCP servers discovered on the hub and paired machines (secret-free). Pass a server name or `--all` (plus optional `--machine M`, `--dry-run`, or `--without-secrets`) to import keyless `stdio` and `http`/`sse` servers via `/api/admin/mcp/import`; raw secrets are never sent over JSON — for keyed servers, import on `/mcp#outside-mixtape` or pass `--without-secrets` and run `mxtp mcp secrets set <name>`. `mxtp mcp propose` runs locally on any paired machine using `client.toml` to list or publish secret-free outside MCP metadata to `/mcp#outside-mixtape`.
 
-### Subagents (`mxtp subagents`)
-
-```sh
-mxtp subagents list [--json]
-mxtp subagents outside [--machine M] [--json]
-mxtp subagents import [name | --all] [--machine M] [--dry-run] [--json]
-mxtp subagents propose [key|name | --all] [--dry-run] [--json]
-```
-
-`mxtp subagents list` lists subagent definitions stored in Mixtape (`<knowledge>/agents/*.md`). `mxtp subagents outside` (and `mxtp subagents import` without a target) lists zero-secret outside subagent metadata across the hub and paired machines (Claude Code `.md`, Codex `.toml`, OpenCode `.md`, and Grok Build `.md`). Pass a name or `--all` (plus optional `--machine M` or `--dry-run`) to import clean local subagents and staged remote proposals in one atomic commit. `mxtp subagents propose` runs locally on any paired machine using `client.toml` to list or stage local outside subagents as `Kind::Subagent` proposals on `/subagents#subagent-proposals` while refreshing the machine's full report.
-
 ### Proposals, Review & Projects (`mxtp proposals`, `mxtp review`, `mxtp projects`)
 
 ```sh
@@ -2869,7 +2819,7 @@ Run on a public Linux host behind TLS termination (Caddy, nginx, or Cloudflare) 
 
 # Supported Agents & File Paths
 
-> Exact home paths, skill folders, instruction files, hook formats, skill switches, MCP configs, and subagent/command support for every harness.
+> Exact home paths, skill folders, instruction files, hook formats, skill switches, MCP configs, and slash command support for every harness.
 
 Source: https://docs.mxtp.dev/harnesses/
 
@@ -2910,19 +2860,17 @@ Mixtape writes hook entries without overwriting your hand-authored hooks by mark
 > [!NOTE]
 > Codex requires hooks outside managed config to be trusted once in Codex's own `config.toml` trust state when a hook changes.
 
-## Slash commands and subagents
+## Slash commands
 
-Stored once in Claude Code's markdown format under `<knowledge>/commands/<name>.md` and `<knowledge>/agents/<name>.md`:
+Stored once in Claude Code's markdown format under `<knowledge>/commands/<name>.md`:
 
-| Agent | Slash commands | Subagents |
-|---|---|---|
-| **Claude Code** | Linked into `.claude/commands/<name>.md` | Linked into `.claude/agents/<name>.md` |
-| **Grok Build** | Linked into `.grok/commands/` (or shared `.claude/commands/`) | Linked into `.grok/agents/` (or shared `.claude/agents/`) |
-| **Pi** | Linked into `.pi/agent/prompts/<name>.md` | *(none)* |
-| **Codex** | *(none; Codex uses skills)* | Rendered as `.codex/agents/<name>.toml` (`name`, `description`, `developer_instructions`) |
-| **OpenCode** | Linked/rendered into `.config/opencode/commands/` | Rendered as `.config/opencode/agents/<name>.md` (`description`, `mode: subagent`) |
-
-When rendering a subagent for Codex or OpenCode, Mixtape omits `model` (each harness names models differently) and skips rendering subagents that specify a `tools` restriction rather than silently dropping the restriction.
+| Agent | Slash commands |
+|---|---|
+| **Claude Code** | Linked into `.claude/commands/<name>.md` |
+| **Grok Build** | Linked into `.grok/commands/` (or shared `.claude/commands/`) |
+| **Pi** | Linked into `.pi/agent/prompts/<name>.md` |
+| **Codex** | *(none; Codex uses skills)* |
+| **OpenCode** | Linked/rendered into `.config/opencode/commands/` |
 
 ## MCP server formats
 
@@ -2953,7 +2901,7 @@ mxtp t3-overlay disable                         # stop & remove background servi
 
 `mxtp t3-overlay enable` writes `[t3] overlay = true` in `~/.config/mixtape/client.toml` (leaving every other section and comment intact), generates and persists the **ML-DSA-44** signing key at `~/.local/state/mixtape-client/t3-overlay-key.bin` (mode `0600`), and installs & starts a user-level background service (`~/.config/systemd/user/mxtp-t3-overlay.service` on Linux, `~/Library/LaunchAgents/dev.mxtp.t3-overlay.plist` on macOS; when `mxtp` self-updates, any active overlay service is automatically restarted onto the new build). Passing `--configure-t3-desktop` saves a one-time backup to `~/.t3/userdata/desktop-settings.json.mixtape-backup` and atomically writes only `"customFrontend"` in `~/.t3/userdata/desktop-settings.json` (especially helpful on Linux Wayland/Hyprland where Electron hides the native menu bar); reload T3 Code to see the docked Mixtape button (spinning cassette reel or stacked stripes, switchable with live previews from the drawer header's **⚙** settings popover) and slide-over drawer. `mxtp t3-overlay disable` removes `"customFrontend"` only when it points to Mixtape's loopback overlay URL, leaving any third-party custom frontend and all other T3 Code settings untouched.
 
-Inside the drawer you can import skills directly from public GitHub repositories (**+ Add skill → Import from GitHub**) or write new skills, enable/disable skills globally or per agent, restrict Global skills to specific registered projects, filter memory notes by kind, open 1-click MCP secret or OAuth2 sign-in links, inspect conditional **Subagents** and **Artifacts** tabs whenever those features are enabled on your hub (including promoting private artifact previews), review and 1-click **Bring in** hub review items alongside local machine notices from the **Attention** banner or status chip, and open Mixtape Desktop (or fall back to the hub in your browser) from **Open Hub ↗**. Clicking the top-left Mixtape cassette Home icon button opens Mixtape's unified Work Board (`/__mixtape__/board?embed=1`) directly inside T3 Code with full Quote & Cite support, live updates, and automatic refresh whenever `mxtp` updates and restarts the overlay service — proxying your Mixtape Hub's live Work Board over a read-only, cookie-less same-origin loopback bridge whenever the hub is reachable (so Hub board updates appear automatically and remote-machine cards link cleanly to Mixtape Hub) and falling back seamlessly to this machine's local Work Board offline.
+Inside the drawer you can import skills directly from public GitHub repositories (**+ Add skill → Import from GitHub**) or write new skills, enable/disable skills globally or per agent, restrict Global skills to specific registered projects, filter memory notes by kind, open 1-click MCP secret or OAuth2 sign-in links, inspect the conditional **Artifacts** tab whenever Artifacts is enabled on your hub (including promoting private artifact previews), review and 1-click **Bring in** hub review items alongside local machine notices from the **Attention** banner or status chip, and open Mixtape Desktop (or fall back to the hub in your browser) from **Open Hub ↗**. Clicking the top-left Mixtape cassette Home icon button opens Mixtape's unified Work Board (`/__mixtape__/board?embed=1`) directly inside T3 Code with full Quote & Cite support, live updates, and automatic refresh whenever `mxtp` updates and restarts the overlay service — proxying your Mixtape Hub's live Work Board over a read-only, cookie-less same-origin loopback bridge whenever the hub is reachable (so Hub board updates appear automatically and remote-machine cards link cleanly to Mixtape Hub) and falling back seamlessly to this machine's local Work Board offline.
 
 You can also run the proxy manually in the foreground and trust it from T3 Code's menu:
 

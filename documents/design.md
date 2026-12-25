@@ -19,15 +19,14 @@ Refinement (2026-12-06): **Left side banner and shifted stripes**. As optional s
 left side banner (`204px`, brushed warm faceplate in light mode, dark studio plate in dark
 mode) with full-width hardware keycaps.
 
-Refinement (2026-12-08): **Distinct spectral stripes and opt-in Subagents**. Every primary
+Refinement (2026-12-08): **Distinct spectral stripes**. Every primary
 section wears its own distinct stripe colour in clean spectral order (zero duplicate red
 lamps), while the 3px top cassette trim and emblem keep strictly the five brand cassette
-colours (`--brand-1..5`). **Subagents** becomes an opt-in section (off by default in
-Settings), appearing immediately below **MCP** when enabled.
+colours (`--brand-1..5`).
 
 Refinement (2026-12-08, Wave D): **Calm detail headings and icon-first provenance**.
 Top-level section mastheads keep uppercase `Alfa Slab One`, while item detail pages
-(skill, memory note, instruction, subagent, artifact) use crisp 24px **Inter**
+(skill, memory note, instruction, artifact) use crisp 24px **Inter**
 (`font-weight: 700`, `letter-spacing: -0.02em`, `text-transform: none`) so hyphenated
 slugs scan naturally without shouting. Show provenance and state with icons plus terse
 labels and one-word actions (`Import`, `Edit`, `Delete`, `Pair`) rather than explanatory
@@ -44,7 +43,7 @@ readable label, Sync / Settings / Sign out controls, and the 3-way System / Ligh
 
 The five brand cassette colours (`--brand-1` through `--brand-5`) always run in this order on
 the 3px top trim and cassette emblem. Primary nav sections wear those five colours in order,
-followed by distinct indigo and magenta accents for opt-in **Subagents** and **Cookies**:
+followed by a distinct magenta accent for opt-in **Cookies**:
 
 | Section | Token | Colour |
 |---|---|---|
@@ -53,7 +52,6 @@ followed by distinct indigo and magenta accents for opt-in **Subagents** and **C
 | Memory | `--stripe-memory` (`--brand-3`) | `#FFB800` amber |
 | Hooks | `--stripe-hooks` (`--brand-4`) | `#3DBE7A` green |
 | MCP servers | `--stripe-mcp` (`--brand-5`) | `#3EC6E0` cyan |
-| Subagents *(opt-in)* | `--stripe-subagents` | `#7C6CF0` indigo |
 | Cookies *(opt-in)* | `--stripe-cookies` | `#D85AA8` magenta |
 
 In the app a stripe shows as a short 12×4 px lamp beside its section in the side banner, a
@@ -117,7 +115,7 @@ extra text behind an intentional expand or click.
 - Left side banner (`nav.rail`): sticky `204px` brushed faceplate (`184px` below `1000px`)
   under the 3px stripe trim, with the cassette mark and `MIXTAPE` slab wordmark at the top,
   full-width beveled hardware keys for the striped sections (Skills, Instructions, Memory,
-  Hooks, MCP, plus opt-in Subagents and Cookies when enabled — each wearing its own distinct
+  Hooks, MCP, plus opt-in Cookies when enabled — each wearing its own distinct
   glowing stripe lamp) plus a horizontal divider and unstriped icon keys for Machines (and
   Artifacts when enabled), and a
   bottom-pinned footer holding the sync key (LED and word, to Settings → Background sync),

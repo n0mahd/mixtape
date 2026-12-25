@@ -37,7 +37,7 @@ Mixtape keeps your complete AI agent setup in one private, git-backed hub (`mixt
   <a class="card" href="/skills/">
     <span class="card-bar stripe-skills"></span>
     <strong>Skills</strong>
-    <span>Global private, public, and project skills, plus per-agent switches, GitHub updates, subagents, and commands.</span>
+    <span>Global private, public, and project skills, plus per-agent switches, GitHub updates, and slash commands.</span>
   </a>
   <a class="card" href="/instructions/">
     <span class="card-bar stripe-instructions"></span>

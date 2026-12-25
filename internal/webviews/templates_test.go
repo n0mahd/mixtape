@@ -824,11 +824,10 @@ func allTemplateFixtures() map[string]any {
 					KeystoreKeys: []string{"openbot-support-key"},
 					CLISnippet:   AgentCLISyncSnippet("openbot-support", "openbot"),
 				},
-				ConnectHref:  "/agents?connect=1#connect-agent",
-				CancelHref:   "/agents",
-				CLISnippet:   AgentCLISyncSnippet("openbot-ops", "openbot"),
-				Icon:         IconPersistentAgent,
-				SubagentIcon: SectionIcon("Subagents"),
+				ConnectHref: "/agents?connect=1#connect-agent",
+				CancelHref:  "/agents",
+				CLISnippet:  AgentCLISyncSnippet("openbot-ops", "openbot"),
+				Icon:        IconPersistentAgent,
 			},
 		},
 		"artifacts.html": ArtifactsPage{
@@ -1377,7 +1376,6 @@ func allTemplateFixtures() map[string]any {
 			OAuthAuthServerURL:        "https://hub.example.test/.well-known/oauth-authorization-server",
 			ConnectedApps:             []ConnectedAppRow{{ID: "app1", Name: "Claude Desktop", ScopeLabel: "Read & write", Created: "2026-12-15", LastUsed: "5m ago"}},
 			Dream:                     sampleDreamView(),
-			Subagents:                 true,
 			Cookies:                   &cookiesOn,
 			Artifacts:                 &SettingsArtifactsView{Enabled: true, Listener: true, DomainsActive: 1, DomainsTotal: 1, Bind: "127.0.0.1:8787", BindInput: "127.0.0.1:8787", ShareURL: "https://share.example.org", Usage: "4 MB", Quota: "1 GB", Percent: 1},
 			T3BackupEnabled:           true,
@@ -1458,33 +1456,6 @@ func allTemplateFixtures() map[string]any {
 			BackHref: "/skills/private/demo",
 		},
 		"skills.html": skillsPage,
-		"subagent.html": SubagentPage{
-			Page: samplePage("/subagents", "code-reviewer"),
-			V: SubagentDetail{
-				Name:        "code-reviewer",
-				Description: "Reviews diffs for bugs",
-				BodyHTML:    RenderMarkdown("# Reviewer\n\nCheck security first.", nil),
-				Fields:      []FactPair{{Key: "Model", Value: "inherit"}},
-				File:        "agents/code-reviewer.md",
-			},
-		},
-		"subagent_new.html": SubagentNewPage{
-			Page:        samplePage("/subagents", "New subagent"),
-			Name:        "code-reviewer",
-			Description: "Reviews diffs for bugs",
-			Max:         200,
-		},
-		"subagents.html": SubagentsPage{
-			Page: samplePage("/subagents", "Subagents"),
-			V: SubagentsList{
-				Proposals:     ProposalsSection{Back: "/subagents", Rows: []ProposalRow{sampleProposalRow(false)}},
-				Stored:        []StoredSubagentRow{{Name: "code-reviewer", Description: "Reviews diffs"}},
-				Outside:       []OutsideSubagentRow{{Name: "triage", Agent: "Claude Code", Icon: AgentMarkSVG(kernel.HarnessClaudeCode), Shown: "~/.claude/agents/triage.md", State: "new", Key: "sa-1"}},
-				RemoteOutside: []RemoteOutsideSubagentRow{{Name: "qa", Agent: "Codex", Machine: "laptop", Icon: AgentMarkSVG(kernel.HarnessCodex), Shown: "~/.codex/agents/qa.md", State: "new", ProposalID: "prop-10", KeepKey: "kk-10"}},
-				Importable:    2,
-			},
-		},
-		"subagents_off.html": SubagentsOffPage{Page: samplePage("/subagents", "Subagents")},
 		"tidy.html": TidyPage{
 			Page: samplePage("/skills", "Tidy up"),
 			V: TidyView{
@@ -1566,8 +1537,8 @@ func TestAllTemplatesCompileAndRender(t *testing.T) {
 		t.Fatalf("ValidateAllTemplates() should not retain cached pages, got %d", cachedAfterValidate)
 	}
 	goNames := eng.TemplateNames()
-	if len(diskNames) != 78 {
-		t.Fatalf("expected 78 HTML templates on disk, found %d", len(diskNames))
+	if len(diskNames) != 74 {
+		t.Fatalf("expected 74 HTML templates on disk, found %d", len(diskNames))
 	}
 	if len(goNames) != len(diskNames) {
 		t.Fatalf("template count mismatch: disk=%d embedded=%d", len(diskNames), len(goNames))
@@ -1578,10 +1549,10 @@ func TestAllTemplatesCompileAndRender(t *testing.T) {
 		}
 	}
 
-	// 2. Render EVERY SINGLE ONE of the 78 templates with realistic non-empty structs.
+	// 2. Render EVERY SINGLE ONE of the 74 templates with realistic non-empty structs.
 	fixtures := allTemplateFixtures()
-	if len(fixtures) != 78 {
-		t.Fatalf("expected 78 test fixtures, have %d", len(fixtures))
+	if len(fixtures) != 74 {
+		t.Fatalf("expected 74 test fixtures, have %d", len(fixtures))
 	}
 
 	inlineStyleOrHandler := regexp.MustCompile(`(?i)\s(?:style|onclick|onerror|onload|onmouseover)\s*=`)
@@ -1653,7 +1624,6 @@ func TestAllTemplatesCompileAndRender(t *testing.T) {
 		`id="cli-tokens"`,
 		`id="connected-apps"`,
 		`id="dreaming"`,
-		`id="subagents"`,
 		`id="browser-signins"`,
 		`id="artifacts"`,
 		`id="gateway-log"`,
@@ -1892,32 +1862,6 @@ func TestOutsideLinksSingleEncodeQueryParams(t *testing.T) {
 		!strings.Contains(mcpOut, `href="/mcp/bring-in/key?agent=claude-code&amp;file=~%2F.claude%2Fsettings.json&amp;name=my%2Fserver"`) &&
 		!strings.Contains(mcpOut, `href="/mcp/bring-in/key?agent=claude-code&amp;file=%7E%2F.claude%2Fsettings.json&amp;name=my%2Fserver"`) {
 		t.Fatalf("mcp.html missing single-encoded bring-in/key href")
-	}
-
-	subOut, err := eng.RenderString("subagents.html", SubagentsPage{
-		Page: samplePage("/subagents", "Subagents"),
-		V: SubagentsList{
-			Outside: []OutsideSubagentRow{
-				{
-					Key:   "claude-code:~/.claude/agents/review.md",
-					Name:  "review",
-					State: "differs",
-					Agent: "Claude Code",
-				},
-			},
-		},
-	})
-	if err != nil {
-		t.Fatalf("render subagents.html: %v", err)
-	}
-	if strings.Contains(strings.ToLower(subOut), "%252f") {
-		t.Fatalf("subagents.html double-encoded slash in compare href:\n%s", subOut)
-	}
-	if !strings.Contains(subOut, `href="/import/subagent/compare?key=claude-code%3a~%2f.claude%2fagents%2freview.md"`) &&
-		!strings.Contains(subOut, `href="/import/subagent/compare?key=claude-code%3a%7e%2f.claude%2fagents%2freview.md"`) &&
-		!strings.Contains(subOut, `href="/import/subagent/compare?key=claude-code%3A~%2F.claude%2Fagents%2Freview.md"`) &&
-		!strings.Contains(subOut, `href="/import/subagent/compare?key=claude-code%3A%7E%2F.claude%2Fagents%2Freview.md"`) {
-		t.Fatalf("subagents.html missing single-encoded compare href")
 	}
 }
 

@@ -233,7 +233,7 @@ const real = (p) => {
 // Each returns { skills, off, instructions, hooks, agents, gaps, raw }: skill names the
 // harness lists; those it lists but reports switched off; instruction file paths it says it
 // loaded (null when it can't say); hooks it sees as { event, matcher, mixtape } (null when it
-// can't say, or Mixtape writes it none); subagent names (null where Mixtape writes none).
+// can't say, or Mixtape writes it none); custom agent names (null where none).
 
 // A fake Anthropic API on loopback that asks for one Bash call, then ends the turn, so
 // Claude Code's PreToolUse hooks run offline and show in its own event stream.

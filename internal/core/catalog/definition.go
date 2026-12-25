@@ -5,55 +5,47 @@ import (
 	"strings"
 )
 
-// DefKind distinguishes slash commands from subagent definitions.
+// DefKind identifies stored Markdown definitions (currently slash commands).
 type DefKind uint8
 
 const (
 	// DefCommand is a slash command stored under commands/<name>.md.
 	DefCommand DefKind = iota + 1
-	// DefAgent is a subagent stored under agents/<name>.md.
-	DefAgent
 )
 
 // AllDefKinds returns all definition kinds in canonical order.
-func AllDefKinds() [2]DefKind {
-	return [2]DefKind{DefCommand, DefAgent}
+func AllDefKinds() [1]DefKind {
+	return [1]DefKind{DefCommand}
 }
 
-// StoreDir returns the knowledge repo folder name ("commands" or "agents").
+// StoreDir returns the knowledge repo folder name ("commands").
 func (k DefKind) StoreDir() string {
 	switch k {
 	case DefCommand:
 		return "commands"
-	case DefAgent:
-		return "agents"
 	}
 	return ""
 }
 
-// Noun returns the human-readable noun ("command" or "subagent").
+// Noun returns the human-readable noun ("command").
 func (k DefKind) Noun() string {
 	switch k {
 	case DefCommand:
 		return "command"
-	case DefAgent:
-		return "subagent"
 	}
 	return ""
 }
 
-// ID returns the table/key identifier ("command" or "agent").
+// ID returns the table/key identifier ("command").
 func (k DefKind) ID() string {
 	switch k {
 	case DefCommand:
 		return "command"
-	case DefAgent:
-		return "agent"
 	}
 	return ""
 }
 
-// Definition represents one slash command or subagent parsed from its Markdown store file.
+// Definition represents one slash command parsed from its Markdown store file.
 type Definition struct {
 	Keys   []string
 	Fields map[string]string
@@ -95,34 +87,6 @@ func (d Definition) RunsByItself(kind DefKind) []string {
 		if tools := d.Tools["allowed-tools"]; len(tools) > 0 {
 			why = append(why, fmt.Sprintf("may use %s without asking", strings.Join(tools, ", ")))
 		}
-	case DefAgent:
-		tools, hasTools := d.Tools["tools"]
-		if !hasTools {
-			why = append(why, "can use every tool, the shell included")
-		} else {
-			for _, n := range tools {
-				if isShellTool(n) {
-					why = append(why, fmt.Sprintf("can run shell commands (%s)", strings.Join(tools, ", ")))
-					break
-				}
-			}
-		}
-		if mode, ok := d.Field("permissionMode"); ok && mode != "default" && mode != "plan" {
-			why = append(why, fmt.Sprintf("permissionMode %s lets it act without asking", mode))
-		}
 	}
 	return why
-}
-
-func isShellTool(name string) bool {
-	base := name
-	if left, _, ok := strings.Cut(name, "("); ok {
-		base = left
-	}
-	switch strings.TrimSpace(base) {
-	case "Bash", "BashOutput", "Shell", "run_command", "bash":
-		return true
-	default:
-		return false
-	}
 }

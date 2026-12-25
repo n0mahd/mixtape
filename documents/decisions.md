@@ -5309,3 +5309,47 @@ machine fault at all: a global skill whose only project has its own skill of tha
   dynamic logic across any subset of lifecycle events — including pure non-tool lifecycle
   hooks — with uniform `MIXTAPE_HOOK_EVENT` dispatch, zero silent-exit token overhead,
   accurate managed-hook counts, and unchanged behavior for existing standard hooks.
+
+## 00XX · 2026-12-24 · Retire opt-in Subagents feature
+
+- **Context.** Mixtape previously shipped an opt-in **Subagents** feature (`Settings →
+  Subagents`, `<knowledge>/agents/<name>.md`, `/subagents*`, `/api/admin/subagents*`,
+  `mxtp subagents`, 4 Core MCP tools, and harness rendering into `~/.{claude,codex,grok,config/opencode}/agents/`)
+  that stayed off by default and unused in live setups, while persistent external **Agent
+  Workspaces** (`/agents`, `<knowledge>/workspaces/<slug>/`) and reusable **Skills** +
+  **Slash Commands** cover active workflows cleanly. Keeping Subagents alive added dead
+  routes, templates, MCP tools, overlay tabs, Desktop routes, and conceptual confusion
+  between Subagents and persistent Agents.
+- **Decision.**
+  - **Full removal across every Mixtape layer:** Remove `DefAgent`, `OutsideSubagentSummary`,
+    `AgentsFromMixtape`, `SubagentsOutside`, `KeepSubagent`/`KeepAgent`, `ProposalSubagent`,
+    `AgentDirs`, `ReachAgents`, `DefKindAgent`, `AgentFormat`, `DefFormatCodex`,
+    `internal/store/subagents.go`, `internal/client/subagent_return.go`, `mxtp subagents`,
+    the 3 `/api/admin/subagents*` routes, the 4 Core MCP tools (`list_subagents`,
+    `read_subagent`, `upsert_subagent`, `delete_subagent`), the 12 `/subagents*` /
+    `/import/subagent*` / `/settings/subagents` Hub web routes, `views_subagents.go` and its
+    4 HTML templates, Desktop `localui` `/subagents*` routes and IPC allowlists, and T3/Herdr
+    overlay `/subagents*` endpoints and tabs.
+  - **Preserve unrelated boundaries:** Keep Live Work Board child-thread telemetry
+    (`subagent_counts`, `SubagentsLabel`), Claude Code transcript session counting
+    (`isClaudeSubagentJSONL`, `~/.claude/projects/*/*/subagents/**/*.jsonl`), Grok hook
+    event documentation (`SubagentStart`/`Stop`), and shared slash command syncing
+    (`DefCommand`, `DefKindCommand`, `<knowledge>/commands/<name>.md`) 100% intact.
+  - **Zero-breakage rolling-upgrade & disk-safety contract:**
+    - `settings.json` and `PATCH /api/admin/settings` silently ignore legacy
+      `"subagents": true|false` and strip it on next save.
+    - `clients.json` and `POST /api/report` silently ignore legacy `agents_from_mixtape`
+      and `subagents_outside` and strip them on persist.
+    - `OpenProposals` (`proposals.json`) skips any persisted legacy `"kind":"subagent"`
+      entry on boot without dropping valid proposals, while live `POST /api/proposals`
+      returns `400 Bad Request`.
+    - `mixtape/placements.toml` / `Keep` ignores legacy `[agent.*]` / `[agents.*]` tables
+      and `subagent:*` / `agent:*` keep entries and strips them on rewrite; Desktop
+      `localui` ignores unknown `subagents` keys in `mixtape/settings.toml`.
+    - Because `mxtp` no longer plans or touches `agents/` directories, any existing
+      `<knowledge>/agents/`, `<knowledge>/subagents/`, or
+      `~/.{claude,codex,grok,config/opencode}/agents/` files remain completely untouched on
+      disk.
+- **Consequences.** Mixtape's UI, CLI, Core MCP surface (42 tools), Desktop app, and
+  overlays are simpler and free of the Agents-vs-Subagents naming overlap, while existing
+  hubs and older paired clients upgrade cleanly without errors or touching user files.

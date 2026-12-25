@@ -34,8 +34,6 @@ func IsReadOnlyTool(name string) bool {
 		"read_artifact",
 		"read_artifact_file",
 		"list_artifact_comments",
-		"list_subagents",
-		"read_subagent",
 		"board_status",
 		"board_read_context",
 		"board_actions":
@@ -45,7 +43,7 @@ func IsReadOnlyTool(name string) bool {
 	}
 }
 
-// IsWriteTool reports whether name is one of the 18 mutating Core MCP tools
+// IsWriteTool reports whether name is one of the 16 mutating Core MCP tools
 // requiring write access (`mixtape:write` or a paired machine gateway token).
 func IsWriteTool(name string) bool {
 	switch name {
@@ -63,8 +61,6 @@ func IsWriteTool(name string) bool {
 		"publish_artifact",
 		"promote_artifact",
 		"reply_artifact_comment",
-		"upsert_subagent",
-		"delete_subagent",
 		"board_reply",
 		"board_workflow_action":
 		return true
@@ -100,33 +96,29 @@ func intProp(desc string, minVal int) map[string]any {
 	return map[string]any{"type": "integer", "minimum": minVal, "description": desc}
 }
 
-// AllCoreMCPTools returns the complete catalog of all 46 built-in Core MCP
-// tools (30 base + 5 board + 7 artifacts + 4 subagents).
+// AllCoreMCPTools returns the complete catalog of all 42 built-in Core MCP
+// tools (30 base + 5 board + 7 artifacts).
 func AllCoreMCPTools() []CoreMCPToolDef {
-	tools := make([]CoreMCPToolDef, 0, 46)
+	tools := make([]CoreMCPToolDef, 0, 42)
 	tools = append(tools, baseCoreMCPTools()...)
 	tools = append(tools, boardCoreMCPTools()...)
 	tools = append(tools, artifactCoreMCPTools()...)
-	tools = append(tools, subagentCoreMCPTools()...)
 	return tools
 }
 
-// CoreMCPToolsForScope filters the 46 built-in tools by feature flags and
+// CoreMCPToolsForScope filters the 42 built-in tools by feature flags and
 // read/write OAuth scope.
-func CoreMCPToolsForScope(artifactsEnabled, subagentsEnabled, canWrite bool) []CoreMCPToolDef {
-	candidates := make([]CoreMCPToolDef, 0, 46)
+func CoreMCPToolsForScope(artifactsEnabled, canWrite bool) []CoreMCPToolDef {
+	candidates := make([]CoreMCPToolDef, 0, 42)
 	candidates = append(candidates, baseCoreMCPTools()...)
 	candidates = append(candidates, boardCoreMCPTools()...)
 	if artifactsEnabled {
 		candidates = append(candidates, artifactCoreMCPTools()...)
 	}
-	if subagentsEnabled {
-		candidates = append(candidates, subagentCoreMCPTools()...)
-	}
 	if canWrite {
 		return candidates
 	}
-	out := make([]CoreMCPToolDef, 0, 28)
+	out := make([]CoreMCPToolDef, 0, 26)
 	for _, t := range candidates {
 		if IsReadOnlyTool(t.Name) {
 			out = append(out, t)
@@ -493,38 +485,6 @@ func artifactCoreMCPTools() []CoreMCPToolDef {
 				"body":       strProp("Reply text."),
 				"resolve":    boolProp("Refused for agents; only the owner resolves comments."),
 			}, "slug", "comment_id", "body"),
-		},
-	}
-}
-
-func subagentCoreMCPTools() []CoreMCPToolDef {
-	return []CoreMCPToolDef{
-		{
-			Name:        "list_subagents",
-			Description: "List subagent definitions in Mixtape (<knowledge>/agents/*.md).",
-			InputSchema: objSchema(nil),
-		},
-		{
-			Name:        "read_subagent",
-			Description: "Read a subagent definition from Mixtape (<knowledge>/agents/<name>.md).",
-			InputSchema: objSchema(map[string]any{
-				"name": strProp("Subagent slug."),
-			}, "name"),
-		},
-		{
-			Name:        "upsert_subagent",
-			Description: "Create or update a subagent definition (<knowledge>/agents/<name>.md) in one git commit.",
-			InputSchema: objSchema(map[string]any{
-				"name":    strProp("Subagent slug."),
-				"content": strProp("Full markdown text with YAML frontmatter."),
-			}, "name", "content"),
-		},
-		{
-			Name:        "delete_subagent",
-			Description: "Delete a subagent definition (<knowledge>/agents/<name>.md) in one git commit.",
-			InputSchema: objSchema(map[string]any{
-				"name": strProp("Subagent slug."),
-			}, "name"),
 		},
 	}
 }

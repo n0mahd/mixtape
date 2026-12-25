@@ -32,7 +32,7 @@ type HookProposalDetails struct {
 	Diffs      []ProposalDiffBlock
 }
 
-// ProposalRow is one staged machine or agent proposal row (used on /proposals, /memory, /skills, /instructions, /subagents, /hooks).
+// ProposalRow is one staged machine or agent proposal row (used on /proposals, /memory, /skills, /instructions, /hooks).
 type ProposalRow struct {
 	ID            string
 	Title         string

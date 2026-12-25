@@ -34,10 +34,10 @@ is gone (decision 0030, documents/skills.md).
   - **Skills (`skills.md`)**: hub-local & remote paired-machine outside skills on `/skills#outside` & `#skill-proposals`, passkey-confirmed **Copy into Mixtape** (`allow_tool=1`, grant `import_tool_skill`) for local/remote tool-managed skills under `#built-in` / `#outside`, and passkey-confirmed **Import all** (`POST /import/skills`, grant `import_all_skills` when staged remote proposals are included; excludes tool-managed, flagged, secret, and script-bearing skills).
   - **Memory & Instructions (`memory.md`, `instructions.md`)**: hub-local stray Claude Code notes into Global `memory/<slug>.md` (`POST /import/stray-note`), remote paired-machine outside memory (`On other machines`) + atomic `/import/notes`, and atomic `/import/instructions` merging local + remote home instruction files into Global `AGENTS.md`.
   - **Hooks (`hooks.md`)**: hub-local outside hooks (with `done=hook-manual` cleanup notices for Grok/Copilot/`settings.local.json`, project-repo scope badge & hard-block, explicit `allow_tool=1` for tool-owned hooks, and `~/.local/bin/*` owner recognition) plus remote outside hooks with calm neutral tool pills, **Review proposal** when staged, shortened/redacted fallback to `mxtp hooks propose` / **New hook**, or passkey-confirmed direct **Import** (`POST /import/remote-hook`, grant `import_remote_hook`, defaulting to **Only on `<machine>`**).
-  - **MCP, Subagents, Cookies & Artifacts**: remote/keyed MCP import (`mcp.md`, `gateway.md`), multi-harness/Codex TOML subagent import (`subagents.md`), zero-decryption browser cookie domain discovery (`cookies.md`), and `mxtp artifacts import` + signed-out `/artifacts` CTA (`artifacts.md`).
+  - **MCP, Cookies & Artifacts**: remote/keyed MCP import (`mcp.md`, `gateway.md`), zero-decryption browser cookie domain discovery (`cookies.md`), and `mxtp artifacts import` + signed-out `/artifacts` CTA (`artifacts.md`).
 - A clash with an identical item in Mixtape copies nothing; a different one shows
   **Compare** (`/import/compare`) and can take theirs (`/import/skill/theirs`).
-- **Leave it outside** (`POST /import/keep`): validates and records local and machine-qualified remote `[keep]` keys in `placements.toml` across all six domains (`skill:`, `memory:`, `hook:`, `instruction:`, `mcp:`, `subagent:`) so items are not offered again.
+- **Leave it outside** (`POST /import/keep`): validates and records local and machine-qualified remote `[keep]` keys in `placements.toml` across all five domains (`skill:`, `memory:`, `hook:`, `instruction:`, `mcp:`) so items are not offered again.
 - **Tidy up** (`/skills/tidy`): duplicate copies across homes and repos, compared side by
   side (`/import/compare-copies`), fixed in one change with one commit per repo. Skills
   offers it in one line ("Tidy up: 2 outside skills, 1 project skill"), and Home lists it
@@ -50,9 +50,9 @@ is gone (decision 0030, documents/skills.md).
 - Refusals: a dirty store, an unknown item, no session. Nothing is changed.
 
 ## How to get to it (user POV)
-- Skills, Instructions, Memory, Hooks, MCP, and Subagents → **Outside Mixtape** (`#outside`) → **Import** / **Import all** / **Compare** / **Leave it outside**; Skills → **Tidy up**; Cookies → **From your browsers** (`#signin-discovered`); Artifacts → **Publish** / **Upload new version**.
-- Terminal: `mxtp {skills,instructions,memory,mcp,subagents} outside|import`, `mxtp hooks import [--allow-tool]`, `mxtp {skills,hooks,instructions,memory,mcp,subagents} propose`, `mxtp cookies discover`, and `mxtp artifacts import`.
-- Built-in MCP: `list_review_items` and `bring_in` (supports `skill:`, `instruction:`, `stray-note:`, `hook:`, `hook-script:`, `subagent:`, `mcp:`, and `proposal:` ids; stages hooks/hook-scripts as non-executable proposals and refuses to self-approve hook, subagent, script-bearing skill, replacing, or scanner-flagged proposals).
+- Skills, Instructions, Memory, Hooks, and MCP → **Outside Mixtape** (`#outside`) → **Import** / **Import all** / **Compare** / **Leave it outside**; Skills → **Tidy up**; Cookies → **From your browsers** (`#signin-discovered`); Artifacts → **Publish** / **Upload new version**.
+- Terminal: `mxtp {skills,instructions,memory,mcp} outside|import`, `mxtp hooks import [--allow-tool]`, `mxtp {skills,hooks,instructions,memory,mcp} propose`, `mxtp cookies discover`, and `mxtp artifacts import`.
+- Built-in MCP: `list_review_items` and `bring_in` (supports `skill:`, `instruction:`, `stray-note:`, `hook:`, `hook-script:`, `mcp:`, and `proposal:` ids; stages hooks/hook-scripts as non-executable proposals and refuses to self-approve hook, script-bearing skill, replacing, or scanner-flagged proposals).
 
 ## Driving it with control-mixtape
 
@@ -97,7 +97,6 @@ with a different copy of pdf-tools; Pi with lint-notes; `~/.agents` with scratch
 Universal import parity E2E specs (T-108a–f):
 - `e2e/journeys/catalog/hooks-outside-import.spec.mjs`
 - `e2e/journeys/catalog/mcp-outside-import.spec.mjs`
-- `e2e/journeys/catalog/subagents-outside-import.spec.mjs`
 - `e2e/journeys/catalog/instructions-memory-outside-import.spec.mjs`
 - `e2e/journeys/catalog/skills-outside-import.spec.mjs`
 - `e2e/journeys/cookies/discover.spec.mjs`
@@ -125,8 +124,8 @@ Knowledge, so nothing is sent ("Tidied and committed.").
   Leave it outside for a note or hook (remote Leave outside IS driven in
   `hooks-outside-import.spec.mjs` and `instructions-memory-outside-import.spec.mjs`);
   bringing a skill into its project's `.agents/skills`; a folder holding links ("A copy
-  leaves out …"); a hub-local secret hook (secret stray/remote notes, instructions, skills,
-  and subagents ARE driven in the T-108 specs); Tidy up's Turn back on, Leave outside and
+  leaves out …"); a hub-local secret hook (secret stray/remote notes, instructions, and skills
+  ARE driven in the T-108 specs); Tidy up's Turn back on, Leave outside and
   Later, and its refusal when an item has gone or when two projects' choices would drop both
   copies of one skill (HTTP-tested in `internal/store/outside.go`).
 

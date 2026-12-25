@@ -77,15 +77,6 @@ func TestMachineViewAndBuildProposalForKeyCoverAllOutsideKinds(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 5. Outside subagent (~/.claude/agents/reviewer.md).
-	agentsDir := filepath.Join(home, ".claude", "agents")
-	if err := os.MkdirAll(agentsDir, 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(agentsDir, "reviewer.md"), []byte("---\nname: reviewer\ndescription: Code reviewer\n---\nReview carefully.\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
 	backend := NewLocalUIBackend(paths, nil)
 	mv := backend.MachineView(context.Background())
 
@@ -93,19 +84,18 @@ func TestMachineViewAndBuildProposalForKeyCoverAllOutsideKinds(t *testing.T) {
 	for _, row := range mv.Found {
 		byKind[row.Kind] = row.Key
 	}
-	for _, wantKind := range []string{"Skill", "Subagent", "Hook", "Instruction", "Memory", "MCP server"} {
+	for _, wantKind := range []string{"Skill", "Hook", "Instruction", "Memory", "MCP server"} {
 		if _, ok := byKind[wantKind]; !ok {
 			t.Fatalf("MachineView.Found missing kind %q; got rows=%+v", wantKind, mv.Found)
 		}
 	}
 
-	// Verify BuildProposalForKey builds valid proposals for Skill, Subagent, Hook, Instruction, and Memory.
+	// Verify BuildProposalForKey builds valid proposals for Skill, Hook, Instruction, and Memory.
 	proposalChecks := []struct {
 		foundKind string
 		wantKind  catalog.ProposalKind
 	}{
 		{"Skill", catalog.ProposalSkill},
-		{"Subagent", catalog.ProposalSubagent},
 		{"Hook", catalog.ProposalHook},
 		{"Instruction", catalog.ProposalInstruction},
 		{"Memory", catalog.ProposalNote},

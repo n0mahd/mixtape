@@ -80,7 +80,7 @@ Doctor verifies and prints JSON for all 8 checks (exiting non-zero + tailing `hu
 3. `control_health` (supervisor healthy, expected URL and sign-in state)
 4. `browser_errors` (0 console errors / page errors / CSP violations)
 5. `auth_gate_403` (raw Unix socket GET `/` without `Tailscale-User-Login` returns `403`)
-6. `core_screens` (HTTP `200` on `/`, `/board`, `/skills`, `/skills/updates`, `/skills/add-github`, `/instructions`, `/memory`, `/hooks`, `/mcp`, `/mcp/activity`, `/subagents`, `/agents`, `/routines`, `/cookies`, `/artifacts`, `/machines`, `/settings`)
+6. `core_screens` (HTTP `200` on `/`, `/board`, `/skills`, `/skills/updates`, `/skills/add-github`, `/instructions`, `/memory`, `/hooks`, `/mcp`, `/mcp/activity`, `/agents`, `/routines`, `/cookies`, `/artifacts`, `/machines`, `/settings`)
 7. `isolated_repos` (`Knowledge` and `Projects/shop` are valid git checkouts inside `target/verify/<run-id>/world/`)
 
 For the Playwright suite's doctor check (both desktop and phone widths, plus horizontal overflow checks):
@@ -350,7 +350,7 @@ Every verification proof must live under `target/verify/<run-id>/evidence/<featu
    - **(a) Canonical dist parity & release manifest check:** run `bash scripts/build-dist.sh --check ~/.local/state/mixtape-hub/dist` and confirm all 4 canonical targets (`linux-x86_64`, `linux-aarch64`, `macos-aarch64`, `macos-x86_64`) pass ELF/Mach-O arch and `<= 600s` mtime drift checks, zero stale `mxtp-darwin-*` files exist, and the SHA-256 digests match the live signed release manifest.
    - **(b) Per-machine fleet rollout check:** inspect `/machines` (or `mxtp machines list`) across every paired machine, verifying each machine applied the latest release and flagging any machine refusing updates, stuck behind, or missing expected heartbeat fields (such as `agents_discovered`).
    - **(c) Signed-out CLI `--help` smoke gate:** with an empty temporary `HOME` and `XDG_CONFIG_HOME` (no `cli.toml`), run `mxtp --help` and `mxtp <noun> --help` across every top-level `mxtp` noun and verify exit code `0`, clean usage output, and zero config/token errors.
-   - **(d) Live read-only click-around & latency/feel check:** run `cd e2e && MIXTAPE_LIVE_URL=<hub-url> npx playwright test journeys/live/live.spec.mjs` covering all 16 routes (`/`, `/board`, `/skills`, `/skills/updates`, `/instructions`, `/memory`, `/hooks`, `/mcp`, `/mcp/activity`, `/subagents`, `/agents`, `/routines`, `/artifacts`, `/cookies`, `/machines`, `/settings`) plus discovered detail pages, Desktop (`1440×900`) & Phone (`390×844`) × Light & Dark, tabs/drawers/filters, PJAX nav + Back/Forward, 10s `/ui/events` SSE idle watch, and the printed latency / HTML-KB / DOM-node / `h1` report.
+   - **(d) Live read-only click-around & latency/feel check:** run `cd e2e && MIXTAPE_LIVE_URL=<hub-url> npx playwright test journeys/live/live.spec.mjs` covering all 15 routes (`/`, `/board`, `/skills`, `/skills/updates`, `/instructions`, `/memory`, `/hooks`, `/mcp`, `/mcp/activity`, `/agents`, `/routines`, `/artifacts`, `/cookies`, `/machines`, `/settings`) plus discovered detail pages, Desktop (`1440×900`) & Phone (`390×844`) × Light & Dark, tabs/drawers/filters, PJAX nav + Back/Forward, 10s `/ui/events` SSE idle watch, and the printed latency / HTML-KB / DOM-node / `h1` report.
 
 ## Stand-in vs real target delta
 

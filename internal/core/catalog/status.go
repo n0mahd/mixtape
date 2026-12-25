@@ -291,8 +291,7 @@ func IsFault(text string) bool {
 	hookSkipped := strings.HasPrefix(text, "hook ") &&
 		(strings.Contains(text, " skipped here") || strings.Contains(text, " skipped: "))
 	skillSkipped := (strings.HasPrefix(text, "skill ") ||
-		strings.HasPrefix(text, "command ") ||
-		strings.HasPrefix(text, "subagent ")) &&
+		strings.HasPrefix(text, "command ")) &&
 		(strings.Contains(text, " skipped: ") ||
 			strings.Contains(text, " skipped here: ") ||
 			strings.Contains(text, " is in both the knowledge repo and the public skills repo"))

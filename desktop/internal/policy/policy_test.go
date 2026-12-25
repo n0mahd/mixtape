@@ -452,8 +452,6 @@ func TestIsLocalFirstPathMatrix(t *testing.T) {
 		"/hooks",
 		"/mcp",
 		"/mcp?scope=global",
-		"/subagents",
-		"/subagents/reviewer",
 		"/agents",
 		"/agents/openbot-ops",
 		"/agents/openbot-ops?file=SOUL.md",
@@ -488,7 +486,6 @@ func TestIsLocalFirstPathMatrix(t *testing.T) {
 		"/memory?live=1",
 		"/hooks?live=1",
 		"/mcp?live=1",
-		"/subagents?live=1",
 		"/routines?live=1",
 		"/routines/devbox-nightly-digest-a1b2c3?live=1",
 		"/artifacts?live=1",
@@ -548,10 +545,7 @@ func TestIsLocalFirstPathMatrix(t *testing.T) {
 		"/mcp/global/srv/tools",
 		"/mcp/approve",
 		"/mcp/connect",
-		// Subagents, agents & artifacts write/live/invalid subpaths
-		"/subagents/new",
-		"/subagents/reviewer/edit",
-		"/subagents/reviewer/delete",
+		// Agents & artifacts write/live/invalid subpaths
 		"/agents/connect",
 		"/agents/new",
 		"/agents/openbot/remove",

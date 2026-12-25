@@ -398,18 +398,6 @@ func IsLocalFirstPath(path string) bool {
 		return false
 	case "hooks":
 		return n == 1
-	case "subagents":
-		if n == 1 {
-			return true
-		}
-		if n == 2 {
-			switch asciiLower(parts[1]) {
-			case "new", "edit", "delete", "import":
-				return false
-			}
-			return true
-		}
-		return false
 	case "agents":
 		if n == 1 {
 			return true

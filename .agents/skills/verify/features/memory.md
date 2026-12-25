@@ -103,7 +103,7 @@
   `mxtp memory import [name|key|--all] [--machine M] [--dry-run] [--json]`, and
   `mxtp memory propose [name|key|--all] [--dry-run] [--json]`. Built-in MCP `bring_in`
   supports clean `stray-note:<folder>/<file>` items and refuses flagged or replacing proposals.
-- `/proposals` lists every kind a machine or agent sent (notes, skills, subagents, hooks,
+- `/proposals` lists every kind a machine or agent sent (notes, skills, hooks,
   instructions, edits). Hook proposals render full hook metadata, unified diff when editing an existing
   hook, full script + carried files, scanner flags, and passkey-guarded **Approve & Enable**,
   **Approve Paused**, and **Reject** actions (same partial as `/hooks#hook-proposals`). A skill
@@ -111,7 +111,7 @@
   edit whose live hook changed meanwhile, or an edit made on an older Knowledge says why and
   offers only Decline / Reject. Both `Kind::Hook` and `Kind::Skill` proposals require owner
   passkey confirmation (`approve_proposal:<id>`) in the browser; `Kind::Hook` refuses
-  `Actor::Agent` and `Actor::Cli`, and `Actor::Agent` is also refused for subagent, edit,
+  `Actor::Agent` and `Actor::Cli`, and `Actor::Agent` is also refused for edit,
   replacing, flagged, secret-bearing, and scripted-skill proposals.
 
 ## How to get to it (user POV)
@@ -144,7 +144,7 @@ keys refused, per-login limit, one proposal per key, approve commits and drops t
 decline drops it, signed out and read-only refused), `internal/client/e2e_sync_test.go`
 (once per content, idle run writes and sends nothing, keys, `[keep]` and links stay), and
 `internal/client/dream.go` / `internal/hubapi/dream.go` (Dreaming policy,
-Antigravity `--settings=` allowlist, fail-closed soft-denial, Claude subagent session counting).
+Antigravity `--settings=` allowlist, fail-closed soft-denial, Claude child-agent session counting).
 
 `e2e/journeys/catalog/dream.spec.mjs`:
 - `/memory#dreaming` compact summary bar links to `/settings#dreaming`
@@ -178,7 +178,7 @@ Visual baselines for Memory with Select on and the confirm page.
   `day-in-the-life/multi-machine-day.spec.mjs`.
 
 - Notes from another machine whose legacy `mxtp` predates `Report::memory_outside` and proposals still show only as Home's "2 notes on laptop aren't in Mixtape yet"; modern `mxtp` populates `/memory#outside` (`On other machines`) and `#from-machines`.
-- Skill, hook, subagent, and instruction proposals are driven on their own section pages (`skills-outside-import`, `hooks-outside-import`, `subagents-outside-import`, `instructions-memory-outside-import`), while the unified `/proposals` page and `Kind::Edit` proposals are covered by unit tests only.
+- Skill, hook, and instruction proposals are driven on their own section pages (`skills-outside-import`, `hooks-outside-import`, `instructions-memory-outside-import`), while the unified `/proposals` page and `Kind::Edit` proposals are covered by unit tests only.
 
 ## Gotchas
 - `memory/index.md` has no frontmatter and isn't listed as a note.

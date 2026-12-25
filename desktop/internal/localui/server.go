@@ -465,11 +465,6 @@ func (s *Server) buildLocalHandler() http.Handler {
 	mux.HandleFunc("GET /mcp", s.handleMCP)
 	mux.HandleFunc("HEAD /mcp", s.handleMCP)
 
-	mux.HandleFunc("GET /subagents", s.handleSubagents)
-	mux.HandleFunc("HEAD /subagents", s.handleSubagents)
-	mux.HandleFunc("GET /subagents/{name}", s.handleSubagentDetail)
-	mux.HandleFunc("HEAD /subagents/{name}", s.handleSubagentDetail)
-
 	mux.HandleFunc("GET /agents", s.handleAgents)
 	mux.HandleFunc("HEAD /agents", s.handleAgents)
 	mux.HandleFunc("GET /agents/{slug}", s.handleAgentDetail)
@@ -558,8 +553,6 @@ func (s *Server) buildLocalInput(snap *Snapshot, includeMirror bool) webviews.Lo
 		Outside:          &snap.Outside,
 		Overrides:        &snap.Overrides,
 		ArtifactOrigin:   s.artifactOrigin,
-		Subagents:        snap.Subagents,
-		SubagentsOn:      snap.SubagentsOn,
 		ArtifactsOn:      snap.ArtifactsOn,
 		CookiesOn:        snap.CookiesOn,
 		BoardOn:          snap.BoardOn,
@@ -715,28 +708,6 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	snap := s.cache.Get()
 	in := s.buildLocalInput(snap, false)
 	s.renderHTML(w, r, http.StatusOK, "mcp.html", webviews.BuildMCPView(in))
-}
-
-func (s *Server) handleSubagents(w http.ResponseWriter, r *http.Request) {
-	snap := s.cache.Get()
-	in := s.buildLocalInput(snap, false)
-	s.renderHTML(w, r, http.StatusOK, "subagents.html", webviews.BuildSubagentsView(in))
-}
-
-func (s *Server) handleSubagentDetail(w http.ResponseWriter, r *http.Request) {
-	slug, err := kernel.NewSlug(r.PathValue("name"))
-	if err != nil {
-		s.renderNotFound(w, r)
-		return
-	}
-	snap := s.cache.Get()
-	in := s.buildLocalInput(snap, false)
-	view, found := webviews.BuildSubagentDetailView(in, slug)
-	if !found {
-		s.renderNotFound(w, r)
-		return
-	}
-	s.renderHTML(w, r, http.StatusOK, "subagent.html", view)
 }
 
 func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {

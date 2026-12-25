@@ -2,7 +2,7 @@
 // page, a laptop pairs and runs mxtp, and then each installed harness (Claude Code, Codex,
 // OpenCode, Pi, Amp, Muse, Grok Build, Antigravity, Copilot CLI; Cursor and Kiro
 // can't be asked offline) is asked offline what it loaded: skills,
-// instructions, hooks and subagents. Then a skill is switched off for some agents, and a
+// instructions and hooks. Then a skill is switched off for some agents, and a
 // project checkout's own skill is looked for inside the checkout. Each probe's raw output
 // is attached, so the report shows what the harness itself said.
 
@@ -98,7 +98,7 @@ test("every harness lists the global skills", async () => {
     }
 });
 
-test("instructions, hooks and subagents are seen where each harness reports them", async () => {
+test("instructions and hooks are seen where each harness reports them", async () => {
   test.skip(!probes, "no probes ran");
   const store = path.join(laptop.home, ".local/share/mixtape/sources/knowledge/AGENTS.md");
   for (const [name, p] of Object.entries(probes).filter(([, p]) => p.installed)) {
@@ -117,10 +117,6 @@ test("instructions, hooks and subagents are seen where each harness reports them
     const p = probes[name];
     if (!p.installed) continue;
     expect.soft(p.hooks.some(match), `${name} sees the no-rm hook (it reported ${JSON.stringify(p.hooks)})`).toBe(true);
-  }
-  for (const name of ["claude-code", "grok"]) {
-    if (!probes[name].installed) continue;
-    expect.soft(probes[name].agents, `${name} lists the reviewer subagent`).toContain("reviewer");
   }
 });
 

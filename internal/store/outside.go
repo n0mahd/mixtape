@@ -749,7 +749,6 @@ type Outside struct {
 	Instructions []OutsideInstruction
 	Hooks        []OutsideHook
 	MCP          []OutsideServer
-	Subagents    []OutsideAgent
 	Defs         []OutsideDef
 	ProjectNotes []ProjectNotes
 	StrayNotes   []StrayNotes
@@ -770,7 +769,6 @@ func ScanOutsideWith(srcs Sources, cat *catalog.StoreCatalog, rules Rules, keep 
 	out.Hooks = scanOutsideHooks(srcs, cat, rules, keep, machine)
 	managedMCP := UnpinnedForHub(srcs.Knowledge)
 	out.MCP = ScanOutsideMCP(srcs.Home, managedMCP, keep)
-	out.Subagents = OutsideSubagentsForMachine(srcs.Home, srcs.Knowledge, keep, machine)
 	out.Defs = scanOutsideDefs(srcs, keep, machine)
 	out.ProjectNotes, out.StrayNotes = OutsideMemoryForMachine(srcs, keep, machine)
 
@@ -1148,10 +1146,11 @@ func scanOutsideHooks(srcs Sources, cat *catalog.StoreCatalog, rules Rules, keep
 }
 
 func defKeepKind(kind catalog.DefKind) catalog.KeepKind {
-	if kind == catalog.DefCommand {
+	switch kind {
+	case catalog.DefCommand:
 		return catalog.KeepCommand
 	}
-	return catalog.KeepAgent
+	return catalog.KeepCommand
 }
 
 func scanOutsideDefs(srcs Sources, keep catalog.Keep, machine string) []OutsideDef {
@@ -1184,24 +1183,13 @@ func scanOutsideDefs(srcs Sources, keep catalog.Keep, machine string) []OutsideD
 			var dirs []string
 			if dk == catalog.DefCommand {
 				dirs = layout.CommandDirs
-			} else {
-				dirs = layout.AgentDirs
 			}
 			for _, relDir := range dirs {
-				var format harness.DefFormat
-				var okFmt bool
-				if dk == catalog.DefCommand {
-					format, okFmt = harness.CommandFormat(relDir)
-				} else {
-					format, okFmt = harness.AgentFormat(relDir)
-				}
+				_, okFmt := harness.CommandFormat(relDir)
 				if !okFmt {
 					continue
 				}
-				ext := ".md"
-				if format == harness.DefFormatCodex {
-					ext = ".toml"
-				}
+				const ext = ".md"
 				dir := filepath.Join(srcs.Home, filepath.FromSlash(relDir))
 				f, err := os.Open(dir) // #nosec G304 -- harness definition dir under srcs.Home
 				if err != nil {

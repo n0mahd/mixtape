@@ -15,8 +15,6 @@ const (
 	ReachProject
 	// ReachCommands solves over home slash command folders.
 	ReachCommands
-	// ReachAgents solves over home subagent folders.
-	ReachAgents
 )
 
 // Dirs returns the folders layout loads from at reach r.
@@ -28,13 +26,11 @@ func (r Reach) Dirs(layout Layout) []string {
 		return layout.ProjectSkillDirs
 	case ReachCommands:
 		return layout.CommandDirs
-	case ReachAgents:
-		return layout.AgentDirs
 	}
 	return nil
 }
 
-// Solved is the placement solver's outcome for one skill, command, or subagent.
+// Solved is the placement solver's outcome for one skill or slash command.
 type Solved struct {
 	Folders   []string
 	SwitchOff map[Kind]struct{}
@@ -59,7 +55,7 @@ func (s Solved) Sees(kind Kind, present []Layout, reach Reach, own []string) boo
 	return false
 }
 
-// SolvePlacement picks the best set of folders for one skill/command/subagent.
+// SolvePlacement picks the best set of folders for one skill or slash command.
 func SolvePlacement(
 	present []Layout,
 	wanted map[Kind]struct{},

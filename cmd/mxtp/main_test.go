@@ -129,7 +129,6 @@ func TestOfflineHelpAllTopLevelNouns(t *testing.T) {
 		"settings",
 		"skills",
 		"status",
-		"subagents",
 		"sync",
 		"t3-overlay",
 		"themes",

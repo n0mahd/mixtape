@@ -33,7 +33,6 @@ var AdminNouns = []string{
 	"memory",
 	"hooks",
 	"mcp",
-	"subagents",
 	"artifacts",
 	"review",
 	"proposals",
@@ -53,7 +52,6 @@ const AdminUsage = `  mxtp skills list|show|add|edit|toggle|machines|scope|outsi
   mxtp memory list|show|set|outside|import|propose|remove
   mxtp hooks list|show|enable|disable|remove|import|propose
   mxtp mcp list|remove|import|propose|activity|secrets list|set|remove
-  mxtp subagents list|outside|import|propose
   mxtp artifacts publish|import|list|show|versions|promote|rollback|export|pull|comments|reply|share|shares|unshare|visibility|domains|delete|restore
   mxtp review list|bring-in
   mxtp proposals list|approve|decline
@@ -260,8 +258,6 @@ func RunAdminNoun(ctx context.Context, httpClient *HubHTTPClient, hub string, to
 		return r.runHooks(ctx, a, verb)
 	case "mcp":
 		return r.runMCP(ctx, a, verb)
-	case "subagents":
-		return r.runSubagents(ctx, a, verb)
 	case "review":
 		return r.runReview(ctx, a, verb)
 	case "proposals":
@@ -1363,37 +1359,6 @@ func (r *adminRunner) runMCPSecrets(ctx context.Context, a parsedAdminArgs) erro
 		return r.printResp(a, v, "Removed the key "+name+" from the hub's keystore.")
 	default:
 		return fmt.Errorf("unknown command: mxtp mcp secrets %s", sub)
-	}
-}
-
-func (r *adminRunner) runSubagents(ctx context.Context, a parsedAdminArgs, verb string) error {
-	switch verb {
-	case "", "list":
-		v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", "/api/admin/subagents", nil)
-		if err != nil {
-			return err
-		}
-		return r.printResp(a, v, "")
-	case "outside":
-		path := "/api/admin/subagents/outside"
-		if m := a.values["--machine"]; m != "" {
-			path += "?machine=" + url.QueryEscape(m)
-		}
-		v, err := r.http.AdminCall(ctx, r.hub, r.token, "GET", path, nil)
-		if err != nil {
-			return err
-		}
-		return r.printResp(a, v, "")
-	case "import":
-		v, err := r.http.AdminCall(ctx, r.hub, r.token, "POST", "/api/admin/subagents/import", map[string]any{
-			"name": a.word(1), "all": a.flags["--all"], "machine": a.values["--machine"], "dry_run": a.flags["--dry-run"],
-		})
-		if err != nil {
-			return err
-		}
-		return r.printResp(a, v, "Imported outside subagents.")
-	default:
-		return fmt.Errorf("unknown command: mxtp subagents %s", verb)
 	}
 }
 

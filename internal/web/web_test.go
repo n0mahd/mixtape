@@ -354,7 +354,6 @@ func TestHubAuthPagesSecurityCSRFUpdatesAndArtifactsSandbox(t *testing.T) {
 		"/memory",
 		"/hooks",
 		"/hooks/new",
-		"/subagents",
 		"/mcp",
 		"/mcp/new",
 		"/mcp/activity",

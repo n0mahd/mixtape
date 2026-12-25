@@ -18,7 +18,6 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
-	"github.com/n0mahd/mixtape/internal/store"
 )
 
 func TestArtifactsCLIPartyCommentsReplyListPromoteRollbackDomains(t *testing.T) {
@@ -326,99 +325,6 @@ func TestQueueNewSkillsAutoStageAndSecurityRefusals(t *testing.T) {
 	res3 := QueueNewSkills(paths, cfg, state, 1700000120)
 	if len(res3.Queued) != 0 || len(res3.Held) == 0 {
 		t.Fatalf("expected symlinked ledger refusal, got queued=%v held=%v", res3.Queued, res3.Held)
-	}
-}
-
-func TestQueueNewSubagentsAutoStageAndSecurityRefusals(t *testing.T) {
-	home := t.TempDir()
-	paths := NewPaths(home)
-	knowledge := filepath.Join(paths.Sources, "knowledge")
-	if err := os.MkdirAll(knowledge, 0o750); err != nil {
-		t.Fatal(err)
-	}
-	codexAgents := filepath.Join(home, ".codex", "agents")
-	claudeAgents := filepath.Join(home, ".claude", "agents")
-	if err := os.MkdirAll(codexAgents, 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(claudeAgents, 0o750); err != nil {
-		t.Fatal(err)
-	}
-
-	// 1. Clean Codex TOML subagent -> auto-staged
-	if err := os.WriteFile(filepath.Join(codexAgents, "remote-codex.toml"),
-		[]byte("name = \"remote-codex\"\ndescription = \"Audits crates\"\ndeveloper_instructions = \"Audit carefully.\"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// 2. Leaky Claude subagent -> refused & held
-	fakeSecret := "sk_live_" + "Q7xK2mP9vR4tY8wZ3nB6cF1h"
-	if err := os.WriteFile(filepath.Join(claudeAgents, "leaky.md"),
-		[]byte("---\nname: leaky\ndescription: Secret agent\n---\nToken "+fakeSecret+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// 3. Symlinked subagent -> refused (never scanned/staged)
-	outsideFile := filepath.Join(home, "outside-agent.md")
-	if err := os.WriteFile(outsideFile, []byte("---\nname: sym-agent\ndescription: Sym\n---\nBody\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(outsideFile, filepath.Join(claudeAgents, "sym-agent.md")); err != nil {
-		t.Fatal(err)
-	}
-
-	applied := uint64(1)
-	state := State{LastApplied: &applied}
-	cfg := Config{Machine: "laptop", Hub: "https://hub.example"}
-
-	res := QueueNewSubagents(paths, cfg, state, 1700000000)
-	if len(res.Queued) != 1 || res.Queued[0] != "remote-codex" {
-		t.Fatalf("expected only remote-codex queued, got queued=%v held=%v", res.Queued, res.Held)
-	}
-	if len(res.Held) != 1 || !strings.Contains(res.Held[0], "leaky") {
-		t.Fatalf("expected leaky held once, got %v", res.Held)
-	}
-
-	// Verify queued outbox proposal is ProposalSubagent and has no secret
-	entries, err := os.ReadDir(paths.Outbox)
-	if err != nil || len(entries) != 1 {
-		t.Fatalf("expected 1 outbox file, got %d (err=%v)", len(entries), err)
-	}
-	raw, err := os.ReadFile(filepath.Join(paths.Outbox, entries[0].Name())) // #nosec G304 -- test path inside TempDir
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(raw), fakeSecret) {
-		t.Fatalf("secret leaked into outbox!")
-	}
-	if !strings.Contains(string(raw), `"kind": "subagent"`) {
-		t.Fatalf("expected kind=subagent in outbox, got %s", string(raw))
-	}
-
-	// Verify 0600 ledger & silent second pass
-	ledgerPath := filepath.Join(filepath.Dir(paths.State), subagentReturnLedgerName)
-	fi, err := os.Lstat(ledgerPath)
-	if err != nil {
-		t.Fatalf("stat subagents-returned.json: %v", err)
-	}
-	if fi.Mode().Perm() != 0o600 {
-		t.Fatalf("expected 0600 ledger perms, got %o", fi.Mode().Perm())
-	}
-	res2 := QueueNewSubagents(paths, cfg, state, 1700000060)
-	if len(res2.Queued) != 0 || len(res2.Held) != 0 {
-		t.Fatalf("expected silent second pass, got queued=%v held=%v", res2.Queued, res2.Held)
-	}
-
-	// Direct ProposalForSubagent refuses symlinked path
-	_, pErr := ProposalForSubagent(store.OutsideAgent{
-		Key:   "subagent:~/.claude/agents/sym-agent.md",
-		Name:  "sym-agent",
-		Shown: "~/.claude/agents/sym-agent.md",
-		Home:  home,
-		Path:  filepath.Join(claudeAgents, "sym-agent.md"),
-		Kind:  kernel.HarnessClaudeCode,
-		State: store.SubagentState{Kind: store.SubagentStateNew},
-	})
-	if pErr == nil {
-		t.Fatalf("expected ProposalForSubagent to refuse symlinked path")
 	}
 }
 
@@ -860,4 +766,43 @@ func TestArtifactsPullAndExportSecurityRegressions(t *testing.T) {
 			t.Fatalf("exported zip mismatch: got=%q err=%v", gotZip, zErr)
 		}
 	})
+}
+
+func TestPlanDiskSafetyNeverTouchesRetiredSubagentDirs(t *testing.T) {
+	home := t.TempDir()
+	paths := NewPaths(home)
+	knowledge := filepath.Join(paths.Sources, "knowledge")
+
+	protected := map[string]string{
+		filepath.Join(knowledge, "agents", "reviewer.md"):              "---\nname: reviewer\ndescription: Keep me\n---\nPrompt.\n",
+		filepath.Join(knowledge, "subagents", "legacy.md"):             "Legacy note.\n",
+		filepath.Join(home, ".claude", "agents", "own-claude.md"):      "---\nname: own-claude\ndescription: Own\n---\nOwn.\n",
+		filepath.Join(home, ".codex", "agents", "own-codex.toml"):      "name = \"own-codex\"\ndescription = \"Own\"\ndeveloper_instructions = \"Own.\"\n",
+		filepath.Join(home, ".grok", "agents", "own-grok.md"):          "---\nname: own-grok\ndescription: Own\n---\nOwn.\n",
+		filepath.Join(home, ".config", "opencode", "agents", "own.md"): "---\ndescription: Own\nmode: subagent\n---\nOwn.\n",
+	}
+	for p, content := range protected {
+		if err := os.MkdirAll(filepath.Dir(p), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	desired := ReadDesired(knowledge, "")
+	plan := PlanMachine(home, desired, []string{paths.Sources}, nil, filepath.Dir(paths.State))
+	for _, act := range plan.Actions {
+		for _, seg := range []string{"/agents/", "/subagents/"} {
+			if strings.Contains(filepath.ToSlash(act.Path), seg) {
+				t.Fatalf("PlanMachine planned unexpected action touching %q: %+v", act.Path, act)
+			}
+		}
+	}
+	for p, want := range protected {
+		got, err := os.ReadFile(p) // #nosec G304 -- test path inside TempDir
+		if err != nil || string(got) != want {
+			t.Fatalf("protected file %s altered: got=%q err=%v", p, string(got), err)
+		}
+	}
 }

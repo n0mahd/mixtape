@@ -3,7 +3,7 @@
 User and agent documentation built from `docs/content/` into `docs/public/` (human HTML + agent `llms.txt` / `.md`) by `docs/build.mjs`, deployed via `docs/wrangler.jsonc` and `docs/worker.js` (`run_worker_first: true`, serving `docs.mxtp.dev` and 301-redirecting `docs.mixtapeai.dev` → `https://docs.mxtp.dev`).
 
 ## Sub-features
-- Markdown source build and drift/coverage gate (`node docs/build.mjs` and `node docs/build.mjs --check` checking internal links, MCP tool coverage across `tools.json`/`artifact_tools.json`/`subagent_tools.json`, CLI noun coverage, `SHARED_SITE_FILES` parity with `site/public/`, and `docs/public/` freshness across all generated outputs: HTML pages, raw `.md` mirrors, content-hashed `docs.<hash>.css` / `docs.<hash>.js`, `llms.txt`, `llms-full.txt`, `search-index.json`, `sitemap.xml`, `robots.txt`, and `404.html`).
+- Markdown source build and drift/coverage gate (`node docs/build.mjs` and `node docs/build.mjs --check` checking internal links, MCP tool coverage across `internal/hubapi/core_mcp_schema.go`, CLI noun coverage, `SHARED_SITE_FILES` parity with `site/public/`, and `docs/public/` freshness across all generated outputs: HTML pages, raw `.md` mirrors, content-hashed `docs.<hash>.css` / `docs.<hash>.js`, `llms.txt`, `llms-full.txt`, `search-index.json`, `sitemap.xml`, `robots.txt`, and `404.html`).
 - Responsive layout, drawer, theme toggle, search (`"passkey"`), and overflow verification across all 19 routes × 4 viewports (`360px`, `390px`, `900px`, `1440px`) via `node docs/verify.mjs`, capturing **9 PNGs** in `target/docs-verify/` (`390px`: 6 PNGs, `900px`: 1 PNG, `1440px`: 2 PNGs; `360px` runs DOM/layout assertions only).
 
 ## How to get to it (user POV)

@@ -10,7 +10,6 @@ type Layout struct {
 	HookConfig          string
 	HasHookConfig       bool
 	CommandDirs         []string
-	AgentDirs           []string
 	Marker              string
 	ProjectSkillDirs    []string
 	ProjectInstructions []string
@@ -24,7 +23,6 @@ var allLayouts = []Layout{
 		HookConfig:          ".claude/settings.json",
 		HasHookConfig:       true,
 		CommandDirs:         []string{".claude/commands"},
-		AgentDirs:           []string{".claude/agents"},
 		Marker:              ".claude",
 		ProjectSkillDirs:    []string{".claude/skills"},
 		ProjectInstructions: []string{"CLAUDE.md", "AGENTS.md"},
@@ -36,7 +34,6 @@ var allLayouts = []Layout{
 		HookConfig:          ".codex/hooks.json",
 		HasHookConfig:       true,
 		Marker:              ".codex",
-		AgentDirs:           []string{".codex/agents"},
 		ProjectSkillDirs:    []string{".agents/skills"},
 		ProjectInstructions: []string{"AGENTS.md"},
 	},
@@ -45,7 +42,6 @@ var allLayouts = []Layout{
 		SkillDirs:           []string{".config/opencode/skills", ".claude/skills", ".agents/skills"},
 		InstructionFiles:    []string{".config/opencode/AGENTS.md"},
 		CommandDirs:         []string{".config/opencode/commands"},
-		AgentDirs:           []string{".config/opencode/agents"},
 		Marker:              ".config/opencode",
 		ProjectSkillDirs:    []string{".opencode/skills", ".claude/skills", ".agents/skills"},
 		ProjectInstructions: []string{"AGENTS.md", "CLAUDE.md"},
@@ -94,7 +90,6 @@ var allLayouts = []Layout{
 		HookConfig:          ".grok/hooks",
 		HasHookConfig:       true,
 		CommandDirs:         []string{".grok/commands", ".agents/commands", ".claude/commands", ".cursor/commands"},
-		AgentDirs:           []string{".grok/agents", ".claude/agents"},
 		Marker:              ".grok",
 		ProjectSkillDirs:    []string{".grok/skills", ".agents/skills", ".claude/skills", ".cursor/skills"},
 		ProjectInstructions: []string{"AGENTS.md", "AGENT.md", "CLAUDE.md", "CLAUDE.local.md"},

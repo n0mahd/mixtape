@@ -192,10 +192,6 @@ func RegisterRoutes(mux *http.ServeMux, s *State) {
 	mux.HandleFunc("PUT /api/admin/mcp/{name}", s.HandleAdminMCPPut)
 	mux.HandleFunc("DELETE /api/admin/mcp/{name}", s.HandleAdminMCPDelete)
 
-	mux.HandleFunc("GET /api/admin/subagents", s.HandleAdminSubagentsList)
-	mux.HandleFunc("GET /api/admin/subagents/outside", s.HandleAdminSubagentsOutside)
-	mux.HandleFunc("POST /api/admin/subagents/import", s.HandleAdminSubagentsImport)
-
 	mux.HandleFunc("GET /api/admin/review", s.HandleAdminReviewList)
 	mux.HandleFunc("POST /api/admin/review/bring-in", s.HandleAdminReviewBringIn)
 	mux.HandleFunc("GET /api/admin/projects", s.HandleAdminProjectsList)

@@ -20,9 +20,6 @@ without sideways scrolling.
 - `GET /hooks/new`
 - `GET /hooks/{scope}/{name}/edit`
 - `GET /mcp`
-- `GET /subagents`
-- `GET /subagents/{name}`
-- `GET /subagents/new`
 - `GET /cookies`
 - `GET /machines`
 - `GET /settings`
@@ -35,8 +32,8 @@ without sideways scrolling.
 - `GET /static/{*path}`
 
 ## Sub-features
-- axe on all 20 signed-in screens (`SCREENS` in `e2e/lib/screens.mjs`, including `hook-new`,
-  `hook-edit`, `subagents`, `subagent-detail`, `subagent-new`, Memory's Select mode, its
+- axe on all 17 signed-in screens (`SCREENS` in `e2e/lib/screens.mjs`, including `hook-new`,
+  `hook-edit`, Memory's Select mode, its
   confirm page, and Tidy up) plus `front-first-run` and sign-in, light and dark, at 1280
   (desktop) and at 390 and 320 (phone).
 - Keyboard, at 1280, 390 and 320: Tab from the top reaches the skip link, every nav section,
@@ -58,9 +55,9 @@ without sideways scrolling.
 Any page; Tab from the address bar. Skills → a row → Read the skill → Edit → Save.
 
 ## Journeys
-- `e2e/journeys/a11y/axe.spec.mjs`: `axe: all signed-in screens (<scheme>)` (20 `SCREENS`), `axe: sign-in (light and dark)`, `axe: front, first run (light and dark)` (plus spot `AxeBuilder` checks in `e2e/journeys/distribute/background-sync.spec.mjs`).
+- `e2e/journeys/a11y/axe.spec.mjs`: `axe: all signed-in screens (<scheme>)` (17 `SCREENS`), `axe: sign-in (light and dark)`, `axe: front, first run (light and dark)` (plus spot `AxeBuilder` checks in `e2e/journeys/distribute/background-sync.spec.mjs`).
 - `e2e/journeys/a11y/keyboard.spec.mjs`: `Tab reaches the skip link, the nav and the page, with a visible focus ring, at <1280|390|320>px`, `a skill is opened, edited and saved by keyboard alone`, `a passkey sign-in is started by keyboard alone`, `every nav item and icon button has an accessible name`, `Settings and sign-out can be reached from every page`, `an (i) opens by keyboard, one at a time, closes on Escape, and stays on screen at 390px`, `mobile drawer makes background inert while open, traps Tab inside #nav-rail, and clears on close or desktop widen`.
-- `e2e/journeys/a11y/reflow.spec.mjs`: `reflow at <200%|1280px|390px|320px>`, `the mobile top bar and collapsible left drawer work cleanly at <412|390|360|320>px` (`inert`/`aria-hidden`, Escape/backdrop/nav close, Settings `#appearance`), and the full-menu mobile drawer check (Subagents + Cookies + Artifacts enabled — currently **10 `.nav > li` / 13 items** including `Board`, see Gaps).
+- `e2e/journeys/a11y/reflow.spec.mjs`: `reflow at <200%|1280px|390px|320px>`, `the mobile top bar and collapsible left drawer work cleanly at <412|390|360|320>px` (`inert`/`aria-hidden`, Escape/backdrop/nav close, Settings `#appearance`), and the full-menu mobile drawer check (Cookies + Artifacts enabled — currently **10 `.nav > li` / 13 items** including `Board` and `Agents`, see Gaps).
 - `e2e/journeys/a11y/sticky-aside.spec.mjs`: tall sticky detail asides scroll cleanly, in-aside `(i)` popovers stay inside bounds, and narrow/phone views stack cleanly.
 - `e2e/journeys/visual/theme.spec.mjs`: `the theme switch is reachable and named on every width`.
 

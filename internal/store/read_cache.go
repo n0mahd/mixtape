@@ -597,9 +597,6 @@ func Fingerprint(sources Sources, extra []string) uint64 {
 		for _, d := range layout.CommandDirs {
 			p.tree(filepath.Join(home, d), 1)
 		}
-		for _, d := range layout.AgentDirs {
-			p.tree(filepath.Join(home, d), 1)
-		}
 		for _, f := range layout.InstructionFiles {
 			p.entry(filepath.Join(home, f))
 		}

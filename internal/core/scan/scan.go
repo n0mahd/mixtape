@@ -20,7 +20,7 @@ import (
 type Format uint8
 
 const (
-	// FormatMarkdown scans skills, memory, instructions, and subagents, including
+	// FormatMarkdown scans skills, memory, and instructions, including
 	// raw HTML checks outside CommonMark code blocks and inline code spans.
 	FormatMarkdown Format = iota
 	// FormatCode scans hook manifests and scripts without raw HTML checks.

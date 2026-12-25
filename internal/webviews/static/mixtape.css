@@ -77,7 +77,6 @@
   --stripe-memory: var(--brand-3);
   --stripe-hooks: var(--brand-4);
   --stripe-mcp: var(--brand-5);
-  --stripe-subagents: #7C6CF0;
   --stripe-cookies: #D85AA8;
   --ui: "Inter", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --display: "Alfa Slab One", "Rockwell", serif;
@@ -151,7 +150,6 @@ body::before {
 /* The stripe colours, worn by a rail dash, a tile bar and a title dash. */
 .stripe-board { background: var(--stripe-board); }
 .stripe-skills { background: var(--stripe-skills); }
-.stripe-subagents { background: var(--stripe-subagents); }
 .stripe-instructions { background: var(--stripe-instructions); }
 .stripe-memory { background: var(--stripe-memory); }
 .stripe-hooks { background: var(--stripe-hooks); }
@@ -214,7 +212,6 @@ body::before {
 .nav a.active .stripe { opacity: 1; }
 .nav a.active .stripe-board { box-shadow: 0 0 7px var(--stripe-board); }
 .nav a.active .stripe-skills { box-shadow: 0 0 7px var(--stripe-skills); }
-.nav a.active .stripe-subagents { box-shadow: 0 0 7px var(--stripe-subagents); }
 .nav a.active .stripe-instructions { box-shadow: 0 0 7px var(--stripe-instructions); }
 .nav a.active .stripe-memory { box-shadow: 0 0 7px var(--stripe-memory); }
 .nav a.active .stripe-hooks { box-shadow: 0 0 7px var(--stripe-hooks); }
@@ -684,7 +681,6 @@ details.row[open]::before {
 }
 main { --page-stripe: var(--accent); }
 main[data-stripe="skills"] { --page-stripe: var(--stripe-skills); }
-main[data-stripe="subagents"] { --page-stripe: var(--stripe-subagents); }
 main[data-stripe="instructions"] { --page-stripe: var(--stripe-instructions); }
 main[data-stripe="memory"] { --page-stripe: var(--stripe-memory); }
 main[data-stripe="hooks"] { --page-stripe: var(--stripe-hooks); }
@@ -1881,7 +1877,7 @@ a.button-ink, a.button-plain { text-decoration: none; }
 .key-row:has(.confirm-remove[open]) .row-actions,
 .token-row:has(.confirm-remove[open]) .row-actions { flex-basis: 100%; }
 
-/* Hook editor and Subagents: forms in sheets, a toolbar note beside the page's one action. */
+/* Hook editor: forms in sheets, a toolbar note beside the page's one action. */
 .toolbar-end { justify-content: space-between; }
 .toolbar-note { margin: 0; flex: 1 1 260px; font-size: 13px; color: var(--muted); }
 .toolbar-end .tools { margin-left: auto; }

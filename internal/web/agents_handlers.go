@@ -185,7 +185,6 @@ func (s *Server) buildAgentsListView(
 		CancelHref:      "/agents",
 		CLISnippet:      webviews.AgentCLISyncSnippet("openbot-ops", coreagents.ProviderOpenBot),
 		Icon:            webviews.IconPersistentAgent,
-		SubagentIcon:    webviews.SectionIcon("Subagents"),
 	}
 }
 

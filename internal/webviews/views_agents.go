@@ -164,7 +164,6 @@ type AgentsListView struct {
 	CancelHref      string
 	CLISnippet      string
 	Icon            template.HTML
-	SubagentIcon    template.HTML
 }
 
 // AgentsPage is the full-page view model for agents.html.

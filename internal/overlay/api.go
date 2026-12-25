@@ -69,10 +69,6 @@ func (s *State) apiHandler() http.Handler {
 	mux.HandleFunc("GET /artifacts", s.handleListArtifacts)
 	mux.HandleFunc("GET /artifacts/{slug}", s.handleReadArtifact)
 	mux.HandleFunc("POST /artifacts/{slug}/promote", s.handlePromoteArtifact)
-	mux.HandleFunc("GET /subagents", s.handleListSubagents)
-	mux.HandleFunc("GET /subagents/{name}", s.handleReadSubagent)
-	mux.HandleFunc("PUT /subagents/{name}", s.handleUpsertSubagent)
-	mux.HandleFunc("DELETE /subagents/{name}", s.handleDeleteSubagent)
 	mux.HandleFunc("POST /sync", s.handleTriggerSync)
 	mux.HandleFunc("POST /open-hub", s.handleOpenHub)
 	mux.HandleFunc("GET /board", s.handleGetBoard)
@@ -629,7 +625,6 @@ func (s *State) buildStatus(ctx context.Context) map[string]any {
 	var hubReviewCount uint64
 	var counts any
 	var artifactsEnabled *bool
-	var subagentsEnabled *bool
 
 	if hubReachable {
 		if n, ok := jsonPathUint64(hubStatus, "latest_update"); ok {
@@ -642,18 +637,15 @@ func (s *State) buildStatus(ctx context.Context) map[string]any {
 		ins, _ := jsonPathUint64(hubStatus, "counts", "instructions")
 		mem, _ := jsonPathUint64(hubStatus, "counts", "memory")
 		hk, _ := jsonPathUint64(hubStatus, "counts", "hooks")
-		sub, _ := jsonPathUint64(hubStatus, "counts", "subagents")
 		mcpN, _ := jsonPathUint64(hubStatus, "counts", "mcp_servers", "total")
 		counts = map[string]any{
 			"skills":       sk,
 			"instructions": ins,
 			"memory":       mem,
 			"hooks":        hk,
-			"subagents":    sub,
 			"mcp":          mcpN,
 		}
 		artifactsEnabled = jsonPathBool(hubStatus, "artifacts_enabled")
-		subagentsEnabled = jsonPathBool(hubStatus, "subagents_enabled")
 	}
 
 	localProblemCount := uint64(len(localProblems))
@@ -700,7 +692,6 @@ func (s *State) buildStatus(ctx context.Context) map[string]any {
 		"contact_error":     contactErr,
 		"hub_reachable":     hubReachable,
 		"artifacts_enabled": artifactsEnabled,
-		"subagents_enabled": subagentsEnabled,
 		"counts":            counts,
 		"agents":            agents,
 	}
@@ -864,7 +855,7 @@ func (s *State) handleReviewBringIn(w http.ResponseWriter, r *http.Request) {
 	s.bridgeMCP(w, r, "bring_in", args, 30*time.Second)
 }
 
-// ---------------------------------------------------------------- /skills, /memory, /instructions, /hooks, /mcp, /artifacts, /subagents
+// ---------------------------------------------------------------- /skills, /memory, /instructions, /hooks, /mcp, /artifacts
 
 func scopeArgsFromQuery(r *http.Request) map[string]any {
 	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
@@ -1385,45 +1376,6 @@ func (s *State) handlePromoteArtifact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.bridgeMCP(w, r, "promote_artifact", map[string]any{"slug": slug, "version": uint32(body.Version)}, mcpTimeout)
-}
-
-func (s *State) handleListSubagents(w http.ResponseWriter, r *http.Request) {
-	s.bridgeFeatureList(w, r, "list_subagents", "/subagents", "subagents", [2]string{"subagents is off", "subagents off"})
-}
-
-func (s *State) handleReadSubagent(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
-	if err := validateSegment(name, "subagent name"); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	s.bridgeMCP(w, r, "read_subagent", map[string]any{"name": name}, mcpTimeout)
-}
-
-func (s *State) handleUpsertSubagent(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
-	if err := validateSegment(name, "subagent name"); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	var body struct {
-		Content string `json:"content"`
-	}
-	raw, err := io.ReadAll(io.LimitReader(r.Body, maxAPIBodyBytes+1))
-	if err != nil || len(raw) > maxAPIBodyBytes || json.Unmarshal(raw, &body) != nil {
-		writeJSONError(w, http.StatusBadRequest, "Invalid request body.")
-		return
-	}
-	s.bridgeMCP(w, r, "upsert_subagent", map[string]any{"name": name, "content": body.Content}, mcpTimeout)
-}
-
-func (s *State) handleDeleteSubagent(w http.ResponseWriter, r *http.Request) {
-	name := r.PathValue("name")
-	if err := validateSegment(name, "subagent name"); err != nil {
-		writeJSONError(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	s.bridgeMCP(w, r, "delete_subagent", map[string]any{"name": name}, mcpTimeout)
 }
 
 // ---------------------------------------------------------------- /sync & /open-hub

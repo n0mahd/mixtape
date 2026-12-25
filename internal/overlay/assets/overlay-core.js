@@ -15,7 +15,6 @@ export const TABS = [
 ];
 
 export const OPTIONAL_TABS = [
-  { id: "subagents", label: "Subagents", color: "#7C6CF0" },
   { id: "artifacts", label: "Artifacts", color: "#D85AA8" },
 ];
 
@@ -57,7 +56,6 @@ export const REVIEW_KIND_LABELS = {
   "hook-runs-outside": "Hook script",
   "note-outside": "Outside note",
   "notes-unknown-project": "Unregistered repo",
-  "subagent-outside": "Outside subagent",
   proposal: "Proposal",
   "store-problem": "Store problem",
   notice: "Hub notice",
@@ -85,7 +83,6 @@ export function defaultStatus() {
     review_count: 0,
     problems: [],
     artifacts_enabled: null,
-    subagents_enabled: null,
     agents: DEFAULT_AGENTS,
   };
 }
@@ -165,7 +162,7 @@ export function reviewItemHubPath(item, hubUrl) {
   ]) {
     if (kind.startsWith(prefix)) return path;
   }
-  return kind === "subagent-outside" ? "/subagents" : "/";
+  return "/";
 }
 
 export function cleanReviewHow(how) {
@@ -271,8 +268,7 @@ export function resolveAgents(status) {
 export function computeVisibleTabs(features) {
   return [
     ...TABS,
-    ...(features && features.subagents ? [OPTIONAL_TABS[0]] : []),
-    ...(features && features.artifacts ? [OPTIONAL_TABS[1]] : []),
+    ...(features && features.artifacts ? [OPTIONAL_TABS[0]] : []),
   ];
 }
 
@@ -359,12 +355,6 @@ export function combineMcpServers(data) {
 export function filterMcpServers(data, query) {
   return combineMcpServers(data).filter((s) =>
     matchesSearch(query, s.name, s.kind, s.description),
-  );
-}
-
-export function filterSubagents(subagents, query) {
-  return (Array.isArray(subagents) ? subagents : []).filter((d) =>
-    matchesSearch(query, d.name, d.description, d.file, d.problem),
   );
 }
 
@@ -580,13 +570,6 @@ export function createOverlayClient({
     readArtifact: (slug) => request(`/artifacts/${enc(slug)}`),
     promoteArtifact: (slug, version) =>
       request(`/artifacts/${enc(slug)}/promote`, { method: "POST", json: { version } }),
-
-    // Subagents
-    listSubagents: () => request("/subagents"),
-    readSubagent: (name) => request(`/subagents/${enc(name)}`),
-    upsertSubagent: (name, content) =>
-      request(`/subagents/${enc(name)}`, { method: "PUT", json: { content } }),
-    deleteSubagent: (name) => request(`/subagents/${enc(name)}`, { method: "DELETE" }),
 
     // Live Work Board (badge count + authenticated action bridge for embedded /__mixtape__/board)
     getBoard: () => request("/board"),

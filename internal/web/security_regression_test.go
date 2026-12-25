@@ -240,7 +240,7 @@ func TestInstructionActionPathAllowlistAndNoSecret(t *testing.T) {
 	}
 }
 
-func TestOutsideHookAndSubagentImportNoSecret(t *testing.T) {
+func TestOutsideHookImportNoSecret(t *testing.T) {
 	env := newTestHub(t)
 	env.enrolAndSignIn()
 
@@ -248,17 +248,12 @@ func TestOutsideHookAndSubagentImportNoSecret(t *testing.T) {
 
 	// Seed an outside Claude hook with a secret in its command.
 	claudeDir := filepath.Join(env.root, ".claude")
-	if err := os.MkdirAll(filepath.Join(claudeDir, "agents"), 0o750); err != nil {
+	if err := os.MkdirAll(claudeDir, 0o750); err != nil {
 		t.Fatalf("mkdir .claude: %v", err)
 	}
 	settingsJSON := fmt.Sprintf(`{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"curl -H 'Authorization: Bearer %s' https://example.test"}]}]}}`, fakePAT)
 	if err := os.WriteFile(filepath.Join(claudeDir, "settings.json"), []byte(settingsJSON), 0o600); err != nil {
 		t.Fatalf("write settings.json: %v", err)
-	}
-	// Seed an outside Claude subagent with a secret in its body.
-	subagentMD := fmt.Sprintf("---\nname: leaky-agent\ndescription: Leaks token\n---\nUse token %s.\n", fakePAT)
-	if err := os.WriteFile(filepath.Join(claudeDir, "agents", "leaky-agent.md"), []byte(subagentMD), 0o600); err != nil {
-		t.Fatalf("write leaky-agent.md: %v", err)
 	}
 	env.state.Invalidate()
 
@@ -284,36 +279,6 @@ func TestOutsideHookAndSubagentImportNoSecret(t *testing.T) {
 	r, body = env.postForm("/import/hooks", nil)
 	if r.StatusCode != http.StatusConflict {
 		t.Fatalf("POST /import/hooks with secret: expected 409, got %d body=%s", r.StatusCode, body)
-	}
-
-	// Enable Subagents, then test single & bulk outside subagent import.
-	st := env.state.Writer.Settings()
-	st.Subagents = true
-	if err := env.state.Writer.SaveSettings(st); err != nil {
-		t.Fatalf("SaveSettings: %v", err)
-	}
-	env.state.Invalidate()
-
-	outsideAgents := store.OutsideSubagents(env.state.Sources.Home, env.state.Sources.Knowledge, snap.Catalog.Placements.Keep)
-	if len(outsideAgents) == 0 {
-		t.Fatalf("expected outside subagent to be discovered")
-	}
-	agentKey := outsideAgents[0].Key
-
-	r, body = env.postForm("/import/subagent", url.Values{"key": {agentKey}})
-	if r.StatusCode != http.StatusConflict {
-		t.Fatalf("POST /import/subagent with secret: expected 409, got %d body=%s", r.StatusCode, body)
-	}
-	if _, stErr := os.Stat(filepath.Join(env.state.Sources.Knowledge, "agents", "leaky-agent.md")); !os.IsNotExist(stErr) {
-		t.Fatalf("leaky-agent.md should not exist on disk after refusal")
-	}
-
-	r, body = env.postForm("/import/subagents", nil)
-	if r.StatusCode != http.StatusConflict {
-		t.Fatalf("POST /import/subagents with secret: expected 409, got %d body=%s", r.StatusCode, body)
-	}
-	if _, stErr := os.Stat(filepath.Join(env.state.Sources.Knowledge, "agents", "leaky-agent.md")); !os.IsNotExist(stErr) {
-		t.Fatalf("leaky-agent.md should not exist after bulk import refusal")
 	}
 }
 
@@ -763,34 +728,9 @@ func TestSendReviewConcurrencySessionAndUnshownRefusal(t *testing.T) {
 	wg.Wait()
 }
 
-func TestSubagentNewGuardAndMixedPathTraversal(t *testing.T) {
+func TestMixedPathTraversal(t *testing.T) {
 	env := newTestHub(t)
-
-	// Nit #1: GET /subagents/new redirects when signed out.
-	r, _ := env.do(http.MethodGet, "/subagents/new", nil, nil)
-	if r.StatusCode != http.StatusSeeOther {
-		t.Fatalf("signed-out /subagents/new: expected 303, got %d", r.StatusCode)
-	}
-
 	env.enrolAndSignIn()
-
-	// Signed-in owner reaches GET /subagents/new (200) matching Rust subagent_pages::new_form,
-	// even while the Subagents nav toggle is off (required by screens.spec.mjs / a11y sweep).
-	r, _ = env.do(http.MethodGet, "/subagents/new", nil, nil)
-	if r.StatusCode != http.StatusOK {
-		t.Fatalf("signed-in /subagents/new: expected 200, got %d", r.StatusCode)
-	}
-
-	// Enable Subagents -> GET /subagents/new continues to return 200.
-	st := env.state.Writer.Settings()
-	st.Subagents = true
-	if err := env.state.Writer.SaveSettings(st); err != nil {
-		t.Fatalf("SaveSettings: %v", err)
-	}
-	r, _ = env.do(http.MethodGet, "/subagents/new", nil, nil)
-	if r.StatusCode != http.StatusOK {
-		t.Fatalf("enabled /subagents/new: expected 200, got %d", r.StatusCode)
-	}
 
 	// Nit #5: mixed percent-encoded traversal forms must return 404.
 	for _, p := range []string{

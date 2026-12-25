@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -134,7 +135,7 @@ func decodeProposalFiles(p catalog.NewProposal) ([]DecodedProposalFile, error) {
 }
 
 // ValidateProposal enforces catalog.CheckProposal, auto-start skill bans,
-// UTF-8 rules, subagent frontmatter checks, and secret detection.
+// UTF-8 rules, and secret detection.
 func ValidateProposal(p catalog.NewProposal) error {
 	files, err := decodeProposalFiles(p)
 	if err != nil {
@@ -165,11 +166,6 @@ func ValidateProposal(p catalog.NewProposal) error {
 		text := string(f.Data)
 		if line, found := secret.FirstLine(text); found {
 			return fmt.Errorf("%s looks like it holds a key (line %d); take it out and send it again", f.Path, line)
-		}
-		if p.Kind == catalog.ProposalSubagent {
-			if _, serr := store.CheckSubagent(p.Name, text); serr != nil {
-				return serr
-			}
 		}
 	}
 	return nil
@@ -272,11 +268,20 @@ type Proposals struct {
 	list []StoredProposal
 }
 
-// OpenProposals opens `<stateDir>/proposals.json`.
+// OpenProposals opens `<stateDir>/proposals.json`, skipping any legacy retired
+// proposal kinds instead of dropping valid entries or failing boot.
 func OpenProposals(stateDir string) *Proposals {
 	file := webauth.NewJSONFile(filepath.Join(stateDir, ProposalsFile)).MaxBytes(maxProposalsFileBytes)
+	var rawList []json.RawMessage
+	file.LoadOptional(&rawList)
 	var list []StoredProposal
-	file.LoadOptional(&list)
+	for _, raw := range rawList {
+		var sp StoredProposal
+		if err := json.Unmarshal(raw, &sp); err != nil {
+			continue
+		}
+		list = append(list, sp)
+	}
 	return &Proposals{file: file, list: list}
 }
 
@@ -745,8 +750,6 @@ func ApproveProposalWithMode(s *State, actor Actor, id string, mode HookApproveM
 				}
 			case catalog.ProposalSkill:
 				repoRel = filepath.ToSlash(filepath.Join("skills", sp.Proposal.Name, f.Path))
-			case catalog.ProposalSubagent:
-				repoRel = filepath.ToSlash(filepath.Join("agents", sp.Proposal.Name+".md"))
 			case catalog.ProposalNote:
 				if sp.Proposal.Project != nil && *sp.Proposal.Project != "" {
 					repoRel = filepath.ToSlash(filepath.Join("memory", "projects", string(*sp.Proposal.Project), f.Path))

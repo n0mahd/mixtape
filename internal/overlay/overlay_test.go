@@ -623,7 +623,6 @@ func TestAPIGateRoutesAndPreviewGrants(t *testing.T) {
 					"instructions":         1,
 					"memory":               3,
 					"hooks":                1,
-					"subagents":            1,
 					"mcp_servers":          map[string]any{"total": 2},
 					"pending_review_items": map[string]any{"total": 0},
 				},

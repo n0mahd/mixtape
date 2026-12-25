@@ -69,34 +69,6 @@ func TestHookCarryBundlesSafeScriptAndRefusesKeyPlacesAndSecrets(t *testing.T) {
 	}
 }
 
-func TestSubagentsListReadAndOutsideDiscovery(t *testing.T) {
-	tmp := t.TempDir()
-	home := filepath.Join(tmp, "home")
-	knowledge := filepath.Join(home, "Knowledge")
-
-	mustWriteTestFile(t, filepath.Join(knowledge, "agents", "reviewer.md"),
-		"---\nname: reviewer\ndescription: Reviews code carefully\n---\n\nCheck edge cases.\n")
-	mustWriteTestFile(t, filepath.Join(home, ".claude", "agents", "local-helper.md"),
-		"---\nname: local-helper\ndescription: Local outside subagent\n---\n\nAssist locally.\n")
-
-	stored := ListSubagents(knowledge)
-	if len(stored) != 1 || stored[0].Name != "reviewer" {
-		t.Fatalf("ListSubagents = %+v", stored)
-	}
-	if !SubagentExists(knowledge, "reviewer") {
-		t.Fatalf("SubagentExists(reviewer) = false")
-	}
-	content, err := ReadSubagent(knowledge, "reviewer")
-	if err != nil || !strings.Contains(content, "Check edge cases.") {
-		t.Fatalf("ReadSubagent = (%q, %v)", content, err)
-	}
-
-	outside := OutsideSubagentsForMachine(home, knowledge, catalog.Keep{}, "box-1")
-	if len(outside) != 1 || outside[0].Name != "local-helper" {
-		t.Fatalf("OutsideSubagentsForMachine = %+v", outside)
-	}
-}
-
 func TestArtifactMirrorCleansStaleSealedStagingAndRefusesSymlinkSlot(t *testing.T) {
 	tmp := t.TempDir()
 	mirrorRoot := filepath.Join(tmp, "mirror")

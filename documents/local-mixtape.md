@@ -58,7 +58,7 @@ The token gains no power over the store, and it can't build or sign an update. P
 passkey session; approving is an ordinary Mixtape change (one commit, and Save sends).
 
 ## Proposals
-- **Import**: a skill folder, a subagent, a hook from an agent's config or a memory note
+- **Import**: a skill folder, a hook from an agent's config or a memory note
   found here. Local Mixtape reads it with the hub's own rules (`internal/store/`,
   `internal/safefs/`: bounded, plain files only, links and `.git` left out and named) and
   sends the files.
@@ -115,7 +115,7 @@ below) is planned next.
    optional git remote) into a preview copy, checks it against the pinned tree hash, and
    shows from those copies what changes compared with what this machine has: every new or
    changed hook in full, keys added or removed against the keys this machine trusts,
-   project and remote changes, counts of skills, notes, instructions and subagents, and the
+   project and remote changes, counts of skills, notes and instructions, and the
    dry run here, with a check code from the SHA-256.
 3. The owner taps on the hub's page, which shows the same code.
 4. Planned: Local Mixtape waits for the stored update and checks it is byte for byte the one it

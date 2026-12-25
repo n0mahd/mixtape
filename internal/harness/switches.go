@@ -21,7 +21,7 @@ type SwitchFile struct {
 
 // SwitchFileFor returns where kind keeps skill switches at reach, if supported.
 func SwitchFileFor(kind Kind, reach Reach) (SwitchFile, bool) {
-	if reach == ReachCommands || reach == ReachAgents {
+	if reach == ReachCommands {
 		return SwitchFile{}, false
 	}
 	one := func(base Base, file string) SwitchFile {
