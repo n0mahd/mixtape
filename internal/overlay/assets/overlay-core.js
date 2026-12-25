@@ -753,6 +753,210 @@ export function computeHomeStageLayout({
   };
 }
 
+function mergeHorizontalIntervals(obstacles, minX, maxX) {
+  if (!Array.isArray(obstacles) || maxX <= minX) return [];
+  const clamped = [];
+  for (const obs of obstacles) {
+    if (!obs || typeof obs !== "object") continue;
+    const rawL = Number(obs.left);
+    const rawR = Number(obs.right);
+    if (!Number.isFinite(rawL) || !Number.isFinite(rawR) || rawR <= rawL) continue;
+    const l = Math.max(minX, rawL);
+    const r = Math.min(maxX, rawR);
+    if (r > l) clamped.push({ left: l, right: r });
+  }
+  clamped.sort((a, b) => a.left - b.left || a.right - b.right);
+  const merged = [];
+  for (const item of clamped) {
+    const prev = merged[merged.length - 1];
+    if (prev && item.left <= prev.right) {
+      if (item.right > prev.right) prev.right = item.right;
+    } else {
+      merged.push({ left: item.left, right: item.right });
+    }
+  }
+  return merged;
+}
+
+function computeFreeIntervals(minX, maxX, obstacles) {
+  if (maxX <= minX) return [];
+  const merged = mergeHorizontalIntervals(obstacles, minX, maxX);
+  const free = [];
+  let cursor = minX;
+  for (const obs of merged) {
+    if (obs.left > cursor) {
+      free.push({ left: cursor, right: obs.left, width: obs.left - cursor });
+    }
+    if (obs.right > cursor) cursor = obs.right;
+  }
+  if (maxX > cursor) {
+    free.push({ left: cursor, right: maxX, width: maxX - cursor });
+  }
+  return free;
+}
+
+/**
+ * Pure, DOM-free layout solver for the top-right docked Mixtape status pill.
+ *
+ * Layer 1 (`reservedSlotAvailable === true`): reserves flex space inside `<header>` via
+ * `[data-mixtape-dock-slot="1"]::after` so header children (`<nav>`, `Skills`, `Pin`) reflow
+ * left cleanly without React DOM mutation, while still clearing external fixed obstacles.
+ *
+ * Layer 2 (`reservedSlotAvailable === false`): computes exact free horizontal intervals across
+ * ALL visible header and external obstacles (no `nav` or `barCenter` blind spots) and picks the
+ * rightmost gap fitting `full` -> `compact` -> `micro`, clamping `maxWidth` so the pill never
+ * paints over any obstacle.
+ */
+export function computeDockPillLayout({
+  viewportWidth = 1280,
+  barRect = null,
+  headerPadRight = 12,
+  headerBorderRight = 0,
+  reservedSlotAvailable = false,
+  headerContentMinWidth = 0,
+  pillWidths = { full: 132, compact: 64, micro: 36 },
+  externalObstacles = [],
+  headerObstacles = [],
+  fallbackInset = 16,
+  pillHeight = 26,
+  gap = 8,
+} = {}) {
+  const vw = Math.max(240, Math.round(Number(viewportWidth) || 1280));
+  const pH = Math.max(20, Math.round(Number(pillHeight) || 26));
+  const g = Math.max(4, Math.round(Number(gap) || 8));
+
+  const hasBar = Boolean(barRect && Number(barRect.width) > 0 && Number(barRect.height) > 0);
+  const barLeft = hasBar ? Math.max(0, Number(barRect.left) || 0) : 0;
+  const barRight = hasBar ? Math.min(vw, Number(barRect.right) || vw) : vw;
+  const barTop = hasBar ? Math.max(0, Number(barRect.top) || 0) : 0;
+  const barHeight = hasBar ? Math.max(24, Number(barRect.height) || 52) : 52;
+  const barWidth = Math.max(1, barRight - barLeft);
+  const top = Math.max(4, Math.round(barTop + (barHeight - pH) / 2));
+
+  const wFull = Math.max(48, Math.ceil(Number(pillWidths && pillWidths.full) || 132));
+  const wCompact = Math.max(36, Math.min(wFull, Math.ceil(Number(pillWidths && pillWidths.compact) || 64)));
+  const wMicro = Math.max(28, Math.min(wCompact, Math.ceil(Number(pillWidths && pillWidths.micro) || 36)));
+  const modeWidths = [
+    ["full", wFull],
+    ["compact", wCompact],
+    ["micro", wMicro],
+  ];
+
+  const padR = Math.max(0, Number(headerPadRight) || 0);
+  const borderR = Math.max(0, Number(headerBorderRight) || 0);
+  const contentMinW = Math.max(0, Number(headerContentMinWidth) || 0);
+
+  if (reservedSlotAvailable && hasBar) {
+    const slotRight = Math.max(barLeft + wMicro, barRight - borderR - padR);
+    const extFree = computeFreeIntervals(barLeft, slotRight, externalObstacles);
+
+    // Find rightmost external-free span that can host at least the micro pill.
+    let targetSpan = null;
+    for (let i = extFree.length - 1; i >= 0; i--) {
+      const iv = extFree[i];
+      const rightMargin = iv.right < slotRight ? g : 0;
+      const leftMargin = iv.left > barLeft ? g : 0;
+      const usable = iv.right - rightMargin - (iv.left + leftMargin);
+      if (usable >= wMicro) {
+        targetSpan = { left: iv.left + leftMargin, right: iv.right - rightMargin, usable };
+        break;
+      }
+    }
+
+    if (targetSpan) {
+      const pillRightEdge = targetSpan.right;
+      const extraShift = Math.max(0, slotRight - pillRightEdge);
+      const maxReserve = Math.floor(Math.max(0, slotRight - barLeft) * 0.45);
+      // Available width for the pill after respecting header's unconstrained content width.
+      const availForPill = Math.min(targetSpan.usable, pillRightEdge - barLeft - contentMinW);
+
+      let chosenMode = "micro";
+      let chosenW = wMicro;
+      for (const [m, w] of modeWidths) {
+        if (availForPill >= w + g && w + extraShift + g <= maxReserve) {
+          chosenMode = m;
+          chosenW = w;
+          break;
+        }
+      }
+
+      const reserveWidth = Math.min(maxReserve, Math.ceil(chosenW + extraShift + g));
+      if (reserveWidth >= wMicro) {
+        return {
+          mode: chosenMode,
+          reserveWidth,
+          rightEdge: Math.round(pillRightEdge),
+          top,
+          useFlexSlot: true,
+          maxWidth: Math.max(wMicro, Math.floor(targetSpan.usable)),
+        };
+      }
+    }
+  }
+
+  // Layer 2: Fixed-obstacle interval fallback.
+  const maxInset = Math.max(12, Math.floor(barWidth * 0.4));
+  const effInset = Math.max(8, Math.min(Number(fallbackInset) || 12, maxInset));
+  const spanLeft = barLeft + 8;
+  const spanRight = Math.max(spanLeft + wMicro, barRight - effInset);
+
+  const allObstacles = [
+    ...(Array.isArray(externalObstacles) ? externalObstacles : []),
+    ...(Array.isArray(headerObstacles) ? headerObstacles : []),
+  ];
+  const freeIntervals = computeFreeIntervals(spanLeft, spanRight, allObstacles);
+
+  for (const [m, w] of modeWidths) {
+    for (let i = freeIntervals.length - 1; i >= 0; i--) {
+      const iv = freeIntervals[i];
+      const leftMargin = iv.left > spanLeft ? g : 0;
+      const rightMargin = iv.right < spanRight ? g : 0;
+      const usable = iv.right - rightMargin - (iv.left + leftMargin);
+      if (usable >= w) {
+        return {
+          mode: m,
+          reserveWidth: 0,
+          rightEdge: Math.round(iv.right - rightMargin),
+          top,
+          useFlexSlot: false,
+          maxWidth: Math.floor(usable),
+        };
+      }
+    }
+  }
+
+  // Ultra-cramped fallback: pick the widest free interval (tie-break rightmost) and clamp.
+  let best = null;
+  for (const iv of freeIntervals) {
+    const leftMargin = iv.left > spanLeft ? g : 0;
+    const rightMargin = iv.right < spanRight ? g : 0;
+    const usable = iv.right - rightMargin - (iv.left + leftMargin);
+    if (usable > 0 && (!best || usable >= best.usable)) {
+      best = { rightEdge: iv.right - rightMargin, usable };
+    }
+  }
+
+  if (best) {
+    return {
+      mode: "micro",
+      reserveWidth: 0,
+      rightEdge: Math.round(best.rightEdge),
+      top,
+      useFlexSlot: false,
+      maxWidth: Math.max(24, Math.floor(best.usable)),
+    };
+  }
+
+  return {
+    mode: "micro",
+    reserveWidth: 0,
+    rightEdge: Math.round(spanRight),
+    top,
+    useFlexSlot: false,
+    maxWidth: wMicro,
+  };
+}
+
 /**
  * Shared SWR tab cache, version-guarded detail cache, and per-skill mutation serializer.
  * Never wipes a cached tab list to null on mutation; patches in place and revalidates silently.
