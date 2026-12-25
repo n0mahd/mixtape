@@ -92,10 +92,34 @@ script_dir="$(cd "$(dirname "$0")" && pwd)"
 repo_root="$(cd "$script_dir/.." && pwd)"
 cd "$repo_root"
 
+MIXTAPE_GO_TEST_P="${MIXTAPE_GO_TEST_P:-4}"
+export MIXTAPE_GO_TEST_P
+
 tmp_runtime="$(mktemp -d "${TMPDIR:-/tmp}/mixtape-check-runtime.XXXXXX")"
 chmod 700 "$tmp_runtime"
-trap 'rm -rf "$tmp_runtime"' EXIT
 export XDG_RUNTIME_DIR="$tmp_runtime"
+
+owned_gotmp=""
+if [ -z "${GOTMPDIR:-}" ]; then
+  gotmp_base="${XDG_CACHE_HOME:-$HOME/.cache}/mixtape-gotmp"
+  owned_gotmp="${gotmp_base}/run-$$"
+  mkdir -p "$owned_gotmp"
+  chmod 700 "$owned_gotmp"
+  export GOTMPDIR="$owned_gotmp"
+fi
+
+cleanup() {
+  if [ -n "${tmp_runtime:-}" ]; then
+    rm -rf "$tmp_runtime"
+  fi
+  if [ -n "${owned_gotmp:-}" ]; then
+    rm -rf "$owned_gotmp"
+    rmdir "$(dirname "$owned_gotmp")" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 check_names=()
 check_statuses=()
@@ -155,7 +179,7 @@ check_desktop_vet() {
 }
 
 check_desktop_test() {
-  (cd "$repo_root/desktop" && go test -race -count=1 ./...)
+  (cd "$repo_root/desktop" && go test -race -p "$MIXTAPE_GO_TEST_P" -count=1 ./...)
 }
 
 run_desktop_checks() {
@@ -175,10 +199,10 @@ case "$mode" in
   --touched)
     run_check "gofmt" check_gofmt
     run_check "docs" node docs/build.mjs --check
-    run_check "test-core" go test -race -count=1 ./internal/core/...
+    run_check "test-core" go test -race -p "$MIXTAPE_GO_TEST_P" -count=1 ./internal/core/...
     if [ "${#touched_pkgs[@]}" -gt 0 ]; then
       run_check "vet-touched" go vet "${touched_pkgs[@]}"
-      run_check "test-touched" go test -race -count=1 "${touched_pkgs[@]}"
+      run_check "test-touched" go test -race -p "$MIXTAPE_GO_TEST_P" -count=1 "${touched_pkgs[@]}"
     fi
     if [ "$include_desktop" -eq 1 ]; then
       run_desktop_checks
