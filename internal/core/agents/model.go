@@ -109,11 +109,13 @@ const (
 	ProviderGrokBot ProviderKind = "grokbot"
 	// ProviderMuse is the Muse agent platform.
 	ProviderMuse ProviderKind = "muse"
+	// ProviderDot is the OpenAI Dot cloud agent platform (MCP push backup).
+	ProviderDot ProviderKind = "dot"
 )
 
 // AllProviders returns all supported agent provider kinds in canonical order.
 func AllProviders() []ProviderKind {
-	return []ProviderKind{ProviderOpenBot, ProviderGrokBot, ProviderMuse}
+	return []ProviderKind{ProviderOpenBot, ProviderGrokBot, ProviderMuse, ProviderDot}
 }
 
 // ParseProviderKind parses a canonical agent provider identifier (case-insensitive).
@@ -125,6 +127,8 @@ func ParseProviderKind(raw string) (ProviderKind, error) {
 		return ProviderGrokBot, nil
 	case string(ProviderMuse):
 		return ProviderMuse, nil
+	case string(ProviderDot):
+		return ProviderDot, nil
 	default:
 		return "", fmt.Errorf("unknown agent provider %q", raw)
 	}
@@ -133,7 +137,7 @@ func ParseProviderKind(raw string) (ProviderKind, error) {
 // Valid reports whether p is a known ProviderKind.
 func (p ProviderKind) Valid() bool {
 	switch p {
-	case ProviderOpenBot, ProviderGrokBot, ProviderMuse:
+	case ProviderOpenBot, ProviderGrokBot, ProviderMuse, ProviderDot:
 		return true
 	}
 	return false
@@ -148,6 +152,8 @@ func (p ProviderKind) ID() string {
 		return "grokbot"
 	case ProviderMuse:
 		return "muse"
+	case ProviderDot:
+		return "dot"
 	}
 	return ""
 }
@@ -164,6 +170,8 @@ func (p ProviderKind) DisplayName() string {
 		return "GrokBot"
 	case ProviderMuse:
 		return "Muse"
+	case ProviderDot:
+		return "Dot"
 	}
 	return ""
 }
@@ -1495,6 +1503,30 @@ func ValidateIndexedMarkdownPath(relPath string) error {
 		return fmt.Errorf("path %q exceeds maximum subdirectory depth of %d", relPath, MaxWorkspaceWalkDepth)
 	}
 	return nil
+}
+
+// ValidateMCPBackupRelPath strictly validates a relative path accepted by the
+// Core MCP `backup_agent_workspace` tool (Dot MCP push backups):
+//   - INSTRUCTIONS.md
+//   - skills.md
+//   - mcp-servers.md
+//   - memory/**/*.md (depth <= MaxWorkspaceWalkDepth, no hidden segments)
+//   - routines/**/*.md (depth <= MaxWorkspaceWalkDepth, no hidden segments)
+func ValidateMCPBackupRelPath(relPath string) error {
+	if err := ValidateIndexedMarkdownPath(relPath); err != nil {
+		return err
+	}
+	switch {
+	case relPath == InstructionsFile, relPath == SkillsDocFile, relPath == MCPServersFile:
+		return nil
+	case strings.HasPrefix(relPath, MemoryDir+"/"), strings.HasPrefix(relPath, RoutinesDir+"/"):
+		return nil
+	default:
+		return fmt.Errorf(
+			"path %q is not allowlisted for backup_agent_workspace (allowed: %s, %s/*.md, %s/*.md, %s, %s)",
+			relPath, InstructionsFile, MemoryDir, RoutinesDir, SkillsDocFile, MCPServersFile,
+		)
+	}
 }
 
 // ContentSHA256 computes the lowercase hex SHA-256 digest of UTF-8 content.

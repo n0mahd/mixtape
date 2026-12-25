@@ -30,8 +30,8 @@ func mustSlug(t *testing.T, s string) kernel.Slug {
 }
 
 func TestEnumsAndParsing(t *testing.T) {
-	if got := agents.AllProviders(); len(got) != 3 {
-		t.Fatalf("AllProviders() len = %d, want 3", len(got))
+	if got := agents.AllProviders(); len(got) != 4 {
+		t.Fatalf("AllProviders() len = %d, want 4", len(got))
 	}
 	for _, p := range agents.AllProviders() {
 		parsed, err := agents.ParseProviderKind(strings.ToUpper(p.ID()))
@@ -2181,5 +2181,121 @@ func TestAvatarMetadataAndPayloadValidation(t *testing.T) {
 	}
 	if b := byName["Bad Avatar"]; b.AvatarColor != "" || b.AvatarVariant != "" || b.AvatarFile != "" {
 		t.Fatalf("expected invalid avatar fields stripped: %+v", b)
+	}
+}
+
+func TestProviderDotValidationAndMigration(t *testing.T) {
+	// 1. ProviderDot parses cleanly and round-trips through WorkspaceConfig TOML.
+	if agents.ProviderDot.DisplayName() != "Dot" || agents.ProviderDot.ID() != "dot" || !agents.ProviderDot.Valid() {
+		t.Fatalf("unexpected ProviderDot metadata: id=%q display=%q valid=%v", agents.ProviderDot.ID(), agents.ProviderDot.DisplayName(), agents.ProviderDot.Valid())
+	}
+	slug := mustSlug(t, "dot-personal")
+	cfg := agents.WorkspaceConfig{
+		Slug:        slug,
+		Provider:    agents.ProviderDot,
+		DisplayName: "Dot · Personal",
+		Mode:        agents.SyncModeBackup,
+	}
+	formatted, err := agents.FormatWorkspaceConfig(cfg)
+	if err != nil {
+		t.Fatalf("FormatWorkspaceConfig(dot): %v", err)
+	}
+	parsed, err := agents.ParseWorkspaceConfig(slug, formatted)
+	if err != nil {
+		t.Fatalf("ParseWorkspaceConfig(dot): %v", err)
+	}
+	if !reflect.DeepEqual(parsed, cfg) {
+		t.Fatalf("dot WorkspaceConfig round-trip mismatch: got=%+v want=%+v", parsed, cfg)
+	}
+
+	// 2. RemoteSnapshot.Validate accepts ProviderDot with allowlisted Markdown files.
+	snap := agents.RemoteSnapshot{
+		Provider:          agents.ProviderDot,
+		FetchedAt:         1700000100,
+		CompleteInventory: true,
+		Files: []agents.RemoteFile{
+			{RelPath: "INSTRUCTIONS.md", Kind: agents.FileKindInstruction, Content: "# Dot Instructions\n"},
+			{RelPath: "memory/prefs.md", Kind: agents.FileKindMemory, Content: "# Preferences\n"},
+			{RelPath: "routines/morning.md", Kind: agents.FileKindRoutine, Content: "# Morning\n"},
+			{RelPath: "skills.md", Kind: agents.FileKindSkills, Content: "# Skills\n"},
+			{RelPath: "mcp-servers.md", Kind: agents.FileKindMCP, Content: "# MCP\n"},
+		},
+	}
+	if valErr := snap.Validate(); valErr != nil {
+		t.Fatalf("RemoteSnapshot.Validate(dot): %v", valErr)
+	}
+
+	// 3. ValidateMCPBackupRelPath enforces the exact allowlist.
+	for _, okPath := range []string{
+		"INSTRUCTIONS.md",
+		"memory/prefs.md",
+		"memory/work/q4.md",
+		"routines/morning.md",
+		"skills.md",
+		"mcp-servers.md",
+	} {
+		if pErr := agents.ValidateMCPBackupRelPath(okPath); pErr != nil {
+			t.Errorf("ValidateMCPBackupRelPath(%q) unexpected error: %v", okPath, pErr)
+		}
+	}
+	for _, badPath := range []string{
+		"workspace.toml",
+		"README.md",
+		"SOUL.md",
+		"channels/general.md",
+		"../escape.md",
+		".hidden.md",
+		"memory/.secret.md",
+		"memory/run.sh",
+		"routines/task.txt",
+		"/INSTRUCTIONS.md",
+	} {
+		if pErr := agents.ValidateMCPBackupRelPath(badPath); pErr == nil {
+			t.Errorf("ValidateMCPBackupRelPath(%q) succeeded, want error", badPath)
+		}
+	}
+
+	// 4. Migrating FROM a backed-up Dot workspace to openbot, grokbot, muse, and mixtape-global.
+	dotView := agents.WorkspaceView{
+		Config:       cfg,
+		Instructions: &agents.WorkspaceFile{RelPath: "INSTRUCTIONS.md", Name: "INSTRUCTIONS", Kind: agents.FileKindInstruction, Body: kernel.NewUntrusted(kernel.Markdown("# Dot Persona\n\nBe concise.\n"))},
+		Memory:       []agents.WorkspaceFile{{RelPath: "memory/prefs.md", Name: "prefs", Kind: agents.FileKindMemory, Body: kernel.NewUntrusted(kernel.Markdown("# Prefs\n\nLikes dark mode.\n"))}},
+		Routines:     []agents.WorkspaceFile{{RelPath: "routines/morning.md", Name: "morning", Kind: agents.FileKindRoutine, Body: kernel.NewUntrusted(kernel.Markdown("# Morning brief\n\n- **Schedule:** cron `0 8 * * *`\n"))}},
+		SkillsDoc:    &agents.WorkspaceFile{RelPath: "skills.md", Name: "skills", Kind: agents.FileKindSkills, Body: kernel.NewUntrusted(kernel.Markdown("# Skills\n\n- `tdd`\n"))},
+		MCPServers:   &agents.WorkspaceFile{RelPath: "mcp-servers.md", Name: "mcp-servers", Kind: agents.FileKindMCP, Body: kernel.NewUntrusted(kernel.Markdown("# MCP\n\n- `mixtape`\n"))},
+	}
+	for _, targetKind := range []agents.MigrationTargetKind{
+		agents.TargetOpenBot,
+		agents.TargetGrokBot,
+		agents.TargetMuse,
+		agents.TargetMixtapeGlobal,
+	} {
+		plan, pErr := agents.PlanMigration(dotView, agents.MigrationTarget{Kind: targetKind}, agents.MigrationCopy, agents.AllMigrationCategories())
+		if pErr != nil {
+			t.Fatalf("PlanMigration(dot -> %s): %v", targetKind, pErr)
+		}
+		if len(plan.Files) == 0 || plan.PlanHash == "" {
+			t.Fatalf("PlanMigration(dot -> %s) produced empty plan: %+v", targetKind, plan)
+		}
+	}
+
+	// 5. Previewing migration TO TargetDot emits honest MCP-push notes.
+	obView := dotView
+	obView.Config = agents.WorkspaceConfig{
+		Slug:        mustSlug(t, "openbot-ops"),
+		Provider:    agents.ProviderOpenBot,
+		DisplayName: "OpenBot Ops",
+		Mode:        agents.SyncModeBackup,
+	}
+	toDotPlan, err := agents.PlanMigration(obView, agents.MigrationTarget{Kind: agents.TargetDot}, agents.MigrationCopy, agents.AllMigrationCategories())
+	if err != nil {
+		t.Fatalf("PlanMigration(openbot -> dot): %v", err)
+	}
+	if toDotPlan.Target.Kind != agents.TargetDot {
+		t.Fatalf("Target.Kind = %q, want dot", toDotPlan.Target.Kind)
+	}
+	joinedNotes := strings.Join(append(toDotPlan.Warnings, toDotPlan.RelinkNotices...), "\n")
+	if !strings.Contains(joinedNotes, "MCP") || !strings.Contains(joinedNotes, "read_agent_workspace") {
+		t.Fatalf("expected honest MCP-push notes when targeting dot, got: %s", joinedNotes)
 	}
 }

@@ -130,21 +130,25 @@ type AgentProviderOption struct {
 // AgentConnectForm holds values and validation feedback for the guided
 // zero-terminal Connect Agent form on /agents.
 type AgentConnectForm struct {
-	DisplayName  string
-	Slug         string
-	Provider     string
-	Machine      string
-	Endpoint     string
-	SecretKey    string
-	ExternalID   string
-	Model        string
-	ProviderName string
-	AllowTailnet bool
-	Error        string
-	Providers    []AgentProviderOption
-	Machines     []string
-	KeystoreKeys []string
-	CLISnippet   string
+	DisplayName     string
+	Slug            string
+	Provider        string
+	IsDot           bool
+	Machine         string
+	Endpoint        string
+	SecretKey       string
+	ExternalID      string
+	Model           string
+	ProviderName    string
+	AllowTailnet    bool
+	Error           string
+	Providers       []AgentProviderOption
+	Machines        []string
+	KeystoreKeys    []string
+	CLISnippet      string
+	RemoteMCPURL    string
+	DotPrompt       string
+	DotStdioSnippet string
 }
 
 // AgentsListView is the view model body for agents.html.
@@ -302,10 +306,14 @@ type AgentDetailView struct {
 	ModeLabel             string
 	IsTwoWay              bool
 	IsLocalOpenBot        bool
+	IsDot                 bool
 	CanTwoWay             bool
 	CanPushNow            bool
 	NeedsLocalAllowPush   bool
 	AllowPushSnippet      string
+	RemoteMCPURL          string
+	DotPrompt             string
+	DotStdioSnippet       string
 	Paused                bool
 	MigratedTo            string
 	Machine               string
@@ -445,7 +453,72 @@ func AgentProvidersList(selected string) []AgentProviderOption {
 			Checked: selected == coreagents.ProviderMuse.ID(),
 			Icon:    AgentProviderIcon(coreagents.ProviderMuse),
 		},
+		{
+			ID:      coreagents.ProviderDot.ID(),
+			Name:    "Dot (OpenAI)",
+			Desc:    "Cloud agent backed up via Mixtape MCP.",
+			Ready:   true,
+			Checked: selected == coreagents.ProviderDot.ID(),
+			Icon:    AgentProviderIcon(coreagents.ProviderDot),
+		},
 	}
+}
+
+// AgentSignInProvidersList returns the remote-pull platforms selectable in the
+// Direct Platform Sign-In flow (Dot connects via MCP OAuth, not remote polling).
+func AgentSignInProvidersList(selected string) []AgentProviderOption {
+	if selected == "" || selected == coreagents.ProviderDot.ID() {
+		selected = coreagents.ProviderGrokBot.ID()
+	}
+	return []AgentProviderOption{
+		{
+			ID:      coreagents.ProviderOpenBot.ID(),
+			Name:    coreagents.ProviderOpenBot.DisplayName(),
+			Desc:    "Self-hosted agents on your paired machines or network.",
+			Ready:   true,
+			Checked: selected == coreagents.ProviderOpenBot.ID(),
+			Icon:    AgentProviderIcon(coreagents.ProviderOpenBot),
+		},
+		{
+			ID:      coreagents.ProviderGrokBot.ID(),
+			Name:    coreagents.ProviderGrokBot.DisplayName(),
+			Desc:    "Fast team & workflow agents over HTTPS or Tailscale.",
+			Ready:   true,
+			Checked: selected == coreagents.ProviderGrokBot.ID(),
+			Icon:    AgentProviderIcon(coreagents.ProviderGrokBot),
+		},
+		{
+			ID:      coreagents.ProviderMuse.ID(),
+			Name:    coreagents.ProviderMuse.DisplayName(),
+			Desc:    "Creative & research workspaces over HTTPS or Tailscale.",
+			Ready:   true,
+			Checked: selected == coreagents.ProviderMuse.ID(),
+			Icon:    AgentProviderIcon(coreagents.ProviderMuse),
+		},
+	}
+}
+
+// AgentDotBackupPrompt builds a concise, ready-to-paste prompt telling OpenAI Dot
+// (or a Dot routine) to back up its workspace through `backup_agent_workspace`.
+func AgentDotBackupPrompt(slug, displayName string) string {
+	s := strings.TrimSpace(slug)
+	if s == "" {
+		s = "dot-main"
+	}
+	nameClause := ""
+	if dn := strings.TrimSpace(displayName); dn != "" {
+		nameClause = fmt.Sprintf(" with display_name %q", dn)
+	}
+	return fmt.Sprintf(
+		"Back up my Dot workspace to Mixtape by calling backup_agent_workspace with slug %q%s. Include INSTRUCTIONS.md, memory/*.md notes, routines/*.md summaries, skills.md, and mcp-servers.md. Never include API keys, tokens, passwords, or private keys.",
+		s, nameClause,
+	)
+}
+
+// AgentDotStdioSnippet returns the local stdio command for Dot when running
+// with local computer access on a paired machine.
+func AgentDotStdioSnippet() string {
+	return "mxtp mcp-stdio"
 }
 
 // AgentAvatarHref returns the authenticated avatar URL with a short deterministic
@@ -864,7 +937,7 @@ func AgentDetailTabs(slug, activeTab string, notes, skills, routines, mcp, files
 	}
 }
 
-// AgentMigrationTargets returns the 2x2 destination cards for Flow 3, with a
+// AgentMigrationTargets returns the destination cards for Flow 3, with a
 // sensible default destination based on the source provider.
 func AgentMigrationTargets(srcProvider coreagents.ProviderKind) (opts []AgentMigrationTargetOpt, defaultDest string) {
 	defaultDest = coreagents.TargetGrokBot.ID()
@@ -889,6 +962,12 @@ func AgentMigrationTargets(srcProvider coreagents.ProviderKind) (opts []AgentMig
 			Title:    "Another OpenBot",
 			Desc:     "Clone into a new OpenBot workspace",
 			Selected: defaultDest == coreagents.TargetOpenBot.ID(),
+		},
+		{
+			ID:       coreagents.TargetDot.ID(),
+			Title:    "Dot (OpenAI)",
+			Desc:     "Prepare workspace for Dot over MCP",
+			Selected: defaultDest == coreagents.TargetDot.ID(),
 		},
 		{
 			ID:       coreagents.TargetMixtapeGlobal.ID(),
@@ -1476,6 +1555,9 @@ func AgentFileHref(slug, relPath string) string {
 
 // AgentRouteSummary builds a concise, secret-free route summary for an agent row.
 func AgentRouteSummary(cfg coreagents.WorkspaceConfig) string {
+	if cfg.Provider == coreagents.ProviderDot {
+		return "MCP push"
+	}
 	switch {
 	case cfg.Machine != "" && cfg.Endpoint != "":
 		return cfg.Machine + " · " + cfg.Endpoint
@@ -1634,16 +1716,16 @@ func EnrichAgentSkillItems(items []AgentSkillEntry, catalogSkills []catalog.Skil
 // AgentCanTwoWay reports whether cfg supports opt-in two-way sync.
 // Local OpenBot workspaces support opt-in two-way sync for INSTRUCTIONS.md and
 // selected Mixtape skills while memories, routines, and openbot.db stay
-// strictly read-only backups.
+// strictly read-only backups. Dot workspaces are MCP-push backup only.
 func AgentCanTwoWay(cfg coreagents.WorkspaceConfig) bool {
-	return cfg.Provider.Valid()
+	return cfg.Provider.Valid() && cfg.Provider != coreagents.ProviderDot
 }
 
 // AgentNeedsLocalAllowPush reports whether a workspace uses the paired-machine
 // local push worker (OpenBot, GrokBot, or Muse without a direct remote endpoint),
 // which requires explicit `allow_push = true` in that machine's `client.toml`.
 func AgentNeedsLocalAllowPush(cfg coreagents.WorkspaceConfig) bool {
-	return strings.TrimSpace(cfg.Endpoint) == "" && cfg.Provider.Valid()
+	return strings.TrimSpace(cfg.Endpoint) == "" && cfg.Provider.Valid() && cfg.Provider != coreagents.ProviderDot
 }
 
 // AgentAllowPushCLISnippet builds the collapsible `client.toml` opt-in snippet
@@ -1661,7 +1743,7 @@ func AgentAllowPushCLISnippet(slug string, provider coreagents.ProviderKind) str
 		dataDir = "~/.openbot"
 	case coreagents.ProviderMuse:
 		dataDir = "~/.config/muse"
-	case coreagents.ProviderGrokBot:
+	case coreagents.ProviderGrokBot, coreagents.ProviderDot:
 		dataDir = "~/.grok"
 	default:
 		dataDir = "~/.grok"

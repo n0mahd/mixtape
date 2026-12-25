@@ -517,6 +517,24 @@ func (s *Server) computeLiveStateFP(route string) uint64 {
 		}
 	}
 
+	if route == "/agents" && s.state.AgentStates != nil {
+		if states, err := s.state.AgentStates.List(); err == nil {
+			writeU64(uint64(len(states)))
+			for _, st := range states {
+				writeStr(string(st.Slug))
+				writeStr(st.Provider.ID())
+				if st.LastSyncAt > 0 {
+					writeU64(uint64(st.LastSyncAt)) // #nosec G115 -- checked > 0
+				} else {
+					writeU64(0)
+				}
+				writeStr(st.LastError)
+				writeU64(uint64(len(st.Files)))
+				writeU64(uint64(len(st.Conflicts)))
+			}
+		}
+	}
+
 	if route == "/artifacts" {
 		if st := s.state.ArtifactsActive(); st != nil {
 			writeU64(st.UsageBytes())

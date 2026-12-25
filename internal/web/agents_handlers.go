@@ -75,6 +75,15 @@ func looksSensitiveInput(v string) bool {
 	return hasSecret
 }
 
+func (s *Server) remoteMCPURL() string {
+	if s.state != nil && s.state.Writer != nil {
+		if origin := strings.TrimRight(strings.TrimSpace(s.state.Writer.Origin), "/"); origin != "" {
+			return origin + "/mcp"
+		}
+	}
+	return "/mcp"
+}
+
 func (s *Server) buildAgentsListView(
 	snap *hubapi.Snapshot,
 	openConnect bool,
@@ -151,6 +160,7 @@ func (s *Server) buildAgentsListView(
 	if form.Provider == "" {
 		form.Provider = coreagents.ProviderOpenBot.ID()
 	}
+	form.IsDot = form.Provider == coreagents.ProviderDot.ID()
 	form.Providers = webviews.AgentProvidersList(form.Provider)
 	form.Machines = s.state.KnownMachines()
 	form.KeystoreKeys = keystoreKeys
@@ -159,11 +169,14 @@ func (s *Server) buildAgentsListView(
 		prov = coreagents.ProviderOpenBot
 	}
 	form.CLISnippet = webviews.AgentCLISyncSnippet(form.Slug, prov)
+	form.RemoteMCPURL = s.remoteMCPURL()
+	form.DotPrompt = webviews.AgentDotBackupPrompt(form.Slug, form.DisplayName)
+	form.DotStdioSnippet = webviews.AgentDotStdioSnippet()
 
 	if signIn.Provider == "" {
 		signIn.Provider = coreagents.ProviderGrokBot.ID()
 	}
-	signIn.Providers = webviews.AgentProvidersList(signIn.Provider)
+	signIn.Providers = webviews.AgentSignInProvidersList(signIn.Provider)
 	signIn.KeystoreKeys = keystoreKeys
 
 	discoveredRaw := s.state.DiscoveredAgents()
@@ -341,8 +354,14 @@ func (s *Server) handleAgentConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	provider, err := coreagents.ParseProviderKind(rawProvider)
 	if err != nil {
-		renderValidationErr("Choose a supported agent provider (OpenBot, GrokBot, or Muse).")
+		renderValidationErr("Choose a supported agent provider (OpenBot, GrokBot, Muse, or Dot).")
 		return
+	}
+	if provider == coreagents.ProviderDot {
+		rawMachine = ""
+		rawEndpoint = ""
+		rawSecretKey = ""
+		allowTailnet = false
 	}
 	mode := coreagents.SyncModeBackup
 	if rawMode != "" {
@@ -1071,10 +1090,14 @@ func (s *Server) renderAgentDetailWithPreview(
 			ModeLabel:             webviews.AgentModeLabel(ws.Config.Mode),
 			IsTwoWay:              isTwoWay,
 			IsLocalOpenBot:        isLocalOpenBot,
+			IsDot:                 ws.Config.Provider == coreagents.ProviderDot,
 			CanTwoWay:             canTwoWay,
 			CanPushNow:            isTwoWay && canTwoWay && conflictCount == 0,
 			NeedsLocalAllowPush:   webviews.AgentNeedsLocalAllowPush(ws.Config),
 			AllowPushSnippet:      webviews.AgentAllowPushCLISnippet(string(slug), ws.Config.Provider),
+			RemoteMCPURL:          s.remoteMCPURL(),
+			DotPrompt:             webviews.AgentDotBackupPrompt(string(slug), ws.Config.DisplayName),
+			DotStdioSnippet:       webviews.AgentDotStdioSnippet(),
 			Paused:                ws.Config.Paused,
 			MigratedTo:            ws.Config.MigratedTo,
 			Machine:               ws.Config.Machine,

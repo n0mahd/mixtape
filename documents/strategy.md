@@ -105,12 +105,15 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   sync enforces trust asymmetry plus dual consent: upgrading `backup` → `two-way` requires
   explicit owner confirmation and passkey verification on the hub (local OpenBot workspaces
   push only `INSTRUCTIONS.md` and selected Mixtape skills natively while memories, routines,
-  and `openbot.db` stay strictly read-only backups), every push is bound to a
-  deterministic `PlanHash` with independent `secret.FirstLine` refusal and conflict checks,
-  and paired-machine local pushes (`openbot`, `grokbot`, `muse`) apply only when the machine's
-  explicit `client.toml` `[[agents]]` entry sets `allow_push = true` and the synced
-  `workspace.toml` has `mode = "two-way"`, creating `0600` pre-overwrite backups under
-  `~/.local/state/mixtape-client/replaced/agents/<slug>/` (`internal/core/agents/`,
+  and `openbot.db` stay strictly read-only backups; cloud-coordinated OpenAI Dot workspaces
+  stay strictly `mode = "backup"` and push Markdown snapshots over write-scoped Core MCP
+  `backup_agent_workspace` with provider-isolation refusal against overwriting non-`dot`
+  workspaces and pre-write `core/secret` + `core/scan` secret rejection), every push is
+  bound to a deterministic `PlanHash` with independent `secret.FirstLine` refusal and
+  conflict checks, and paired-machine local pushes (`openbot`, `grokbot`, `muse`) apply
+  only when the machine's explicit `client.toml` `[[agents]]` entry sets `allow_push = true`
+  and the synced `workspace.toml` has `mode = "two-way"`, creating `0600` pre-overwrite
+  backups under `~/.local/state/mixtape-client/replaced/agents/<slug>/` (`internal/core/agents/`,
   `internal/hubapi/agents_twoway.go`, `internal/web/agents_handlers.go`,
   `internal/client/agents.go`).
 - Mixtape Desktop opens read-only synced pages locally from disk (`desktop/internal/localui/`

@@ -2502,6 +2502,10 @@ func BuildAgentDetailViewWithTab(in LocalInput, slug kernel.Slug, tabParam, file
 	}
 
 	avatarHref, hasAvatar := AgentAvatarHref(ws.Config)
+	remoteMCPURL := "/mcp"
+	if page.HubOrigin != "" {
+		remoteMCPURL = strings.TrimRight(page.HubOrigin, "/") + "/mcp"
+	}
 
 	return AgentDetailPage{
 		Page: page,
@@ -2514,9 +2518,13 @@ func BuildAgentDetailViewWithTab(in LocalInput, slug kernel.Slug, tabParam, file
 			ModeLabel:           AgentModeLabel(ws.Config.Mode),
 			IsTwoWay:            ws.Config.Mode == coreagents.SyncModeTwoWay,
 			IsLocalOpenBot:      ws.Config.Provider == coreagents.ProviderOpenBot && strings.TrimSpace(ws.Config.Endpoint) == "",
+			IsDot:               ws.Config.Provider == coreagents.ProviderDot,
 			CanTwoWay:           AgentCanTwoWay(ws.Config),
 			NeedsLocalAllowPush: AgentNeedsLocalAllowPush(ws.Config),
 			AllowPushSnippet:    AgentAllowPushCLISnippet(string(slug), ws.Config.Provider),
+			RemoteMCPURL:        remoteMCPURL,
+			DotPrompt:           AgentDotBackupPrompt(string(slug), ws.Config.DisplayName),
+			DotStdioSnippet:     AgentDotStdioSnippet(),
 			Paused:              ws.Config.Paused,
 			MigratedTo:          ws.Config.MigratedTo,
 			Machine:             ws.Config.Machine,

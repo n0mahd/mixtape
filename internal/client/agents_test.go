@@ -2358,3 +2358,45 @@ skills = ["demo-skill"]
 		t.Fatalf("expected demo-skill materialized into wsGood (proving wsCfg.ExternalID precedence): %v", statErr)
 	}
 }
+
+func TestDaemonSkipsDotWorkspaces(t *testing.T) {
+	home := t.TempDir()
+	paths := Paths{
+		Home:    home,
+		Config:  filepath.Join(home, ".config", "mixtape", "client.toml"),
+		Sources: filepath.Join(home, ".local", "share", "mixtape"),
+		State:   filepath.Join(home, ".local", "state", "mixtape-client", "state.json"),
+	}
+	wsDir := filepath.Join(paths.Sources, "knowledge", "workspaces", "dot-main")
+	if err := os.MkdirAll(wsDir, 0o750); err != nil {
+		t.Fatalf("mkdir dot workspace: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wsDir, "workspace.toml"), []byte("provider = \"dot\"\nmode = \"backup\"\nmachine = \"workstation\"\n"), 0o600); err != nil {
+		t.Fatalf("write dot workspace.toml: %v", err)
+	}
+
+	cfg := Config{
+		Hub:      "https://hub.example.test",
+		ClientID: "cid-dot",
+		Token:    NewSecretString("tok-dot"),
+		Machine:  "workstation",
+		Agents: []AgentSyncEntry{
+			{Slug: "dot-main", Provider: "dot", AllowPush: true},
+		},
+	}
+
+	// 1. Auto-discovery never creates a local pull entry for dot workspaces.
+	if disc := discoverSyncedAgentEntries(paths, cfg); len(disc) != 0 {
+		t.Fatalf("discoverSyncedAgentEntries returned %+v for dot workspace, want empty", disc)
+	}
+
+	// 2. hasOptInPushEntries ignores misconfigured dot entries so daemon never polls pending-pushes.
+	if hasOptInPushEntries(cfg.Agents) {
+		t.Fatal("hasOptInPushEntries must ignore dot entries")
+	}
+
+	// 3. Explicit syncOneAgentEntryWithPaths fails closed with a clear message for dot.
+	if _, err := syncOneAgentEntryWithPaths(context.Background(), paths, cfg, NewHubHTTPClient(), cfg.Agents[0], ""); err == nil || !strings.Contains(err.Error(), "backup_agent_workspace") {
+		t.Fatalf("syncOneAgentEntryWithPaths(dot) err = %v, want backup_agent_workspace refusal", err)
+	}
+}

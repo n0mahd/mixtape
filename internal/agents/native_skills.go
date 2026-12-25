@@ -87,6 +87,8 @@ func ResolveNativeSkillsRelDir(provider coreagents.ProviderKind, providerName st
 		return ".agents/skills", nil
 	case coreagents.ProviderGrokBot, coreagents.ProviderMuse:
 		return "skills", nil
+	case coreagents.ProviderDot:
+		return "", errors.New("dot workspaces consume Mixtape skills over MCP and do not have a local native skills directory")
 	default:
 		return "", fmt.Errorf("unsupported agent provider %q", provider)
 	}

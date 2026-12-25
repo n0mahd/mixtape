@@ -43,7 +43,7 @@ func IsReadOnlyTool(name string) bool {
 	}
 }
 
-// IsWriteTool reports whether name is one of the 16 mutating Core MCP tools
+// IsWriteTool reports whether name is one of the 17 mutating Core MCP tools
 // requiring write access (`mixtape:write` or a paired machine gateway token).
 func IsWriteTool(name string) bool {
 	switch name {
@@ -58,6 +58,7 @@ func IsWriteTool(name string) bool {
 		"propose_edit",
 		"propose_hook",
 		"request_secret_link",
+		"backup_agent_workspace",
 		"publish_artifact",
 		"promote_artifact",
 		"reply_artifact_comment",
@@ -96,20 +97,20 @@ func intProp(desc string, minVal int) map[string]any {
 	return map[string]any{"type": "integer", "minimum": minVal, "description": desc}
 }
 
-// AllCoreMCPTools returns the complete catalog of all 42 built-in Core MCP
-// tools (30 base + 5 board + 7 artifacts).
+// AllCoreMCPTools returns the complete catalog of all 43 built-in Core MCP
+// tools (31 base + 5 board + 7 artifacts).
 func AllCoreMCPTools() []CoreMCPToolDef {
-	tools := make([]CoreMCPToolDef, 0, 42)
+	tools := make([]CoreMCPToolDef, 0, 43)
 	tools = append(tools, baseCoreMCPTools()...)
 	tools = append(tools, boardCoreMCPTools()...)
 	tools = append(tools, artifactCoreMCPTools()...)
 	return tools
 }
 
-// CoreMCPToolsForScope filters the 42 built-in tools by feature flags and
+// CoreMCPToolsForScope filters the 43 built-in tools by feature flags and
 // read/write OAuth scope.
 func CoreMCPToolsForScope(artifactsEnabled, canWrite bool) []CoreMCPToolDef {
-	candidates := make([]CoreMCPToolDef, 0, 42)
+	candidates := make([]CoreMCPToolDef, 0, 43)
 	candidates = append(candidates, baseCoreMCPTools()...)
 	candidates = append(candidates, boardCoreMCPTools()...)
 	if artifactsEnabled {
@@ -219,22 +220,22 @@ func baseCoreMCPTools() []CoreMCPToolDef {
 			Name:        "list_agent_workspaces",
 			Description: "List connected external agent workspaces (<knowledge>/workspaces/<slug>/) with provider, sync mode, file counts, and sync state (zero secret values).",
 			InputSchema: objSchema(map[string]any{
-				"provider": strProp(`Optional provider filter: "all" (default), "openbot", "grokbot", or "muse".`),
+				"provider": strProp(`Optional provider filter: "all" (default), "openbot", "grokbot", "muse", or "dot".`),
 			}),
 		},
 		{
 			Name:        "read_agent_workspace",
-			Description: "Read an external agent workspace's metadata, sync state, and file listing — or one specific workspace file (zero secret values).",
+			Description: "Read an external agent workspace's metadata, sync state, and file listing — or one specific workspace file (supports openbot, grokbot, muse, and dot; zero secret values).",
 			InputSchema: objSchema(map[string]any{
 				"slug": strProp("Agent workspace slug (lowercase letters, digits, single hyphens)."),
-				"file": strProp(`Optional workspace-relative file path (e.g. "INSTRUCTIONS.md", "memory/notes.md", "mcp-servers.md", "skills.md"). Omit for metadata, sync state, and file listing.`),
+				"file": strProp(`Optional workspace-relative file path (e.g. "INSTRUCTIONS.md", "memory/notes.md", "routines/daily.md", "mcp-servers.md", "skills.md"). Omit for metadata, sync state, and file listing.`),
 			}, "slug"),
 		},
 		{
 			Name:        "list_discovered_agents",
 			Description: "List unimported external agents auto-discovered across paired machines (metadata and aggregate counts only; zero prompt/memory bodies or credentials).",
 			InputSchema: objSchema(map[string]any{
-				"provider": strProp(`Optional provider filter: "all" (default), "openbot", "grokbot", or "muse".`),
+				"provider": strProp(`Optional provider filter: "all" (default), "openbot", "grokbot", "muse", or "dot".`),
 				"machine":  strProp("Optional paired machine name filter."),
 			}),
 		},
@@ -243,13 +244,37 @@ func baseCoreMCPTools() []CoreMCPToolDef {
 			Description: "Preview a read-only cross-platform migration plan for a connected agent workspace (exact/adapted/relink compatibility, secret blocks, relink notices, and deterministic plan_hash; makes no changes).",
 			InputSchema: objSchema(map[string]any{
 				"slug":         strProp("Source agent workspace slug."),
-				"target":       strProp(`Destination platform: "openbot", "grokbot", "muse", or "mixtape-global".`),
+				"target":       strProp(`Destination platform: "openbot", "grokbot", "muse", "dot", or "mixtape-global".`),
 				"mode":         strProp(`Migration mode: "copy" (default) or "move".`),
 				"target_slug":  strProp("Optional target workspace slug (for agent platform targets)."),
 				"display_name": strProp("Optional target display name."),
 				"machine":      strProp("Optional target machine name."),
 				"categories":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			}, "slug", "target"),
+		},
+		{
+			Name:        "backup_agent_workspace",
+			Description: "Back up an OpenAI Dot agent workspace's Markdown files (INSTRUCTIONS.md, memory/*.md, routines/*.md, skills.md, mcp-servers.md) into Mixtape git (<knowledge>/workspaces/<slug>/). Creates a Dot workspace on first call, refuses overwriting non-Dot workspaces, and rejects any file containing secrets.",
+			InputSchema: objSchema(map[string]any{
+				"slug":            strProp("Agent workspace slug (lowercase letters, digits, single hyphens)."),
+				"display_name":    strProp("Optional human-friendly display name for the Dot workspace."),
+				"replace_missing": boolProp("When true, removes previously backed-up Markdown files omitted from this snapshot. Defaults to false (incremental push preserves untouched notes)."),
+				"files": map[string]any{
+					"type":        "array",
+					"minItems":    1,
+					"maxItems":    500,
+					"description": "Non-empty list of workspace Markdown files to back up (allowlisted paths: INSTRUCTIONS.md, memory/*.md, routines/*.md, skills.md, mcp-servers.md).",
+					"items": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"path":    strProp(`Workspace-relative Markdown path ("INSTRUCTIONS.md", "memory/*.md", "routines/*.md", "skills.md", or "mcp-servers.md").`),
+							"content": strProp("UTF-8 Markdown content (max 512 KiB; secrets are refused)."),
+						},
+						"required":             []string{"path", "content"},
+						"additionalProperties": false,
+					},
+				},
+			}, "slug", "files"),
 		},
 		{
 			Name:        "list_routines",

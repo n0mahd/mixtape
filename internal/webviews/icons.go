@@ -53,6 +53,7 @@ const (
 	iconProviderOpenBot = `<svg class="agent-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M18.36 5.64a9 9 0 1 0 2.64 6.36"/><circle cx="19" cy="5" r="1.6" fill="currentColor" stroke="none"/><rect x="7.5" y="9" width="9" height="6" rx="3"/><circle cx="10.4" cy="12" r="1" fill="currentColor" stroke="none"/><circle cx="13.6" cy="12" r="1" fill="currentColor" stroke="none"/></svg>`
 	iconProviderGrokBot = `<svg class="agent-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 2.5 21.5 12 12 21.5 2.5 12 12 2.5Z"/><path d="M13.5 6.8 8.8 12.6h4.4l-2.7 4.6 4.7-5.8h-4.4l2.7-4.6Z" fill="currentColor" stroke="none"/></svg>`
 	iconProviderMuse    = `<svg class="agent-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M12 2.4 12.9 4.5 15 5.4 12.9 6.3 12 8.4 11.1 6.3 9 5.4 11.1 4.5 12 2.4Z" fill="currentColor" stroke="none"/><path d="M4.5 20v-6.5a3.75 3.75 0 0 1 7.5 0V20"/><path d="M12 13.5a3.75 3.75 0 0 1 7.5 0V20"/></svg>`
+	iconProviderDot     = `<svg class="agent-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="3.4" fill="currentColor" stroke="none"/><circle cx="18.6" cy="5.4" r="1.5" fill="currentColor" stroke="none"/></svg>`
 
 	// IconRoutines is the clean clock/loop mark for scheduled tasks & routines.
 	// Safe: compile-time constant SVG literal.
@@ -94,8 +95,8 @@ var spriteMarks = []spriteEntry{
 }
 
 // AgentProviderIcon returns the distinct original monochrome geometric SVG mark
-// for an external persistent agent provider (OpenBot, GrokBot, Muse), falling
-// back to IconPersistentAgent for unknown values.
+// for an external persistent agent provider (OpenBot, GrokBot, Muse, Dot),
+// falling back to IconPersistentAgent for unknown values.
 func AgentProviderIcon(p coreagents.ProviderKind) template.HTML {
 	// Safe: every return value is a compile-time constant SVG literal.
 	switch p {
@@ -105,6 +106,8 @@ func AgentProviderIcon(p coreagents.ProviderKind) template.HTML {
 		return iconProviderGrokBot
 	case coreagents.ProviderMuse:
 		return iconProviderMuse
+	case coreagents.ProviderDot:
+		return iconProviderDot
 	default:
 		return IconPersistentAgent
 	}

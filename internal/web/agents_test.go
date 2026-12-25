@@ -2318,3 +2318,141 @@ func TestHubAgentsLocalOpenBotTwoWayUIAndSkillsPicker(t *testing.T) {
 		t.Fatalf("expected skills to be cleared from workspace.toml, got:\n%s", string(wsTomlAfter))
 	}
 }
+
+func TestHubAgentsDotConnectCardDetailAndMicroCache(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	// 1. GET /agents?connect=1&provider=dot renders Connect Dot via MCP panel with Remote MCP URL,
+	//    Copy URL, collapsible mxtp mcp-stdio disclosure, and Copy backup prompt.
+	connResp, connBody := env.do(http.MethodGet, "/agents?connect=1&provider=dot", nil, nil)
+	if connResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents?connect=1&provider=dot = %d", connResp.StatusCode)
+	}
+	for _, want := range []string{
+		"Dot (OpenAI)",
+		"Connect Dot via MCP",
+		env.origin + "/mcp",
+		"Copy URL",
+		"mxtp mcp-stdio",
+		"Copy backup prompt",
+		"backup_agent_workspace",
+		"Register Dot workspace",
+		string(webviews.AgentProviderIcon(coreagents.ProviderDot)),
+	} {
+		if !strings.Contains(connBody, want) {
+			t.Fatalf("GET /agents?connect=1&provider=dot missing %q", want)
+		}
+	}
+	if strings.Contains(strings.ToLower(connBody), `style="`) {
+		t.Fatalf("GET /agents?connect=1&provider=dot contains forbidden inline style")
+	}
+
+	// 2. POST /agents/connect with provider=dot registers a Dot workspace cleanly (ignoring pull fields).
+	form := url.Values{
+		"csrf":         {env.csrf},
+		"provider":     {"dot"},
+		"display_name": {"Dot · Personal"},
+		"slug":         {"dot-personal"},
+		"endpoint":     {"https://should-be-ignored.example.test"},
+		"machine":      {"should-be-ignored"},
+	}
+	postResp, postBody := env.do(http.MethodPost, "/agents/connect", strings.NewReader(form.Encode()), map[string]string{
+		"Content-Type": "application/x-www-form-urlencoded",
+		"Origin":       env.origin,
+	})
+	if postResp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("POST /agents/connect (dot) = %d body=%s, want 303", postResp.StatusCode, postBody)
+	}
+	if loc := postResp.Header.Get("Location"); !strings.HasPrefix(loc, "/agents/dot-personal") {
+		t.Fatalf("POST /agents/connect (dot) Location = %q", loc)
+	}
+
+	// Warm /agents HTML micro-cache before MCP push.
+	beforeResp, beforeBody := env.do(http.MethodGet, "/agents", nil, nil)
+	if beforeResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents before MCP backup = %d", beforeResp.StatusCode)
+	}
+	if !strings.Contains(beforeBody, "Dot · Personal") || !strings.Contains(beforeBody, "MCP push") {
+		t.Fatalf("GET /agents missing registered Dot card / MCP push provenance")
+	}
+
+	// 3. Push files via Core MCP backup_agent_workspace and verify /agents cache refreshes immediately.
+	outcome := env.state.DispatchCoreMCPTool(t.Context(), "oauth:dot", "backup_agent_workspace", map[string]any{
+		"slug": "dot-personal",
+		"files": []any{
+			map[string]any{"path": "INSTRUCTIONS.md", "content": "# Dot Personal\n\nKeep inbox calm and actionable.\n"},
+			map[string]any{"path": "memory/preferences.md", "content": "# Preferences\n\nPrefers terse weekly reviews.\n"},
+			map[string]any{"path": "routines/weekly.md", "content": "# Weekly review\n\n- **Schedule:** cron `0 9 * * 1`\n"},
+			map[string]any{"path": "skills.md", "content": "# Skills\n\n- `mixtape`\n"},
+			map[string]any{"path": "mcp-servers.md", "content": "# MCP Servers\n\n- `mixtape` (Remote MCP)\n"},
+		},
+	})
+	if !outcome.OK {
+		t.Fatalf("backup_agent_workspace failed: %+v", outcome)
+	}
+
+	afterResp, afterBody := env.do(http.MethodGet, "/agents", nil, nil)
+	if afterResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents after MCP backup = %d", afterResp.StatusCode)
+	}
+	for _, want := range []string{
+		"Dot · Personal",
+		"agent-prov-dot",
+		"MCP push",
+		"5 files",
+		"Synced",
+		"Migrate / Copy",
+	} {
+		if !strings.Contains(afterBody, want) {
+			t.Fatalf("GET /agents after MCP backup missing %q", want)
+		}
+	}
+
+	// 4. GET /agents/dot-personal renders MCP backup card, Dot + MCP push provenance, Export .zip,
+	//    file browser, and hides irrelevant two-way sync / pull-only controls.
+	detResp, detBody := env.do(http.MethodGet, "/agents/dot-personal", nil, nil)
+	if detResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents/dot-personal = %d", detResp.StatusCode)
+	}
+	for _, want := range []string{
+		"Dot · Personal",
+		"MCP push",
+		"MCP backup",
+		"Copy MCP URL",
+		"Copy backup prompt",
+		"Export .zip",
+		"Migrate / Copy",
+		"INSTRUCTIONS.md",
+		"Keep inbox calm and actionable.",
+		"mxtp mcp-stdio",
+	} {
+		if !strings.Contains(detBody, want) {
+			t.Fatalf("GET /agents/dot-personal missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{
+		"Enable two-way sync",
+		"should-be-ignored.example.test",
+		"mxtp agents sync",
+	} {
+		if strings.Contains(detBody, forbidden) {
+			t.Fatalf("GET /agents/dot-personal must hide irrelevant pull/two-way control %q", forbidden)
+		}
+	}
+
+	// 5. Skills tab renders MCP-live note instead of local disk skills picker.
+	skillsResp, skillsBody := env.do(http.MethodGet, "/agents/dot-personal?tab=skills", nil, nil)
+	if skillsResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /agents/dot-personal?tab=skills = %d", skillsResp.StatusCode)
+	}
+	if !strings.Contains(skillsBody, "MCP live") || strings.Contains(skillsBody, "allow_push = true") {
+		t.Fatalf("unexpected Dot skills tab rendering")
+	}
+
+	// 6. Portable .zip download works for the Dot workspace.
+	zipResp, zipBody := env.do(http.MethodGet, "/agents/dot-personal/bundle.zip", nil, nil)
+	if zipResp.StatusCode != http.StatusOK || !strings.Contains(zipResp.Header.Get("Content-Type"), "application/zip") || len(zipBody) < 64 {
+		t.Fatalf("GET /agents/dot-personal/bundle.zip = %d ct=%q len=%d", zipResp.StatusCode, zipResp.Header.Get("Content-Type"), len(zipBody))
+	}
+}
