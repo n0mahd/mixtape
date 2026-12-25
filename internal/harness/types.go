@@ -1,5 +1,5 @@
 // Package harness defines where each agent harness reads its skills, instructions, hooks,
-// commands, subagents, and MCP servers, along with the pure formats Mixtape uses to write
+// commands, and MCP servers, along with the pure formats Mixtape uses to write
 // them (current bytes + desired entries -> new bytes).
 //
 // Nothing in production code does I/O: no filesystem, environment, network, or subprocess
@@ -262,14 +262,12 @@ var AllClaudeAgentsMD = []ClaudeAgentsMD{
 	ClaudeAgentsMDNever,
 }
 
-// DefKind distinguishes slash commands from subagent definitions.
+// DefKind identifies stored Markdown definitions (currently slash commands).
 type DefKind int
 
 const (
 	// DefKindCommand is a slash command definition.
 	DefKindCommand DefKind = iota
-	// DefKindAgent is a subagent definition.
-	DefKindAgent
 )
 
 // StoreDir returns the knowledge-repo folder name for this definition kind.
@@ -277,13 +275,11 @@ func (k DefKind) StoreDir() string {
 	switch k {
 	case DefKindCommand:
 		return "commands"
-	case DefKindAgent:
-		return "agents"
 	}
 	return ""
 }
 
-// Definition is a parsed slash command or subagent definition from a store file.
+// Definition is a parsed slash command definition from a store file.
 type Definition struct {
 	Keys   []string
 	Fields map[string]string

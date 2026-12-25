@@ -42,7 +42,6 @@ func TestOfflineHelpForAllCLINouns(t *testing.T) {
 		"memory",
 		"hooks",
 		"mcp",
-		"subagents",
 		"artifacts",
 		"agents",
 		"routines",
@@ -111,7 +110,6 @@ func TestOfflineHelpForAllCLINouns(t *testing.T) {
 		{"instructions", "propose", "--help"},
 		{"memory", "propose", "--help"},
 		{"mcp", "propose", "--help"},
-		{"subagents", "propose", "--help"},
 		{"cookies", "status", "--help"},
 		{"board", "status", "--help"},
 		{"artifacts", "publish", "--help"},
@@ -134,7 +132,6 @@ func TestOfflineHelpForAllCLINouns(t *testing.T) {
 		"instructions": instructionProposeUsage,
 		"memory":       memoryProposeUsage,
 		"mcp":          mcpProposeUsage,
-		"subagents":    subagentProposeUsage,
 	}
 	for noun, want := range proposeUsages {
 		for _, flag := range []string{"--help", "-h"} {

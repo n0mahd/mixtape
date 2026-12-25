@@ -211,7 +211,6 @@ func TestLocalModeBasePrefixAndChrome(t *testing.T) {
 		{Stripe: "memory", Icon: SectionIcon("Memory"), Label: "Memory", Href: "/memory"},
 		{Stripe: "hooks", Icon: SectionIcon("Hooks"), Label: "Hooks", Href: "/hooks"},
 		{Stripe: "mcp", Icon: SectionIcon("MCP"), Label: "MCP", Href: "/mcp"},
-		{Stripe: "subagents", Icon: SectionIcon("Subagents"), Label: "Subagents", Href: "/subagents"},
 		{Stripe: "cookies", Icon: SectionIcon("Cookies"), Label: "Cookies", Href: "/cookies"},
 		{Stripe: "", Icon: SectionIcon("Machines"), Label: "Machines", Href: "/machines", Sep: true},
 		{Stripe: "", Icon: SectionIcon("Artifacts"), Label: "Artifacts", Href: "/artifacts"},
@@ -273,7 +272,6 @@ func TestLocalModeBasePrefixAndChrome(t *testing.T) {
 		`href="` + testHexBase + `/memory"`,
 		`href="` + testHexBase + `/hooks"`,
 		`href="` + testHexBase + `/mcp"`,
-		`href="` + testHexBase + `/subagents"`,
 		`href="` + testHexBase + `/artifacts"`,
 		`href="` + testHexBase + `/_desktop/this-machine"`,
 		`href="` + testHubOrigin + `/board"`,
@@ -567,7 +565,6 @@ func TestLocalReadOnlyBuildersRenderAllViews(t *testing.T) {
 	hookSlug := mustSlug("guard-rm")
 	localMCPSlug := mustSlug("browser")
 	gwMCPSlug := mustSlug("search")
-	subagentSlug := mustSlug("reviewer")
 	projSlug := mustSlug("shop")
 	keyName := "search_key"
 	timeout := uint32(10)
@@ -667,7 +664,6 @@ func TestLocalReadOnlyBuildersRenderAllViews(t *testing.T) {
 		Overrides:      &catalog.Overrides{HooksOff: []string{"guard-rm"}},
 		ArtifactMirror: mirror,
 		ArtifactOrigin: testArtifactOrig,
-		SubagentsOn:    true,
 		ArtifactsOn:    true,
 		CookiesOn:      true,
 		BoardOn:        true,
@@ -678,14 +674,6 @@ func TestLocalReadOnlyBuildersRenderAllViews(t *testing.T) {
 			},
 			MCP: []store.OutsideServer{
 				{Key: "om-1", Kind: kernel.HarnessClaudeCode, Name: "custom-mcp", File: ".claude.json", Shown: "node server.js", Command: "node", Args: []string{"server.js"}},
-			},
-		},
-		Subagents: []store.StoredSubagent{
-			{
-				Name:   "reviewer",
-				File:   "agents/reviewer.md",
-				Header: &store.SubagentHeader{Description: "Reviews PR diffs"},
-				Body:   "Review changes carefully.",
 			},
 		},
 	}
@@ -811,21 +799,6 @@ func TestLocalReadOnlyBuildersRenderAllViews(t *testing.T) {
 	checkRender("artifact.html", artDetail,
 		`<iframe src="`+testArtifactOrig+`/a/status-report/v/1/"`,
 		`Manage / Share / Comments on Hub`,
-	)
-
-	checkRender("subagents.html", BuildSubagentsView(in),
-		`href="`+testHexBase+`/subagents/reviewer"`,
-		`href="`+testHubOrigin+`/subagents/new"`,
-	)
-
-	subDetail, ok := BuildSubagentDetailView(in, subagentSlug)
-	if !ok {
-		t.Fatal("BuildSubagentDetailView returned !ok")
-	}
-	checkRender("subagent.html", subDetail,
-		`Review changes carefully.`,
-		`href="`+testHubOrigin+`/subagents/reviewer/edit"`,
-		`href="`+testHexBase+`/subagents"`,
 	)
 }
 
@@ -1236,7 +1209,6 @@ func TestLocalModeEmptyHubOriginZeroEmptyHrefs(t *testing.T) {
 	projSlug := mustSlug("proj-a")
 	hookSlug := mustSlug("guard")
 	mcpSlug := mustSlug("browser")
-	subSlug := mustSlug("helper")
 
 	in := LocalInput{
 		Base:           testHexBase,
@@ -1246,7 +1218,6 @@ func TestLocalModeEmptyHubOriginZeroEmptyHrefs(t *testing.T) {
 		LocalOnline:    false,
 		BoardOn:        true,
 		CookiesOn:      true,
-		SubagentsOn:    true,
 		ArtifactsOn:    true,
 		ArtifactMirror: mirror,
 		ArtifactOrigin: "",
@@ -1283,7 +1254,6 @@ func TestLocalModeEmptyHubOriginZeroEmptyHrefs(t *testing.T) {
 		Outside: &store.Outside{
 			Instructions: []store.OutsideInstruction{{Kind: kernel.HarnessClaudeCode, Shown: "~/.claude/CLAUDE.md"}},
 		},
-		Subagents: []store.StoredSubagent{{Name: "helper", Body: "Help"}},
 	}
 
 	// BuildLocalNav must omit Hub-only rail entries when HubOrigin == "".
@@ -1394,11 +1364,6 @@ func TestLocalModeEmptyHubOriginZeroEmptyHrefs(t *testing.T) {
 	sharingArt.Tab = "sharing"
 	sharingArt.Public = true
 	assertNoEmptyHref("artifact-sharing", "artifact.html", sharingArt)
-
-	// Subagents + Subagent detail.
-	assertNoEmptyHref("subagents", "subagents.html", BuildSubagentsView(in))
-	subDetail, _ := BuildSubagentDetailView(in, subSlug)
-	assertNoEmptyHref("subagent", "subagent.html", subDetail)
 
 	// Desktop This machine (both InDesktopApp true and false).
 	tmPage := BuildLocalPage(in, "/_desktop/this-machine", "This machine", "global", false)

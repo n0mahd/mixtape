@@ -28,9 +28,6 @@ export const SCREENS = [
   { name: "hooks", path: "/hooks", hasBaseline: true },
   { name: "hook-new", path: "/hooks/new", hasBaseline: true },
   { name: "hook-edit", path: "/hooks/global/no-rm/edit", hasBaseline: true },
-  { name: "subagents", path: "/subagents", hasBaseline: true },
-  { name: "subagent-detail", path: "/subagents/reviewer", hasBaseline: true },
-  { name: "subagent-new", path: "/subagents/new", hasBaseline: true },
   { name: "mcp", path: "/mcp", mask: ["[data-endpoint-url]"], hasBaseline: true },
   { name: "machines", path: "/machines", hasBaseline: true },
   { name: "settings", path: "/settings", mask: [".row-desc.mono"], hasBaseline: true },
@@ -56,7 +53,7 @@ export const EXTRA_SCREENS = [
 export const ALL_SCREENS = [...SCREENS, ...EXTRA_SCREENS];
 
 /**
- * The 15 top-level routes exercised by the read-only live dogfood suite
+ * The 14 top-level routes exercised by the read-only live dogfood suite
  * (`e2e/journeys/live/live.spec.mjs`). Agent routines live inside each agent's
  * `/agents/{slug}?tab=routines` tab; optional T3 Code task backups live under
  * `/settings#t3-routines` and `/routines`.
@@ -71,7 +68,6 @@ export const LIVE_SCREENS = [
   { name: "hooks", path: "/hooks" },
   { name: "mcp", path: "/mcp" },
   { name: "mcp-activity", path: "/mcp/activity" },
-  { name: "subagents", path: "/subagents" },
   { name: "agents", path: "/agents" },
   { name: "artifacts", path: "/artifacts" },
   { name: "cookies", path: "/cookies" },

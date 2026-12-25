@@ -1,8 +1,0 @@
-New subagent
-Claude Code
-Name
-Lowercase letters, digits and hyphens. Saved as agents/<name>.md.
-One-line description
-Claude Code reads it to decide when to hand work to the subagent. Write the prompt next.
-Create
-Cancel

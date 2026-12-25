@@ -184,7 +184,6 @@ func freeMachineName(list []Client, machine, user string) string {
 func sanitizeClientReport(rep catalog.Report) catalog.Report {
 	seenHooks := map[kernel.HarnessKind]int{}
 	seenMCP := map[kernel.HarnessKind]int{}
-	seenSubs := map[kernel.HarnessKind]int{}
 	seenInstr := map[kernel.HarnessKind]int{}
 
 	for i := range rep.Harnesses {
@@ -218,22 +217,6 @@ func sanitizeClientReport(rep catalog.Report) catalog.Report {
 		}
 		seenMCP[h.Kind] += len(cleanMCP)
 		h.MCPOutside = cleanMCP
-
-		remSubs := catalog.MaxOutsideSubagentsPerHarness - seenSubs[h.Kind]
-		if remSubs < 0 {
-			remSubs = 0
-		}
-		cleanSubs := make([]catalog.OutsideSubagentSummary, 0, min(len(h.SubagentsOutside), remSubs))
-		for _, sb := range h.SubagentsOutside {
-			if len(cleanSubs) >= remSubs {
-				break
-			}
-			if cleaned, ok := catalog.SanitizeOutsideSubagent(sb); ok {
-				cleanSubs = append(cleanSubs, cleaned)
-			}
-		}
-		seenSubs[h.Kind] += len(cleanSubs)
-		h.SubagentsOutside = cleanSubs
 
 		remInstr := catalog.MaxOutsideInstructionsPerHarness - seenInstr[h.Kind]
 		if remInstr < 0 {

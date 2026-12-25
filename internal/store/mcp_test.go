@@ -407,7 +407,7 @@ func TestScanOutsideMCPKnownRecordsSSEKeepAndLargeConfig(t *testing.T) {
 		Items: []string{
 			"mcp:claude-code:~/.claude.json#kept-http",
 			// Wrong keep kind must NOT mark legacy-sse as kept.
-			catalog.KeepKey(catalog.KeepAgent, "https://sse.example.com/sse"),
+			catalog.KeepKey(catalog.KeepCommand, "https://sse.example.com/sse"),
 		},
 	}
 
@@ -440,7 +440,7 @@ func TestScanOutsideMCPKnownRecordsSSEKeepAndLargeConfig(t *testing.T) {
 		t.Fatalf("legacy-sse.Transport = %q, want %q", sseSrv.Transport, catalog.TransportSSE)
 	}
 	if sseSrv.Kept {
-		t.Fatalf("legacy-sse must not be marked Kept by KeepAgent")
+		t.Fatalf("legacy-sse must not be marked Kept by KeepCommand")
 	}
 	if sseSrv.Key != "mcp:claude-code:~/.claude.json#legacy-sse" {
 		t.Fatalf("legacy-sse.Key = %q, want canonical mcp key", sseSrv.Key)

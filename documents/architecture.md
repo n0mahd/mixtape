@@ -28,10 +28,10 @@ about which `internal/` packages exist or when any living doc names a path that 
 | A change that touches several files | `internal/store/change.go` (the pipeline every save calls), `internal/hubapi/change.go` (owner/CLI/agent actors, session & CSRF), `internal/store/library.go` |
 | Writing a whole file outside a repo (state, config) | `internal/safefs/atomic.go`, `internal/safefs/safepath.go`, `internal/safefs/root.go`, `internal/safefs/lock.go`, `internal/safefs/seal.go` |
 | Per-agent skill switches | `internal/harness/` and `internal/harness/HARNESSES.md` |
-| Slash commands and subagents | `internal/harness/`, `internal/client/desired.go`, `internal/core/catalog/` |
+| Slash commands | `internal/harness/`, `internal/client/desired.go`, `internal/core/catalog/` |
 | Creating, moving, deleting skills | `internal/web/skills_handlers.go`, `internal/store/skill_folder.go`, `internal/store/skill_files.go` |
-| Editing hooks and subagents | `internal/web/hooks_subagents_handlers.go`, `internal/store/hook_files.go`, `internal/store/subagents.go` |
-| Deleting memory notes and hooks | `internal/web/instructions_memory_handlers.go`, `internal/web/hooks_subagents_handlers.go` |
+| Editing hooks | `internal/web/hooks_handlers.go`, `internal/store/hook_files.go` |
+| Deleting memory notes and hooks | `internal/web/instructions_memory_handlers.go`, `internal/web/hooks_handlers.go` |
 | The look: design system, theme switch, folding, (i) popovers | `documents/design.md`, `internal/webviews/static/mixtape.css`, `internal/webviews/static/mixtape.js`, `internal/webviews/templates/base.html` |
 | Switches that change at once and save in the background | `internal/webviews/static/optimistic.js`, `internal/hubapi/change.go`, `internal/webviews/fragments.go` |
 | Built-in files, their versioned URLs and the icon sprite | `internal/webviews/` (`/static/<version>/<name>`, cached for good; `icons.svg` sprite built from `internal/webviews/icons.go`), `internal/webviews/static/fonts/LICENSES.md` |
@@ -41,7 +41,7 @@ about which `internal/` packages exist or when any living doc names a path that 
 | Home: Get started, tiles, To review | `internal/web/home_handlers.go`, `internal/webviews/templates/overview.html` |
 | What a machine reports: Machines faults vs Home's To review | `internal/core/kernel/`, `internal/hubapi/clients.go`, `internal/web/board_cookies_machines_settings.go`, `internal/webviews/templates/machines_list.html` |
 | How mxtp reaches the hub, and says when it can't | `internal/client/http.go`, `internal/client/pass.go`, `internal/client/entry.go` |
-| What machines send back (proposals, Claude Code's notes) | `internal/client/memory_return.go`, `internal/client/skill_return.go`, `internal/client/instruction_return.go`, `internal/client/subagent_return.go`, `internal/hubapi/proposals.go`, `internal/webviews/templates/from_machines.html` |
+| What machines send back (proposals, Claude Code's notes) | `internal/client/memory_return.go`, `internal/client/skill_return.go`, `internal/client/instruction_return.go`, `internal/hubapi/proposals.go`, `internal/webviews/templates/from_machines.html` |
 | Dreaming (3-way `Off`/`Suggest`/`On` scopes, Instruction Pruning, built-in `dream` skill, session counter, runner) | `internal/core/dream/`, `internal/hubapi/dream.go`, `internal/client/builtins.go`, `internal/client/dream.go` |
 | Bringing things into Mixtape, Tidy up | `internal/store/outside.go`, `internal/hubapi/tidy.go`, `internal/hubapi/core_mcp_tools.go` (`list_review_items`, `bring_in`) |
 | A hook's command and the script it carries | `internal/core/catalog/`, `internal/store/hook_carry.go`, `internal/client/desired.go` |
@@ -97,7 +97,7 @@ Built:
 | `internal/webauth` | Hub sessions, masked CSRF tokens, passkey ceremonies, fresh-tap verification windows, CLI tokens, desktop browser sign-in hand-off (`app_signin.go`), BREACH-gated compression (`compress.go`), SSE streams (`events.go`, `ui_events.go`), QR codes, and hub self-updater (`hub_update.go`). |
 | `internal/webviews` | Embedded HTML templates (`templates/`), versioned static assets (`static/`), precomputed gzip/Brotli serving, inline SVG icon sprite (`icons.go`), safe Markdown rendering (`markdown.go`), persistent agent workspace views (`views_agents.go`), and optimistic POST fragment rendering (`fragments.go`). |
 | `internal/hubapi` | Hub state, snapshot cache, release builder & background sync worker (`distribute.go`), client/machine APIs, tree pack serving (`trees.go`), `/api/admin/*` CLI API (`admin_api.go`), built-in 42-tool Core MCP server (`core_mcp*.go`, `mcp_oauth.go`), agent workspace sync (`agents.go`), proposals, cookies, artifacts, board, dreaming, tidy, and install script serving. |
-| `internal/web` | Hub HTML web UI routes and handlers (`server.go`, `home_handlers.go`, `skills_handlers.go`, `skill_updates_handlers.go`, `instructions_memory_handlers.go`, `hooks_subagents_handlers.go`, `agents_handlers.go`, `mcp_handlers.go`, `artifacts_handlers.go`, `auth_handlers.go`, `board_cookies_machines_settings.go`). |
+| `internal/web` | Hub HTML web UI routes and handlers (`server.go`, `home_handlers.go`, `skills_handlers.go`, `skill_updates_handlers.go`, `instructions_memory_handlers.go`, `hooks_handlers.go`, `agents_handlers.go`, `mcp_handlers.go`, `artifacts_handlers.go`, `auth_handlers.go`, `board_cookies_machines_settings.go`). |
 | `internal/hub` | Hub composition root (`server.go`), `hub.toml` loader (`config.go`), `mxtp hub init` (`init.go`), and `mxtp hub keystore` (`keystore_cmd.go`). |
 | `internal/cookies` | Client-side pure-Go cookie sync engine: zero-CGO read-only SQLite + WAL parser (`sqlite.go`), Chromium/Firefox decryption, OS keyring adapters, dedicated sink launcher, and UID-checked loopback DevTools injection (`cdp.go`, `ws.go`). |
 | `internal/board` | Client-side Live Work Board collector (`t3_sqlite.go`, `coord_sqlite.go`, `collector.go`), allowlisted `t3` CLI action runner (`actions.go`), WAL-debounced sync (`sync.go`), and `mxtp board` CLI (`cli.go`). |
@@ -128,7 +128,7 @@ Build, Cursor, Copilot CLI and Kiro. T3 Code and Herdr are hosts that run those 
 
 ## Contexts
 In `internal/core`:
-- **Catalog** (`internal/core/catalog/`): skills, instruction files, memory, hooks, slash commands, subagents, placements, MCP servers.
+- **Catalog** (`internal/core/catalog/`): skills, instruction files, memory, hooks, slash commands, placements, MCP servers.
 - **Scanning & Secrets** (`internal/core/scan/`, `internal/core/secret/`): pure content scanner checks and the single key detector.
 - **Cookies** (`internal/core/cookies/`): browser metadata, policy, hard blocks, and the vault-absent `CookieStore` port. Never a value.
 - **Artifacts** (`internal/core/artifacts/`): safe slugs/paths, manifests, routing, policy (`May`), and `ArtifactStore` port. Data outside git.
@@ -190,7 +190,7 @@ Built in `desktop/` as an independent Go module (`desktop/go.mod`, `replace gith
   while a window is open, so closed-to-tray background RSS stays minimal.
 - Local-first browsing inside `mixtape-desktop-ui`: `desktop/internal/localui/` serves
   read-only synced pages (`Home`, `Skills`, `Instructions`, `Memory`, `Hooks`, `MCP`,
-  `Subagents`, `Agents`, `Artifacts`, `This machine`) directly from local synced files using shared
+  `Agents`, `Artifacts`, `This machine`) directly from local synced files using shared
   read-only builders in `internal/webviews/local_builders.go` and `internal/webviews/views_agents.go`, over dual loopback listeners
   (`LocalOrigin` + sandboxed `ArtifactOrigin` on `127.0.0.1:0` with distinct 256-bit
   capability bases), refreshing live via `EventLocalSynced` → `/ui/events` SSE and switching
@@ -236,7 +236,6 @@ covers real macOS APFS checks.
 | Where each skill goes | `<knowledge>/mixtape/placements.toml` (see `documents/skills.md`) |
 | Hooks | `<knowledge>/hooks/<name>/` and `<repo>/.agents/hooks/<name>/` |
 | Slash commands | `<knowledge>/commands/<name>.md` (`internal/harness/HARNESSES.md`) |
-| Subagents | `<knowledge>/agents/<name>.md` |
 | Agent workspaces | `<knowledge>/workspaces/<slug>/` (`workspace.toml`, `INSTRUCTIONS.md`, `memory/*.md`, `channels/*.md`, `routines/*.md`, `mcp-servers.md`, `skills.md`) |
 | Routines | `<knowledge>/routines/<slug>/` (`routine.toml`, `PROMPT.md`, optional non-executable `0644` `gate.sh`) |
 | MCP servers | `<knowledge>/mcp.toml` |

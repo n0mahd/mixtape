@@ -11,12 +11,11 @@ stripe: instructions
 
 In **Phase 1 (Read-Only Backup & Visibility)** and **Phase 2 (Discovery, Remote Probing, Migration, Portable Bundles & Opt-In Two-Way Sync)**, external agents stay safe by default (`mode = "backup"`) while Mixtape discovers local agents automatically across paired machines, probes remote endpoints with strict SSRF/Tailnet/redirect guards, migrates workspaces cleanly with compensating git undo, exports deterministic secret-free `.zip` bundles, and supports explicit, owner-confirmed two-way push when opted in.
 
-## Persistent agents vs. coding harnesses & subagents
+## Persistent agents vs. coding harnesses
 
-Mixtape distinguishes three kinds of agent concepts so nothing overlaps:
+Mixtape distinguishes two kinds of agent concepts so nothing overlaps:
 
 - **Coding harnesses** (Claude Code, Codex, OpenCode, Pi, Antigravity, Cursor, and others) run on your machines and read the global and project skills, instructions, memory, hooks, and MCP servers that `mxtp` links into their config folders.
-- **Subagents** (`<knowledge>/agents/<name>.md`, opt-in in **Settings**) are reusable specialist prompt definitions that Mixtape renders into coding harnesses.
 - **Persistent external agents** (`/agents`, `<knowledge>/workspaces/<slug>/`) are always-on bots or personal assistants that maintain their own identity, long-term memory, and channel context on a server or paired machine. Mixtape backs up their workspace files into your knowledge repository without patching their runtime.
 
 ## Guided zero-terminal setup on the Hub

@@ -49,8 +49,6 @@ type LocalInput struct {
 	Overrides           *catalog.Overrides
 	ArtifactMirror      *store.ArtifactMirror
 	ArtifactOrigin      string
-	Subagents           []store.StoredSubagent
-	SubagentsOn         bool
 	ArtifactsOn         bool
 	CookiesOn           bool
 	BoardOn             bool
@@ -277,15 +275,6 @@ func BuildLocalNav(in LocalInput, section, scope string) []NavItem {
 		NavItem{Stripe: Stripe("/hooks"), Icon: SectionIcon("Hooks"), Label: "Hooks", Href: "/hooks", Active: section == "/hooks"},
 		NavItem{Stripe: Stripe("/mcp"), Icon: SectionIcon("MCP"), Label: "MCP", Href: "/mcp", Active: section == "/mcp"},
 	)
-	if in.SubagentsOn || len(in.Subagents) > 0 {
-		items = append(items, NavItem{
-			Stripe: Stripe("/subagents"),
-			Icon:   SectionIcon("Subagents"),
-			Label:  "Subagents",
-			Href:   "/subagents",
-			Active: section == "/subagents",
-		})
-	}
 	if hasHub && in.CookiesOn {
 		items = append(items, NavItem{
 			Stripe: Stripe("/cookies"),
@@ -403,15 +392,6 @@ func BuildOverviewView(in LocalInput) OverviewPage {
 		{Stripe: Stripe("/memory"), Label: "Memory", Count: len(cat.Memory), Detail: "Shared knowledge notes", Href: "/memory"},
 		{Stripe: Stripe("/hooks"), Label: "Hooks", Count: len(cat.Hooks), Detail: "Lifecycle automation", Href: "/hooks"},
 		{Stripe: Stripe("/mcp"), Label: "MCP", Count: len(cat.MCPServers) + len(cat.MCPGateway), Detail: "Tool servers & gateway", Href: "/mcp"},
-	}
-	if in.SubagentsOn || len(in.Subagents) > 0 {
-		tiles = append(tiles, Tile{
-			Stripe: Stripe("/subagents"),
-			Label:  "Subagents",
-			Count:  len(in.Subagents),
-			Detail: "Specialized helpers",
-			Href:   "/subagents",
-		})
 	}
 	if len(cat.Workspaces) > 0 {
 		tiles = append(tiles, Tile{
@@ -2221,108 +2201,6 @@ func BuildArtifactDetailView(in LocalInput, slug artifacts.SiteSlug, tab string,
 	}, true
 }
 
-// ---------------------------------------------------------------- Subagents
-
-// BuildSubagentsView projects local snapshot inputs into SubagentsPage.
-func BuildSubagentsView(in LocalInput) SubagentsPage {
-	out := localOutside(in)
-	page := BuildLocalPage(in, "/subagents", "Subagents", "global", false)
-
-	stored := make([]StoredSubagentRow, 0, len(in.Subagents))
-	for _, sa := range in.Subagents {
-		row := StoredSubagentRow{Name: sa.Name}
-		if sa.Header != nil {
-			row.Description = sa.Header.Description
-		}
-		if sa.Problem != nil {
-			row.Problem = *sa.Problem
-		}
-		stored = append(stored, row)
-	}
-
-	outside := make([]OutsideSubagentRow, 0, len(out.Subagents))
-	importable := 0
-	for _, oa := range out.Subagents {
-		if oa.Kept {
-			continue
-		}
-		st := "new"
-		note := ""
-		switch oa.State.Kind {
-		case store.SubagentStateNew:
-			st = "new"
-			importable++
-		case store.SubagentStateSame:
-			st = "same"
-		case store.SubagentStateDiffers:
-			st = "differs"
-			importable++
-		case store.SubagentStateBlocked:
-			st = "blocked"
-			note = oa.State.Reason
-		}
-		outside = append(outside, OutsideSubagentRow{
-			Name:        oa.Name,
-			Agent:       ShortHarnessName(oa.Kind),
-			Icon:        Icon(oa.Kind),
-			Shown:       oa.Shown,
-			Description: oa.Description,
-			State:       st,
-			Note:        note,
-			Key:         oa.Key,
-		})
-	}
-
-	page.Totals = Plural(len(stored), "subagent", "subagents")
-	return SubagentsPage{
-		Page: page,
-		V: SubagentsList{
-			Stored:     stored,
-			Outside:    outside,
-			Importable: importable,
-		},
-	}
-}
-
-// BuildSubagentDetailView projects one stored subagent into SubagentPage.
-func BuildSubagentDetailView(in LocalInput, name kernel.Slug) (SubagentPage, bool) {
-	var found *store.StoredSubagent
-	for i := range in.Subagents {
-		if in.Subagents[i].Name == name.String() {
-			found = &in.Subagents[i]
-			break
-		}
-	}
-	if found == nil {
-		return SubagentPage{}, false
-	}
-	page := BuildLocalPage(in, "/subagents", found.Name, "global", false)
-	page.IsDetail = true
-	page.BackHref = "/subagents"
-	page.EditHref = "/subagents/" + found.Name + "/edit"
-	if page.HubOrigin != "" {
-		page.LiveHref = HubURL(page.HubOrigin, "/subagents/"+found.Name)
-	}
-
-	detail := SubagentDetail{
-		Name: found.Name,
-		File: found.File,
-	}
-	if found.Problem != nil {
-		detail.Problem = *found.Problem
-	} else if found.Header != nil {
-		detail.Description = found.Header.Description
-		for _, f := range found.Header.Fields {
-			detail.Fields = append(detail.Fields, FactPair{Key: f[0], Value: f[1]})
-		}
-		detail.BodyHTML = RenderMarkdownWithBase(found.Body, nil, page.Base)
-	}
-	return SubagentPage{
-		Page: page,
-		V:    detail,
-	}, true
-}
-
 // ---------------------------------------------------------------- Agents (Phase 1C)
 
 // BuildAgentsView projects local read-only agent workspaces into AgentsPage.
@@ -2402,7 +2280,6 @@ func BuildAgentsView(in LocalInput) AgentsPage {
 			CancelHref:     "/agents",
 			CLISnippet:     AgentCLISyncSnippet("openbot-ops", coreagents.ProviderOpenBot),
 			Icon:           IconPersistentAgent,
-			SubagentIcon:   SectionIcon("Subagents"),
 		},
 	}
 }

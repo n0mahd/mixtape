@@ -342,7 +342,7 @@
     if (el.matches && el.matches('input[type="checkbox"][data-pick]') && el.form && el.form.id) syncBulk(el.form.id);
   });
 
-  // Client-side list filter (MCP, Hooks, Subagents, Add from GitHub Step 2).
+  // Client-side list filter (MCP, Hooks, Add from GitHub Step 2).
   function applyFilter(input) {
     var sel = input.getAttribute("data-filter-list");
     if (!sel) return;

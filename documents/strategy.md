@@ -3,9 +3,8 @@
 ## Purpose
 One place for your complete agent setup: skills, instruction files, memory, hooks and MCP
 servers, kept once in your own hub and carried to every machine, harness and login.
-Slash commands and subagent definitions are in scope for every agent that has them
-(decisions 0028 and "Slash commands and cross-agent subagents"); `mxtp` places them, and
-the hub manages them alongside skills and hooks.
+Slash commands are in scope for every agent that has them (decision 0028); `mxtp` places
+them, and the hub manages them alongside skills and hooks.
 Permissions and harness defaults (allowed tools, model, sandbox) need their own decision
 first, because they are security-sensitive.
 
@@ -26,7 +25,7 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
 - Git is the store and the history. Files stay plain markdown/TOML so agents and editors
   can still edit them directly. Convention.
 - The client writes only entries it manages in a harness's config and leaves hand edits.
-  Enforced by the 44/44 golden fixture tests in `internal/harness/testdata/fixtures/` and
+  Enforced by the 39/39 golden fixture tests in `internal/harness/testdata/fixtures/` and
   `internal/harness/golden_helpers_test.go`.
 - Nothing of the owner's is lost by a pass: whatever `mxtp` replaces or removes without
   the new content holding it byte for byte is kept first (`internal/client/keep.go`); a
@@ -69,7 +68,7 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   it commits (`Mixtape-Change: cli`), sets MCP keys write-only, and can pause background
   sync, but can never resume sync, manage passkeys, or sign an update.
 - **Universal Import Parity:** Every item Mixtape surfaces as outside Mixtape (Skills,
-  Instructions, Memory, Hooks, MCP, Subagents, Cookies, Artifacts — local or remote) must
+  Instructions, Memory, Hooks, MCP, Cookies, Artifacts — local or remote) must
   offer a clear UI import path alongside CLI parity (subject to passkey and security gates
   for executable or credentialed items), plus an explicit way to leave it outside when
   applicable.

@@ -112,12 +112,6 @@ func printNounHelp(w io.Writer, noun string, rest []string) bool {
 		} else {
 			writeLine(w, "usage: mxtp mcp list|remove|import|propose|activity|secrets list|set|remove [--json]")
 		}
-	case "subagents":
-		if firstHelpSubcommand(rest) == "propose" {
-			writeLine(w, subagentProposeUsage)
-		} else {
-			writeLine(w, "usage: mxtp subagents list|outside|import|propose [--json]")
-		}
 	case "artifacts":
 		writeLine(w, "usage: mxtp artifacts publish|import|list|show|versions|promote|rollback|export|pull|comments|reply|share|shares|unshare|visibility|domains|delete|restore|nudge [--as-owner] [--json]")
 	case "review":

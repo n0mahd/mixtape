@@ -20,9 +20,6 @@ and apply.
 - `GET /hooks/new`
 - `GET /hooks/{scope}/{name}/edit`
 - `GET /mcp`
-- `GET /subagents`
-- `GET /subagents/{name}`
-- `GET /subagents/new`
 - `GET /machines`
 - `GET /settings`
 - `POST /settings`
@@ -35,7 +32,7 @@ and apply.
 - `GET /static/{*path}`
 
 ## Sub-features
-- Time to first render (first contentful paint), load (Navigation Timing), HTML payload KB, and DOM node count across all **20** `SCREENS` (`e2e/lib/screens.mjs`, recorded to `perf.json` and checked against `e2e/perf-baseline.json` plus explicit `DEFAULT_BUDGET` / `SCREEN_BUDGETS` ceilings). Note: `big-store.spec.mjs` waits `3100 ms` (`CACHE_MS`) between screens, but because `Slices` (`internal/hubapi/snapshot.go`) is stale-while-revalidate (3 s `TTL`, 2 s `WATCH_EVERY` watcher, 60 s `Memo` for `waiting`/`unsent`), only the first read of each slice is cold and subsequent screens read from cache while refreshing asynchronously.
+- Time to first render (first contentful paint), load (Navigation Timing), HTML payload KB, and DOM node count across all **17** `SCREENS` (`e2e/lib/screens.mjs`, recorded to `perf.json` and checked against `e2e/perf-baseline.json` plus explicit `DEFAULT_BUDGET` / `SCREEN_BUDGETS` ceilings). Note: `big-store.spec.mjs` waits `3100 ms` (`CACHE_MS`) between screens, but because `Slices` (`internal/hubapi/snapshot.go`) is stale-while-revalidate (3 s `TTL`, 2 s `WATCH_EVERY` watcher, 60 s `Memo` for `waiting`/`unsent`), only the first read of each slice is cold and subsequent screens read from cache while refreshing asynchronously.
 - `/skills` wire payload and DOM node telemetry (`numbers.skills_page`: `sent`, `html`, `nodes`, asserted against `SCREEN_BUDGETS["/skills"]` and `1.35x` `e2e/perf-baseline.json` regression bounds), interactive feel budgets (`drawerOpenMs <= 400ms`, `/skills` `liveFilterMs <= 1500ms`, `/hooks` `clientFilterMs <= 100ms`), and optimistic **All off** toggle latency (`all_off.ms < 16` soft-assert via `optimistic.js`).
 - Enforced Go hot-path budgets & caches:
   - Git subprocess fork budgets (`internal/hubapi/fork_budget.go`): `<= 18` forks for a Live placement toggle + delegated release (`TOGGLE_BUDGET = 18`), `<= 20` for an owner-signed Send (`SEND_BUDGET = 20`), plus coalesced Live release worker (`internal/hubapi/distribute.go`).
@@ -47,7 +44,7 @@ and apply.
 Skills → a skill → Edit → Save; **Settings → I Sync & updates** (`/settings#updates`) → **Send update**. On the machine: the install command's code, then `mxtp`.
 
 ## Journeys
-- `e2e/journeys/perf/big-store.spec.mjs`: `a big store stays quick to read, save, send and apply` (records and asserts all 20 baselined screens against `e2e/perf-baseline.json` plus `DEFAULT_BUDGET` / `SCREEN_BUDGETS`, asserts `/skills` wire/DOM size against `1.35x` baseline and `SCREEN_BUDGETS["/skills"]`, asserts interactive feel budgets `drawerOpenMs`/`liveFilterMs`/`clientFilterMs`, soft-asserts optimistic `All off` `<16ms`, and asserts Save, Send, and 300-skill `mxtp run`).
+- `e2e/journeys/perf/big-store.spec.mjs`: `a big store stays quick to read, save, send and apply` (records and asserts all 17 baselined screens against `e2e/perf-baseline.json` plus `DEFAULT_BUDGET` / `SCREEN_BUDGETS`, asserts `/skills` wire/DOM size against `1.35x` baseline and `SCREEN_BUDGETS["/skills"]`, asserts interactive feel budgets `drawerOpenMs`/`liveFilterMs`/`clientFilterMs`, soft-asserts optimistic `All off` `<16ms`, and asserts Save, Send, and 300-skill `mxtp run`).
 - Go tests: `internal/hubapi/snapshot.go`, `internal/hubapi/fork_budget.go`, `internal/hubapi/`, `internal/webviews/assets_icons_test.go`, `internal/web/`, `internal/hub/`.
 
 ## Evidence
@@ -60,7 +57,7 @@ First recorded numbers (desktop): pages 88–363 ms to load, Save 175 ms, Send 3
 `mxtp run` 284 ms.
 
 ## Gaps
-- Current performance debt in `documents/strategy.md` (periodic `git gc`/`maintenance` with `maintenance.auto=false`, per-project `remote_url` git forks on each update, uncached Subagents reads) is not directly measured by `big-store.spec.mjs`.
+- Current performance debt in `documents/strategy.md` (periodic `git gc`/`maintenance` with `maintenance.auto=false`, per-project `remote_url` git forks on each update) is not directly measured by `big-store.spec.mjs`.
 - One machine and one login. Timings come from a dev build on a busy shared machine, hence the wide tolerance.
 
 ## Gotchas

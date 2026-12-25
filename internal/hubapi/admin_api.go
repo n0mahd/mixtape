@@ -1284,37 +1284,7 @@ func (s *State) HandleAdminMCPActivity(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"entries": entries})
 }
 
-// ---------------------------------------------------------------- Subagents, Proposals, Settings, Dream & Sync Admin APIs
-
-// HandleAdminSubagentsList serves `GET /api/admin/subagents`.
-func (s *State) HandleAdminSubagentsList(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireCLI(w, r); !ok {
-		return
-	}
-	list := store.ListSubagents(s.Sources.Knowledge)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"enabled":   s.SubagentsEnabled(),
-		"count":     len(list),
-		"subagents": list,
-	})
-}
-
-// HandleAdminSubagentsOutside serves `GET /api/admin/subagents/outside`.
-func (s *State) HandleAdminSubagentsOutside(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.requireCLI(w, r); !ok {
-		return
-	}
-	cat, err := s.Catalog()
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "Couldn't read the store.")
-		return
-	}
-	outside := store.OutsideSubagents(s.Sources.Home, s.Sources.Knowledge, cat.Placements.Keep)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"count":     len(outside),
-		"subagents": outside,
-	})
-}
+// ---------------------------------------------------------------- Proposals, Settings, Dream & Sync Admin APIs
 
 // HandleAdminProposalsList serves `GET /api/admin/proposals`.
 func (s *State) HandleAdminProposalsList(w http.ResponseWriter, r *http.Request) {
@@ -1362,7 +1332,6 @@ func (s *State) HandleAdminProposalDecline(w http.ResponseWriter, r *http.Reques
 type adminSettingsView struct {
 	PushAfterSave bool `json:"push_after_save"`
 	Cookies       bool `json:"cookies"`
-	Subagents     bool `json:"subagents"`
 	AutoUpdateAll bool `json:"auto_update_all"`
 }
 
@@ -1375,7 +1344,6 @@ func (s *State) adminSettingsJSON() adminSettingsView {
 	return adminSettingsView{
 		PushAfterSave: cur.PushAfterSave,
 		Cookies:       cur.Cookies,
-		Subagents:     cur.Subagents,
 		AutoUpdateAll: autoUpdateAll,
 	}
 }
@@ -1390,7 +1358,6 @@ func (s *State) HandleAdminSettingsGet(w http.ResponseWriter, r *http.Request) {
 
 type adminSettingsPatchReq struct {
 	PushAfterSave *bool `json:"push_after_save,omitempty"`
-	Subagents     *bool `json:"subagents,omitempty"`
 	AutoUpdateAll *bool `json:"auto_update_all,omitempty"`
 	// Accepted as intentional no-ops for wire compatibility with older CLI clients;
 	// background sync is managed via passkey-signed delegation in hub Settings.
@@ -1414,9 +1381,6 @@ func (s *State) HandleAdminSettingsPatch(w http.ResponseWriter, r *http.Request)
 	next := cur
 	if req.PushAfterSave != nil {
 		next.PushAfterSave = *req.PushAfterSave
-	}
-	if req.Subagents != nil {
-		next.Subagents = *req.Subagents
 	}
 	if next != cur {
 		if err := s.Writer.SaveSettings(next); err != nil {
@@ -1677,9 +1641,6 @@ func (s *State) HandleAdminReviewBringIn(w http.ResponseWriter, r *http.Request)
 			record(id, sha, why)
 		case "stray-note":
 			sha, why := s.bringInOneStrayNote(actor, snap, rest)
-			record(id, sha, why)
-		case "subagent":
-			sha, why := s.bringInOneSubagent(actor, snap, rest)
 			record(id, sha, why)
 		case "mcp":
 			sha, why := s.bringInOneMCP(actor, snap, rest)

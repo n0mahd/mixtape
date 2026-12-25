@@ -168,7 +168,7 @@ Lists configured MCP servers (`local`, `hub`, `remote`, and the built-in `mixtap
 
 ### `list_review_items`
 
-Lists everything the hub flags, each item with its fix: Home's To review (active content-scanner flags as read-only `content-flag` entries, store problems, notices), what sits outside Mixtape on the hub's machine (skills, Claude Code notes, hooks, subagents, MCP servers), hooks that run a script outside Mixtape, MCP servers set up twice, machines' faults and machines' waiting proposals. Never file contents or key values.
+Lists everything the hub flags, each item with its fix: Home's To review (active content-scanner flags as read-only `content-flag` entries, store problems, notices), what sits outside Mixtape on the hub's machine (skills, Claude Code notes, hooks, MCP servers), hooks that run a script outside Mixtape, MCP servers set up twice, machines' faults and machines' waiting proposals. Never file contents or key values.
 
 - **Arguments:** none (`{}`).
 - **Each item:** `id` (set only when `bring_in` can fix it), `kind`, `title`, `fix` and `how`, plus `machine`, `agent`, `file`, `href` or `path` where they apply. `fix` is one of:
@@ -269,7 +269,7 @@ Creates or updates a store memory note under `memory/` in the Knowledge repo in 
 
 ### `bring_in`
 
-Folds items from `list_review_items` into Mixtape by id: outside skills, instructions (`instruction:<agent>`), project and Global stray notes (`note:<project>/<file>`, `stray-note:<folder>/<file>`), subagents, local MCP servers, and clean non-replacing non-hook/non-subagent proposals commit directly in as few commits as possible (one for the knowledge repo's files, one for `mcp.toml`, one per subagent and per proposal; background sync sends them to every machine). Hub-local outside hooks (`hook:*`) and hook script repairs (`hook-script:*`) are never committed live by an agent — `bring_in` validates them through Mixtape's hook checks and stages each one as a non-executable `Kind::Hook` proposal in `<state_dir>/proposals.json` (mode `0600`, out of git) for owner passkey review at `/hooks#hook-proposals`. Scanner-flagged, secret-holding, script-bearing skill, or replacing proposals are always refused for agents and left for owner passkey review (decision 0109).
+Folds items from `list_review_items` into Mixtape by id: outside skills, instructions (`instruction:<agent>`), project and Global stray notes (`note:<project>/<file>`, `stray-note:<folder>/<file>`), local MCP servers, and clean non-replacing non-hook proposals commit directly in as few commits as possible (one for the knowledge repo's files, one for `mcp.toml`, one per proposal; background sync sends them to every machine). Hub-local outside hooks (`hook:*`) and hook script repairs (`hook-script:*`) are never committed live by an agent — `bring_in` validates them through Mixtape's hook checks and stages each one as a non-executable `Kind::Hook` proposal in `<state_dir>/proposals.json` (mode `0600`, out of git) for owner passkey review at `/hooks#hook-proposals`. Scanner-flagged, secret-holding, script-bearing skill, or replacing proposals are always refused for agents and left for owner passkey review (decision 0109).
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
@@ -390,41 +390,6 @@ Replies to a comment on an artifact, such as "Fixed in v4". Only the owner resol
 | `comment_id` | `string` | Yes | The comment to answer. |
 | `body` | `string` | Yes | The reply. |
 | `resolve` | `boolean` | No | Refused for agents. |
-
-## Subagent tools
-
-These four tools appear only while **Subagents** is turned on in the hub's Settings. Subagent definitions live as plain markdown files with YAML frontmatter under `<knowledge>/agents/<name>.md` and follow the same secret-refusal and content-scanner rules as skills.
-
-### `list_subagents`
-
-Lists subagent definitions in Mixtape: name, description, frontmatter fields, and any problem.
-
-- **Arguments:** none (`{}`).
-
-### `read_subagent`
-
-Reads a subagent definition from Mixtape (`<knowledge>/agents/<name>.md`), including frontmatter and prompt body.
-
-| Argument | Type | Required | Description |
-|---|---|---|---|
-| `name` | `string` | Yes | Subagent slug (lowercase letters, digits, single hyphens). |
-
-### `upsert_subagent`
-
-Creates or updates a subagent definition (`<knowledge>/agents/<name>.md`) in one git commit. Must have YAML frontmatter with matching `name` and a non-empty `description`. Secrets and text flagged by the content scanner are refused.
-
-| Argument | Type | Required | Description |
-|---|---|---|---|
-| `name` | `string` | Yes | Subagent slug (lowercase `a-z`, `0-9`, single hyphens). |
-| `content` | `string` | Yes | Full markdown text of `agents/<name>.md` (YAML frontmatter + prompt body). |
-
-### `delete_subagent`
-
-Deletes a subagent definition (`<knowledge>/agents/<name>.md`) in one git commit.
-
-| Argument | Type | Required | Description |
-|---|---|---|---|
-| `name` | `string` | Yes | Subagent slug to delete. |
 
 ## Live Work Board tools
 

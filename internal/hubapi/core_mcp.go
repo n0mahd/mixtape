@@ -219,7 +219,7 @@ func (s *State) handleMCPRequest(ctx context.Context, machine string, canWrite b
 			"jsonrpc": "2.0",
 			"id":      msg.ID,
 			"result": map[string]any{
-				"tools": CoreMCPToolsForScope(s.ArtifactsActive() != nil, s.SubagentsEnabled(), canWrite),
+				"tools": CoreMCPToolsForScope(s.ArtifactsActive() != nil, canWrite),
 			},
 		}
 	case "tools/call":

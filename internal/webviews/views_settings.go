@@ -125,7 +125,6 @@ type SettingsPage struct {
 	OAuthAuthServerURL        string
 	ConnectedApps             []ConnectedAppRow
 	Dream                     DreamView
-	Subagents                 bool
 	Cookies                   *bool
 	Artifacts                 *SettingsArtifactsView
 	T3BackupEnabled           bool

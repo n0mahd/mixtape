@@ -126,8 +126,8 @@ func verifyAllGoldenFixtures() error {
 	if err != nil {
 		return err
 	}
-	if len(all) != 44 {
-		return fmt.Errorf("expected 44 fixture files under %s, found %d", fixturesRoot, len(all))
+	if len(all) != 39 {
+		return fmt.Errorf("expected 39 fixture files under %s, found %d", fixturesRoot, len(all))
 	}
 	usedFixturesMu.Lock()
 	defer usedFixturesMu.Unlock()
@@ -149,7 +149,7 @@ func TestMain(m *testing.M) {
 	if code != 0 {
 		os.Exit(code)
 	}
-	// Enforce 44/44 golden fixture coverage only when the full package suite ran
+	// Enforce 39/39 golden fixture coverage only when the full package suite ran
 	// (i.e. -test.run is empty), so -shuffle=on passes deterministically while
 	// targeted `go test -run Foo` invocations still work.
 	if runFlag := flag.Lookup("test.run"); runFlag != nil && runFlag.Value.String() != "" {

@@ -29,8 +29,6 @@ type ProposalKind string
 const (
 	// ProposalSkill is a skill folder containing SKILL.md.
 	ProposalSkill ProposalKind = "skill"
-	// ProposalSubagent is a single subagent <name>.md file.
-	ProposalSubagent ProposalKind = "subagent"
 	// ProposalHook is a hook folder containing hook.toml.
 	ProposalHook ProposalKind = "hook"
 	// ProposalNote is a single memory note <name>.md file.
@@ -46,8 +44,6 @@ func (k ProposalKind) Word() string {
 	switch k {
 	case ProposalSkill:
 		return "skill"
-	case ProposalSubagent:
-		return "subagent"
 	case ProposalHook:
 		return "hook"
 	case ProposalNote:
@@ -67,7 +63,7 @@ func (k *ProposalKind) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch ProposalKind(raw) {
-	case ProposalSkill, ProposalSubagent, ProposalHook, ProposalNote, ProposalInstruction, ProposalEdit:
+	case ProposalSkill, ProposalHook, ProposalNote, ProposalInstruction, ProposalEdit:
 		*k = ProposalKind(raw)
 		return nil
 	default:
@@ -180,7 +176,7 @@ func (e ProposalRefused) Error() string {
 	case ProposalErrNoHookToml:
 		return "a hook needs a hook.toml at its top"
 	case ProposalErrEditOutside:
-		return fmt.Sprintf("an edit may change only skills, commands, subagents, hooks, memory notes and AGENTS.md, not %q", e.Detail)
+		return fmt.Sprintf("an edit may change only skills, commands, hooks, memory notes and AGENTS.md, not %q", e.Detail)
 	case ProposalErrBase:
 		return "only an edit names the commit it started from"
 	case ProposalErrFound:
@@ -234,7 +230,7 @@ func EditableProposalPath(path string) bool {
 	switch dir {
 	case "skills", "hooks":
 		return strings.Contains(rest, "/")
-	case "agents", "commands":
+	case "commands":
 		return !strings.Contains(rest, "/") && isLowerMarkdown(rest)
 	case "memory":
 		return isLowerMarkdown(rest)
@@ -321,7 +317,7 @@ func CheckProposal(p NewProposal, sizes []int) error {
 			return ProposalRefused{Kind: ProposalErrNoHookToml}
 		}
 		return nil
-	case ProposalSubagent, ProposalNote:
+	case ProposalNote:
 		expected := p.Name + ".md"
 		if len(p.Files) == 1 && p.Files[0].Path == expected {
 			return nil
@@ -357,8 +353,6 @@ func ProposalDestination(p NewProposal) string {
 		return "skills/" + p.Name
 	case ProposalHook:
 		return "hooks/" + p.Name
-	case ProposalSubagent:
-		return "agents"
 	case ProposalNote:
 		if p.Project != nil {
 			return "memory/projects/" + p.Project.String()

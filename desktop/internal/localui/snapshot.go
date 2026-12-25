@@ -40,8 +40,6 @@ type Snapshot struct {
 	Harnesses        []catalog.HarnessView
 	Projects         []catalog.ProjectView
 	Outside          store.Outside
-	Subagents        []store.StoredSubagent
-	SubagentsOn      bool
 	ArtifactsOn      bool
 	CookiesOn        bool
 	BoardOn          bool
@@ -219,9 +217,6 @@ func computeLocalFingerprintWithRoots(paths localPaths, projectRoots []string) u
 		}
 		for _, cd := range l.CommandDirs {
 			hashShallowDir(h, filepath.Join(paths.Home, filepath.FromSlash(cd)), 1)
-		}
-		for _, ad := range l.AgentDirs {
-			hashShallowDir(h, filepath.Join(paths.Home, filepath.FromSlash(ad)), 1)
 		}
 	}
 
@@ -477,9 +472,7 @@ func loadLocalSnapshot(paths localPaths, readCache *store.ReadCache, fp uint64) 
 	snap.Outside = store.ScanOutsideWith(srcs, &snap.Catalog, store.DefaultRules(), snap.Catalog.Placements.Keep, cfg.Machine)
 
 	if knowledgeDir != "" {
-		snap.Subagents = store.ListSubagents(knowledgeDir)
 		settings := readKnowledgeSettings(knowledgeDir)
-		snap.SubagentsOn = settings.subagents || len(snap.Subagents) > 0
 		snap.CookiesOn = settings.cookies
 		snap.BoardOn = settings.board || cfg.BoardRemoteActions
 		snap.ArtifactsOn = readKnowledgeArtifactsEnabled(knowledgeDir)
@@ -517,9 +510,8 @@ func hasMirroredSiteDir(artDir string) bool {
 }
 
 type knowledgeSettings struct {
-	subagents bool
-	cookies   bool
-	board     bool
+	cookies bool
+	board   bool
 }
 
 func readKnowledgeSettings(knowledgeDir string) knowledgeSettings {
@@ -549,8 +541,6 @@ func readKnowledgeSettings(knowledgeDir string) knowledgeSettings {
 		key := strings.Trim(strings.TrimSpace(k), `"'`)
 		val := strings.TrimSpace(v)
 		switch key {
-		case "subagents":
-			out.subagents = parseTOMLBool(val, false)
 		case "cookies":
 			out.cookies = parseTOMLBool(val, false)
 		case "board":

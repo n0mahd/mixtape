@@ -434,4 +434,39 @@ bridge = ["codex", "gemini"]
 	if _, badPlErr := ParsePlacements("[global.pdf-tools]\noff = [\"vim\"]\n"); badPlErr == nil {
 		t.Fatal("ParsePlacements accepted unknown harness vim")
 	}
+
+	// 4. Legacy placements.toml with retired [agent.*]/[agents.*] tables and subagent:*/agent:* keep entries
+	// loads cleanly and strips them on RenderPlacements.
+	subPl, err := ParsePlacements(`
+[global.pdf-tools]
+off = ["copilot"]
+
+[agent.reviewer]
+off = ["codex"]
+
+[agents.scout]
+off = ["claude-code"]
+
+[keep]
+items = [
+  "subagent:~/.claude/agents/reviewer.md",
+  "agent:~/.codex/agents/scout.toml",
+  "skill:~/.claude/skills/local-keep",
+]
+`)
+	if err != nil {
+		t.Fatalf("ParsePlacements with retired subagent sections/keep: %v", err)
+	}
+	if !slices.Equal(subPl.Keep.Items, []string{"skill:~/.claude/skills/local-keep"}) {
+		t.Fatalf("Keep.Items = %v, want only skill:~/.claude/skills/local-keep", subPl.Keep.Items)
+	}
+	rendered, err := RenderPlacements(subPl)
+	if err != nil {
+		t.Fatalf("RenderPlacements: %v", err)
+	}
+	for _, forbid := range []string{"[agent.", "[agents.", "subagent:", "agent:~/.codex"} {
+		if strings.Contains(rendered, forbid) {
+			t.Fatalf("RenderPlacements still contains retired %q:\n%s", forbid, rendered)
+		}
+	}
 }

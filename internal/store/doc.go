@@ -271,10 +271,8 @@ func defKindToHarness(k catalog.DefKind) harness.DefKind {
 	switch k {
 	case catalog.DefCommand:
 		return harness.DefKindCommand
-	case catalog.DefAgent:
-		return harness.DefKindAgent
 	}
-	return harness.DefKindAgent
+	return harness.DefKindCommand
 }
 
 func closeQuiet(c interface{ Close() error }) {

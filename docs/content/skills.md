@@ -1,7 +1,7 @@
 ---
-title: Skills, Subagents & Commands
+title: Skills & Commands
 nav_title: Skills
-description: Manage Global private, public, and project skills, per-agent switches, GitHub imports and auto-updates, subagents, and slash commands.
+description: Manage Global private, public, and project skills, per-agent switches, GitHub imports and auto-updates, and slash commands.
 section: Using Mixtape
 order: 1
 stripe: skills
@@ -128,15 +128,13 @@ mxtp skills updates apply --all
 mxtp skills updates apply --all --overwrite-conflicts
 ```
 
-## Subagents and slash commands
+## Slash commands
 
-Mixtape also stores cross-agent subagents and slash commands once in Claude Code's markdown format inside your knowledge repo:
+Mixtape also stores cross-agent slash commands once in Claude Code's markdown format inside your knowledge repo:
 
-- **Subagents:** `<knowledge>/agents/<name>.md` (YAML frontmatter requiring `name` matching the filename and a `description`, plus the system prompt body). Enable **Settings → Subagents** on the hub to show the **Subagents** section below **MCP** in the navigation rail and on Home; while off, visiting `/subagents` offers a one-click button to turn it on, and existing definitions stay untouched.
-- **Outside subagent discovery & cross-machine import:** `/subagents` discovers outside subagents across every subagent-capable harness (Claude Code `.md`, Codex `.toml`, OpenCode `.md`, and Grok Build `.md`) on both the hub and paired remote machines. Paired machines report zero-secret metadata (`subagents_outside`, never prompt bodies or secrets) and automatically stage new secret-clean outside subagents as pending proposals under `/subagents#subagent-proposals`. Use 1-click **Import**, **Import all**, or **Leave it outside** (machine-scoped so leaving an item outside on one machine never hides another machine's copy), or manage them from the terminal with `mxtp subagents list|outside|import|propose`.
 - **Slash commands:** `<knowledge>/commands/<name>.md`.
 
-`mxtp` links them directly for harnesses that read Claude Code's format (Claude Code, Grok Build, and Pi for commands) and renders native files into `~/.local/share/mixtape/sources/rendered/` for others (such as Codex `.toml` subagents and OpenCode `.md` subagents). See [Supported Agents & File Paths](/harnesses/#slash-commands-and-subagents) for exact details.
+`mxtp` links them directly for harnesses that read Claude Code's format (Claude Code, Grok Build, and Pi) and renders native files into `~/.local/share/mixtape/sources/rendered/` where needed (such as OpenCode). See [Supported Agents & File Paths](/harnesses/#slash-commands) for exact details.
 
 ## Built-in Mixtape skills
 

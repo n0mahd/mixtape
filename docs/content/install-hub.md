@@ -28,7 +28,6 @@ Your setup lives in one plain git repository (default `~/Knowledge`). You can ed
 | `skills/<name>/SKILL.md` | Global skills, one folder each, with any supporting files |
 | `memory/**/*.md` | Memory notes your agents read and write |
 | `hooks/<name>/` | Global hooks: `hook.toml`, `run.sh`, and carried scripts |
-| `agents/<name>.md` | Subagent definitions |
 | `commands/<name>.md` | Slash command definitions |
 | `mcp.toml` | Managed MCP server definitions (`local`, `hub`, `remote`) |
 | `mixtape/placements.toml` | Managed by Mixtape: per-agent switches, project limits, and skill auto-update settings |

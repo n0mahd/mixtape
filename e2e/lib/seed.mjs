@@ -57,7 +57,6 @@ function buildSeed(base) {
     "hooks/no-rm/hook.toml":
       'description = "Block rm -rf"\nevent = "pre-tool-use"\nmatcher = "Bash"\nrun = "check.sh"\ntimeout = 10\n',
     "hooks/no-rm/check.sh": "#!/bin/sh\nexit 0\n",
-    "agents/reviewer.md": "---\nname: reviewer\ndescription: Reviews a diff for bugs\n---\nReview the diff.\n",
   });
   repo(base, base.publicSkills, {
     "README.md": "# Public skills\n",

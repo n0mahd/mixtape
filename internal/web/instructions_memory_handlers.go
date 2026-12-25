@@ -3809,7 +3809,7 @@ func proposalNeedsConfirmGrant(prop hubapi.StoredProposal) bool {
 		return true
 	case catalog.ProposalEdit:
 		return proposalEditHasScripts(prop)
-	case catalog.ProposalSubagent, catalog.ProposalNote, catalog.ProposalInstruction:
+	case catalog.ProposalNote, catalog.ProposalInstruction:
 		return false
 	default:
 		return false
@@ -4172,16 +4172,6 @@ func (s *Server) proposalsSectionFor(_ http.Header, filterKind, back string) web
 				} else {
 					dest = filepath.ToSlash(filepath.Join("memory", fileName))
 				}
-				if len(files) > 0 && utf8.Valid(files[0].Data) {
-					text := string(files[0].Data)
-					if desc == "" {
-						desc = extractFrontmatterDesc(text)
-					}
-					previewHTML = webviews.RenderMarkdown(stripFrontmatter(text), nil)
-				}
-			case catalog.ProposalSubagent:
-				title = p.Proposal.Name + ".md"
-				dest = filepath.ToSlash(filepath.Join("agents", title))
 				if len(files) > 0 && utf8.Valid(files[0].Data) {
 					text := string(files[0].Data)
 					if desc == "" {

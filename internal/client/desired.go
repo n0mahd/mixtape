@@ -46,7 +46,7 @@ type hookNeeds struct {
 	unsure  string
 }
 
-// DesiredDef represents one slash command or subagent definition from Knowledge.
+// DesiredDef represents one slash command definition from Knowledge.
 type DesiredDef struct {
 	Kind       harness.DefKind
 	Name       string
@@ -84,7 +84,6 @@ type Desired struct {
 	HasClaudeAgentsMD bool
 	Hooks             []HookSpec
 	Commands          []DesiredDef
-	Subagents         []DesiredDef
 	MCP               *MCPDesired
 	T3Themes          []DesiredT3Theme
 	T3Keybindings     []byte
@@ -155,7 +154,7 @@ func skillRequires(skillDir string) []string {
 	return slices.Clone(fm.Requires)
 }
 
-// ReadDesired loads skills, placements, instructions, hooks, commands, subagents,
+// ReadDesired loads skills, placements, instructions, hooks, commands,
 // MCP servers, and T3 themes from the synced Knowledge and PublicSkills copies.
 func ReadDesired(knowledgeDir, publicDir string) Desired {
 	out := Desired{
@@ -350,7 +349,6 @@ func ReadDesired(knowledgeDir, publicDir string) Desired {
 		}
 
 		out.Commands = readDesiredDefs(filepath.Join(knowledgeDir, "commands"), harness.DefKindCommand)
-		out.Subagents = readDesiredDefs(filepath.Join(knowledgeDir, "agents"), harness.DefKindAgent)
 
 		if mcpText, err := store.ReadMCPFile(knowledgeDir); err == nil && strings.TrimSpace(mcpText) != "" {
 			list := store.ParseMCP(mcpText)

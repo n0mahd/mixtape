@@ -531,7 +531,7 @@ test("Desktop /settings navigates via PJAX and re-hydrates native passkey row wi
 });
 
 test("idle rail warm-up aborts immediately on /signin redirect or error without draining remaining rail links", async ({ owner, browser }, testInfo) => {
-  const railSections = new Set(["/", "/instructions", "/memory", "/hooks", "/mcp", "/machines", "/settings", "/cookies", "/subagents"]);
+  const railSections = new Set(["/", "/instructions", "/memory", "/hooks", "/mcp", "/machines", "/settings", "/cookies"]);
 
   // 1. Expired session redirecting to /signin aborts warm-up immediately.
   await withContext(

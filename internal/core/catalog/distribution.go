@@ -19,7 +19,6 @@ import (
 const (
 	MaxOutsideHooksPerHarness               = 50
 	MaxOutsideMCPPerHarness                 = 50
-	MaxOutsideSubagentsPerHarness           = 50
 	MaxOutsideInstructionsPerHarness        = 16
 	MaxOutsideMemory                        = 100
 	MaxOutsideSkills                        = 300
@@ -31,14 +30,13 @@ const (
 	ProtocolVersion                  uint32 = 2
 	ProtocolHeader                          = "x-mixtape-protocol"
 
-	maxOutsideSkillDescChars    = 240
-	maxOutsideFieldChars        = 300
-	maxOutsideSubagentDescChars = 240
-	maxOutsideMCPArgs           = 32
-	maxOutsideMCPEnv            = 32
-	maxOutsideMCPSecretKeys     = 32
-	maxMissingRequireChars      = 120
-	maxOutsideHookFieldChars    = 300
+	maxOutsideSkillDescChars = 240
+	maxOutsideFieldChars     = 300
+	maxOutsideMCPArgs        = 32
+	maxOutsideMCPEnv         = 32
+	maxOutsideMCPSecretKeys  = 32
+	maxMissingRequireChars   = 120
+	maxOutsideHookFieldChars = 300
 )
 
 var scriptExtensions = [...]string{
@@ -690,55 +688,6 @@ func sanitizeBlockedReason(raw *string, hasSecret bool) *string {
 	return cleaned
 }
 
-// OutsideSubagentSummary carries zero-secret metadata for an unmanaged subagent.
-type OutsideSubagentSummary struct {
-	Key         string  `json:"key,omitempty"`
-	Name        string  `json:"name"`
-	Shown       string  `json:"shown"`
-	Description string  `json:"description,omitempty"`
-	Format      string  `json:"format,omitempty"`
-	HasSecret   bool    `json:"has_secret,omitempty"`
-	Blocked     *string `json:"blocked,omitempty"`
-}
-
-// SanitizeOutsideSubagent sanitizes an OutsideSubagentSummary and re-derives its canonical key.
-func SanitizeOutsideSubagent(item OutsideSubagentSummary) (OutsideSubagentSummary, bool) {
-	name := cleanBounded(item.Name, 120)
-	if name == "" || secret.LooksLikeSecret(name) || secret.KeyLikeName(name) {
-		return OutsideSubagentSummary{}, false
-	}
-	shown, ok := sanitizeHomeShown(item.Shown)
-	if !ok {
-		return OutsideSubagentSummary{}, false
-	}
-	key := KeepKey(KeepSubagent, shown)
-	hasSecret := item.HasSecret
-	rawDesc := cleanBounded(item.Description, maxOutsideSubagentDescChars)
-	_, descLine := secret.FirstLine(rawDesc)
-	desc := rawDesc
-	if hasSecret || secret.LooksLikeSecret(rawDesc) || descLine || CommandHoldsSecret(rawDesc) {
-		if rawDesc != "" && !hasSecret {
-			hasSecret = true
-		}
-		desc = ""
-	}
-	format := ""
-	switch strings.TrimSpace(item.Format) {
-	case "claude", "opencode", "codex":
-		format = strings.TrimSpace(item.Format)
-	}
-	blocked := sanitizeBlockedReason(item.Blocked, hasSecret)
-	return OutsideSubagentSummary{
-		Key:         key,
-		Name:        name,
-		Shown:       shown,
-		Description: desc,
-		Format:      format,
-		HasSecret:   hasSecret,
-		Blocked:     blocked,
-	}, true
-}
-
 // OutsideInstructionSummary carries zero-secret metadata for an unmanaged home instruction file.
 type OutsideInstructionSummary struct {
 	Key           string  `json:"key,omitempty"`
@@ -857,8 +806,6 @@ type HarnessReport struct {
 	InstructionsOutside []OutsideInstructionSummary `json:"instructions_outside,omitempty"`
 	HooksManaged        uint32                      `json:"hooks_managed"`
 	HooksOutside        []OutsideHookSummary        `json:"hooks_outside,omitempty"`
-	AgentsFromMixtape   uint32                      `json:"agents_from_mixtape"`
-	SubagentsOutside    []OutsideSubagentSummary    `json:"subagents_outside,omitempty"`
 	MCPFromMixtape      uint32                      `json:"mcp_from_mixtape"`
 	MCPServers          []string                    `json:"mcp_servers,omitempty"`
 	MCPByHand           []string                    `json:"mcp_by_hand,omitempty"`

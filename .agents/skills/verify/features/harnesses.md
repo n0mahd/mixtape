@@ -2,7 +2,7 @@
 
 The outcome check behind distribution: after a real Send and a real `mxtp run`, each
 installed harness binary is asked, offline, what it actually loaded from the machine's
-HOME: skills (and whether each is switched off), instruction files, hooks and subagents.
+HOME: skills (and whether each is switched off), instruction files, and hooks.
 Not "the links look right" but "Claude Code lists the skill".
 
 ## Routes
@@ -27,7 +27,7 @@ This feature has no hub routes of its own; it drives Send and the client API.
   read (and `[instructions] global-off` opt-outs + local project instruction bridges are applied by `mxtp`).
 - The `no-rm` hook (pre-tool-use, Bash) is seen where Mixtape writes hooks and the harness can
   show them offline; Claude Code also runs it.
-- The `reviewer` subagent is linked/rendered across Claude Code (`~/.claude/agents`), Grok Build (reading `~/.claude/agents` or `~/.grok/agents`), Codex (rendered `~/.codex/agents/reviewer.toml`), and OpenCode (rendered `~/.config/opencode/agents/reviewer.md`); slash commands are placed for Claude Code, Grok Build, Pi (`~/.pi/agent/prompts`), and OpenCode (`~/.config/opencode/commands`).
+- Slash commands are placed for Claude Code, Grok Build, Pi (`~/.pi/agent/prompts`), and OpenCode (`~/.config/opencode/commands`).
 - A skill switched off for some agents in `mixtape/placements.toml` is gone (or reported off)
   for those agents only, after the next Send and `mxtp run`.
 - A project checkout (`~/Projects/shop`, cloned from its remote) gets its own `stock` skill
@@ -50,7 +50,7 @@ viewport; phone skips with that reason). Probes are in `e2e/lib/harnesses.mjs`
 
 - the owner sends and a laptop with every harness applies it
 - every harness lists the global skills
-- instructions, hooks and subagents are seen where each harness reports them
+- instructions and hooks are seen where each harness reports them
 - Claude Code runs the `no-rm` hook cleanly
 - a skill switched off for some agents is gone for them only
 - a project checkout's own skill shows inside it
@@ -73,13 +73,13 @@ fresh git folder outside the repo and the real HOME.
 
 | Harness | Proven | Probe |
 |---|---|---|
-| Claude Code | skills, subagent `reviewer`, `~/.claude/CLAUDE.md` and the imported store `AGENTS.md`, the PreToolUse:Bash hook firing | `claude -p /context --output-format stream-json --verbose` with `ANTHROPIC_BASE_URL=http://127.0.0.1:9` (init line `skills`, `agents`; `memory_files`); then `claude -p … --include-hook-events` against a fake Messages API on loopback that asks for one Bash call (`hook_started`/`hook_response` `PreToolUse:Bash`) |
+| Claude Code | skills, `~/.claude/CLAUDE.md` and the imported store `AGENTS.md`, the PreToolUse:Bash hook firing | `claude -p /context --output-format stream-json --verbose` with `ANTHROPIC_BASE_URL=http://127.0.0.1:9` (init line `skills`; `memory_files`); then `claude -p … --include-hook-events` against a fake Messages API on loopback that asks for one Bash call (`hook_started`/`hook_response` `PreToolUse:Bash`) |
 | Codex | skills with `enabled`, the `no-rm` hook (`# mixtape:no-rm`), the instructions' text | `codex app-server` JSON-RPC `initialize`, `skills/list`, `hooks/list`; `codex debug prompt-input` holds the global AGENTS.md line |
 | OpenCode | skills; switch via the build agent's `skill` deny rules | one shell in the namespace: `opencode serve` + `opencode api … /api/skill` polled until it settles, then `opencode debug agents` |
 | Pi | skills, `~/.pi/agent/AGENTS.md` and the text in the prompt | `pi --mode rpc --offline --no-session -e <probe extension>`: `get_commands` (`skill:<name>`), then `/mixtape-probe` writes `contextFiles` |
 | Amp | skills; switch via `amp permissions test skill` | `amp skill list --json`, `amp permissions test skill --json --name <skill>` (dummy `AMP_API_KEY`) |
 | Muse | skills with `activation`, `~/.config/muse/AGENTS.md` | `muse skills list --json`; `muse exec --provider echo --json hi` then the session's `session.jsonl` `<rules-file …>` |
-| Grok Build | skills with `disabled`, `.grok/AGENTS.md` (and `.claude/CLAUDE.md`), the `no-rm` hook via Claude's settings, subagent `reviewer` | `grok inspect --json` |
+| Grok Build | skills with `disabled`, `.grok/AGENTS.md` (and `.claude/CLAUDE.md`), the `no-rm` hook via Claude's settings | `grok inspect --json` |
 | Antigravity | skills | `agy acp` JSON-RPC `initialize`, `authenticate` (`gemini-api-key`, dummy key), `session/new`; `available_commands_update` |
 | Copilot CLI | skills with `enabled`, `~/.copilot/copilot-instructions.md` | `copilot skill list --json`, `copilot instruction list` |
 | Cursor, Kiro | nothing: recorded as a gap | `cursor-agent` has no offline listing; `kiro-cli` lists only after a sign-in |
@@ -95,8 +95,6 @@ fresh git folder outside the repo and the real HOME.
   isn't ahead of its remote after Send.
 
 ## Gaps
-
-- Codex (`.codex/agents/*.toml`) and OpenCode (`.config/opencode/agents/*.md`) subagents are rendered by `mxtp` and tested in Rust (`tests/suite/commands.rs`), but `e2e/lib/harnesses.mjs` currently still returns `agents: null` for Codex and OpenCode.
 
 - Instruction files: OpenCode, Amp and Antigravity have no offline way to say
   which they loaded. Codex shows the text, not the path.

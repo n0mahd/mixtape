@@ -21,7 +21,7 @@ Skills, instructions, memory, hooks, MCP servers, persistent agent workspaces, a
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/readme/hero-home-dark.png" />
   <source media="(prefers-color-scheme: light)" srcset="assets/readme/hero-home-light.png" />
-  <img src="assets/readme/hero-home-light.png" alt="Mixtape Hub Home dashboard showing synced skills, instructions, memory, hooks, MCP servers, subagents, external agent workspaces, encrypted cookies, artifacts, and Live Work Board notifications" width="100%" />
+  <img src="assets/readme/hero-home-light.png" alt="Mixtape Hub Home dashboard showing synced skills, instructions, memory, hooks, MCP servers, external agent workspaces, encrypted cookies, artifacts, and Live Work Board notifications" width="100%" />
 </picture>
 
 </div>
@@ -42,7 +42,6 @@ Mixtape ships as a single static pure-Go binary (`mxtp`, `CGO_ENABLED=0`) alongs
 | **Memory** | `memory/**/*.md` | Git-backed Markdown notes with `[[wikilinks]]`, host/project scopes, and reviewed cross-machine **Proposals**. |
 | **Hooks** | `hooks/<name>/hook.toml` + carried scripts | Lifecycle automation (`pre-tool-use`, `post-tool-use`, `session-start`, `user-prompt`, `stop`) rendered into each harness's native hook format. |
 | **Slash Commands** | `commands/<name>.md` | Reusable prompt templates linked or rendered natively across Claude Code, OpenCode, Pi, and Grok Build. |
-| **Subagents** | `agents/<name>.md` *(opt-in)* | Specialist agent definitions rendered cleanly for Claude Code, Codex, OpenCode, and Grok Build. |
 | **MCP Servers** | `mcp.toml` + Hub encrypted keystore | Local stdio, bubblewrap-sandboxed Hub stdio, and Remote HTTP/OAuth2 servers via one `/gateway/all` endpoint plus a built-in 42-tool `mixtape` MCP server. |
 | **External Agent Workspaces** | `workspaces/<slug>/` | Backs up persistent OpenBot, GrokBot, and Muse workspaces (instructions, notes, routines, skills, MCP inventory, Bloub avatars) read-only to git by default, with migration, `.zip` export, and opt-in dual-consent two-way sync. |
 | **Routines** | `routines/<slug>/` & `workspaces/*/routines/` | Backup-only scheduled tasks (T3 Code `scheduled_tasks` and external agent routines) with secret refusal and content scanning. |
@@ -146,19 +145,19 @@ Optional capabilities that stay off until you turn them on in **Settings**: shar
 
 ## Supported Harnesses & Platforms
 
-Mixtape writes only the specific managed entries inside each harness's documented config paths and leaves your own files and hand edits untouched (verified by 44/44 golden fixture tests in `internal/harness/testdata/fixtures/`).
+Mixtape writes only the specific managed entries inside each harness's documented config paths and leaves your own files and hand edits untouched (verified by 39/39 golden fixture tests in `internal/harness/testdata/fixtures/`).
 
-| Harness / Host | Skills | Global Instructions | Hooks | MCP Servers | Slash Commands & Subagents | Per-Skill Off Switch |
+| Harness / Host | Skills | Global Instructions | Hooks | MCP Servers | Slash Commands | Per-Skill Off Switch |
 |---|---|---|---|---|---|---|
-| **Claude Code** | `.claude/skills` | `.claude/CLAUDE.md` (`@` import) | `.claude/settings.json` | Local + Gateway (managed plugin) | Commands + Subagents | Yes |
+| **Claude Code** | `.claude/skills` | `.claude/CLAUDE.md` (`@` import) | `.claude/settings.json` | Local + Gateway (managed plugin) | Commands | Yes |
 | **Claude Desktop** | Via MCP (`mixtape://skills/*`) | Via MCP `initialize` & resource | — | Local + Gateway (`mxtp mcp-stdio`) | — | — |
-| **Codex** | `.agents/skills`, `.codex/skills` | `.codex/AGENTS.md` | `.codex/hooks.json` | Local + Unified proxy | Subagents (`.toml`) | Yes |
-| **OpenCode** | `.config/opencode/skills`, `.claude/skills`, `.agents/skills` | `.config/opencode/AGENTS.md` | *(JS/TS plugins)* | Local + Gateway (`.jsonc`) | Commands + Subagents | Yes |
+| **Codex** | `.agents/skills`, `.codex/skills` | `.codex/AGENTS.md` | `.codex/hooks.json` | Local + Unified proxy | — | Yes |
+| **OpenCode** | `.config/opencode/skills`, `.claude/skills`, `.agents/skills` | `.config/opencode/AGENTS.md` | *(JS/TS plugins)* | Local + Gateway (`.jsonc`) | Commands | Yes |
 | **Pi** | `.pi/agent/skills`, `.agents/skills` | `.pi/agent/AGENTS.md` | *(TS extensions)* | Local + Gateway | Commands | Yes |
 | **Antigravity** | `.gemini/config/skills`, `.gemini/antigravity-cli/skills` | `.gemini/config/AGENTS.md` *(+ T3 profiles)* | `.gemini/config/hooks.json` *(+ T3 profiles)* | Local + Unified proxy | — | — |
 | **Amp** | `.config/agents/skills`, `.agents/skills`, `.config/amp/skills`, `.claude/skills` | `.config/amp/AGENTS.md`, `.config/AGENTS.md` | *(TS plugins)* | *(planned)* | — | — |
 | **Muse** | `.config/muse/skills`, `.agents/skills`, `.claude/skills`, `.codex/skills` | `.config/muse/AGENTS.md` | `.config/muse/settings.json` | *(planned)* | — | — |
-| **Grok Build** | `.grok/skills`, `.agents/skills`, `.claude/skills`, `.cursor/skills` | `.grok/AGENTS.md` | `.grok/hooks/mixtape.json` | *(planned)* | Commands + Subagents | — |
+| **Grok Build** | `.grok/skills`, `.agents/skills`, `.claude/skills`, `.cursor/skills` | `.grok/AGENTS.md` | `.grok/hooks/mixtape.json` | *(planned)* | Commands | — |
 | **Cursor** | `.cursor/skills`, `.claude/skills`, `.codex/skills`, `.grok/skills`, `.agents/skills` | *(editor User Rules)* | *(reads Claude Code's)* | *(planned)* | — | — |
 | **Copilot CLI** | `.copilot/skills`, `.agents/skills` | `.copilot/copilot-instructions.md` | `.copilot/hooks/mixtape.json` | *(planned)* | — | Yes |
 | **Kiro** | `.kiro/skills` | `.kiro/steering/AGENTS.md` | *(planned)* | *(planned)* | — | — |

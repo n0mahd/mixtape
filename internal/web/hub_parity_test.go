@@ -51,20 +51,6 @@ func TestHubSignedOutOutsideImportAndProposalsParity(t *testing.T) {
 						ToolOwner: &omarchy,
 					},
 				},
-				SubagentsOutside: []catalog.OutsideSubagentSummary{
-					{
-						Key:         "subagent:claude-code:~/.claude/agents/remote-codex.md",
-						Name:        "remote-codex",
-						Shown:       "~/.claude/agents/remote-codex.md",
-						Description: "Reviews remote changes",
-					},
-					{
-						Key:       "subagent:claude-code:~/.claude/agents/leaky.md",
-						Name:      "leaky",
-						Shown:     "~/.claude/agents/leaky.md",
-						HasSecret: true,
-					},
-				},
 			},
 		},
 		Outside: []catalog.OutsideSkill{
@@ -110,7 +96,7 @@ func TestHubSignedOutOutsideImportAndProposalsParity(t *testing.T) {
 		t.Fatalf("paired client not found")
 	}
 
-	// Stage clean remote skill and subagent proposals.
+	// Stage clean remote skill proposal.
 	skillMD := "---\nname: remote-clean\ndescription: Clean remote skill\n---\n\n# Remote clean\n"
 	if _, _, err := env.state.Writer.Proposals.Submit(cl, catalog.NewProposal{
 		Key:   "0123456789abcdef0123456789abcdef",
@@ -123,24 +109,6 @@ func TestHubSignedOutOutsideImportAndProposalsParity(t *testing.T) {
 		}},
 	}, 1_700_000_000); err != nil {
 		t.Fatalf("Submit skill proposal: %v", err)
-	}
-	subMD := "---\nname: remote-codex\ndescription: Reviews remote changes\n---\n\nReview carefully.\n"
-	if _, _, err := env.state.Writer.Proposals.Submit(cl, catalog.NewProposal{
-		Key:   "abcdef0123456789abcdef0123456789",
-		Kind:  catalog.ProposalSubagent,
-		Name:  "remote-codex",
-		Found: "~/.claude/agents/remote-codex.md",
-		Files: []catalog.ProposalFile{{
-			Path:    "remote-codex.md",
-			Content: base64.StdEncoding.EncodeToString([]byte(subMD)),
-		}},
-	}, 1_700_000_001); err != nil {
-		t.Fatalf("Submit subagent proposal: %v", err)
-	}
-
-	// Enable subagents so /subagents renders its list when signed out.
-	if r, b := env.postForm("/settings/subagents", url.Values{"mode": {"on"}}); r.StatusCode != http.StatusOK && r.StatusCode != http.StatusSeeOther {
-		t.Fatalf("enable subagents: status=%d body=%s", r.StatusCode, b)
 	}
 
 	// Serve with TailscaleAccess (signed-out Tailscale owner browsing read-only).
@@ -181,17 +149,6 @@ func TestHubSignedOutOutsideImportAndProposalsParity(t *testing.T) {
 	for _, want := range []string{`id="skill-proposals"`, "remote-clean", "Ready to import", "Installed by Omarchy", `data-state="tool"`, `data-state="blocked"`, "Sign in to import"} {
 		if !strings.Contains(skillsHTML, want) {
 			t.Fatalf("GET /skills signed out missing %q", want)
-		}
-	}
-
-	// 3. /subagents signed out: #subagent-proposals, remote-codex, Sign in to import.
-	status, subHTML := getOpen("/subagents")
-	if status != http.StatusOK {
-		t.Fatalf("GET /subagents signed out: status=%d", status)
-	}
-	for _, want := range []string{`id="subagent-proposals"`, "remote-codex", `data-remote="workstation"`, "Sign in to import"} {
-		if !strings.Contains(subHTML, want) {
-			t.Fatalf("GET /subagents signed out missing %q", want)
 		}
 	}
 }

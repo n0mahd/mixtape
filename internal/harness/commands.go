@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// DefFormat identifies how a folder of commands or subagents is formatted.
+// DefFormat identifies how a folder of slash commands is formatted.
 type DefFormat int
 
 const (
@@ -15,15 +15,11 @@ const (
 	DefFormatClaude DefFormat = iota
 	// DefFormatOpenCode is OpenCode's <name>.md format.
 	DefFormatOpenCode
-	// DefFormatCodex is Codex's <name>.toml agent role format.
-	DefFormatCodex
 )
 
 // EntryName returns the filename for a definition named name in this format.
 func (f DefFormat) EntryName(name string) string {
 	switch f {
-	case DefFormatCodex:
-		return name + ".toml"
 	case DefFormatClaude, DefFormatOpenCode:
 		return name + ".md"
 	}
@@ -37,8 +33,6 @@ func (f DefFormat) ID() string {
 		return "claude"
 	case DefFormatOpenCode:
 		return "opencode"
-	case DefFormatCodex:
-		return "codex"
 	}
 	return ""
 }
@@ -55,27 +49,11 @@ func CommandFormat(dir string) (DefFormat, bool) {
 	}
 }
 
-// AgentFormat returns the DefFormat for a home subagents directory.
-func AgentFormat(dir string) (DefFormat, bool) {
-	switch dir {
-	case ".claude/agents", ".grok/agents":
-		return DefFormatClaude, true
-	case ".config/opencode/agents":
-		return DefFormatOpenCode, true
-	case ".codex/agents":
-		return DefFormatCodex, true
-	default:
-		return 0, false
-	}
-}
-
 // FormatOf returns the DefFormat for dir given definition kind.
 func FormatOf(kind DefKind, dir string) (DefFormat, bool) {
 	switch kind {
 	case DefKindCommand:
 		return CommandFormat(dir)
-	case DefKindAgent:
-		return AgentFormat(dir)
 	}
 	return 0, false
 }
@@ -107,8 +85,6 @@ var openCodeCommandKeys = []string{
 	"disable-model-invocation",
 }
 
-var portableAgentKeys = []string{"name", "description", "model", "color"}
-
 // RenderDefinition renders a store definition named name for format.
 func RenderDefinition(kind DefKind, format DefFormat, name string, def *Definition) Rendered {
 	if format == DefFormatClaude {
@@ -120,12 +96,6 @@ func RenderDefinition(kind DefKind, format DefFormat, name string, def *Definiti
 	case kind == DefKindCommand && format == DefFormatOpenCode:
 		portable = openCodeCommandKeys
 		agent = "OpenCode"
-	case kind == DefKindAgent && format == DefFormatOpenCode:
-		portable = portableAgentKeys
-		agent = "OpenCode"
-	case kind == DefKindAgent && format == DefFormatCodex:
-		portable = portableAgentKeys
-		agent = "Codex"
 	default:
 		return Rendered{
 			Kind:   RenderedSkip,
@@ -159,39 +129,8 @@ func RenderDefinition(kind DefKind, format DefFormat, name string, def *Definiti
 		out.WriteString("\ndescription: ")
 		out.WriteString(quoteJSONString(desc))
 		out.WriteByte('\n')
-		if kind == DefKindAgent {
-			out.WriteString("mode: subagent\n")
-		}
 		out.WriteString("---\n")
 		out.WriteString(def.Body)
-		return Rendered{Kind: RenderedFile, Bytes: []byte(out.String())}
-	case DefFormatCodex:
-		desc, ok := def.Description()
-		if !ok {
-			return Rendered{
-				Kind:   RenderedSkip,
-				Reason: "it has no description, which Codex requires",
-			}
-		}
-		if strings.TrimSpace(def.Body) == "" {
-			return Rendered{
-				Kind:   RenderedSkip,
-				Reason: "its prompt is empty, which Codex refuses",
-			}
-		}
-		var out strings.Builder
-		out.WriteString("# ")
-		out.WriteString(madeBy)
-		out.WriteByte('\n')
-		out.WriteString("name = ")
-		out.WriteString(formatTOMLString(name))
-		out.WriteByte('\n')
-		out.WriteString("description = ")
-		out.WriteString(formatTOMLString(desc))
-		out.WriteByte('\n')
-		out.WriteString("developer_instructions = ")
-		out.WriteString(formatTOMLString(def.Body))
-		out.WriteByte('\n')
 		return Rendered{Kind: RenderedFile, Bytes: []byte(out.String())}
 	case DefFormatClaude:
 		return Rendered{Kind: RenderedStore}
@@ -214,8 +153,9 @@ func quotedList(items []string) string {
 	}
 }
 
-// ToStore converts a command or subagent file found in format back into Mixtape's store format.
+// ToStore converts a slash command file found in format back into Mixtape's store format.
 func ToStore(kind DefKind, format DefFormat, name, text string) (string, error) {
+	_ = name
 	var description string
 	hasDescription := false
 	var body string
@@ -235,8 +175,6 @@ func ToStore(kind DefKind, format DefFormat, name, text string) (string, error) 
 		switch kind {
 		case DefKindCommand:
 			portable = []string{"description"}
-		case DefKindAgent:
-			portable = []string{"description", "mode"}
 		}
 		var left []string
 		for _, k := range def.Keys {
@@ -247,65 +185,12 @@ func ToStore(kind DefKind, format DefFormat, name, text string) (string, error) 
 		if len(left) > 0 {
 			return "", fmt.Errorf("it sets %s, which Mixtape's format has no way to carry", quotedList(left))
 		}
-		if kind == DefKindAgent {
-			if mode, ok := def.Field("mode"); ok && mode != "subagent" {
-				return "", errors.New("it is one of OpenCode's main agents, not a subagent")
-			}
-		}
 		description, hasDescription = def.Description()
 		body = def.Body
-	case DefFormatCodex:
-		doc, err := parseTOMLDoc(text)
-		if err != nil {
-			return "", fmt.Errorf("it isn't valid TOML: %w", err)
-		}
-		var topKeys []string
-		seen := make(map[string]struct{})
-		for _, e := range doc.rootEntries {
-			if len(e.key) > 0 {
-				if _, ok := seen[e.key[0]]; !ok {
-					seen[e.key[0]] = struct{}{}
-					topKeys = append(topKeys, e.key[0])
-				}
-			}
-		}
-		for _, sec := range doc.sections {
-			if len(sec.path) > 0 {
-				if _, ok := seen[sec.path[0]]; !ok {
-					seen[sec.path[0]] = struct{}{}
-					topKeys = append(topKeys, sec.path[0])
-				}
-			}
-		}
-		var left []string
-		for _, k := range topKeys {
-			if k != "name" && k != "description" && k != "developer_instructions" {
-				left = append(left, k)
-			}
-		}
-		if len(left) > 0 {
-			return "", fmt.Errorf("it sets %s, which Mixtape's format has no way to carry", quotedList(left))
-		}
-		if v, ok := doc.rootGet("developer_instructions"); ok {
-			if s, okStr := v.asStr(); okStr {
-				body = s
-			}
-		}
-		if v, ok := doc.rootGet("description"); ok {
-			if s, okStr := v.asStr(); okStr {
-				description = s
-				hasDescription = true
-			}
-		}
 	}
 
 	var out strings.Builder
 	out.WriteString("---\n")
-	if kind == DefKindAgent {
-		out.WriteString("name: ")
-		out.WriteString(name)
-		out.WriteByte('\n')
-	}
 	if hasDescription {
 		out.WriteString("description: ")
 		out.WriteString(quoteJSONString(description))
@@ -320,7 +205,7 @@ func ToStore(kind DefKind, format DefFormat, name, text string) (string, error) 
 	return res, nil
 }
 
-// ParseDefinition reads a Claude Code store command/subagent Markdown file into a Definition.
+// ParseDefinition reads a Claude Code store slash command Markdown file into a Definition.
 func ParseDefinition(text string) (*Definition, error) {
 	front, hasFront, body, err := SplitFrontmatter(text)
 	if err != nil {

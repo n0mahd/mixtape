@@ -1,7 +1,7 @@
 ---
 title: Supported Agents & File Paths
 nav_title: Supported agents
-description: Exact home paths, skill folders, instruction files, hook formats, skill switches, MCP configs, and subagent/command support for every harness.
+description: Exact home paths, skill folders, instruction files, hook formats, skill switches, MCP configs, and slash command support for every harness.
 section: Reference
 order: 2
 ---
@@ -43,19 +43,17 @@ Mixtape writes hook entries without overwriting your hand-authored hooks by mark
 > [!NOTE]
 > Codex requires hooks outside managed config to be trusted once in Codex's own `config.toml` trust state when a hook changes.
 
-## Slash commands and subagents
+## Slash commands
 
-Stored once in Claude Code's markdown format under `<knowledge>/commands/<name>.md` and `<knowledge>/agents/<name>.md`:
+Stored once in Claude Code's markdown format under `<knowledge>/commands/<name>.md`:
 
-| Agent | Slash commands | Subagents |
-|---|---|---|
-| **Claude Code** | Linked into `.claude/commands/<name>.md` | Linked into `.claude/agents/<name>.md` |
-| **Grok Build** | Linked into `.grok/commands/` (or shared `.claude/commands/`) | Linked into `.grok/agents/` (or shared `.claude/agents/`) |
-| **Pi** | Linked into `.pi/agent/prompts/<name>.md` | *(none)* |
-| **Codex** | *(none; Codex uses skills)* | Rendered as `.codex/agents/<name>.toml` (`name`, `description`, `developer_instructions`) |
-| **OpenCode** | Linked/rendered into `.config/opencode/commands/` | Rendered as `.config/opencode/agents/<name>.md` (`description`, `mode: subagent`) |
-
-When rendering a subagent for Codex or OpenCode, Mixtape omits `model` (each harness names models differently) and skips rendering subagents that specify a `tools` restriction rather than silently dropping the restriction.
+| Agent | Slash commands |
+|---|---|
+| **Claude Code** | Linked into `.claude/commands/<name>.md` |
+| **Grok Build** | Linked into `.grok/commands/` (or shared `.claude/commands/`) |
+| **Pi** | Linked into `.pi/agent/prompts/<name>.md` |
+| **Codex** | *(none; Codex uses skills)* |
+| **OpenCode** | Linked/rendered into `.config/opencode/commands/` |
 
 ## MCP server formats
 
@@ -86,7 +84,7 @@ mxtp t3-overlay disable                         # stop & remove background servi
 
 `mxtp t3-overlay enable` writes `[t3] overlay = true` in `~/.config/mixtape/client.toml` (leaving every other section and comment intact), generates and persists the **ML-DSA-44** signing key at `~/.local/state/mixtape-client/t3-overlay-key.bin` (mode `0600`), and installs & starts a user-level background service (`~/.config/systemd/user/mxtp-t3-overlay.service` on Linux, `~/Library/LaunchAgents/dev.mxtp.t3-overlay.plist` on macOS; when `mxtp` self-updates, any active overlay service is automatically restarted onto the new build). Passing `--configure-t3-desktop` saves a one-time backup to `~/.t3/userdata/desktop-settings.json.mixtape-backup` and atomically writes only `"customFrontend"` in `~/.t3/userdata/desktop-settings.json` (especially helpful on Linux Wayland/Hyprland where Electron hides the native menu bar); reload T3 Code to see the docked Mixtape button (spinning cassette reel or stacked stripes, switchable with live previews from the drawer header's **⚙** settings popover) and slide-over drawer. `mxtp t3-overlay disable` removes `"customFrontend"` only when it points to Mixtape's loopback overlay URL, leaving any third-party custom frontend and all other T3 Code settings untouched.
 
-Inside the drawer you can import skills directly from public GitHub repositories (**+ Add skill → Import from GitHub**) or write new skills, enable/disable skills globally or per agent, restrict Global skills to specific registered projects, filter memory notes by kind, open 1-click MCP secret or OAuth2 sign-in links, inspect conditional **Subagents** and **Artifacts** tabs whenever those features are enabled on your hub (including promoting private artifact previews), review and 1-click **Bring in** hub review items alongside local machine notices from the **Attention** banner or status chip, and open Mixtape Desktop (or fall back to the hub in your browser) from **Open Hub ↗**. Clicking the top-left Mixtape cassette Home icon button opens Mixtape's unified Work Board (`/__mixtape__/board?embed=1`) directly inside T3 Code with full Quote & Cite support, live updates, and automatic refresh whenever `mxtp` updates and restarts the overlay service — proxying your Mixtape Hub's live Work Board over a read-only, cookie-less same-origin loopback bridge whenever the hub is reachable (so Hub board updates appear automatically and remote-machine cards link cleanly to Mixtape Hub) and falling back seamlessly to this machine's local Work Board offline.
+Inside the drawer you can import skills directly from public GitHub repositories (**+ Add skill → Import from GitHub**) or write new skills, enable/disable skills globally or per agent, restrict Global skills to specific registered projects, filter memory notes by kind, open 1-click MCP secret or OAuth2 sign-in links, inspect the conditional **Artifacts** tab whenever Artifacts is enabled on your hub (including promoting private artifact previews), review and 1-click **Bring in** hub review items alongside local machine notices from the **Attention** banner or status chip, and open Mixtape Desktop (or fall back to the hub in your browser) from **Open Hub ↗**. Clicking the top-left Mixtape cassette Home icon button opens Mixtape's unified Work Board (`/__mixtape__/board?embed=1`) directly inside T3 Code with full Quote & Cite support, live updates, and automatic refresh whenever `mxtp` updates and restarts the overlay service — proxying your Mixtape Hub's live Work Board over a read-only, cookie-less same-origin loopback bridge whenever the hub is reachable (so Hub board updates appear automatically and remote-machine cards link cleanly to Mixtape Hub) and falling back seamlessly to this machine's local Work Board offline.
 
 You can also run the proxy manually in the foreground and trust it from T3 Code's menu:
 

@@ -274,9 +274,9 @@ func TestAdminMCPActivityCookiesListOutsideMachineAndBareCookies(t *testing.T) {
 		t.Fatalf("missing machine consent line:\n%s", gotCookies)
 	}
 
-	// 3. instructions/memory/subagents outside forward --machine.
+	// 3. instructions/memory outside forward --machine.
 	seenURIs = nil
-	for _, noun := range []string{"instructions", "memory", "subagents"} {
+	for _, noun := range []string{"instructions", "memory"} {
 		if err := RunAdminNoun(ctx, hc, srv.URL, tok, noun, []string{"outside", "--machine", "box-a"}, strings.NewReader(""), &out, &errOut); err != nil {
 			t.Fatalf("%s outside --machine: %v", noun, err)
 		}
@@ -284,7 +284,6 @@ func TestAdminMCPActivityCookiesListOutsideMachineAndBareCookies(t *testing.T) {
 	wantOutside := []string{
 		"GET /api/admin/instructions/outside?machine=box-a",
 		"GET /api/admin/memory/outside?machine=box-a",
-		"GET /api/admin/subagents/outside?machine=box-a",
 	}
 	for i, want := range wantOutside {
 		if seenURIs[i] != want {

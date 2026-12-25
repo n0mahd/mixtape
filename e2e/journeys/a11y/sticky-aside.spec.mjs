@@ -1,5 +1,5 @@
 // Sticky detail-page aside (T-101): when the right-hand info panel on detail pages
-// (Skills, Instructions, Memory, Subagents) is taller than a desktop viewport, it stays
+// (Skills, Instructions, Memory) is taller than a desktop viewport, it stays
 // scrollable inside its sticky bounds so every bottom item (script warnings, files,
 // All skills link) can be reached, while interactive overlays ("Use in…", (i) popovers,
 // collapsible <details>) stay unclipped and mobile/narrow viewports never trap a scrollbar.

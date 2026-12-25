@@ -96,7 +96,7 @@ func parseHarnessSliceSkippingRetired(raw []string) ([]kernel.HarnessKind, error
 	return out, nil
 }
 
-// Placement holds one skill/command/subagent's exceptions from default-on behavior.
+// Placement holds one skill or slash command's exceptions from default-on behavior.
 type Placement struct {
 	Off          []kernel.HarnessKind `json:"off,omitempty"`
 	OnlyProjects *[]kernel.Slug       `json:"only-projects,omitempty"`
@@ -241,10 +241,6 @@ const (
 	KeepHook
 	// KeepCommand is an outside slash command.
 	KeepCommand
-	// KeepAgent is an outside agent entry.
-	KeepAgent
-	// KeepSubagent is an outside subagent definition.
-	KeepSubagent
 )
 
 func (k KeepKind) prefix() string {
@@ -259,17 +255,46 @@ func (k KeepKind) prefix() string {
 		return "hook"
 	case KeepCommand:
 		return "command"
-	case KeepAgent:
-		return "agent"
-	case KeepSubagent:
-		return "subagent"
 	}
 	return ""
+}
+
+// IsRetiredKeepItem reports whether item uses a retired keep prefix that should
+// be silently dropped during rolling upgrades.
+func IsRetiredKeepItem(item string) bool {
+	return strings.HasPrefix(item, "agent:") || strings.HasPrefix(item, "subagent:")
 }
 
 // Keep lists outside items the owner chose to leave outside Mixtape.
 type Keep struct {
 	Items []string `json:"items,omitempty"`
+}
+
+// UnmarshalJSON decodes Keep while silently dropping retired keep prefixes.
+func (k *Keep) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Items []string `json:"items,omitempty"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if len(raw.Items) == 0 {
+		k.Items = nil
+		return nil
+	}
+	filtered := make([]string, 0, len(raw.Items))
+	for _, item := range raw.Items {
+		if IsRetiredKeepItem(item) {
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	if len(filtered) == 0 {
+		k.Items = nil
+	} else {
+		k.Items = filtered
+	}
+	return nil
 }
 
 // KeepKey builds the canonical `<kind>:<shown>` key.
@@ -694,7 +719,6 @@ type Placements struct {
 	Global       map[kernel.Slug]Placement                 `json:"global,omitempty"`
 	Project      map[kernel.Slug]map[kernel.Slug]Placement `json:"project,omitempty"`
 	Command      map[kernel.Slug]Placement                 `json:"command,omitempty"`
-	Agent        map[kernel.Slug]Placement                 `json:"agent,omitempty"`
 	Keep         Keep                                      `json:"keep,omitempty"`
 	Instructions InstructionSettings                       `json:"instructions,omitempty"`
 	Updates      UpdatesConfig                             `json:"updates,omitempty"`
@@ -706,7 +730,6 @@ func (p Placements) MarshalJSON() ([]byte, error) {
 		Global       map[kernel.Slug]Placement                 `json:"global,omitempty"`
 		Project      map[kernel.Slug]map[kernel.Slug]Placement `json:"project,omitempty"`
 		Command      map[kernel.Slug]Placement                 `json:"command,omitempty"`
-		Agent        map[kernel.Slug]Placement                 `json:"agent,omitempty"`
 		Keep         *Keep                                     `json:"keep,omitempty"`
 		Instructions *InstructionSettings                      `json:"instructions,omitempty"`
 		Updates      *UpdatesConfig                            `json:"updates,omitempty"`
@@ -714,7 +737,6 @@ func (p Placements) MarshalJSON() ([]byte, error) {
 		Global:  p.Global,
 		Project: p.Project,
 		Command: p.Command,
-		Agent:   p.Agent,
 	}
 	if !p.Keep.IsEmpty() {
 		k := p.Keep
@@ -785,25 +807,21 @@ func (p *Placements) Set(home SkillHome, name kernel.Slug, placement Placement) 
 	}
 }
 
-// OfDef returns the Placement for a command or subagent.
+// OfDef returns the Placement for a command definition.
 func (p Placements) OfDef(kind DefKind, name kernel.Slug) Placement {
 	switch kind {
 	case DefCommand:
 		return p.Command[name]
-	case DefAgent:
-		return p.Agent[name]
 	}
 	return Placement{}
 }
 
-// SetDef sets off harnesses for a command or subagent, pruning empty entries.
+// SetDef sets off harnesses for a command definition, pruning empty entries.
 func (p *Placements) SetDef(kind DefKind, name kernel.Slug, placement Placement) {
 	var target *map[kernel.Slug]Placement
 	switch kind {
 	case DefCommand:
 		target = &p.Command
-	case DefAgent:
-		target = &p.Agent
 	default:
 		return
 	}

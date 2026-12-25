@@ -324,18 +324,15 @@ func TestIconsAndSpriteParity(t *testing.T) {
 		t.Errorf("AllAgentsMarkSVG() = %q missing #agent-all", all)
 	}
 
-	sections := []string{"Board", "Skills", "Subagents", "Instructions", "Memory", "Hooks", "Cookies", "Artifacts", "Machines", "Agents", "Routines", "MCP"}
+	sections := []string{"Board", "Skills", "Instructions", "Memory", "Hooks", "Cookies", "Artifacts", "Machines", "Agents", "Routines", "MCP"}
 	for _, label := range sections {
 		svg := string(SectionIcon(label))
 		if !strings.HasPrefix(svg, `<svg class="nav-icon"`) || !strings.HasSuffix(svg, "</svg>") {
 			t.Errorf("SectionIcon(%q) invalid SVG: %q", label, svg)
 		}
 	}
-	if SectionIcon("Agents") == SectionIcon("Subagents") {
-		t.Errorf("SectionIcon(\"Agents\") must be distinct from SectionIcon(\"Subagents\")")
-	}
-	if SectionIcon("Routines") == SectionIcon("Agents") || SectionIcon("Routines") == SectionIcon("Subagents") {
-		t.Errorf("SectionIcon(\"Routines\") must be distinct from Agents and Subagents")
+	if SectionIcon("Routines") == SectionIcon("Agents") {
+		t.Errorf("SectionIcon(\"Routines\") must be distinct from Agents")
 	}
 
 	for name, svg := range map[string]string{

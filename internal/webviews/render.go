@@ -95,10 +95,6 @@ var pageTemplates = []string{
 	"skill_new.html",
 	"skill_place_step.html",
 	"skills.html",
-	"subagent.html",
-	"subagent_new.html",
-	"subagents.html",
-	"subagents_off.html",
 	"tidy.html",
 	"update.html",
 	"updates.html",
@@ -112,7 +108,7 @@ type cachedPage struct {
 	tmpl *template.Template
 }
 
-// Engine renders all 76 embedded html/template views with minimal retained heap.
+// Engine renders all 72 embedded html/template views with minimal retained heap.
 // base.html and the 21 partials are parsed once for RenderPartial; full-page
 // templates are compiled on demand with only their transitively referenced
 // partials and retained in a small bounded LRU cache.
@@ -226,7 +222,7 @@ func (e *Engine) ValidateAllTemplates() error {
 	return nil
 }
 
-// TemplateNames returns the sorted list of all 76 registered template filenames.
+// TemplateNames returns the sorted list of all 72 registered template filenames.
 func (e *Engine) TemplateNames() []string {
 	out := make([]string, len(e.allNames))
 	copy(out, e.allNames)
@@ -411,7 +407,7 @@ func (e *Engine) RenderPartial(w io.Writer, name string, data any) error {
 	return e.base.ExecuteTemplate(w, name, data)
 }
 
-// Render executes any of the 76 templates (page, partial, or base.html) into w.
+// Render executes any of the 72 templates (page, partial, or base.html) into w.
 func (e *Engine) Render(w io.Writer, name string, data any) error {
 	if _, ok := e.pages[name]; ok {
 		return e.RenderPage(w, name, data)
@@ -419,7 +415,7 @@ func (e *Engine) Render(w io.Writer, name string, data any) error {
 	return e.RenderPartial(w, name, data)
 }
 
-// RenderString renders any of the 76 templates into a string.
+// RenderString renders any of the 72 templates into a string.
 func (e *Engine) RenderString(name string, data any) (string, error) {
 	var buf bytes.Buffer
 	if err := e.Render(&buf, name, data); err != nil {

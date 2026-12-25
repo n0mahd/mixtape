@@ -167,7 +167,7 @@ func TestAdminAPIWireParityClaudeSettingsDreamActivitySync(t *testing.T) {
 func TestAdminAPIImportInstructionAgentsReviewAndProjects(t *testing.T) {
 	th := newTestHub(t, PasskeyOnlyAccess())
 
-	// Seed an outside skill, outside instruction, outside stray memory note, outside hook, outside MCP server, outside subagent.
+	// Seed an outside skill, outside instruction, outside stray memory note, outside hook, outside MCP server.
 	skillDir := filepath.Join(th.home, ".claude", "skills", "ext-skill")
 	if err := os.MkdirAll(skillDir, 0o750); err != nil {
 		t.Fatal(err)
@@ -221,15 +221,6 @@ func TestAdminAPIImportInstructionAgentsReviewAndProjects(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Outside subagent in ~/.claude/agents/reviewer.md.
-	subDir := filepath.Join(th.home, ".claude", "agents")
-	if err := os.MkdirAll(subDir, 0o750); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(subDir, "reviewer.md"), []byte("---\nname: reviewer\ndescription: Reviews code\n---\nBe thorough.\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
 	th.state.Invalidate()
 
 	// Auth gate: unauthenticated POST to all new endpoints MUST fail with 401.
@@ -243,7 +234,6 @@ func TestAdminAPIImportInstructionAgentsReviewAndProjects(t *testing.T) {
 		{http.MethodPost, "/api/admin/memory/import"},
 		{http.MethodPost, "/api/admin/hooks/import"},
 		{http.MethodPost, "/api/admin/mcp/import"},
-		{http.MethodPost, "/api/admin/subagents/import"},
 		{http.MethodGet, "/api/admin/review"},
 		{http.MethodPost, "/api/admin/review/bring-in"},
 		{http.MethodGet, "/api/admin/projects"},
@@ -364,26 +354,21 @@ func TestAdminAPIImportInstructionAgentsReviewAndProjects(t *testing.T) {
 		t.Fatalf("mcp.toml leaked secret value!")
 	}
 
-	// POST /api/admin/subagents/import.
-	subImp := doCLIJSON(t, th, http.MethodPost, "/api/admin/subagents/import", map[string]any{"name": "reviewer"})
-	if subImp.Code != http.StatusOK {
-		t.Fatalf("subagents import status=%d body=%s", subImp.Code, subImp.Body.String())
+	// POST /api/admin/review/bring-in with a new outside skill.
+	extraSkillDir := filepath.Join(th.home, ".claude", "skills", "helper-skill")
+	if err := os.MkdirAll(extraSkillDir, 0o750); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(th.knowledge, "agents", "reviewer.md")); err != nil {
-		t.Fatalf("imported subagent missing: %v", err)
-	}
-
-	// POST /api/admin/review/bring-in with a new outside subagent.
-	if err := os.WriteFile(filepath.Join(subDir, "helper.md"), []byte("---\nname: helper\ndescription: Helper agent\n---\nHelp out.\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(extraSkillDir, "SKILL.md"), []byte("---\nname: helper-skill\ndescription: Helper skill\n---\nHelp out.\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	th.state.Invalidate()
-	bringRec := doCLIJSON(t, th, http.MethodPost, "/api/admin/review/bring-in", map[string]any{"id": "subagent:helper"})
+	bringRec := doCLIJSON(t, th, http.MethodPost, "/api/admin/review/bring-in", map[string]any{"id": "skill:helper-skill"})
 	if bringRec.Code != http.StatusOK {
 		t.Fatalf("review bring-in status=%d body=%s", bringRec.Code, bringRec.Body.String())
 	}
-	if _, err := os.Stat(filepath.Join(th.knowledge, "agents", "helper.md")); err != nil {
-		t.Fatalf("review bring-in subagent missing: %v", err)
+	if _, err := os.Stat(filepath.Join(th.knowledge, "skills", "helper-skill", "SKILL.md")); err != nil {
+		t.Fatalf("review bring-in skill missing: %v", err)
 	}
 }
 

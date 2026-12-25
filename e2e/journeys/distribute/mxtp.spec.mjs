@@ -1,6 +1,6 @@
 // mxtp on two fake machines: pair with a code from the Machines page, a dry run that
 // writes nothing, a real run that writes every present harness's files (skill links,
-// instructions, hooks, subagents) while keeping the owner's own entries, status, drift on
+// instructions, hooks) while keeping the owner's own entries, status, drift on
 // the Machines page, and the hub going down and coming back.
 
 import fs from "node:fs";
@@ -146,9 +146,6 @@ test("laptop: pair, dry run, run, status: every harness gets its files and the o
   expect(opencodeAfter, "built-in Mixtape MCP server wired").toContain(`${world.url}/gateway/mixtape`);
   expect(m.read(".codex/config.toml")).toBe(codexConfig);
 
-  // Subagents: Claude Code only.
-  expect(m.link(".claude/agents/reviewer.md")).toBe(copy(m, "knowledge/agents/reviewer.md"));
-
   // Memory goes straight to git (decision 0008): host notes arrive in the pinned copy only.
   expect(fs.existsSync(copy(m, "knowledge/memory/hosts/laptop/disk.md"))).toBe(true);
 
@@ -186,7 +183,7 @@ test("laptop: pair, dry run, run, status: every harness gets its files and the o
   const claude = ledger.locator("details.row", { hasText: "Claude" });
   await expect(claude).toContainText("3 skills from Mixtape");
   await expect(claude).toContainText("Global AGENTS.md imported");
-  await expect(claude).toContainText("1 hook · 1 subagent");
+  await expect(claude).toContainText("1 hook");
   await expect(ledger.locator("details.row")).toHaveCount(8);
   await shot(owner, "machines: laptop reported");
 

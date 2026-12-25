@@ -355,10 +355,6 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /import/keep", s.handleImportKeep)
 	mux.HandleFunc("GET /import/compare", s.handleImportCompare)
 	mux.HandleFunc("GET /import/compare-copies", s.handleCompareCopies)
-	mux.HandleFunc("POST /import/subagent", s.handleImportSubagent)
-	mux.HandleFunc("POST /import/subagents", s.handleImportAllSubagents)
-	mux.HandleFunc("POST /import/subagent/keep", s.handleImportSubagentKeep)
-	mux.HandleFunc("GET /import/subagent/compare", s.handleImportSubagentCompare)
 
 	// Instructions
 	mux.HandleFunc("GET /instructions", s.handleInstructionsPage)
@@ -386,7 +382,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /proposals/{id}/decline", s.handleProposalDecline)
 	mux.HandleFunc("GET /edit/{rest...}", s.handleEditRedirect)
 
-	// Hooks & Subagents
+	// Hooks
 	mux.HandleFunc("GET /hooks", s.handleHooksPage)
 	mux.HandleFunc("GET /hooks/new", s.handleHookNewForm)
 	mux.HandleFunc("POST /hooks/new", s.handleHookCreate)
@@ -397,15 +393,6 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /hooks/{scope}/{name}/delete", s.handleHookDelete)
 	mux.HandleFunc("POST /hooks/{scope}/{name}/script", s.handleHookRepairScript)
 	mux.HandleFunc("POST /hooks/{scope}/{name}/machine", s.handleHookRepairMachine)
-
-	mux.HandleFunc("GET /subagents", s.handleSubagentsPage)
-	mux.HandleFunc("GET /subagents/new", s.handleSubagentNewForm)
-	mux.HandleFunc("POST /subagents/new", s.handleSubagentCreate)
-	mux.HandleFunc("GET /subagents/{name}", s.handleSubagentDetail)
-	mux.HandleFunc("GET /subagents/{name}/edit", s.handleSubagentEditForm)
-	mux.HandleFunc("POST /subagents/{name}/edit", s.handleSubagentSave)
-	mux.HandleFunc("POST /subagents/{name}/delete", s.handleSubagentDelete)
-	mux.HandleFunc("POST /settings/subagents", s.handleSettingsSubagents)
 
 	// MCP UI, Keys & Gateway UI
 	mux.HandleFunc("GET /mcp/new", s.handleMCPNewForm)
@@ -1244,15 +1231,6 @@ func (s *Server) buildNav(section, scope string) []webviews.NavItem {
 		webviews.NavItem{Stripe: webviews.Stripe("/hooks"), Icon: webviews.SectionIcon("Hooks"), Label: "Hooks", Href: "/hooks", Active: section == "/hooks"},
 		webviews.NavItem{Stripe: webviews.Stripe("/mcp"), Icon: webviews.SectionIcon("MCP"), Label: "MCP", Href: "/mcp", Active: section == "/mcp"},
 	)
-	if s.state != nil && s.state.SubagentsEnabled() {
-		items = append(items, webviews.NavItem{
-			Stripe: webviews.Stripe("/subagents"),
-			Icon:   webviews.SectionIcon("Subagents"),
-			Label:  "Subagents",
-			Href:   "/subagents",
-			Active: section == "/subagents",
-		})
-	}
 	if s.state != nil && s.state.Writer != nil && s.state.Writer.Settings().Cookies && s.state.Cookies != nil {
 		items = append(items, webviews.NavItem{
 			Stripe: webviews.Stripe("/cookies"),

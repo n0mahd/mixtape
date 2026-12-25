@@ -1317,7 +1317,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         memoryKind: "all",
         pillIcon: readPillIconPref(),
         status: defaultStatus(),
-        features: { artifacts: false, subagents: false, probedArtifacts: false, probedSubagents: false },
+        features: { artifacts: false, probedArtifacts: false },
         review: null,
         reviewLoading: false,
         reviewBusyId: null,
@@ -2448,7 +2448,6 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       let changed = false;
       for (const [key, statusKey, probedKey] of [
         ["artifacts", "artifacts_enabled", "probedArtifacts"],
-        ["subagents", "subagents_enabled", "probedSubagents"],
       ]) {
         if (typeof st[statusKey] === "boolean") {
           if (this.state.features[key] !== st[statusKey]) {
@@ -2641,7 +2640,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
         applyReviewBringInLocally(this.state.review, { broughtList, left, all });
 
-        this.invalidateTabs(["skills", "memory", "hooks", "mcp", "subagents"], true);
+        this.invalidateTabs(["skills", "memory", "hooks", "mcp"], true);
         await this.loadReview({ background: true });
         this.refreshStatus();
       } catch (err) {
@@ -2917,7 +2916,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
     updateToolbar() {
       this.toolbar.classList.toggle("mx-hidden", this.state.view.kind !== "list");
-      const labels = { skills: "+ Add skill", subagents: "+ New subagent", memory: "+ New note" };
+      const labels = { skills: "+ Add skill", memory: "+ New note" };
       const label = labels[this.state.tab];
       this.newBtn.classList.toggle("mx-hidden", !label);
       if (label) this.newBtn.textContent = label;
@@ -3061,7 +3060,6 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           memory: () => this.renderMemoryList(),
           hooks: () => this.renderHooksList(),
           mcp: () => this.renderMcpList(),
-          subagents: () => this.renderSubagentsList(),
           artifacts: () => this.renderArtifactsList(),
         };
         if (renderers[this.state.tab]) renderers[this.state.tab]();
@@ -3597,28 +3595,6 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       );
     }
 
-    renderSubagentsList() {
-      if (!this.ensureTabLoaded("subagents")) return;
-      const data = this.state.items.subagents;
-      if (data && data.enabled === false) {
-        this.body.appendChild(emptyBox("Subagents is turned off on this hub."));
-        return;
-      }
-      this.appendFilteredList(
-        (data && data.subagents) || [],
-        (d) => this.matchesSearch(d.name, d.description, d.file, d.problem),
-        "No subagents yet.",
-        "No matching subagents.",
-        (d) =>
-          el(
-            "button", { type: "button", class: "mx-card", onClick: () => this.openSubagent(d.name) },
-            el("div", { class: "mx-card-top" }, el("span", { class: "mx-card-name" }, d.name), d.problem ? chip("needs fix", "warn") : chip("subagent")),
-            d.description ? el("div", { class: "mx-card-desc" }, d.description) : null,
-            Array.isArray(d.fields) && d.fields.length ? metaRow(d.fields.slice(0, 3).map((f) => chip(`${f.key}: ${f.value}`))) : null,
-          ),
-      );
-    }
-
     renderArtifactsList() {
       if (!this.ensureTabLoaded("artifacts")) return;
       const data = this.state.items.artifacts;
@@ -3646,7 +3622,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       );
     }
 
-    // Unified SWR detail opener across skills, instructions, memory, hooks, subagents, artifacts.
+    // Unified SWR detail opener across skills, instructions, memory, hooks, artifacts.
     async openDetail({ cacheKey, aliasKeyOf, path, buildView, matchView, updateInPlace, extraLoad, preserveBanner = false }) {
       if (!preserveBanner) this.setBanner(null, null);
       const reqSeq = ++this._detailReqSeq;
@@ -3702,23 +3678,6 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           this.renderBody();
         }
       }
-    }
-
-    buildSubagentDetailView(name, data) {
-      return {
-        kind: "detail", resource: "subagent", name: data.name || name, title: data.name || name,
-        badge: "subagent", content: data.content || "", draft: data.content || "",
-        editing: false, confirmDelete: false, readonly: false,
-      };
-    }
-
-    openSubagent(name, preserveBanner = false) {
-      return this.openDetail({
-        cacheKey: `subagent:${name}`, path: `/subagents/${encodeURIComponent(name)}`, preserveBanner,
-        buildView: (data) => this.buildSubagentDetailView(name, data),
-        matchView: (v, f) => v.kind === "detail" && v.resource === "subagent" && v.name === (f.name || name),
-        updateInPlace: true,
-      });
     }
 
     buildArtifactDetailView(slug, data) {
@@ -3875,11 +3834,6 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.state.view = {
           kind: "new", resource: "memory", name: "",
           draft: "---\ntype: project\nhost: all\ndescription: Short summary\n---\n\nNotes go here.\n",
-        };
-      } else if (this.state.tab === "subagents") {
-        this.state.view = {
-          kind: "new", resource: "subagent", name: "",
-          draft: "---\nname: my-subagent\ndescription: Short description of when to use this subagent\n---\n\nYou are my-subagent. Describe what this subagent does and what it reports back.\n",
         };
       }
       this.renderBody();
@@ -4257,7 +4211,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         !v.readonly && v.editing
           ? btn(this.state.saving ? "Saving…" : "Save", { variant: "primary", disabled: this.state.saving, onClick: () => this.saveActiveItem() })
           : null,
-        (v.resource === "skill" || v.resource === "subagent") && !v.readonly && !v.confirmDelete
+        v.resource === "skill" && !v.readonly && !v.confirmDelete
           ? btn("Delete", { variant: "danger", onClick: () => { v.confirmDelete = true; this.renderBody(); } })
           : null,
       ];
@@ -4274,7 +4228,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         this.body.appendChild(
           el(
             "div", { class: "mx-confirm-bar" },
-            el("span", null, v.resource === "subagent" ? `Delete subagent "${v.name}"?` : `Delete skill "${v.name}"?`),
+            el("span", null, `Delete skill "${v.name}"?`),
             el(
               "div", { class: "mx-header-actions" },
               btn("Cancel", { onClick: () => { v.confirmDelete = false; this.renderBody(); } }),
@@ -4334,7 +4288,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         el(
           "div", { class: "mx-detail-head" },
           el("div", { class: "mx-detail-bar" }, this.backToListBtn(), primaryBtn),
-          el("h2", { class: "mx-detail-title" }, isSkill ? "Add skill" : v.resource === "subagent" ? "New subagent" : "New memory note"),
+          el("h2", { class: "mx-detail-title" }, isSkill ? "Add skill" : "New memory note"),
           modeSwitcher,
         ),
       );
@@ -4397,7 +4351,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         formRow(
           "Name",
           textInput({
-            placeholder: isSkill ? "lowercase-skill-slug" : v.resource === "subagent" ? "code-reviewer" : "note-slug",
+            placeholder: isSkill ? "lowercase-skill-slug" : "note-slug",
             value: v.name,
             onInput: (e) => { v.name = e.target.value; },
           }),
@@ -4436,19 +4390,6 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           const detailData = { ...(isNew ? {} : this.detailCache.get(cacheKey) || {}), scope, name: slug, content: v.draft };
           this.setDetailCache(cacheKey, detailData);
           if (isNew) this.state.view = this.buildSkillDetailView(scope, slug, detailData);
-        } else if (v.resource === "subagent") {
-          tabId = "subagents";
-          await put(`/subagents/${encodeURIComponent(slug)}`);
-          this.upsertCachedListItem(
-            "subagents", "subagents",
-            (d) => d.name === slug,
-            (d) => { if (meta.description !== undefined) d.description = meta.description; d.problem = null; },
-            isNew ? () => ({ name: slug, file: `agents/${slug}.md`, description: meta.description || "", fields: [], problem: null }) : null,
-          );
-          const cacheKey = `subagent:${slug}`;
-          const detailData = { ...(isNew ? {} : this.detailCache.get(cacheKey) || {}), name: slug, content: v.draft };
-          this.setDetailCache(cacheKey, detailData);
-          if (isNew) this.state.view = this.buildSubagentDetailView(slug, detailData);
         } else if (v.resource === "instruction") {
           tabId = "instructions";
           await put(`/instructions/${encodeURIComponent(v.scope)}/${encodeURIComponent(v.file)}`);
@@ -4501,13 +4442,10 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
     async confirmDeleteResource() {
       const v = this.state.view;
-      if (v.kind !== "detail" || (v.resource !== "skill" && v.resource !== "subagent") || this.state.saving) return;
-      const isSkill = v.resource === "skill";
-      const tabId = isSkill ? "skills" : "subagents";
-      const path = isSkill
-        ? `/skills/${encodeURIComponent(v.scope)}/${encodeURIComponent(v.name)}`
-        : `/subagents/${encodeURIComponent(v.name)}`;
-      const cacheKey = isSkill ? `skill:${v.scope}:${v.name}` : `subagent:${v.name}`;
+      if (v.kind !== "detail" || v.resource !== "skill" || this.state.saving) return;
+      const tabId = "skills";
+      const path = `/skills/${encodeURIComponent(v.scope)}/${encodeURIComponent(v.name)}`;
+      const cacheKey = `skill:${v.scope}:${v.name}`;
 
       this.state.saving = true;
       this.setBanner(null, null);
@@ -4515,12 +4453,12 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       try {
         await api(path, { method: "DELETE" });
         removeListItem(this.state.items[tabId], tabId, (it) =>
-          isSkill ? (it.scope || "private") === v.scope && it.name === v.name : it.name === v.name,
+          (it.scope || "private") === v.scope && it.name === v.name,
         );
         this.commitTabPatch(tabId);
         this.cache.deleteDetail(cacheKey);
         this.state.view = { kind: "list" };
-        this.setBanner("ok", isSkill ? `Deleted "${v.name}".` : `Deleted subagent "${v.name}".`);
+        this.setBanner("ok", `Deleted "${v.name}".`);
         this.loadTab(tabId, { background: true, force: true });
         this.refreshStatus();
       } catch (err) {

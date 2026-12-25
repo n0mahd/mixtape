@@ -71,23 +71,20 @@ the owner's. Each skill to switch off is a `SwitchOff { name, path }`, `path` be
 must carry one), so same-named skills in two projects, or a global one and a project's, are
 switched separately; the other formats are keyed by name. Others have no switch; the UI says so and why.
 
-## Slash commands and subagents
+## Slash commands
 
-Kept once in Knowledge, in Claude Code's format: `commands/<name>.md` and
-`agents/<name>.md`. Each agent that has them gets them in its own format
-(`mixtape_harness::commands`; facts in `HARNESSES.md`): Claude Code, Grok Build and Pi
-(commands) read the store file through a link; OpenCode's commands and subagents and
-Codex's subagents (`.codex/agents/<name>.toml`) are rendered into mxtp's own read-only
-folder (`~/.local/share/mixtape/sources/rendered/`) and linked. Something that wouldn't carry
-over exactly (a subagent's `tools`, a command's `context: fork`) isn't written for that
-agent, and the pass says why. Placements are `[command.<name>]` and `[agent.<name>]` with
-`off` only; folders come from the same solver (`Reach::Commands`, `Reach::Agents`), and as
-no agent can switch one off, Grok Build is reported as stuck on when a command is off for
-it but on for Claude Code. An own file at a wanted name stays and is reported, unless it is
-the same bytes as Mixtape's, when it becomes the link. Bringing them in:
-`mixtape_fs::outside::scan` lists them (`Outside::defs`), with the store file a Bring-in
-would write and a clash with Mixtape's same-named one. Decision "Slash commands and
-cross-agent subagents".
+Kept once in Knowledge, in Claude Code's format: `commands/<name>.md`. Each agent that has
+them gets them in its own format (`internal/harness/commands.go`; facts in `HARNESSES.md`):
+Claude Code, Grok Build and Pi read the store file through a link; OpenCode's commands are
+rendered into mxtp's own read-only folder (`~/.local/share/mixtape/sources/rendered/`) and
+linked. Something that wouldn't carry over exactly (a command's `context: fork`) isn't
+written for that agent, and the pass says why. Placements are `[command.<name>]` with `off`
+only; folders come from the same solver (`ReachCommands`), and as no agent can switch one
+off, Grok Build is reported as stuck on when a command is off for it but on for Claude Code.
+An own file at a wanted name stays and is reported, unless it is the same bytes as Mixtape's,
+when it becomes the link. Bringing them in: `internal/store/outside.go` lists them
+(`Outside.Defs`), with the store file a Bring-in would write and a clash with Mixtape's
+same-named one.
 
 ## Projects on each machine
 
@@ -249,18 +246,6 @@ Mixtape's own `# mixtape:` entries, tools' entries (Herdr's `herdr-agent-*` scri
 tool's folder: "Added by <tool>"), events Mixtape has no name for (Notification, ...), and
 Grok Build's and Muse's hooks (Mixtape keeps Grok's in a file of its own, so the hand-made
 one would still run; it doesn't write Muse's yet).
-
-### Subagents
-
-Claude Code's own `~/.claude/agents/*.md` files (regular files only; links there are
-Mixtape's or left alone) are compared with `<knowledge>/agents/`
-(`mixtape_fs::subagents::outside`) on the Subagents page (`/subagents`): new ones come
-in byte for byte, an identical one needs nothing (mxtp swaps it for Mixtape's link with
-the next update), a different one is compared first and the owner keeps Mixtape's or takes
-this machine's, and Leave it outside records `subagent:~/.claude/agents/<file>` in
-`[keep]`. A file is offered only when its frontmatter would pass the hub's check (name
-equals the file's name, a description). Code: `internal/store/` and `internal/web/` (the
-changes and pages).
 
 ### Tidy up
 

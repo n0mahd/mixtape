@@ -819,7 +819,7 @@ function verifyLinks(pages, generatedFiles) {
 function verifyCodeParity(pages) {
   const errors = [];
 
-  // 1. Every MCP tool declared in internal/hubapi/core_mcp_schema.go (base, artifacts, subagents)
+  // 1. Every MCP tool declared in internal/hubapi/core_mcp_schema.go (base, artifacts)
   //    must be documented in mcp-tools.md.
   const mcpSchemaPath = path.join(REPO_ROOT, "internal/hubapi/core_mcp_schema.go");
   const mcpPage = pages.find((p) => p.slug === "mcp-tools");

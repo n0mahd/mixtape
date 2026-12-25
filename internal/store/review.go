@@ -3,7 +3,6 @@ package store
 import (
 	"errors"
 	"fmt"
-	"path/filepath"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -92,7 +91,7 @@ func (b BuildChange) Text() string {
 	}
 }
 
-// FlaggedFile records scanner findings on a changed skill, note, instruction, or subagent.
+// FlaggedFile records scanner findings on a changed skill, note, or instruction file.
 type FlaggedFile struct {
 	Source kernel.SourceID
 	Path   string
@@ -109,8 +108,6 @@ const (
 	ActedNote
 	// ActedInstructions is a changed instruction file.
 	ActedInstructions
-	// ActedSubagent is a changed subagent definition.
-	ActedSubagent
 	// ActedWorkspace is a changed external agent workspace file.
 	ActedWorkspace
 )
@@ -121,7 +118,7 @@ type ActedItem struct {
 	Name string
 }
 
-// Others aggregates non-executing changes (skills, notes, instructions, subagents).
+// Others aggregates non-executing changes (skills, notes, instructions, workspaces).
 type Others struct {
 	Items   map[ActedItem]struct{}
 	Outside bool
@@ -153,7 +150,7 @@ func (o Others) Summary() string {
 	if len(o.Items) == 0 {
 		return ""
 	}
-	var notes, skills, subagents, workspaces int
+	var notes, skills, workspaces int
 	var instrs []string
 	for it := range o.Items {
 		switch it.Kind {
@@ -163,8 +160,6 @@ func (o Others) Summary() string {
 			skills++
 		case ActedInstructions:
 			instrs = append(instrs, it.Name)
-		case ActedSubagent:
-			subagents++
 		case ActedWorkspace:
 			workspaces++
 		}
@@ -182,9 +177,6 @@ func (o Others) Summary() string {
 	if skills > 0 {
 		parts = append(parts, pluralCount(skills, "skill", "skills"))
 	}
-	if subagents > 0 {
-		parts = append(parts, pluralCount(subagents, "subagent file", "subagent files"))
-	}
 	if workspaces > 0 {
 		parts = append(parts, pluralCount(workspaces, "workspace file", "workspace files"))
 	}
@@ -200,8 +192,6 @@ func (o Others) Names() []string {
 			out = append(out, it.Name+" (skill)")
 		case ActedNote, ActedInstructions, ActedWorkspace:
 			out = append(out, it.Name)
-		case ActedSubagent:
-			out = append(out, "agents/"+it.Name+".md")
 		}
 	}
 	sort.Strings(out)
@@ -209,7 +199,7 @@ func (o Others) Names() []string {
 }
 
 func (o Others) countParts() []string {
-	var notes, skills, instrs, subagents, workspaces int
+	var notes, skills, instrs, workspaces int
 	for it := range o.Items {
 		switch it.Kind {
 		case ActedNote:
@@ -218,8 +208,6 @@ func (o Others) countParts() []string {
 			skills++
 		case ActedInstructions:
 			instrs++
-		case ActedSubagent:
-			subagents++
 		case ActedWorkspace:
 			workspaces++
 		}
@@ -233,9 +221,6 @@ func (o Others) countParts() []string {
 	}
 	if instrs > 0 {
 		parts = append(parts, pluralCount(instrs, "instruction file", "instruction files"))
-	}
-	if subagents > 0 {
-		parts = append(parts, pluralCount(subagents, "subagent file", "subagent files"))
 	}
 	if workspaces > 0 {
 		parts = append(parts, pluralCount(workspaces, "workspace file", "workspace files"))
@@ -489,10 +474,6 @@ func reviewSourceRepo(repo *git.Repo, id kernel.SourceID, base, head string, rev
 				if _, dup := changedSkills[cls.Acted.Name]; !dup {
 					changedSkills[cls.Acted.Name] = skillDirForPath(id, cls.Acted.Name, p)
 				}
-			case ActedSubagent:
-				if hc, ok := frontmatterHookChange(repo, base, head, p, cls.Acted.Name); ok {
-					rev.Hooks = append(rev.Hooks, hc)
-				}
 			case ActedNote, ActedInstructions, ActedWorkspace:
 			}
 		case ReviewCatOther:
@@ -608,7 +589,7 @@ const (
 	ReviewCatHook
 	// ReviewCatHooksFolder is the hooks/ root entry itself.
 	ReviewCatHooksFolder
-	// ReviewCatActed is a skill, memory note, instruction file, or subagent.
+	// ReviewCatActed is a skill, memory note, instruction file, or workspace file.
 	ReviewCatActed
 	// ReviewCatSkillStarts is a file in a skill folder that an agent starts by itself
 	// (.claude-plugin/..., .mcp.json, hooks/hooks.json).
@@ -660,13 +641,6 @@ func ClassifyReviewPath(id kernel.SourceID, path string) ClassifiedPath {
 			return ClassifiedPath{
 				Category: ReviewCatActed,
 				Acted:    ActedItem{Kind: ActedNote, Name: path},
-			}
-		}
-		if strings.HasPrefix(path, "agents/") && strings.HasSuffix(path, ".md") {
-			name := strings.TrimSuffix(strings.TrimPrefix(path, "agents/"), ".md")
-			return ClassifiedPath{
-				Category: ReviewCatActed,
-				Acted:    ActedItem{Kind: ActedSubagent, Name: name},
 			}
 		}
 		if path == "AGENTS.md" || path == "CLAUDE.md" {
@@ -1116,63 +1090,6 @@ func skillHookChange(repo *git.Repo, base, head, dir, name string) (HookChange, 
 				Note: "Binary file",
 			})
 		}
-	}
-	return change, true
-}
-
-func frontmatterHookChange(repo *git.Repo, base, head, path, name string) (HookChange, bool) {
-	readFM := func(commit string) (string, bool, error) {
-		if commit == "" {
-			return "", false, nil
-		}
-		data, ok, err := repo.FileAt(commit, path, uint64(catalogMaxFileBytes))
-		if err != nil {
-			return "", false, err
-		}
-		if !ok || !utf8.Valid(data) {
-			return "", false, nil
-		}
-		fm, has := FrontmatterHooks(string(data))
-		return fm, has, nil
-	}
-	now, hasNow, headErr := readFM(head)
-	before, hasBefore, baseErr := readFM(base)
-	if headErr != nil || baseErr != nil {
-		errToReport := headErr
-		if errToReport == nil {
-			errToReport = baseErr
-		}
-		file := filepath.Base(path)
-		link := fmt.Sprintf("Couldn't read %s to check for frontmatter hooks.", file)
-		if errors.Is(errToReport, git.ErrTooLarge) {
-			link = fmt.Sprintf("%s is too large to check for frontmatter hooks.", file)
-		}
-		return HookChange{
-			Name:  name,
-			Place: "in the subagent " + name,
-			New:   !hasBefore && baseErr == nil,
-			When:  "While the subagent is in use",
-			Link:  link,
-		}, true
-	}
-	if !hasNow {
-		return HookChange{}, false
-	}
-	if hasBefore && before == now {
-		return HookChange{}, false
-	}
-	file := filepath.Base(path)
-	change := HookChange{
-		Name:  name,
-		Place: "in the subagent " + name,
-		New:   !hasBefore,
-		When:  "While the subagent is in use",
-	}
-	if !hasBefore {
-		change.Files = []HookFile{{Name: file, Text: Escaped(now)}}
-	} else {
-		change.Diff = append(change.Diff, DiffLine{Class: "file", Text: file})
-		change.Diff = append(change.Diff, LineDiff(before, now)...)
 	}
 	return change, true
 }

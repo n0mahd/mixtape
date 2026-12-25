@@ -465,3 +465,189 @@ func TestClientsRetiredGeminiCompat(t *testing.T) {
 		t.Fatalf("POST /api/report with unknown harness vim status = %d, want 400", badRec.Code)
 	}
 }
+
+func TestRetiredSubagentsRollingUpgradeCompat(t *testing.T) {
+	// 1. Legacy settings.json with "subagents": true loads cleanly and strips "subagents" on next save,
+	//    and PATCH /api/admin/settings with legacy "subagents": false succeeds and strips it from disk.
+	hub := newTestHub(t, PasskeyOnlyAccess())
+	settingsPath := filepath.Join(hub.stateDir, "settings.json")
+	if err := os.WriteFile(settingsPath, []byte(`{"push_after_save":true,"cookies":false,"subagents":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := OpenWriter("https://hub.example", hub.stateDir, 15*time.Minute)
+	if err != nil {
+		t.Fatalf("OpenWriter with legacy settings.json: %v", err)
+	}
+	if !reloaded.Settings().PushAfterSave || reloaded.Settings().Cookies {
+		t.Fatalf("unexpected reloaded settings: %+v", reloaded.Settings())
+	}
+	if err = reloaded.SaveSettings(reloaded.Settings()); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+	rawSettings, err := os.ReadFile(settingsPath) // #nosec G304 -- temp test dir
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawSettings), "subagents") {
+		t.Fatalf("settings.json still contains retired subagents after save: %s", string(rawSettings))
+	}
+
+	patchReq := httptest.NewRequestWithContext(t.Context(), http.MethodPatch, "/api/admin/settings",
+		strings.NewReader(`{"subagents":true,"push_after_save":true}`))
+	patchReq.Header.Set("Authorization", "Bearer "+hub.cliToken)
+	patchReq.Header.Set("Content-Type", "application/json")
+	patchRec := httptest.NewRecorder()
+	hub.handler.ServeHTTP(patchRec, patchReq)
+	if patchRec.Code != http.StatusOK {
+		t.Fatalf("PATCH /api/admin/settings with legacy subagents status = %d, body = %s", patchRec.Code, patchRec.Body.String())
+	}
+	if strings.Contains(patchRec.Body.String(), "subagents") {
+		t.Fatalf("PATCH /api/admin/settings response leaked retired subagents: %s", patchRec.Body.String())
+	}
+	rawSettings, err = os.ReadFile(settingsPath) // #nosec G304 -- temp test dir
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawSettings), "subagents") {
+		t.Fatalf("settings.json still contains retired subagents after PATCH: %s", string(rawSettings))
+	}
+
+	// 2. Legacy clients.json containing agents_from_mixtape and subagents_outside loads cleanly,
+	//    and live POST /api/report with those fields returns 2xx and strips them from disk.
+	clientsDir := t.TempDir()
+	tok := strings.Repeat("3", 64)
+	legacyClients := `[
+  {
+    "id": "client-sub",
+    "machine": "workstation",
+    "user": "dev",
+    "token_hash": "` + sha256Hex16(tok) + `",
+    "paired": 1700000001,
+    "last_seen": 1700000100,
+    "report": {
+      "release": 8,
+      "at": 1700000100,
+      "harnesses": [
+        {
+          "kind": "claude-code",
+          "present": true,
+          "skills_from_mixtape": 4,
+          "skills_outside": 0,
+          "broken": 0,
+          "instructions": "linked",
+          "hooks_managed": 1,
+          "agents_from_mixtape": 2,
+          "subagents_outside": [
+            {"key": "subagent:~/.claude/agents/reviewer.md", "name": "reviewer", "shown": "~/.claude/agents/reviewer.md"}
+          ]
+        }
+      ],
+      "problems": []
+    }
+  }
+]`
+	if err = os.WriteFile(filepath.Join(clientsDir, "clients.json"), []byte(legacyClients), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	openedClients := OpenClients(clientsDir)
+	if len(openedClients.List()) != 1 || openedClients.List()[0].Report == nil || len(openedClients.List()[0].Report.Harnesses) != 1 {
+		t.Fatalf("OpenClients failed to load legacy clients.json: %+v", openedClients.List())
+	}
+
+	paired, err := hub.state.Writer.Clients.Pair("older-box", "dev", "")
+	if err != nil {
+		t.Fatalf("Pair: %v", err)
+	}
+	legacyReport := `{
+  "release": 9,
+  "at": 1700000600,
+  "harnesses": [
+    {
+      "kind": "claude-code",
+      "present": true,
+      "skills_from_mixtape": 2,
+      "skills_outside": 0,
+      "broken": 0,
+      "instructions": "linked",
+      "agents_from_mixtape": 3,
+      "subagents_outside": [{"key": "subagent:~/.claude/agents/a.md", "name": "a", "shown": "~/.claude/agents/a.md"}]
+    }
+  ],
+  "problems": []
+}`
+	repReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/report", strings.NewReader(legacyReport))
+	repReq.Header.Set("Authorization", "Bearer "+paired.Token)
+	repReq.Header.Set("Content-Type", "application/json")
+	repRec := httptest.NewRecorder()
+	hub.handler.ServeHTTP(repRec, repReq)
+	if repRec.Code < 200 || repRec.Code >= 300 {
+		t.Fatalf("POST /api/report with legacy subagent fields status = %d, body = %s", repRec.Code, repRec.Body.String())
+	}
+	diskClients, err := os.ReadFile(filepath.Join(hub.stateDir, "clients.json")) // #nosec G304 -- temp test dir
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(diskClients), "subagents_outside") || strings.Contains(string(diskClients), "agents_from_mixtape") {
+		t.Fatalf("clients.json still contains retired subagent fields after report: %s", string(diskClients))
+	}
+
+	// 3. OpenProposals skips legacy "kind":"subagent" entries on boot without dropping valid proposals,
+	//    while live POST /api/proposals rejects "kind":"subagent" with 400.
+	propDir := t.TempDir()
+	legacyProposals := `[
+  {
+    "id": "p-legacy-sub",
+    "client_id": "client-1",
+    "machine": "laptop",
+    "user": "dev",
+    "received_at": 1700000001,
+    "state": "waiting",
+    "proposal": {
+      "key": "0123456789abcdef0123456789abcdef",
+      "kind": "subagent",
+      "name": "reviewer",
+      "found": "~/.claude/agents/reviewer.md",
+      "files": [{"path": "reviewer.md", "content": "aGk=", "executable": false}]
+    }
+  },
+  {
+    "id": "p-valid-note",
+    "client_id": "client-1",
+    "machine": "laptop",
+    "user": "dev",
+    "received_at": 1700000002,
+    "state": "waiting",
+    "proposal": {
+      "key": "fedcba9876543210fedcba9876543210",
+      "kind": "note",
+      "name": "valid-note",
+      "found": "~/.claude/projects/-tmp-x/memory/valid-note.md",
+      "files": [{"path": "valid-note.md", "content": "IyBOb3RlCg==", "executable": false}]
+    }
+  }
+]`
+	if err := os.WriteFile(filepath.Join(propDir, ProposalsFile), []byte(legacyProposals), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	openedProps := OpenProposals(propDir)
+	waiting := openedProps.Waiting()
+	if len(waiting) != 1 || waiting[0].ID != "p-valid-note" {
+		t.Fatalf("OpenProposals waiting = %+v, want only p-valid-note", waiting)
+	}
+
+	badPropBody := `{
+  "key": "0123456789abcdef0123456789abcdef",
+  "kind": "subagent",
+  "name": "reviewer",
+  "found": "~/.claude/agents/reviewer.md",
+  "files": [{"path": "reviewer.md", "content": "aGk=", "executable": false}]
+}`
+	propReq := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/proposals", strings.NewReader(badPropBody))
+	propReq.Header.Set("Authorization", "Bearer "+paired.Token)
+	propReq.Header.Set("Content-Type", "application/json")
+	propRec := httptest.NewRecorder()
+	hub.handler.ServeHTTP(propRec, propReq)
+	if propRec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /api/proposals with retired kind subagent status = %d, want 400 (body=%s)", propRec.Code, propRec.Body.String())
+	}
+}

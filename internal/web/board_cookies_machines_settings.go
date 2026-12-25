@@ -1662,7 +1662,7 @@ func isClientMessageFault(text string) bool {
 			strings.Contains(text, " wasn't queued for the hub")) {
 		return false
 	}
-	if (strings.HasPrefix(text, "skill ") || strings.HasPrefix(text, "command ") || strings.HasPrefix(text, "subagent ")) &&
+	if (strings.HasPrefix(text, "skill ") || strings.HasPrefix(text, "command ")) &&
 		(strings.Contains(text, " skipped: ") ||
 			strings.Contains(text, " skipped here: ") ||
 			strings.Contains(text, " is in both the knowledge repo and the public skills repo")) {
@@ -1902,9 +1902,6 @@ func harnessLineFromReport(hv catalog.HarnessReport, applied bool) webviews.Harn
 	var hookParts []string
 	if hv.HooksManaged > 0 {
 		hookParts = append(hookParts, webviews.Plural(int(hv.HooksManaged), "hook", "hooks"))
-	}
-	if hv.AgentsFromMixtape > 0 {
-		hookParts = append(hookParts, webviews.Plural(int(hv.AgentsFromMixtape), "subagent", "subagents"))
 	}
 	if hv.MCPFromMixtape > 0 {
 		hookParts = append(hookParts, fmt.Sprintf("%d MCP", hv.MCPFromMixtape))
@@ -2210,7 +2207,6 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, flash st
 	var (
 		settingsSync  *webviews.SettingsSyncView
 		pushAfter     bool
-		subagents     bool
 		cookiesPtr    *bool
 		keys          []webviews.SettingsKeyRow
 		updates       []webviews.UpdateHistoryRow
@@ -2229,7 +2225,6 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, flash st
 		wr := s.state.Writer
 		st := wr.Settings()
 		pushAfter = st.PushAfterSave
-		subagents = st.Subagents
 		if s.state.Cookies != nil {
 			c := st.Cookies
 			cookiesPtr = &c
@@ -2470,7 +2465,6 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, flash st
 		OAuthAuthServerURL:        oauthASURL,
 		ConnectedApps:             connApps,
 		Dream:                     s.buildDreamView(),
-		Subagents:                 subagents,
 		Cookies:                   cookiesPtr,
 		Artifacts:                 artView,
 		T3BackupEnabled:           t3BackupEnabled,

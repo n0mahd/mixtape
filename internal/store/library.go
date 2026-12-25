@@ -893,17 +893,10 @@ func ParsePlacements(text string) (catalog.Placements, error) {
 			if len(m) > 0 {
 				out.Command = m
 			}
-		case "agent":
-			tbl, ok := v.asTable()
-			if !ok {
-				return catalog.Placements{}, &LibraryError{Kind: LibraryErrInvalid, Detail: "`agent` must be a table"}
-			}
-			m, pErr := parsePlacementMap(tbl, false)
-			if pErr != nil {
-				return catalog.Placements{}, pErr
-			}
-			if len(m) > 0 {
-				out.Agent = m
+		case "agent", "agents":
+			// Retired opt-in definitions table: silently ignored on load and stripped on next write.
+			if _, ok := v.asTable(); !ok {
+				return catalog.Placements{}, &LibraryError{Kind: LibraryErrInvalid, Detail: fmt.Sprintf("`%s` must be a table", k)}
 			}
 		case "keep":
 			tbl, ok := v.asTable()
@@ -1079,7 +1072,14 @@ func parseKeepTable(tbl *tomlTableMap) (catalog.Keep, error) {
 		if err != nil {
 			return catalog.Keep{}, err
 		}
-		out.Items = items
+		var filtered []string
+		for _, item := range items {
+			if catalog.IsRetiredKeepItem(item) {
+				continue
+			}
+			filtered = append(filtered, item)
+		}
+		out.Items = filtered
 	}
 	return out, nil
 }
@@ -1263,7 +1263,6 @@ func renderPlacementsBody(p catalog.Placements) string {
 	}
 
 	writeSlugMap("command", p.Command)
-	writeSlugMap("agent", p.Agent)
 
 	if !p.Keep.IsEmpty() {
 		writeSectionGap()

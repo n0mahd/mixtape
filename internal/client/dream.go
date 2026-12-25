@@ -64,8 +64,6 @@ var allMixtapeWriteTools = []string{
 	"publish_artifact",
 	"promote_artifact",
 	"reply_artifact_comment",
-	"upsert_subagent",
-	"delete_subagent",
 }
 
 // DreamAgentCommand is the allowlisted executable and argument vector for one
@@ -300,8 +298,6 @@ func DynamicDreamTools(scopes dream.Scopes) []string {
 		"list_mcp_servers",
 		"list_hooks",
 		"read_hook",
-		"list_subagents",
-		"read_subagent",
 		"list_agent_workspaces",
 		"read_agent_workspace",
 	}

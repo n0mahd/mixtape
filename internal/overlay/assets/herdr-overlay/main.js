@@ -37,7 +37,6 @@ import {
   filterMcpServers,
   filterMemory,
   filterSkills,
-  filterSubagents,
   formatSize,
   normalizeSkillPlacement,
   parseOverlaySession,
@@ -438,7 +437,7 @@ export default class MixtapeOverlayMod extends View {
     this.search = "";
     this.memoryKind = "all";
     this.status = defaultStatus();
-    this.features = { artifacts: false, subagents: false };
+    this.features = { artifacts: false };
     this.review = null;
     this.reviewLoading = false;
     this.reviewBusyId = null;
@@ -588,9 +587,6 @@ export default class MixtapeOverlayMod extends View {
       this.status = st || defaultStatus();
       this.connected = true;
       this.offlineReason = "";
-      if (typeof this.status.subagents_enabled === "boolean") {
-        this.features.subagents = this.status.subagents_enabled;
-      }
       if (typeof this.status.artifacts_enabled === "boolean") {
         this.features.artifacts = this.status.artifacts_enabled;
       }
@@ -787,7 +783,7 @@ export default class MixtapeOverlayMod extends View {
           : [];
       const left = Array.isArray(res?.left) ? res.left : [];
       applyReviewBringInLocally(this.review, { broughtList, left, all });
-      this.cache.invalidateTabs(["skills", "memory", "hooks", "mcp", "subagents"]);
+      this.cache.invalidateTabs(["skills", "memory", "hooks", "mcp"]);
       if (left.length > 0 && broughtList.length === 0) {
         this.setBanner(cx, "warn", left[0]?.why || "Needs review in Hub.");
       } else if (left.length > 0) {
@@ -1070,17 +1066,6 @@ export default class MixtapeOverlayMod extends View {
       title: hook.name,
       hubPath: "/hooks",
       loader: (c) => c.readHook(scope, hook.name),
-    });
-  }
-
-  openSubagent(cx, sub) {
-    return this.openDetail(cx, {
-      cacheKey: `subagent:${sub.name}`,
-      resource: "subagent",
-      name: sub.name,
-      title: sub.name,
-      hubPath: "/subagents",
-      loader: (c) => c.readSubagent(sub.name),
     });
   }
 
@@ -1971,65 +1956,6 @@ export default class MixtapeOverlayMod extends View {
       );
   }
 
-  renderSubagentsList(P, cx) {
-    const loading = this.ensureTabReady(P, "subagents", cx);
-    if (loading) return loading;
-    const raw = this.cache.items.subagents?.subagents || [];
-    const list = filterSubagents(raw, this.search);
-    if (!list.length) return this.emptyState(P, raw.length ? "No matching subagents." : "No subagents yet.");
-    return v_flex()
-      .w_full()
-      .min_w(0)
-      .overflow_hidden()
-      .gap(6)
-      .children(
-        list.map((d) =>
-          this.card(
-            P,
-            `mx-sub-${d.name}`,
-            "#7C6CF0",
-            v_flex()
-              .w_full()
-              .min_w(0)
-              .gap(3)
-              .child(
-                h_flex()
-                  .w_full()
-                  .min_w(0)
-                  .gap(6)
-                  .items_center()
-                  .justify_between()
-                  .child(
-                    div()
-                      .flex_1()
-                      .min_w(0)
-                      .overflow_hidden()
-                      .truncate()
-                      .text_size(12.5)
-                      .font_semibold()
-                      .text_color(P.ink)
-                      .child(d.name),
-                  )
-                  .child(chip(P, d.problem ? "Needs fix" : "Subagent", d.problem ? "warn" : "muted")),
-              )
-              .when(Boolean(d.description), (el) =>
-                el.child(
-                  div()
-                    .w_full()
-                    .min_w(0)
-                    .overflow_hidden()
-                    .truncate()
-                    .text_size(11.5)
-                    .text_color(P.muted)
-                    .child(d.description),
-                ),
-              ),
-            { onClick: (_e, c) => this.openSubagent(c, d) },
-          ),
-        ),
-      );
-  }
-
   renderArtifactsList(P, cx) {
     const loading = this.ensureTabReady(P, "artifacts", cx);
     if (loading) return loading;
@@ -2517,7 +2443,6 @@ export default class MixtapeOverlayMod extends View {
     else if (this.tab === "memory") listEl = this.renderMemoryList(P, cx);
     else if (this.tab === "hooks") listEl = this.renderHooksList(P, cx);
     else if (this.tab === "mcp") listEl = this.renderMcpList(P, cx);
-    else if (this.tab === "subagents") listEl = this.renderSubagentsList(P, cx);
     else if (this.tab === "artifacts") listEl = this.renderArtifactsList(P, cx);
     else listEl = this.renderReviewList(P, cx);
 

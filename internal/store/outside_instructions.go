@@ -209,6 +209,8 @@ func inspectOutsideInstruction(home, full string, globalTargets []string, global
 	return own, "", importsGlobal, false, lines, uint64(len(data))
 }
 
+const secretBlockedMsg = "Holds what looks like a secret; secrets never go in git. Remove the secret first"
+
 func stripMixtapeImports(text string, globalTargets []string, dir, home string) string {
 	cleaned := text
 	for _, tgt := range globalTargets {

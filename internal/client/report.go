@@ -35,7 +35,6 @@ func BuildHarnessReports(home, sourcesDir string, managedRoots []string, mcpNote
 	unpinned := store.UnpinnedForHub(knowledgeDir)
 	keep := catalog.Keep{}
 
-	outsideSubagents := store.OutsideSubagents(home, knowledgeDir, keep)
 	outsideInsts := store.ScanOutsideInstructions(store.Sources{Home: home, Knowledge: knowledgeDir}, keep)
 	outsideHooks := store.ScanOutsideHooks(store.Sources{Home: home, Knowledge: knowledgeDir}, keep, "")
 	outsideMCP := store.ScanOutsideMCP(home, unpinned, keep)
@@ -145,9 +144,6 @@ func BuildHarnessReports(home, sourcesDir string, managedRoots []string, mcpNote
 				Blocked:   blocked,
 			}))
 		}
-		for _, relDir := range l.AgentDirs {
-			rep.AgentsFromMixtape += countLinkedAgents(filepath.Join(home, filepath.FromSlash(relDir)), sourcesDir)
-		}
 
 		// Instruction link status.
 		for _, rel := range l.InstructionFiles {
@@ -201,32 +197,6 @@ func BuildHarnessReports(home, sourcesDir string, managedRoots []string, mcpNote
 				Blocked:       blockedPtr,
 			}); ok {
 				rep.InstructionsOutside = append(rep.InstructionsOutside, clean)
-			}
-		}
-
-		// Outside subagents for this harness.
-		for _, oa := range outsideSubagents {
-			if oa.Kind != coreKind || oa.State.Kind == store.SubagentStateSame {
-				continue
-			}
-			if len(rep.SubagentsOutside) >= catalog.MaxOutsideSubagentsPerHarness {
-				break
-			}
-			var blockedPtr *string
-			if oa.State.Kind == store.SubagentStateBlocked && oa.State.Reason != "" {
-				b := oa.State.Reason
-				blockedPtr = &b
-			}
-			if clean, ok := catalog.SanitizeOutsideSubagent(catalog.OutsideSubagentSummary{
-				Key:         oa.Key,
-				Name:        oa.Name,
-				Shown:       oa.Shown,
-				Description: oa.Description,
-				Format:      defFormatName(oa.Format),
-				HasSecret:   oa.HasSecret,
-				Blocked:     blockedPtr,
-			}); ok {
-				rep.SubagentsOutside = append(rep.SubagentsOutside, clean)
 			}
 		}
 
@@ -477,19 +447,6 @@ func BuildDiscoveredCookieDomains(home string, cfg Config) []corecookies.Discove
 	return corecookies.SanitizeDiscoveredCookieDomains(out)
 }
 
-func defFormatName(f harness.DefFormat) string {
-	switch f {
-	case harness.DefFormatClaude:
-		return "claude"
-	case harness.DefFormatOpenCode:
-		return "opencode"
-	case harness.DefFormatCodex:
-		return "codex"
-	default:
-		return ""
-	}
-}
-
 // IsT3OverlayEnabledReport reports whether the T3 overlay is opted in on this machine.
 func IsT3OverlayEnabledReport(paths Paths) bool {
 	t3, err := LoadT3Config(paths.Config)
@@ -501,8 +458,7 @@ func IsT3OverlayEnabledReport(paths Paths) bool {
 
 // BuildProposalForKey constructs a NewProposal for an outside item identified by its KeepKey.
 // Supports outside skills (`skill:`), instructions (`instruction:`), memory notes (`memory:`),
-// hooks (`hook:`), subagents (`subagent:` / `agent:`), and provides hub-import guidance for
-// outside MCP servers (`mcp:`).
+// hooks (`hook:`), and provides hub-import guidance for outside MCP servers (`mcp:`).
 func BuildProposalForKey(paths Paths, key string) (catalog.NewProposal, error) {
 	cfg, cfgErr := LoadConfig(paths.Config)
 	machine := ""
@@ -528,8 +484,6 @@ func BuildProposalForKey(paths Paths, key string) (catalog.NewProposal, error) {
 		return buildMemoryProposalForKey(paths, cfg, cfgErr, keep, knowledgeDir, key)
 	case strings.HasPrefix(key, "hook:"):
 		return buildHookProposalForKey(srcs, keep, machine, cfgErr, key)
-	case strings.HasPrefix(key, "subagent:"), strings.HasPrefix(key, "agent:"):
-		return buildSubagentProposalForKey(paths.Home, knowledgeDir, keep, machine, key)
 	case strings.HasPrefix(key, "mcp:"):
 		return buildMCPProposalErrorForKey(paths.Home, knowledgeDir, keep, key)
 	default:
@@ -825,17 +779,6 @@ func buildHookProposalForKey(srcs store.Sources, keep catalog.Keep, machine stri
 	return catalog.NewProposal{}, fmt.Errorf("no outside item matching %q was found", key)
 }
 
-func buildSubagentProposalForKey(home, knowledgeDir string, keep catalog.Keep, machine, key string) (catalog.NewProposal, error) {
-	items := store.OutsideSubagentsForMachine(home, knowledgeDir, keep, machine)
-	for _, item := range items {
-		if item.Key != key && catalog.KeepKey(catalog.KeepAgent, item.Shown) != key {
-			continue
-		}
-		return ProposalForSubagent(item)
-	}
-	return catalog.NewProposal{}, fmt.Errorf("no outside item matching %q was found", key)
-}
-
 func buildMCPProposalErrorForKey(home, knowledgeDir string, keep catalog.Keep, key string) (catalog.NewProposal, error) {
 	unpinned := store.UnpinnedForHub(knowledgeDir)
 	servers := store.ScanOutsideMCP(home, unpinned, keep)
@@ -1115,32 +1058,6 @@ func BuildOutsideMemorySummaries(paths Paths, cfg Config, state State) []catalog
 		}
 	}
 	return out
-}
-
-func countLinkedAgents(dir, sourcesDir string) uint32 {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return 0
-	}
-	var n uint32
-	for _, e := range entries {
-		full := filepath.Join(dir, e.Name())
-		if _, statErr := os.Stat(full); statErr != nil {
-			continue
-		}
-		target, rlErr := os.Readlink(full)
-		if rlErr != nil {
-			continue
-		}
-		resolved := target
-		if !filepath.IsAbs(resolved) {
-			resolved = filepath.Join(dir, target)
-		}
-		if isUnderAnyRoot(resolved, []string{sourcesDir}) {
-			n++
-		}
-	}
-	return n
 }
 
 func isStrictlyWithinDir(target, root string) bool {

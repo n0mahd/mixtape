@@ -19,11 +19,10 @@ import (
 	"github.com/n0mahd/mixtape/internal/store"
 )
 
-func TestCoreMCPAll46ToolsRegisteredAndScoped(t *testing.T) {
+func TestCoreMCPAll42ToolsRegisteredAndScoped(t *testing.T) {
 	th := newTestHub(t, PasskeyOnlyAccess())
 
-	// Enable Artifacts (via mixtape/artifacts.toml) and Subagents (via settings)
-	// so tools/list exposes the full 46-tool surface.
+	// Enable Artifacts (via mixtape/artifacts.toml) so tools/list exposes the full 42-tool surface.
 	artFile := filepath.Join(th.knowledge, artifacts.ArtifactsFile)
 	if err := os.MkdirAll(filepath.Dir(artFile), 0o750); err != nil {
 		t.Fatalf("mkdir mixtape: %v", err)
@@ -31,16 +30,11 @@ func TestCoreMCPAll46ToolsRegisteredAndScoped(t *testing.T) {
 	if err := os.WriteFile(artFile, []byte("enabled = true\n"), 0o600); err != nil {
 		t.Fatalf("write artifacts.toml: %v", err)
 	}
-	settings := th.state.Writer.Settings()
-	settings.Subagents = true
-	if err := th.state.Writer.SaveSettings(settings); err != nil {
-		t.Fatalf("save settings: %v", err)
-	}
 
-	// Verify static catalog has exactly 46 unique tools (28 read + 18 write).
+	// Verify static catalog has exactly 42 unique tools (26 read + 16 write).
 	all := AllCoreMCPTools()
-	if len(all) != 46 {
-		t.Fatalf("expected exactly 46 Core MCP tools, got %d", len(all))
+	if len(all) != 42 {
+		t.Fatalf("expected exactly 42 Core MCP tools, got %d", len(all))
 	}
 	readCount, writeCount := 0, 0
 	seen := map[string]struct{}{}
@@ -58,8 +52,8 @@ func TestCoreMCPAll46ToolsRegisteredAndScoped(t *testing.T) {
 			t.Fatalf("tool %q is neither read-only nor write", td.Name)
 		}
 	}
-	if readCount != 28 || writeCount != 18 {
-		t.Fatalf("expected 28 read + 18 write tools, got %d read + %d write", readCount, writeCount)
+	if readCount != 26 || writeCount != 16 {
+		t.Fatalf("expected 26 read + 16 write tools, got %d read + %d write", readCount, writeCount)
 	}
 	for _, forbidden := range []string{
 		"upsert_hook", "approve_proposal", "dismiss_flag",
@@ -97,8 +91,8 @@ func TestCoreMCPAll46ToolsRegisteredAndScoped(t *testing.T) {
 	}
 	resMap := mustMap(t, listResp["result"], "tools/list result")
 	toolsSlice := mustSlice(t, resMap["tools"], "tools")
-	if len(toolsSlice) != 46 {
-		t.Fatalf("expected 46 tools over /gateway/mixtape tools/list, got %d", len(toolsSlice))
+	if len(toolsSlice) != 42 {
+		t.Fatalf("expected 42 tools over /gateway/mixtape tools/list, got %d", len(toolsSlice))
 	}
 }
 
@@ -661,23 +655,14 @@ func TestCoreMCPListReviewItemsAndBringInAllTypes(t *testing.T) {
 		t.Fatalf("write stray memo: %v", wErr)
 	}
 
-	// 4. Create outside subagent in ~/.claude/agents/ext-reviewer.md.
-	agentDir := filepath.Join(th.home, ".claude", "agents")
-	if mErr := os.MkdirAll(agentDir, 0o750); mErr != nil {
-		t.Fatalf("mkdir agents: %v", mErr)
-	}
-	if wErr := os.WriteFile(filepath.Join(agentDir, "ext-reviewer.md"), []byte("---\nname: ext-reviewer\ndescription: Reviews code\n---\nReview carefully.\n"), 0o600); wErr != nil {
-		t.Fatalf("write subagent: %v", wErr)
-	}
-
-	// 5. Create outside MCP server (without secret) in ~/.claude.json.
+	// 4. Create outside MCP server (without secret) in ~/.claude.json.
 	claudeJSON := `{"mcpServers":{"local-notes":{"command":"npx","args":["-y","notes-mcp"]}}}`
 	if wErr := os.WriteFile(filepath.Join(th.home, ".claude.json"), []byte(claudeJSON), 0o600); wErr != nil {
 		t.Fatalf("write .claude.json: %v", wErr)
 	}
 	th.state.Invalidate()
 
-	// list_review_items MUST report all 5 outside item types as fix: "bring_in".
+	// list_review_items MUST report all 4 outside item types as fix: "bring_in".
 	_, listResp := th.mcpCall("/gateway/mixtape", gwTok, "tools/call", map[string]any{
 		"name":      "list_review_items",
 		"arguments": map[string]any{},
@@ -693,13 +678,13 @@ func TestCoreMCPListReviewItemsAndBringInAllTypes(t *testing.T) {
 			}
 		}
 	}
-	for _, wantKind := range []string{"outside_skill", "outside_instruction", "outside_memory", "outside_subagent", "outside_mcp"} {
+	for _, wantKind := range []string{"outside_skill", "outside_instruction", "outside_memory", "outside_mcp"} {
 		if idsByKind[wantKind] == "" {
 			t.Fatalf("expected list_review_items to include bring_in item of kind %q, got %+v", wantKind, items)
 		}
 	}
 
-	// bring_in all: true MUST bring in all 5 into Knowledge!
+	// bring_in all: true MUST bring in all 4 into Knowledge!
 	_, bringResp := th.mcpCall("/gateway/mixtape", gwTok, "tools/call", map[string]any{
 		"name":      "bring_in",
 		"arguments": map[string]any{"all": true},
@@ -711,7 +696,6 @@ func TestCoreMCPListReviewItemsAndBringInAllTypes(t *testing.T) {
 	for _, rel := range []string{
 		"skills/ext-skill/SKILL.md",
 		"memory/memo.md",
-		"agents/ext-reviewer.md",
 		"mcp.toml",
 	} {
 		if _, statErr := os.Stat(filepath.Join(th.knowledge, filepath.FromSlash(rel))); statErr != nil {

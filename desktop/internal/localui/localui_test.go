@@ -133,7 +133,7 @@ max_mb = 1024
 	mustWriteFile(t, filepath.Join(knowledge, "AGENTS.md"),
 		[]byte("# Global Instructions\n\nKeep changes focused and link [[architecture-notes]].\n"), 0o600)
 	mustWriteFile(t, filepath.Join(knowledge, "mixtape", "settings.toml"),
-		[]byte("subagents = true\ncookies = true\nboard = true\n"), 0o600)
+		[]byte("cookies = true\nboard = true\n"), 0o600)
 	mustWriteFile(t, filepath.Join(knowledge, "mixtape", "artifacts.toml"),
 		[]byte("enabled = true\n"), 0o600)
 	mustWriteFile(t, filepath.Join(knowledge, "mixtape", "dream.toml"),
@@ -177,10 +177,6 @@ url = "https://mcp.example.test/search"
 key = "search_api_key"
 `
 	mustWriteFile(t, filepath.Join(knowledge, "mcp.toml"), []byte(mcpTOML), 0o600)
-
-	// Subagent.
-	mustWriteFile(t, filepath.Join(knowledge, "agents", "code-reviewer.md"),
-		[]byte("---\nname: code-reviewer\ndescription: Reviews pull requests against standards\n---\n\nInspect diffs carefully.\n"), 0o600)
 
 	// Discovered project checkout under ~/Projects/demo-app matching state.json:last_projects.
 	projDir := filepath.Join(home, "Projects", "demo-app")
@@ -450,8 +446,6 @@ func TestSecurityWallsHostMethodSecretCookiesAndCSP(t *testing.T) {
 		"/memory/architecture-notes",
 		"/hooks",
 		"/mcp",
-		"/subagents",
-		"/subagents/code-reviewer",
 		"/artifacts",
 		"/_desktop/this-machine",
 	}
@@ -704,7 +698,7 @@ func TestLazyArtifactMirrorDoesNotCreateDirs(t *testing.T) {
 	defer closeTestServer(t, srv)
 
 	client := &http.Client{}
-	for _, route := range []string{"/", "/skills", "/instructions", "/memory", "/hooks", "/mcp", "/subagents", "/artifacts", "/_desktop/this-machine"} {
+	for _, route := range []string{"/", "/skills", "/instructions", "/memory", "/hooks", "/mcp", "/artifacts", "/_desktop/this-machine"} {
 		resp := doReq(t, client, http.MethodGet, srv.LocalURL(route), nil, "")
 		if resp.StatusCode != http.StatusOK {
 			t.Fatalf("unpaired GET %s = %d, want 200", route, resp.StatusCode)
@@ -1885,5 +1879,35 @@ func TestLocalUIAgentSkillsTabReadOnlyAndRefusesPost(t *testing.T) {
 	postResp := doReq(t, client, http.MethodPost, srv.LocalURL("/agents/openbot-local/skills"), nil, "")
 	if postResp.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatalf("POST /agents/openbot-local/skills in localui = %d, want 405", postResp.StatusCode)
+	}
+}
+
+func TestLocalUIRetiredSubagentsSettingsCompat(t *testing.T) {
+	home := setupRichLocalHome(t)
+	knowledge := filepath.Join(home, ".local", "share", "mixtape", "sources", "knowledge")
+	// Legacy settings.toml with retired subagents = true and legacy agents/ file must load cleanly
+	// without exposing /subagents or adding a Subagents rail link.
+	mustWriteFile(t, filepath.Join(knowledge, "mixtape", "settings.toml"),
+		[]byte("subagents = true\ncookies = true\nboard = true\n"), 0o600)
+	mustWriteFile(t, filepath.Join(knowledge, "agents", "legacy-reviewer.md"),
+		[]byte("---\nname: legacy-reviewer\ndescription: Legacy\n---\nBody\n"), 0o600)
+
+	srv, err := New(Config{Home: home, InitialOnline: false})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer closeTestServer(t, srv)
+
+	client := &http.Client{}
+	homeResp := doReq(t, client, http.MethodGet, srv.LocalURL("/"), nil, "")
+	if homeResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / = %d, want 200", homeResp.StatusCode)
+	}
+	if strings.Contains(homeResp.Body, "/subagents") || strings.Contains(homeResp.Body, "Subagents") {
+		t.Fatalf("GET / unexpectedly rendered retired Subagents rail/tile")
+	}
+	subResp := doReq(t, client, http.MethodGet, srv.LocalURL("/subagents"), nil, "")
+	if subResp.StatusCode != http.StatusNotFound {
+		t.Fatalf("GET /subagents = %d, want 404", subResp.StatusCode)
 	}
 }

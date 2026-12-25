@@ -96,7 +96,7 @@ Preconditions:
 - Hooks and Memory sections fold on their own and stay folded (sessionStorage)
 - a hand-made agent hook shows outside Mixtape
 - signed out, a Mixtape hook has no Delete hook
-- New hook (Preview, a key refused, Create) and Edit hook keeping the script's file name (stale edits, project scope 404 and signed-out/CSRF refusals are HTTP-tested in `internal/web/hooks_subagents_handlers.go`)
+- New hook (Preview, a key refused, Create) and Edit hook keeping the script's file name (stale edits, project scope 404 and signed-out/CSRF refusals are HTTP-tested in `internal/web/hooks_handlers.go`)
 - Delete hook in its drawer removes it from Mixtape in one commit (synced automatically under Live background sync, decision 0108)
 
 `e2e/journeys/catalog/hooks-outside-import.spec.mjs`:
