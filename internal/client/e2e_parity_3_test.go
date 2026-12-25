@@ -757,8 +757,18 @@ func TestArtifactsPullAndExportSecurityRegressions(t *testing.T) {
 	})
 
 	t.Run("runArtifactsPull refuses aggregate byte count exceeding MaxVersionBytes", func(t *testing.T) {
-		// 5 files x 25 MiB = 125 MiB > 100 MiB MaxVersionBytes, with no declared sizes in manifest.
-		chunk := bytes.Repeat([]byte("z"), int(artifacts.MaxFileBytes))
+		if artifacts.MaxVersionBytes != 100<<20 {
+			t.Fatalf("artifacts.MaxVersionBytes = %d, want %d", artifacts.MaxVersionBytes, 100<<20)
+		}
+		origCap := artifactPullMaxVersionBytes
+		if origCap != int64(artifacts.MaxVersionBytes) {
+			t.Fatalf("artifactPullMaxVersionBytes = %d, want %d", origCap, artifacts.MaxVersionBytes)
+		}
+		artifactPullMaxVersionBytes = 64 << 10
+		t.Cleanup(func() { artifactPullMaxVersionBytes = origCap })
+
+		// 5 files x 16 KiB = 80 KiB > 64 KiB cap, with no declared sizes in manifest.
+		chunk := bytes.Repeat([]byte("z"), 16<<10)
 		sum := sha256.Sum256(chunk)
 		chunkHex := hex.EncodeToString(sum[:])
 
@@ -804,7 +814,7 @@ func TestArtifactsPullAndExportSecurityRegressions(t *testing.T) {
 			t.Fatalf("expected byte limit error when aggregate downloaded bytes exceed MaxVersionBytes, got %v", err)
 		}
 		if blobHits.Load() != 5 {
-			t.Fatalf("expected 5 blob hits (4x25MiB + 5th aborted on byte 1), got %d", blobHits.Load())
+			t.Fatalf("expected 5 blob hits (4x16KiB + 5th aborted on byte 1), got %d", blobHits.Load())
 		}
 	})
 

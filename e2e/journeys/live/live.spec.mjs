@@ -391,30 +391,74 @@ test("read-only interactive flows: Board tabs, drawers, live filters, PJAX Back/
   }
 
   // 4. 10s /ui/events SSE idle watch with 0 reconnects and 0 reloads.
-  const sseRequests = [];
+  let sseRequests = 0;
+  let sseConnected = 0;
+  let lastSseActivityAt = 0;
+  let watchingIdle = false;
+  let idleSseRequests = 0;
   let mainFrameNavs = 0;
-  page.on("request", (req) => {
-    try {
-      if (new URL(req.url()).pathname === "/ui/events") sseRequests.push(Date.now());
-    } catch {}
-  });
-  await page.goto("/", { waitUntil: "load" });
-  await expect.poll(() => sseRequests.length, { timeout: 5000 }).toBe(1);
-
-  await page.evaluate(() => {
-    window.__liveSseIdleAlive = "yes";
-  });
-  const onNav = (frame) => {
-    if (frame === page.mainFrame()) mainFrameNavs++;
+  let onHome = false;
+  const onHomeNav = (frame) => {
+    if (frame === page.mainFrame()) {
+      try {
+        if (new URL(frame.url()).pathname === "/") onHome = true;
+      } catch {}
+    }
   };
-  page.on("framenavigated", onNav);
+  const onSseRequest = (req) => {
+    if (!onHome) return;
+    try {
+      if (new URL(req.url()).pathname === "/ui/events") {
+        sseRequests++;
+        lastSseActivityAt = Date.now();
+        if (watchingIdle) idleSseRequests++;
+      }
+    } catch {}
+  };
+  const onSseResponse = (res) => {
+    if (!onHome) return;
+    try {
+      if (new URL(res.url()).pathname === "/ui/events" && res.status() === 200) {
+        sseConnected++;
+        lastSseActivityAt = Date.now();
+      }
+    } catch {}
+  };
+  page.on("framenavigated", onHomeNav);
+  page.on("request", onSseRequest);
+  page.on("response", onSseResponse);
   try {
-    await page.waitForTimeout(10000);
+    await page.goto("/", { waitUntil: "load" });
+    // Wait for the initial /ui/events stream to connect and settle so post-restart
+    // reconnects do not bleed into the 10s idle observation window.
+    await expect.poll(() => sseConnected, { timeout: 10000 }).toBeGreaterThanOrEqual(1);
+    await expect
+      .poll(() => Date.now() - lastSseActivityAt >= 1500, { timeout: 10000 })
+      .toBe(true);
+
+    await page.evaluate(() => {
+      window.__liveSseIdleAlive = "yes";
+    });
+    const onNav = (frame) => {
+      if (frame === page.mainFrame()) mainFrameNavs++;
+    };
+    watchingIdle = true;
+    page.on("framenavigated", onNav);
+    try {
+      await page.waitForTimeout(10000);
+    } finally {
+      watchingIdle = false;
+      page.off("framenavigated", onNav);
+    }
   } finally {
-    page.off("framenavigated", onNav);
+    page.off("framenavigated", onHomeNav);
+    page.off("request", onSseRequest);
+    page.off("response", onSseResponse);
   }
 
-  expect(sseRequests.length, "10s SSE idle watch: 0 reconnects").toBe(1);
+  expect(sseConnected, "10s SSE idle watch: initial /ui/events stream connected").toBeGreaterThanOrEqual(1);
+  expect(sseRequests, "10s SSE idle watch: initial connect did not storm").toBeLessThanOrEqual(3);
+  expect(idleSseRequests, "10s SSE idle watch: 0 reconnects").toBe(0);
   expect(mainFrameNavs, "10s SSE idle watch: 0 main-frame reloads").toBe(0);
   expect(await page.evaluate(() => window.__liveSseIdleAlive), "10s SSE idle watch: window intact").toBe("yes");
 

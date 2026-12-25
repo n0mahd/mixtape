@@ -2011,6 +2011,8 @@ func isValidLowerHexSHA256(s string) bool {
 	return err == nil
 }
 
+var artifactPullMaxVersionBytes = int64(artifacts.MaxVersionBytes)
+
 func (r *adminRunner) runArtifactsPull(ctx context.Context, a parsedAdminArgs) error {
 	slug, err := artifactSlugArg(a.word(1))
 	if err != nil {
@@ -2128,10 +2130,8 @@ func (r *adminRunner) runArtifactsPull(ctx context.Context, a parsedAdminArgs) e
 	if mkErr := os.MkdirAll(absDir, 0o750); mkErr != nil {
 		return fmt.Errorf("%s: %w", dir, mkErr)
 	}
-	const (
-		maxPullBytes     = int64(artifacts.MaxVersionBytes)
-		maxPullFileBytes = int64(artifacts.MaxFileBytes)
-	)
+	const maxPullFileBytes = int64(artifacts.MaxFileBytes)
+	maxPullBytes := artifactPullMaxVersionBytes
 	var totalBytes int64
 	count := 0
 	for _, item := range plan {
