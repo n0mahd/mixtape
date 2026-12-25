@@ -2741,6 +2741,23 @@
   });
 
   if (isEmbed) {
+    function clampEmbedInset(raw, min, max) {
+      var n = typeof raw === "number" ? raw : Number(raw);
+      if (!isFinite(n)) return null;
+      return Math.max(min, Math.min(max, Math.round(n)));
+    }
+
+    function applyEmbedInsets(msg) {
+      var docStyle = document.documentElement && document.documentElement.style;
+      if (!docStyle) return;
+      var padLeft = clampEmbedInset(msg.padLeft, 12, 420);
+      var padRight = clampEmbedInset(msg.padRight, 12, 420);
+      var topbarHeight = clampEmbedInset(msg.topbarHeight, 40, 72);
+      if (padLeft !== null) docStyle.setProperty("--mx-embed-pad-left", padLeft + "px");
+      if (padRight !== null) docStyle.setProperty("--mx-embed-pad-right", padRight + "px");
+      if (topbarHeight !== null) docStyle.setProperty("--mx-embed-topbar-h", topbarHeight + "px");
+    }
+
     window.addEventListener("message", function (event) {
       if (!root.isConnected) return;
       if (event.source !== window.parent) return;
@@ -2752,6 +2769,10 @@
         if (msg.theme === "light" || msg.theme === "dark") {
           document.documentElement.dataset.theme = msg.theme;
         }
+        return;
+      }
+      if (msg.type === "mixtape-board:insets") {
+        applyEmbedInsets(msg);
         return;
       }
       if (msg.type === "mixtape-board:refresh") {
@@ -2770,6 +2791,12 @@
         }
       }
     });
+
+    if (window.parent && window.parent !== window && typeof window.parent.postMessage === "function") {
+      try {
+        window.parent.postMessage({ type: "mixtape-board:ready" }, window.location.origin);
+      } catch (_) {}
+    }
   }
 
   if (boardEventsURL && typeof window.EventSource === "function" && boardEventsURL.charAt(0) === "/") {

@@ -703,23 +703,23 @@ export function computeHomeStageLayout({
   const stageRight = left + width;
 
   const needsLeftClearance = Boolean(collapsed || left <= 40);
-  let padLeft = 24;
+  let padLeft = 18;
   if (needsLeftClearance) {
     if (brandRect && Number(brandRect.width) > 0 && Number(brandRect.right) > left) {
-      padLeft = Math.max(24, Math.ceil(brandRect.right - left + 16));
+      padLeft = Math.max(18, Math.ceil(brandRect.right - left + 14));
     } else {
-      padLeft = 160;
+      padLeft = 100;
     }
   }
-  padLeft = Math.min(padLeft, Math.max(24, Math.floor(width * 0.42)));
+  padLeft = Math.min(padLeft, Math.max(18, Math.floor(width * 0.42)));
 
   let padRight = 156;
   if (pillRect && Number(pillRect.width) > 0 && Number(pillRect.left) < stageRight) {
-    padRight = Math.max(24, Math.ceil(stageRight - pillRect.left + 14));
+    padRight = Math.max(18, Math.ceil(stageRight - pillRect.left + 12));
   } else if (Number.isFinite(Number(dockRightEdge)) && Number(dockRightEdge) > 0) {
-    padRight = Math.max(24, Math.ceil(stageRight - Number(dockRightEdge) + 120));
+    padRight = Math.max(18, Math.ceil(stageRight - Number(dockRightEdge) + 120));
   }
-  padRight = Math.min(padRight, Math.max(24, Math.floor(width * 0.42)));
+  padRight = Math.min(padRight, Math.max(24, Math.floor(width * 0.5)));
 
   const barH = Math.max(40, Math.min(72, Math.round(Number(topbarHeight) || 52)));
   const compactHeader = width - padLeft - padRight < 540;

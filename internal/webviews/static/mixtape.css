@@ -2473,6 +2473,11 @@ html.board-embed.js .frame:has(#board-root) {
   height: 100vh;
   height: 100dvh;
 }
+html.board-embed .board-top-strip {
+  min-height: var(--mx-embed-topbar-h, 52px);
+  padding-left: var(--mx-embed-pad-left, 18px);
+  padding-right: var(--mx-embed-pad-right, 18px);
+}
 .board-tactile-btn.board-new-chat-btn {
   background: var(--btn-ink-bg);
   color: var(--button-fg);
@@ -4363,6 +4368,7 @@ html:not(.js) .board-drawer-backdrop { display: none; }
     order: 2;
     width: 100%;
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     margin-left: 0;

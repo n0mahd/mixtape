@@ -1642,7 +1642,26 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       let headerPadRight = 12;
       let headerBorderRight = 0;
 
-      if (header) {
+      const homeOpen = Boolean(this.state.homeOpen);
+      if (homeOpen) {
+        const inset = document.querySelector('main[data-slot="sidebar-inset"]');
+        const insetRect = inset && this.isNodeVisible(inset) ? inset.getBoundingClientRect() : null;
+        const wrapper = document.querySelector('[data-slot="sidebar-wrapper"]');
+        const varSource = wrapper || document.documentElement;
+        const parsedBarH =
+          this.parsePxCssVar(varSource, "--workspace-topbar-height") ||
+          this.parsePxCssVar(document.documentElement, "--workspace-topbar-height");
+        barTop = insetRect ? Math.max(0, insetRect.top) : 0;
+        barLeft = insetRect ? Math.max(0, insetRect.left) : 0;
+        barRight = insetRect ? Math.min(vw, insetRect.right) : vw;
+        if (parsedBarH >= 32 && parsedBarH <= 72) {
+          barHeight = parsedBarH;
+        } else if (header) {
+          const hr = header.getBoundingClientRect();
+          if (hr.height >= 32 && hr.height <= 72) barHeight = hr.height;
+        }
+        barRect = { left: barLeft, right: barRight, top: barTop, bottom: barTop + barHeight, width: Math.max(0, barRight - barLeft), height: barHeight };
+      } else if (header) {
         const r = header.getBoundingClientRect();
         barTop = Math.max(0, r.top);
         barHeight = r.height;
@@ -1666,19 +1685,20 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       };
 
       const externalObstacles = [];
-      for (const ctrl of document.querySelectorAll(
-        '[data-workspace-titlebar-controls] button, [data-workspace-titlebar-controls] [role="button"], [data-panel-layout-controls], [data-right-panel-toggle], [data-right-panel-tabbar]',
-      )) {
-        if (header && (ctrl === header || (header.contains(ctrl) && !["fixed", "absolute"].includes(getComputedStyle(ctrl).position)))) {
+      const externalSelector = homeOpen
+        ? '[data-workspace-titlebar-controls] button, [data-workspace-titlebar-controls] [role="button"]'
+        : '[data-workspace-titlebar-controls] button, [data-workspace-titlebar-controls] [role="button"], [data-panel-layout-controls], [data-right-panel-toggle], [data-right-panel-tabbar]';
+      for (const ctrl of document.querySelectorAll(externalSelector)) {
+        if (!homeOpen && header && (ctrl === header || (header.contains(ctrl) && !["fixed", "absolute"].includes(getComputedStyle(ctrl).position)))) {
           continue;
         }
         const rect = collectRect(ctrl);
         if (rect) externalObstacles.push(rect);
       }
 
-      const reservedSlotAvailable = this.canUseHeaderFlexSlot(header);
+      const reservedSlotAvailable = !homeOpen && this.canUseHeaderFlexSlot(header);
       const headerObstacles = [];
-      if (header && !reservedSlotAvailable) {
+      if (!homeOpen && header && !reservedSlotAvailable) {
         for (const ctrl of header.querySelectorAll(
           'button, a, [role="button"], [role="tab"], ol > li, h1, h2, [data-slot="workspace-breadcrumb-text"]',
         )) {
@@ -1689,12 +1709,12 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
       const maxInset = Math.max(24, Math.floor((barRight - barLeft) * 0.4));
       let fallbackInset;
-      if (header) {
+      if (!homeOpen && header) {
         fallbackInset = Math.max(12, Math.min(headerPadRight || 12, maxInset));
       } else {
         const nativeInset = this.parsePxCssVar(document.documentElement, "--workspace-native-controls-inset");
         const controlsRight = this.parsePxCssVar(document.documentElement, "--workspace-controls-right");
-        fallbackInset = Math.max(16, Math.min(Math.max(nativeInset, controlsRight), maxInset));
+        fallbackInset = Math.max(homeOpen ? 12 : 16, Math.min(Math.max(nativeInset, controlsRight), maxInset));
       }
 
       const pillWidths = this.measurePillWidths();
@@ -1713,6 +1733,15 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         fallbackInset,
         pillHeight: pillH,
       });
+
+      if (homeOpen) {
+        const stageW = barRect ? barRect.width : vw;
+        if (stageW < 520) {
+          layout.mode = "micro";
+        } else if (stageW < 760 && layout.mode === "full") {
+          layout.mode = "compact";
+        }
+      }
 
       if (header) {
         if (layout.useFlexSlot && layout.reserveWidth > 0) {
@@ -1842,7 +1871,21 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
 
       const insetRect = inset && this.isNodeVisible(inset) ? inset.getBoundingClientRect() : null;
       const brandRect = this.homeBrandBtn ? this.homeBrandBtn.getBoundingClientRect() : null;
-      const pillRect = !this.state.open && this.pill ? this.pill.getBoundingClientRect() : null;
+      let pillRect = this._lastPillRect || null;
+      if (!this.state.open && this.pill) {
+        const measured = this.pill.getBoundingClientRect();
+        if (measured && measured.width > 0 && measured.height > 0) {
+          pillRect = {
+            left: measured.left,
+            right: measured.right,
+            top: measured.top,
+            bottom: measured.bottom,
+            width: measured.width,
+            height: measured.height,
+          };
+          this._lastPillRect = pillRect;
+        }
+      }
       const varSource = wrapper || document.documentElement;
       const topbarHeight =
         this.parsePxCssVar(varSource, "--workspace-topbar-height") ||
@@ -1868,6 +1911,22 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.homeRoot.style.setProperty("--mx-stage-topbar-h", `${layout.topbarHeight}px`);
       this.homeRoot.style.setProperty("--mx-stage-pad-left", `${layout.padLeft}px`);
       this.homeRoot.style.setProperty("--mx-stage-pad-right", `${layout.padRight}px`);
+
+      const nextInsets = {
+        padLeft: layout.padLeft,
+        padRight: layout.padRight,
+        topbarHeight: layout.topbarHeight,
+      };
+      const prevInsets = this._lastStageInsets;
+      const insetsChanged =
+        !prevInsets ||
+        prevInsets.padLeft !== nextInsets.padLeft ||
+        prevInsets.padRight !== nextInsets.padRight ||
+        prevInsets.topbarHeight !== nextInsets.topbarHeight;
+      this._lastStageInsets = nextInsets;
+      if (insetsChanged && this._boardFrameLoaded) {
+        this.postBoardInsets();
+      }
     }
 
     buildShell() {
@@ -2772,6 +2831,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.ensureBoardFrame(theme);
       if (this._boardFrameLoaded) {
         this.postToBoardFrame({ type: "mixtape-board:theme", theme });
+        this.postBoardInsets();
         this.postToBoardFrame({ type: "mixtape-board:refresh" });
       }
       this.refreshBoard({ background: Boolean(this.state.board), force: true });
@@ -2783,6 +2843,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       if (this.homeRoot) this.homeRoot.setAttribute("data-open", "false");
       if (this.homeStage) this.homeStage.classList.add("mx-hidden");
       this.updateHomeBrandUi();
+      this.scheduleDockSync();
     }
 
     toggleHome() {
@@ -3102,6 +3163,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       frame.addEventListener("load", () => {
         this._boardFrameLoaded = true;
         this.postToBoardFrame({ type: "mixtape-board:theme", theme: detectTheme() });
+        this.postBoardInsets();
       });
       this.homeFrameWrap.textContent = "";
       this.homeFrameWrap.appendChild(frame);
@@ -3123,11 +3185,28 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       } catch {}
     }
 
+    postBoardInsets() {
+      if (!this._lastStageInsets) return;
+      this.postToBoardFrame({
+        type: "mixtape-board:insets",
+        padLeft: this._lastStageInsets.padLeft,
+        padRight: this._lastStageInsets.padRight,
+        topbarHeight: this._lastStageInsets.topbarHeight,
+      });
+    }
+
     handleBoardMessage(event) {
       if (!this._boardFrame || event.source !== this._boardFrame.contentWindow) return;
       if (!this.allowedBoardOrigin(event.origin)) return;
       const msg = event.data;
       if (!msg || typeof msg !== "object" || typeof msg.type !== "string") return;
+
+      if (msg.type === "mixtape-board:ready") {
+        this._boardFrameLoaded = true;
+        this.postToBoardFrame({ type: "mixtape-board:theme", theme: detectTheme() });
+        this.postBoardInsets();
+        return;
+      }
 
       if (msg.type === "mixtape-board:new-chat") {
         this.startNewChat();
