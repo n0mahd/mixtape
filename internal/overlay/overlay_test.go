@@ -1694,6 +1694,17 @@ func TestOverlayCoreLayoutAndAssets(t *testing.T) {
 	if len(AlfaSlabOneWOFF2) == 0 {
 		t.Fatal("AlfaSlabOneWOFF2 embedded font must remain intact")
 	}
+	for _, want := range []string{"mixtape-board:insets", "mixtape-board:ready", "postBoardInsets"} {
+		if !strings.Contains(OverlayJSTemplate, want) {
+			t.Fatalf("overlay.js must include %q for embedded Work Board clearance", want)
+		}
+	}
+	if a := webviews.LookupAsset("board.js"); a == nil || !strings.Contains(string(a.Raw), "mixtape-board:insets") || !strings.Contains(string(a.Raw), "mixtape-board:ready") {
+		t.Fatal("board.js must handle mixtape-board:insets and emit mixtape-board:ready in embed mode")
+	}
+	if a := webviews.LookupAsset("mixtape.css"); a == nil || !strings.Contains(string(a.Raw), "--mx-embed-pad-right") || !strings.Contains(string(a.Raw), "--mx-embed-pad-left") {
+		t.Fatal("mixtape.css must apply --mx-embed-pad-left and --mx-embed-pad-right on html.board-embed .board-top-strip")
+	}
 	for _, forbidden := range []string{"window.", "document.", "getComputedStyle", "HTMLElement", "node:"} {
 		if strings.Contains(OverlayCoreJS, forbidden) {
 			t.Fatalf("overlay-core.js must remain DOM-free and QuickJS-pure; found %q", forbidden)
@@ -1714,7 +1725,7 @@ func TestOverlayCoreLayoutAndAssets(t *testing.T) {
 
 	testScript := `
 import assert from "node:assert/strict";
-import { computeBrandSlotLayout, computeDockPillLayout } from "./overlay-core.mjs";
+import { computeBrandSlotLayout, computeDockPillLayout, computeHomeStageLayout } from "./overlay-core.mjs";
 
 const pillWidths = { full: 132, compact: 64, micro: 36 };
 
@@ -1893,6 +1904,69 @@ const pillWidths = { full: 132, compact: 64, micro: 36 };
   assert.equal(col.mode, "collapsed");
   assert.equal(col.left, 44);
   assert.equal(col.top, 13);
+}
+
+// 9. computeHomeStageLayout: wide expanded clears pillRect by >= 12px and keeps standard left padding.
+{
+  const res = computeHomeStageLayout({
+    insetRect: { left: 240, top: 0, width: 1200, height: 900 },
+    viewportWidth: 1440,
+    viewportHeight: 900,
+    collapsed: false,
+    brandRect: { left: 12, right: 38, top: 13, width: 26, height: 26 },
+    pillRect: { left: 1280, right: 1428, top: 13, width: 148, height: 26 },
+    topbarHeight: 52,
+  });
+  assert.equal(res.left, 240);
+  assert.equal(res.width, 1200);
+  assert.equal(res.padLeft, 18);
+  assert.equal(res.padRight, 172); // 1440 - 1280 + 12
+  assert.ok(res.left + res.width - res.padRight <= 1280 - 12, "must clear pillRect.left by >= 12px");
+  assert.equal(res.topbarHeight, 52);
+}
+
+// 10. computeHomeStageLayout: collapsed sidebar clears both top-left brand button and top-right pill.
+{
+  const res = computeHomeStageLayout({
+    insetRect: { left: 0, top: 0, width: 1280, height: 800 },
+    viewportWidth: 1280,
+    viewportHeight: 800,
+    collapsed: true,
+    brandRect: { left: 44, right: 88, top: 13, width: 44, height: 26 },
+    pillRect: { left: 1120, right: 1268, top: 13, width: 148, height: 26 },
+    topbarHeight: 52,
+  });
+  assert.equal(res.padLeft, 102); // 88 - 0 + 14
+  assert.ok(res.left + res.padLeft >= 88 + 8, "must clear brandRect.right by >= 8px");
+  assert.equal(res.padRight, 172); // 1280 - 1120 + 12
+  assert.ok(res.left + res.width - res.padRight <= 1120 - 12, "must clear pillRect.left by >= 12px");
+}
+
+// 11. computeHomeStageLayout: narrow window clamps padRight safely up to 50% while guaranteeing >= 12px pill clearance.
+{
+  const res = computeHomeStageLayout({
+    insetRect: { left: 0, top: 0, width: 440, height: 800 },
+    viewportWidth: 440,
+    viewportHeight: 800,
+    collapsed: true,
+    brandRect: { left: 44, right: 70, top: 13, width: 26, height: 26 },
+    pillRect: { left: 230, right: 428, top: 13, width: 198, height: 26 },
+    topbarHeight: 52,
+  });
+  assert.equal(res.padRight, 220); // 440 - 230 + 12 = 222 clamped to floor(440 * 0.5) = 220
+  assert.equal(res.compactHeader, true);
+
+  const compactPill = computeHomeStageLayout({
+    insetRect: { left: 0, top: 0, width: 680, height: 800 },
+    viewportWidth: 680,
+    viewportHeight: 800,
+    collapsed: true,
+    brandRect: { left: 44, right: 70, top: 13, width: 26, height: 26 },
+    pillRect: { left: 604, right: 668, top: 13, width: 64, height: 26 },
+    topbarHeight: 52,
+  });
+  assert.equal(compactPill.padRight, 88); // 680 - 604 + 12
+  assert.ok(compactPill.left + compactPill.width - compactPill.padRight <= 604 - 12);
 }
 
 console.log("overlay-core layout tests passed");
