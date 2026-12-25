@@ -36,6 +36,8 @@ const (
 	TargetGrokBot MigrationTargetKind = "grokbot"
 	// TargetMuse migrates into a Muse workspace under Knowledge.
 	TargetMuse MigrationTargetKind = "muse"
+	// TargetDot prepares a Dot workspace under Knowledge for MCP-based read/import.
+	TargetDot MigrationTargetKind = "dot"
 	// TargetMixtapeGlobal promotes workspace assets into Mixtape Global Knowledge
 	// (AGENTS.md, memory/, and schema-v1 routines/).
 	TargetMixtapeGlobal MigrationTargetKind = "mixtape-global"
@@ -47,6 +49,7 @@ func AllMigrationTargetKinds() []MigrationTargetKind {
 		TargetOpenBot,
 		TargetGrokBot,
 		TargetMuse,
+		TargetDot,
 		TargetMixtapeGlobal,
 	}
 }
@@ -60,6 +63,8 @@ func ParseMigrationTargetKind(raw string) (MigrationTargetKind, error) {
 		return TargetGrokBot, nil
 	case string(TargetMuse):
 		return TargetMuse, nil
+	case string(TargetDot):
+		return TargetDot, nil
 	case string(TargetMixtapeGlobal):
 		return TargetMixtapeGlobal, nil
 	default:
@@ -70,7 +75,7 @@ func ParseMigrationTargetKind(raw string) (MigrationTargetKind, error) {
 // Valid reports whether k is a known MigrationTargetKind.
 func (k MigrationTargetKind) Valid() bool {
 	switch k {
-	case TargetOpenBot, TargetGrokBot, TargetMuse, TargetMixtapeGlobal:
+	case TargetOpenBot, TargetGrokBot, TargetMuse, TargetDot, TargetMixtapeGlobal:
 		return true
 	}
 	return false
@@ -85,6 +90,8 @@ func (k MigrationTargetKind) ID() string {
 		return "grokbot"
 	case TargetMuse:
 		return "muse"
+	case TargetDot:
+		return "dot"
 	case TargetMixtapeGlobal:
 		return "mixtape-global"
 	}
@@ -103,6 +110,8 @@ func (k MigrationTargetKind) DisplayName() string {
 		return "GrokBot"
 	case TargetMuse:
 		return "Muse"
+	case TargetDot:
+		return "Dot"
 	case TargetMixtapeGlobal:
 		return "Mixtape Global"
 	}
@@ -118,6 +127,8 @@ func (k MigrationTargetKind) ProviderKind() (ProviderKind, bool) {
 		return ProviderGrokBot, true
 	case TargetMuse:
 		return ProviderMuse, true
+	case TargetDot:
+		return ProviderDot, true
 	case TargetMixtapeGlobal:
 		return "", false
 	}
@@ -415,7 +426,7 @@ func PlanMigration(
 	tracker := newRelPathCollisionTracker()
 
 	switch resolvedTarget.Kind {
-	case TargetOpenBot, TargetGrokBot, TargetMuse:
+	case TargetOpenBot, TargetGrokBot, TargetMuse, TargetDot:
 		if err := planAgentWorkspaceMigration(&plan, tracker, source, resolvedTarget, cats); err != nil {
 			return MigrationPlan{}, err
 		}
@@ -462,6 +473,11 @@ func planAgentWorkspaceMigration(
 	}
 
 	sameProvider := source.Config.Provider == targetProv
+	if targetProv == ProviderDot {
+		note := "Dot is cloud-coordinated over MCP (no direct hub push); connect Dot to Mixtape's Remote MCP URL and ask Dot to read this workspace via read_agent_workspace."
+		plan.Warnings = append(plan.Warnings, note)
+		plan.RelinkNotices = append(plan.RelinkNotices, note)
+	}
 
 	if cats.Instructions && source.Instructions != nil {
 		body := string(source.Instructions.Body.Raw())
@@ -474,7 +490,14 @@ func planAgentWorkspaceMigration(
 			bucket := CompatAdapted
 			summary := fmt.Sprintf("Adapted agent instructions from %s into %s workspace instructions.",
 				source.Config.Provider.DisplayName(), targetProv.DisplayName())
-			if sameProvider {
+			if targetProv == ProviderDot {
+				if sameProvider {
+					bucket = CompatExact
+					summary = "Copied Dot instructions into the target workspace; Dot can read them over Mixtape MCP."
+				} else {
+					summary = fmt.Sprintf("Prepared %s instructions as Markdown for Dot to read over Mixtape MCP (read_agent_workspace).", source.Config.Provider.DisplayName())
+				}
+			} else if sameProvider {
 				bucket = CompatExact
 				summary = fmt.Sprintf("Copied agent instructions directly into %s workspace.", targetProv.DisplayName())
 			}
@@ -557,13 +580,18 @@ func planAgentWorkspaceMigration(
 			if added {
 				bucket := CompatAdapted
 				summary := fmt.Sprintf("Saved routine as reference Markdown because %s does not run scheduled routines natively.", targetProv.DisplayName())
-				if targetProv == ProviderOpenBot {
+				switch targetProv {
+				case ProviderOpenBot:
 					if sameProvider {
 						bucket = CompatExact
 						summary = "Copied OpenBot routine definition into the target workspace."
 					} else {
 						summary = "Adapted routine Markdown for the OpenBot workspace."
 					}
+				case ProviderDot:
+					summary = "Saved routine as Markdown for Dot to read via Mixtape MCP and recreate as a Dot routine."
+				case ProviderGrokBot, ProviderMuse:
+					// Keep default reference Markdown summary.
 				}
 				plan.Compatibility = append(plan.Compatibility, CompatibilityItem{
 					Bucket:     bucket,

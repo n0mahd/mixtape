@@ -20,6 +20,7 @@ import (
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
+	"github.com/n0mahd/mixtape/internal/core/scan"
 	"github.com/n0mahd/mixtape/internal/core/secret"
 	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/gateway"
@@ -220,6 +221,9 @@ func (s *State) applyAgentPullSnapshotLocked(
 	view, found := loadWorkspaceViewBySlug(s.Sources.Knowledge, slug)
 	if !found {
 		return AgentSyncResponse{}, http.StatusNotFound, fmt.Sprintf("Agent workspace %q is not configured on this hub.", slug)
+	}
+	if view.Config.Provider == coreagents.ProviderDot {
+		return AgentSyncResponse{}, http.StatusBadRequest, "Dot workspaces sync via MCP (backup_agent_workspace) rather than paired-machine pull sync."
 	}
 
 	if snap.Provider == "" {
@@ -1502,6 +1506,9 @@ func (s *State) ProbeRemoteAgents(
 		}
 		prov = parsed
 	}
+	if prov == coreagents.ProviderDot {
+		return AgentProbeResult{}, http.StatusBadRequest, "Dot connects to Mixtape over MCP and does not support remote probing or polling."
+	}
 	endpoint := strings.TrimSpace(rawEndpoint)
 	if err := coreagents.ValidateEndpointWithOptions(endpoint, allowTailnet); err != nil {
 		return AgentProbeResult{}, http.StatusBadRequest, err.Error()
@@ -1857,6 +1864,9 @@ func (s *State) SyncRemoteAgentWorkspace(ctx context.Context, slug kernel.Slug) 
 	if !found {
 		return AgentSyncResponse{}, http.StatusNotFound, fmt.Sprintf("Agent workspace %q is not configured on this hub.", slug)
 	}
+	if view.Config.Provider == coreagents.ProviderDot {
+		return AgentSyncResponse{}, http.StatusBadRequest, "Dot workspaces sync via MCP push (backup_agent_workspace) and cannot be pulled remotely."
+	}
 	if strings.TrimSpace(view.Config.Endpoint) == "" {
 		return AgentSyncResponse{}, http.StatusBadRequest, fmt.Sprintf("Agent workspace %q has no remote endpoint configured.", slug)
 	}
@@ -1988,4 +1998,466 @@ func (s *State) toolPreviewAgentMigration(args map[string]any) ToolOutcome {
 		return toolErr("invalid input", pErr.Error())
 	}
 	return toolOK(migrationPlanSummaryMap(plan))
+}
+
+const maxMCPBackupTotalBytes = 8 << 20
+
+type backupWorkspaceFile struct {
+	RelPath string
+	Kind    coreagents.WorkspaceFileKind
+	Content string
+	SHA256  string
+}
+
+type backupScannerWarning struct {
+	File   string `json:"file"`
+	Line   int    `json:"line"`
+	Label  string `json:"label"`
+	Reason string `json:"reason"`
+}
+
+func parseBackupFilesArg(args map[string]any) ([]backupWorkspaceFile, []backupScannerWarning, string, string) {
+	raw, exists := args["files"]
+	if !exists || raw == nil {
+		return nil, nil, "invalid input", "`files` is required and must be a non-empty array of { path, content } objects."
+	}
+	items, ok := raw.([]any)
+	if !ok {
+		return nil, nil, "invalid input", "`files` must be an array of { path, content } objects."
+	}
+	if len(items) == 0 {
+		return nil, nil, "invalid input", "`files` must contain at least one Markdown file."
+	}
+	if len(items) > coreagents.MaxFilesPerWorkspace {
+		return nil, nil, "invalid input", fmt.Sprintf("`files` exceeds maximum of %d files per workspace.", coreagents.MaxFilesPerWorkspace)
+	}
+
+	files := make([]backupWorkspaceFile, 0, len(items))
+	seenExact := make(map[string]struct{}, len(items))
+	seenFolded := make(map[string]string, len(items))
+	seenDirs := make(map[string]string)
+	var totalBytes int64
+	var warnings []backupScannerWarning
+
+	for idx, it := range items {
+		obj, ook := it.(map[string]any)
+		if !ook {
+			return nil, nil, "invalid input", fmt.Sprintf("files[%d] must be an object with string path and content.", idx)
+		}
+		for k := range obj {
+			if k != "path" && k != "content" {
+				return nil, nil, "invalid input", fmt.Sprintf("files[%d] contains unexpected property %q.", idx, k)
+			}
+		}
+		relPath, pok := obj["path"].(string)
+		content, cok := obj["content"].(string)
+		if !pok || !cok {
+			return nil, nil, "invalid input", fmt.Sprintf("files[%d] must include string path and content.", idx)
+		}
+		if err := coreagents.ValidateMCPBackupRelPath(relPath); err != nil {
+			return nil, nil, "invalid input", err.Error()
+		}
+		if _, dup := seenExact[relPath]; dup {
+			return nil, nil, "invalid input", fmt.Sprintf("duplicate file path %q in backup payload.", relPath)
+		}
+		lower := strings.ToLower(relPath)
+		if other, col := seenFolded[lower]; col {
+			return nil, nil, "invalid input", fmt.Sprintf("colliding paths %q and %q differ only in case.", relPath, other)
+		}
+		if dir, col := seenDirs[lower]; col {
+			return nil, nil, "invalid input", fmt.Sprintf("path %q collides with directory %q.", relPath, dir)
+		}
+		for i := range len(relPath) {
+			if relPath[i] != '/' {
+				continue
+			}
+			dir := relPath[:i]
+			dirKey := strings.ToLower(dir)
+			if file, col := seenFolded[dirKey]; col {
+				return nil, nil, "invalid input", fmt.Sprintf("directory %q collides with file %q.", dir, file)
+			}
+			if existingDir, col := seenDirs[dirKey]; col && existingDir != dir {
+				return nil, nil, "invalid input", fmt.Sprintf("directories %q and %q differ only in case.", dir, existingDir)
+			}
+			seenDirs[dirKey] = dir
+		}
+		seenExact[relPath] = struct{}{}
+		seenFolded[lower] = relPath
+
+		if len(content) > coreagents.MaxFileBytes {
+			return nil, nil, "invalid input", fmt.Sprintf("%s exceeds maximum size of %d bytes.", relPath, coreagents.MaxFileBytes)
+		}
+		if !utf8.ValidString(content) {
+			return nil, nil, "invalid input", fmt.Sprintf("%s must be valid UTF-8.", relPath)
+		}
+		if strings.ContainsRune(content, 0) {
+			return nil, nil, "invalid input", fmt.Sprintf("%s cannot contain NUL bytes.", relPath)
+		}
+		totalBytes += int64(len(content))
+		if totalBytes > maxMCPBackupTotalBytes {
+			return nil, nil, "invalid input", fmt.Sprintf("backup payload exceeds maximum total size of %d bytes.", maxMCPBackupTotalBytes)
+		}
+
+		// Strict zero-secrets gate before writing anything to disk or git.
+		// Never echo or log secret values — report only the offending relative path and line.
+		if line, hasSecret := secret.FirstLine(content); hasSecret {
+			return nil, nil, "secret refused", fmt.Sprintf(
+				"Refused backup: %s contains secret-shaped content on line %d. Remove secrets before backing up to Mixtape git.",
+				relPath, line,
+			)
+		}
+		flags := scan.Scan(content, scan.FormatMarkdown)
+		for _, fl := range flags {
+			if fl.Label == scan.LabelSecret {
+				return nil, nil, "secret refused", fmt.Sprintf(
+					"Refused backup: %s contains secret-shaped content on line %d. Remove secrets before backing up to Mixtape git.",
+					relPath, fl.Line,
+				)
+			}
+			warnings = append(warnings, backupScannerWarning{
+				File:   relPath,
+				Line:   fl.Line,
+				Label:  fl.Label,
+				Reason: fl.Reason,
+			})
+		}
+
+		kind, kErr := coreagents.ClassifyWorkspacePath(relPath)
+		if kErr != nil {
+			return nil, nil, "invalid input", kErr.Error()
+		}
+		files = append(files, backupWorkspaceFile{
+			RelPath: relPath,
+			Kind:    kind,
+			Content: content,
+			SHA256:  coreagents.ContentSHA256(content),
+		})
+	}
+
+	slices.SortFunc(files, func(a, b backupWorkspaceFile) int {
+		return cmp.Compare(a.RelPath, b.RelPath)
+	})
+	return files, warnings, "", ""
+}
+
+func checkBackupExistingCollisions(submitted []backupWorkspaceFile, keptExisting []string) error {
+	if len(keptExisting) == 0 {
+		return nil
+	}
+	keptFolded := make(map[string]string, len(keptExisting))
+	keptDirs := make(map[string]string)
+	for _, p := range keptExisting {
+		keptFolded[strings.ToLower(p)] = p
+		for i := range len(p) {
+			if p[i] != '/' {
+				continue
+			}
+			dir := p[:i]
+			keptDirs[strings.ToLower(dir)] = dir
+		}
+	}
+	for _, f := range submitted {
+		lower := strings.ToLower(f.RelPath)
+		if other, ok := keptFolded[lower]; ok && other != f.RelPath {
+			return fmt.Errorf("path %q collides in case with existing workspace file %q", f.RelPath, other)
+		}
+		if dir, ok := keptDirs[lower]; ok {
+			return fmt.Errorf("path %q collides with existing directory %q", f.RelPath, dir)
+		}
+		for i := range len(f.RelPath) {
+			if f.RelPath[i] != '/' {
+				continue
+			}
+			dir := f.RelPath[:i]
+			dirKey := strings.ToLower(dir)
+			if file, ok := keptFolded[dirKey]; ok {
+				return fmt.Errorf("directory %q collides with existing file %q", dir, file)
+			}
+			if otherDir, ok := keptDirs[dirKey]; ok && otherDir != dir {
+				return fmt.Errorf("directory %q collides in case with existing directory %q", dir, otherDir)
+			}
+		}
+	}
+	return nil
+}
+
+// toolBackupAgentWorkspace implements the write-scoped Core MCP tool
+// `backup_agent_workspace` for OpenAI Dot MCP push backups.
+func (s *State) toolBackupAgentWorkspace(machine string, args map[string]any) ToolOutcome {
+	if s.Writer == nil {
+		return toolErr("read-only", "This hub is read-only.")
+	}
+
+	slug, err := kernel.NewSlug(strings.TrimSpace(strArg(args, "slug")))
+	if err != nil {
+		return toolErr("invalid input", "Agent workspace slug must be lowercase a-z, 0-9, and single hyphens.")
+	}
+
+	var (
+		hasDisplayName bool
+		displayName    string
+	)
+	if rawDN, exists := args["display_name"]; exists && rawDN != nil {
+		dn, ok := rawDN.(string)
+		if !ok {
+			return toolErr("invalid input", "`display_name` must be a string.")
+		}
+		displayName = strings.TrimSpace(dn)
+		hasDisplayName = displayName != ""
+	}
+
+	replaceMissing := false
+	if rawRM, exists := args["replace_missing"]; exists && rawRM != nil {
+		rm, ok := rawRM.(bool)
+		if !ok {
+			return toolErr("invalid input", "`replace_missing` must be a boolean.")
+		}
+		replaceMissing = rm
+	}
+
+	// Validate all submitted files and enforce strict secret refusal BEFORE
+	// touching disk or git.
+	submitted, scannerWarnings, errReason, errMsg := parseBackupFilesArg(args)
+	if errMsg != "" {
+		return toolErr(errReason, errMsg)
+	}
+
+	unlock := s.lockAgentWorkspace(slug)
+	defer unlock()
+
+	dirExists := workspaceDirExists(s.Sources.Knowledge, slug)
+	existingView, loaded := loadWorkspaceViewBySlug(s.Sources.Knowledge, slug)
+	if dirExists && !loaded {
+		return toolErr("workspace conflict", fmt.Sprintf("Agent workspace %q already exists on disk with an unreadable workspace.toml and cannot be overwritten.", slug))
+	}
+	if loaded && existingView.Config.Provider != coreagents.ProviderDot {
+		return toolErr("provider mismatch", fmt.Sprintf(
+			"Refused backup: workspace %q belongs to %s; backup_agent_workspace only writes Dot workspaces and never overwrites another platform.",
+			slug, existingView.Config.Provider.DisplayName(),
+		))
+	}
+
+	created := !loaded
+	var cfg coreagents.WorkspaceConfig
+	cfgChanged := false
+	if created {
+		cfg = coreagents.WorkspaceConfig{
+			Slug:        slug,
+			Provider:    coreagents.ProviderDot,
+			DisplayName: displayName,
+			Mode:        coreagents.SyncModeBackup,
+		}
+		cfgChanged = true
+	} else {
+		cfg = existingView.Config
+		if hasDisplayName && displayName != cfg.DisplayName {
+			cfg.DisplayName = displayName
+			cfgChanged = true
+		}
+	}
+	if valErr := cfg.Validate(); valErr != nil {
+		return toolErr("invalid input", valErr.Error())
+	}
+	var formattedCfg string
+	if cfgChanged {
+		var fmtErr error
+		formattedCfg, fmtErr = coreagents.FormatWorkspaceConfig(cfg)
+		if fmtErr != nil {
+			return toolErr("invalid input", fmtErr.Error())
+		}
+	}
+
+	submittedSet := make(map[string]struct{}, len(submitted))
+	for _, f := range submitted {
+		submittedSet[f.RelPath] = struct{}{}
+	}
+
+	var (
+		removePaths  []string
+		keptExisting []string
+	)
+	if loaded {
+		for _, ef := range workspaceViewAllFiles(&existingView) {
+			if _, inBatch := submittedSet[ef.RelPath]; inBatch {
+				continue
+			}
+			if replaceMissing {
+				removePaths = append(removePaths, ef.RelPath)
+			} else {
+				keptExisting = append(keptExisting, ef.RelPath)
+			}
+		}
+		slices.Sort(removePaths)
+	}
+
+	if err := checkBackupExistingCollisions(submitted, keptExisting); err != nil {
+		return toolErr("invalid input", err.Error())
+	}
+	if len(keptExisting)+len(submitted) > coreagents.MaxFilesPerWorkspace {
+		return toolErr("invalid input", fmt.Sprintf(
+			"backup would leave %d files in workspace %q (limit %d).",
+			len(keptExisting)+len(submitted), slug, coreagents.MaxFilesPerWorkspace,
+		))
+	}
+
+	wsRelDir := path.Join(coreagents.WorkspacesDir, string(slug))
+	relRepoPaths := make([]string, 0, len(submitted)+len(removePaths)+1)
+	if cfgChanged {
+		relRepoPaths = append(relRepoPaths, path.Join(wsRelDir, coreagents.WorkspaceConfigFile))
+	}
+	writtenPaths := make([]string, 0, len(submitted))
+	for _, f := range submitted {
+		writtenPaths = append(writtenPaths, f.RelPath)
+		relRepoPaths = append(relRepoPaths, path.Join(wsRelDir, f.RelPath))
+	}
+	for _, rem := range removePaths {
+		relRepoPaths = append(relRepoPaths, path.Join(wsRelDir, rem))
+	}
+
+	commitTitle := fmt.Sprintf("Back up %s Dot workspace (%d files)", slug, len(submitted))
+	if created {
+		commitTitle = fmt.Sprintf("Create and back up %s Dot workspace (%d files)", slug, len(submitted))
+	} else if len(removePaths) > 0 {
+		commitTitle = fmt.Sprintf("Back up %s Dot workspace (%d files, removed %d)", slug, len(submitted), len(removePaths))
+	}
+	repos := []store.RepoChange{{
+		Kind:    catalog.RepoKnowledge{},
+		Root:    s.Sources.Knowledge,
+		Paths:   relRepoPaths,
+		Message: commitTitle,
+	}}
+
+	outcome, changeErr := CommitAs(s, AgentActor(machine), repos, func() error {
+		kRoot, openErr := safefs.OpenRootNoSymlinkAncestors(s.Sources.Knowledge)
+		if openErr != nil {
+			return openErr
+		}
+		defer func() { ignoreErr(kRoot.Close()) }()
+
+		if mkErr := ensureSubdirsNoSymlink(kRoot, wsRelDir); mkErr != nil {
+			return mkErr
+		}
+		if cfgChanged {
+			relCfg := path.Join(wsRelDir, coreagents.WorkspaceConfigFile)
+			if wErr := safefs.WriteAtomic(kRoot.Raw(), relCfg, []byte(formattedCfg), 0o644); wErr != nil {
+				return wErr
+			}
+		}
+
+		wsRoot, wsErr := safefs.OpenRootNoSymlinkAncestors(filepath.Join(s.Sources.Knowledge, wsRelDir))
+		if wsErr != nil {
+			return wsErr
+		}
+		defer func() { ignoreErr(wsRoot.Close()) }()
+
+		for _, f := range submitted {
+			if dir := path.Dir(f.RelPath); dir != "." && dir != "" {
+				if mkErr := ensureSubdirsNoSymlink(wsRoot, dir); mkErr != nil {
+					return mkErr
+				}
+			}
+			if wErr := safefs.WriteAtomic(wsRoot.Raw(), f.RelPath, []byte(f.Content), 0o644); wErr != nil {
+				return wErr
+			}
+		}
+		for _, rem := range removePaths {
+			if dir := path.Dir(rem); dir != "." && dir != "" {
+				if chkErr := verifySubdirsNoSymlink(wsRoot, dir); chkErr != nil {
+					return chkErr
+				}
+			}
+			info, lErr := wsRoot.Lstat(rem)
+			if lErr != nil {
+				if errors.Is(lErr, os.ErrNotExist) {
+					continue
+				}
+				return lErr
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("%w: %s", safefs.ErrSymlink, rem)
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("%w: %s", safefs.ErrNotRegular, rem)
+			}
+			if rmErr := wsRoot.Remove(rem); rmErr != nil {
+				return rmErr
+			}
+		}
+		return nil
+	})
+	if changeErr != nil {
+		return toolErr("commit failed", changeErr.Error())
+	}
+
+	now := int64(nowUnix()) //nolint:gosec // current Unix timestamp fits int64
+	if s.AgentStates != nil {
+		nextState, hasState, loadErr := s.AgentStates.Load(slug)
+		if loadErr != nil || !hasState {
+			nextState = coreagents.SyncState{
+				Slug:     slug,
+				Provider: coreagents.ProviderDot,
+				Files:    make(map[string]coreagents.FileSyncEntry),
+			}
+		}
+		if nextState.Files == nil {
+			nextState.Files = make(map[string]coreagents.FileSyncEntry)
+		}
+		for _, rem := range removePaths {
+			delete(nextState.Files, rem)
+		}
+		for _, f := range submitted {
+			nextState.Files[f.RelPath] = coreagents.FileSyncEntry{
+				RelPath:       f.RelPath,
+				Kind:          f.Kind,
+				BaseSHA256:    f.SHA256,
+				LastSyncedAt:  now,
+				RemoteRemoved: false,
+			}
+		}
+		nextState.Provider = coreagents.ProviderDot
+		nextState.LastSyncAt = now
+		nextState.LastError = ""
+		nextState.Conflicts = nil
+		if saveErr := s.AgentStates.Save(nextState); saveErr != nil {
+			return toolErr("state save failed", "Committed workspace backup to git, but failed to save sync metadata.")
+		}
+	}
+
+	// Bump snapshot and UI event generations after saving AgentStates so /agents
+	// HTML micro-caches reflect the updated backup timestamp immediately.
+	s.Invalidate()
+	if outcome.Committed && s.Writer.Delegation != nil && s.Writer.Delegation.IsActive(nowUnix()) {
+		NudgeSync(s)
+	}
+
+	hubURL := "/agents/" + string(slug)
+	if origin := strings.TrimRight(s.Writer.Origin, "/"); origin != "" {
+		hubURL = origin + hubURL
+	}
+	var commitSHA any
+	if outcome.Committed && outcome.SHA != "" {
+		commitSHA = outcome.SHA
+	}
+	resp := map[string]any{
+		"ok":              true,
+		"slug":            string(slug),
+		"provider":        coreagents.ProviderDot.ID(),
+		"display_name":    cfg.EffectiveDisplayName(),
+		"created":         created,
+		"committed":       outcome.Committed,
+		"commit_sha":      commitSHA,
+		"written":         len(submitted),
+		"removed":         len(removePaths),
+		"replace_missing": replaceMissing,
+		"file_count":      len(keptExisting) + len(submitted),
+		"files":           writtenPaths,
+		"hub_url":         hubURL,
+	}
+	if len(removePaths) > 0 {
+		resp["removed_files"] = removePaths
+	}
+	if len(scannerWarnings) > 0 {
+		resp["scanner_warnings"] = scannerWarnings
+	}
+	return toolOK(resp)
 }

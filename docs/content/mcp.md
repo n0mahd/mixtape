@@ -184,11 +184,11 @@ The **MCP** page lists unmanaged servers found in your agents' configs on the hu
 
 ## Remote MCP for cloud chat apps (`/mcp` over OAuth 2.1)
 
-Cloud and desktop chat apps that support Remote MCP over OAuth 2.1 — such as **ChatGPT Desktop (Work)** and **Claude Desktop (Enterprise)** — can connect privately to your Mixtape hub over HTTPS (for example via Cloudflare Tunnel or `mxtp relay`):
+Cloud and desktop chat apps and cloud agents that support Remote MCP over OAuth 2.1 — such as **OpenAI Dot**, **ChatGPT Desktop (Work)**, and **Claude Desktop (Enterprise)** — can connect privately to your Mixtape hub over HTTPS (for example via Cloudflare Tunnel or `mxtp relay`):
 
-1. Open **Settings → Connected apps (Remote MCP)** on your hub and click **Copy URL** to copy `<hub>/mcp`.
-2. In ChatGPT or Claude, add a new Custom MCP / Connector with that URL. The app automatically discovers OAuth metadata (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`) and registers itself via RFC 7591 (`/oauth/register`).
+1. Open **Settings → Connected apps (Remote MCP)** (or **Agents → Connect agent → Dot (OpenAI)**) on your hub and click **Copy URL** to copy `<hub>/mcp`.
+2. In Dot, ChatGPT, or Claude, add a new Custom MCP / Connector with that URL. The app automatically discovers OAuth metadata (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`) and registers itself via RFC 7591 (`/oauth/register`).
 3. Sign in with your **Hub passkey** when prompted, choose **Read & write** (`mixtape:read mixtape:write`) or **Read only** (`mixtape:read`), and click **Allow**.
 4. Revoke access anytime with one click in **Settings → Connected apps**.
 
-Connected apps see the built-in Mixtape MCP tools, `prompts/list` + `prompts/get` (enabled global skills), and `resources/list` + `resources/read` (`mixtape://instructions/global`, `mixtape://skills/<name>`, `mixtape://memory/<name>`). When **Read only** is selected, write tools are hidden from `tools/list` and refused by `tools/call`. Every call is logged in **MCP → Activity log** under `oauth:<app-name>` without arguments, content, or tokens.
+Connected apps see the built-in Mixtape MCP tools (including [`backup_agent_workspace`](/mcp-tools/#backupagentworkspace) for OpenAI Dot backups when **Read & write** is granted), `prompts/list` + `prompts/get` (enabled global skills), and `resources/list` + `resources/read` (`mixtape://instructions/global`, `mixtape://skills/<name>`, `mixtape://memory/<name>`). When **Read only** is selected, write tools are hidden from `tools/list` and refused by `tools/call`. Every call is logged in **MCP → Activity log** under `oauth:<app-name>` without arguments, content, or tokens.

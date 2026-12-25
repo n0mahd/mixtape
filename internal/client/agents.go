@@ -315,6 +315,8 @@ func syncOneAgentEntryWithPaths(
 			ShareSkillDir: shareDir,
 			Machine:       cfg.Machine,
 		})
+	case coreagents.ProviderDot:
+		return AgentSyncResult{}, errors.New("dot workspaces sync via MCP (backup_agent_workspace) and cannot be pulled by the local collector")
 	}
 	if err != nil {
 		return AgentSyncResult{}, err
@@ -576,6 +578,9 @@ func discoverSyncedAgentEntries(paths Paths, cfg Config) []AgentSyncEntry {
 				museChecked = true
 			}
 			dataDir = museDir
+		case coreagents.ProviderDot:
+			// Dot is cloud-coordinated via MCP push (CanPull: false); never poll locally.
+			continue
 		default:
 			continue
 		}
@@ -763,6 +768,9 @@ func mergeAgentSyncEntries(explicit, discovered []AgentSyncEntry) []AgentSyncEnt
 // entries are never eligible for push.
 func hasOptInPushEntries(entries []AgentSyncEntry) bool {
 	for _, e := range entries {
+		if strings.EqualFold(strings.TrimSpace(e.Provider), coreagents.ProviderDot.ID()) {
+			continue
+		}
 		if e.AllowPush {
 			return true
 		}
@@ -952,6 +960,8 @@ func applyOnePendingAgentPush(
 			BackupDir:    backupDir,
 		}
 		applyErr = prov.Push(ctx, wsCfg, nil, push.Files)
+	case coreagents.ProviderDot:
+		return ackFailure("refused push: dot workspaces use MCP push backups and do not support local push")
 	default:
 		return ackFailure("refused push: unsupported local push provider")
 	}
@@ -1134,6 +1144,8 @@ func syncAgentNativeSkills(
 				continue
 			}
 			providerRoot = dataDir
+		case coreagents.ProviderDot:
+			continue
 		default:
 			continue
 		}
@@ -1232,6 +1244,10 @@ func runAgentSyncLoopWith(ctx context.Context, paths Paths, httpClient *HubHTTPC
 		for _, entry := range entries {
 			if ctx.Err() != nil {
 				return
+			}
+			if strings.EqualFold(strings.TrimSpace(entry.Provider), coreagents.ProviderDot.ID()) {
+				// Dot uses MCP push backups (CanPull: false); never poll locally.
+				continue
 			}
 			if due, exists := nextRun[entry.Slug]; exists && now.Before(due) {
 				continue

@@ -61,6 +61,10 @@
       add("path", { d: "M12 2.4 12.9 4.5 15 5.4 12.9 6.3 12 8.4 11.1 6.3 9 5.4 11.1 4.5 12 2.4Z", fill: "currentColor", stroke: "none" });
       add("path", { d: "M4.5 20v-6.5a3.75 3.75 0 0 1 7.5 0V20" });
       add("path", { d: "M12 13.5a3.75 3.75 0 0 1 7.5 0V20" });
+    } else if (name === "dot") {
+      add("circle", { cx: "12", cy: "12", r: "8.5" });
+      add("circle", { cx: "12", cy: "12", r: "3.4", fill: "currentColor", stroke: "none" });
+      add("circle", { cx: "18.6", cy: "5.4", r: "1.5", fill: "currentColor", stroke: "none" });
     } else if (name === "agent") {
       add("path", { d: "M12 2.5 20 7v10l-8 4.5L4 17V7l8-4.5Z" });
       add("path", { d: "M12 8.2 13.4 10.6 15.8 12l-2.4 1.4L12 15.8l-1.4-2.4L8.2 12l2.4-1.4L12 8.2Z" });
@@ -108,6 +112,7 @@
     if (id === "openbot") return "OpenBot";
     if (id === "grokbot") return "GrokBot";
     if (id === "muse") return "Muse";
+    if (id === "dot") return "Dot";
     return id || "Agent";
   }
 
@@ -115,6 +120,7 @@
     if (id === "openbot") return "Another OpenBot";
     if (id === "grokbot") return "GrokBot";
     if (id === "muse") return "Muse";
+    if (id === "dot") return "Dot";
     if (id === "mixtape-global") return "Mixtape Global";
     return id || "Destination";
   }
@@ -794,6 +800,7 @@
         { id: "grokbot", title: "GrokBot", desc: "Copy into a GrokBot workspace", icon: "grokbot" },
         { id: "muse", title: "Muse", desc: "Copy into a Muse workspace", icon: "muse" },
         { id: "openbot", title: "Another OpenBot", desc: "Clone into a new OpenBot workspace", icon: "openbot" },
+        { id: "dot", title: "Dot (OpenAI)", desc: "Prepare workspace for Dot over MCP", icon: "dot" },
         { id: "mixtape-global", title: "Mixtape Global", desc: "Share with Claude, Codex & Antigravity", icon: "globe" }
       ];
       for (var d = 0; d < dests.length; d++) {
@@ -1405,9 +1412,61 @@
   }
 
   // -------------------------------------------------------------------------
+  // Connect Agent Form: Dot MCP panel toggle & live prompt sync
+  // -------------------------------------------------------------------------
+  function buildDotPrompt(slug, displayName) {
+    var s = (slug || "").trim() || "dot-main";
+    var dn = (displayName || "").trim();
+    var nameClause = dn ? (" with display_name " + JSON.stringify(dn)) : "";
+    return "Back up my Dot workspace to Mixtape by calling backup_agent_workspace with slug " +
+      JSON.stringify(s) + nameClause +
+      ". Include INSTRUCTIONS.md, memory/*.md notes, routines/*.md summaries, skills.md, and mcp-servers.md. Never include API keys, tokens, passwords, or private keys.";
+  }
+
+  function syncConnectFormProvider(form) {
+    if (!form) return;
+    var checked = form.querySelector('input[data-connect-provider]:checked');
+    if (!checked) return;
+    var isDot = checked.value === "dot";
+    var dotPanel = form.querySelector("[data-connect-dot-panel]");
+    var pullFields = form.querySelector("[data-connect-pull-fields]");
+    if (dotPanel) dotPanel.hidden = !isDot;
+    if (pullFields) pullFields.hidden = isDot;
+    var slugIn = form.querySelector("[data-connect-slug]");
+    var nameIn = form.querySelector("[data-connect-display-name]");
+    if (slugIn) slugIn.placeholder = isDot ? "dot-main" : "openbot-ops";
+    if (nameIn) nameIn.placeholder = isDot ? "Dot · Personal" : "OpenBot · Ops";
+    var submitBtn = form.querySelector("[data-connect-submit]");
+    if (submitBtn) submitBtn.textContent = isDot ? "Register Dot workspace" : "Connect agent";
+    syncDotPrompt(form);
+  }
+
+  function syncDotPrompt(form) {
+    if (!form) return;
+    var pre = form.querySelector("[data-dot-prompt-pre]");
+    var copyBtn = form.querySelector("[data-dot-prompt-copy]");
+    if (!pre && !copyBtn) return;
+    var slugIn = form.querySelector("[data-connect-slug]");
+    var nameIn = form.querySelector("[data-connect-display-name]");
+    var prompt = buildDotPrompt(slugIn ? slugIn.value : "", nameIn ? nameIn.value : "");
+    if (pre) pre.textContent = prompt;
+    if (copyBtn) copyBtn.setAttribute("data-copy", prompt);
+  }
+
+  function initConnectForm() {
+    var form = document.querySelector("#connect-agent form");
+    if (form) syncConnectFormProvider(form);
+  }
+
+  // -------------------------------------------------------------------------
   // Delegated Event Handlers (survive live-refresh DOM swaps)
   // -------------------------------------------------------------------------
   document.addEventListener("change", function (ev) {
+    var provRadio = ev.target && ev.target.closest ? ev.target.closest("[data-connect-provider]") : null;
+    if (provRadio) {
+      syncConnectFormProvider(provRadio.closest("form"));
+      return;
+    }
     var cb = ev.target && ev.target.closest ? ev.target.closest("[data-discover-check]") : null;
     if (cb) {
       var form = cb.closest("[data-discovery-form]");
@@ -1421,6 +1480,14 @@
         if (skillCb.checked) skillRow.classList.add("checked");
         else skillRow.classList.remove("checked");
       }
+    }
+  });
+
+  document.addEventListener("input", function (ev) {
+    var t = ev.target;
+    if (!t || !t.matches) return;
+    if (t.matches("[data-connect-slug], [data-connect-display-name]")) {
+      syncDotPrompt(t.closest("form"));
     }
   });
 
@@ -1511,12 +1578,18 @@
     migState.open = false;
     pushState.open = false;
     initDiscoveryCards();
+    initConnectForm();
+  }
+
+  function initAgentsPage() {
+    initDiscoveryCards();
+    initConnectForm();
   }
 
   if (document.readyState === "loading") {
-    document.addEventListener("DOMContentLoaded", initDiscoveryCards);
+    document.addEventListener("DOMContentLoaded", initAgentsPage);
   } else {
-    initDiscoveryCards();
+    initAgentsPage();
   }
   document.addEventListener("mixtape:pjax", onAgentsPjax);
 })();

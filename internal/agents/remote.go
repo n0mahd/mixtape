@@ -305,6 +305,9 @@ func (p *RemoteProvider) Kind() coreagents.ProviderKind {
 
 // Capabilities implements coreagents.Provider.
 func (p *RemoteProvider) Capabilities() coreagents.ProviderCapabilities {
+	if p != nil && p.ProviderKind == coreagents.ProviderDot {
+		return coreagents.ProviderCapabilities{CanPull: false, CanPush: false}
+	}
 	return coreagents.ProviderCapabilities{CanPull: true, CanPush: true}
 }
 
@@ -479,6 +482,9 @@ func (p *RemoteProvider) Discover(
 	cfg coreagents.WorkspaceConfig,
 	auth *kernel.SecretString,
 ) ([]coreagents.DiscoveredAgent, error) {
+	if p.effectiveProvider(cfg) == coreagents.ProviderDot {
+		return nil, ErrPullUnsupported
+	}
 	base, err := normalizeRemoteBase(cfg)
 	if err != nil {
 		return nil, err
@@ -630,6 +636,9 @@ func (p *RemoteProvider) Fetch(
 	cfg coreagents.WorkspaceConfig,
 	auth *kernel.SecretString,
 ) (coreagents.RemoteSnapshot, error) {
+	if p.effectiveProvider(cfg) == coreagents.ProviderDot {
+		return coreagents.RemoteSnapshot{}, ErrPullUnsupported
+	}
 	base, err := normalizeRemoteBase(cfg)
 	if err != nil {
 		return coreagents.RemoteSnapshot{}, err
@@ -777,6 +786,9 @@ func (p *RemoteProvider) Push(
 	auth *kernel.SecretString,
 	files []coreagents.RemoteFile,
 ) error {
+	if p.effectiveProvider(cfg) == coreagents.ProviderDot {
+		return ErrPushUnsupported
+	}
 	base, err := normalizeRemoteBase(cfg)
 	if err != nil {
 		return err

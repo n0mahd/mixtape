@@ -36,16 +36,16 @@ Lists connected external agent workspaces (`<knowledge>/workspaces/<slug>/`) wit
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
-| `provider` | `string` | No | Filter by `"all"` (default), `"openbot"`, `"grokbot"`, or `"muse"`. |
+| `provider` | `string` | No | Filter by `"all"` (default), `"openbot"`, `"grokbot"`, `"muse"`, or `"dot"`. |
 
 ### `read_agent_workspace`
 
-Reads an external agent workspace's metadata, sync state, and file listing — or one specific file inside `<knowledge>/workspaces/<slug>/` (never secret values). Permitted under read-only `mixtape:read` OAuth scope.
+Reads an external agent workspace's metadata, sync state, and file listing — or one specific file inside `<knowledge>/workspaces/<slug>/` (supports `openbot`, `grokbot`, `muse`, and `dot`; never secret values). Permitted under read-only `mixtape:read` OAuth scope.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
 | `slug` | `string` | Yes | Agent workspace slug (lowercase letters, digits, single hyphens). |
-| `file` | `string` | No | Optional workspace-relative file path (e.g. `"INSTRUCTIONS.md"`, `"memory/notes.md"`, `"mcp-servers.md"`, `"skills.md"`). Omit to return metadata, sync state, and file listing. |
+| `file` | `string` | No | Optional workspace-relative file path (e.g. `"INSTRUCTIONS.md"`, `"memory/notes.md"`, `"routines/daily.md"`, `"mcp-servers.md"`, `"skills.md"`). Omit to return metadata, sync state, and file listing. |
 
 ### `list_discovered_agents`
 
@@ -53,7 +53,7 @@ Lists unimported external agents auto-discovered across paired machines (bounded
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
-| `provider` | `string` | No | Filter by `"all"` (default), `"openbot"`, `"grokbot"`, or `"muse"`. |
+| `provider` | `string` | No | Filter by `"all"` (default), `"openbot"`, `"grokbot"`, `"muse"`, or `"dot"`. |
 | `machine` | `string` | No | Optional paired machine name filter. |
 
 ### `preview_agent_migration`
@@ -63,7 +63,7 @@ Previews a read-only cross-platform migration plan for a connected external agen
 | Argument | Type | Required | Description |
 |---|---|---|---|
 | `slug` | `string` | Yes | Source agent workspace slug. |
-| `target` | `string` | Yes | Destination platform: `"openbot"`, `"grokbot"`, `"muse"`, or `"mixtape-global"`. |
+| `target` | `string` | Yes | Destination platform: `"openbot"`, `"grokbot"`, `"muse"`, `"dot"`, or `"mixtape-global"`. |
 | `mode` | `string` | No | Migration mode: `"copy"` (default) or `"move"`. |
 | `target_slug` | `string` | No | Optional target workspace slug (for agent platform targets). |
 | `display_name` | `string` | No | Optional target display name. |
@@ -264,6 +264,20 @@ Creates or updates a store memory note under `memory/` in the Knowledge repo in 
 |---|---|---|---|
 | `name` | `string` | Yes | Note slug (e.g. `"deploy-notes"` → `memory/deploy-notes.md`) or relative path under `memory/`. |
 | `content` | `string` | Yes | Full markdown content (with optional YAML frontmatter). |
+
+### `backup_agent_workspace`
+
+*(Write — requires `mixtape:write` or a paired machine gateway token; hidden from `tools/list` and refused under read-only `mixtape:read` OAuth scope.)* Backs up an **OpenAI Dot** agent workspace's Markdown files into `<knowledge>/workspaces/<slug>/` in one atomic git commit (`Mixtape-Change: mcp`) and updates the workspace's out-of-git sync metadata.
+
+- **Provider isolation:** Creates a `provider = "dot"` (`mode = "backup"`) workspace on first call. If `slug` already exists with a non-Dot provider (`openbot`, `grokbot`, or `muse`), the call is refused cleanly so another platform's workspace is never overwritten.
+- **Zero secrets in git:** Runs Mixtape's secret detector and content scanner across every submitted file before touching disk or git. If any file contains a secret-shaped line, token, or private key, the entire call is rejected naming only the offending relative path (never echoing or logging secret values). Non-secret content-scanner warnings are returned in `scanner_warnings` and surfaced normally on `/agents`.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `slug` | `string` | Yes | Agent workspace slug (lowercase `a-z`, `0-9`, single hyphens). |
+| `files` | `array` | Yes | Non-empty array (1–500 entries) of `{ "path": "...", "content": "..." }` UTF-8 Markdown files (max 512 KiB each, 8 MiB total). Allowlisted paths: `INSTRUCTIONS.md`, `memory/*.md`, `routines/*.md`, `skills.md`, and `mcp-servers.md` (no path traversal, dotfiles, or `workspace.toml`). |
+| `display_name` | `string` | No | Optional human-friendly display name for the Dot workspace. |
+| `replace_missing` | `boolean` | No | Defaults to `false` (incremental push preserves untouched notes). Set `true` to remove previously backed-up Markdown files omitted from this snapshot. |
 
 ### `bring_in`
 

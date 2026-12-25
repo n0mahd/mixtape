@@ -1309,14 +1309,14 @@ The **MCP** page lists unmanaged servers found in your agents' configs on the hu
 
 ## Remote MCP for cloud chat apps (`/mcp` over OAuth 2.1)
 
-Cloud and desktop chat apps that support Remote MCP over OAuth 2.1 — such as **ChatGPT Desktop (Work)** and **Claude Desktop (Enterprise)** — can connect privately to your Mixtape hub over HTTPS (for example via Cloudflare Tunnel or `mxtp relay`):
+Cloud and desktop chat apps and cloud agents that support Remote MCP over OAuth 2.1 — such as **OpenAI Dot**, **ChatGPT Desktop (Work)**, and **Claude Desktop (Enterprise)** — can connect privately to your Mixtape hub over HTTPS (for example via Cloudflare Tunnel or `mxtp relay`):
 
-1. Open **Settings → Connected apps (Remote MCP)** on your hub and click **Copy URL** to copy `<hub>/mcp`.
-2. In ChatGPT or Claude, add a new Custom MCP / Connector with that URL. The app automatically discovers OAuth metadata (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`) and registers itself via RFC 7591 (`/oauth/register`).
+1. Open **Settings → Connected apps (Remote MCP)** (or **Agents → Connect agent → Dot (OpenAI)**) on your hub and click **Copy URL** to copy `<hub>/mcp`.
+2. In Dot, ChatGPT, or Claude, add a new Custom MCP / Connector with that URL. The app automatically discovers OAuth metadata (`/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server`) and registers itself via RFC 7591 (`/oauth/register`).
 3. Sign in with your **Hub passkey** when prompted, choose **Read & write** (`mixtape:read mixtape:write`) or **Read only** (`mixtape:read`), and click **Allow**.
 4. Revoke access anytime with one click in **Settings → Connected apps**.
 
-Connected apps see the built-in Mixtape MCP tools, `prompts/list` + `prompts/get` (enabled global skills), and `resources/list` + `resources/read` (`mixtape://instructions/global`, `mixtape://skills/<name>`, `mixtape://memory/<name>`). When **Read only** is selected, write tools are hidden from `tools/list` and refused by `tools/call`. Every call is logged in **MCP → Activity log** under `oauth:<app-name>` without arguments, content, or tokens.
+Connected apps see the built-in Mixtape MCP tools (including [`backup_agent_workspace`](/mcp-tools/#backupagentworkspace) for OpenAI Dot backups when **Read & write** is granted), `prompts/list` + `prompts/get` (enabled global skills), and `resources/list` + `resources/read` (`mixtape://instructions/global`, `mixtape://skills/<name>`, `mixtape://memory/<name>`). When **Read only** is selected, write tools are hidden from `tools/list` and refused by `tools/call`. Every call is logged in **MCP → Activity log** under `oauth:<app-name>` without arguments, content, or tokens.
 
 ---
 
@@ -1806,11 +1806,11 @@ See the [CLI reference](/cli/#live-work-board-mxtp-board) for all flags and JSON
 
 # Agent Workspaces
 
-> Back up and browse persistent external agent workspaces (starting with OpenBot) in your git-backed Hub and offline in Mixtape Desktop — read-only, secret-free, and zero-terminal.
+> Back up and browse persistent external agent workspaces (OpenBot, GrokBot, Muse, and OpenAI Dot) in your git-backed Hub and offline in Mixtape Desktop — read-only, secret-free, and zero-terminal.
 
 Source: https://docs.mxtp.dev/agent-workspaces/
 
-**Agent Workspaces** (`/agents`) connects persistent external agents — such as **OpenBot** (with **GrokBot** and **Muse** workspaces supported in the same pluggable model) — to your Mixtape Hub so their instructions, identity documents, memory notes, channels, routines, skills, and sanitized MCP inventories are backed up to git and browsable alongside the rest of your setup.
+**Agent Workspaces** (`/agents`) connects persistent external agents — **OpenBot**, **GrokBot**, **Muse**, and **OpenAI Dot** — to your Mixtape Hub so their instructions, identity documents, memory notes, channels, routines, skills, and sanitized MCP inventories are backed up to git and browsable alongside the rest of your setup.
 
 In **Phase 1 (Read-Only Backup & Visibility)** and **Phase 2 (Discovery, Remote Probing, Migration, Portable Bundles & Opt-In Two-Way Sync)**, external agents stay safe by default (`mode = "backup"`) while Mixtape discovers local agents automatically across paired machines, probes remote endpoints with strict SSRF/Tailnet/redirect guards, migrates workspaces cleanly with compensating git undo, exports deterministic secret-free `.zip` bundles, and supports explicit, owner-confirmed two-way push when opted in.
 
@@ -1831,6 +1831,16 @@ You can connect a persistent agent workspace directly from the Hub UI without op
 4. If the agent requires an API token, select an existing key name from **Hub keystore** (or add one under **MCP → Secrets** first). Mixtape stores only the keystore key name (`secret_key`) in git — never a raw credential.
 5. For private Tailscale endpoints served over plain HTTP on a Tailscale IP literal (`100.64.0.0/10` or `fd7a:115c:a1e0::/48`), enable **Allow Tailscale HTTP** (`allow_tailnet`). Hostnames (including `*.ts.net`) always require `https://`, and public cleartext `http://` endpoints and link-local or cloud metadata addresses are always refused.
 6. Expand the collapsible **Advanced / CLI** disclosure inside the form to view and copy the read-only `mxtp agents connect` CLI snippet (with a **Copy** button); optional `external_id`, model, and provider labels can be set via `mxtp agents connect` CLI flags.
+
+### Connecting OpenAI Dot via MCP
+
+Because **OpenAI Dot** is cloud-coordinated without a local workspace folder or external pull API, Dot connects to Mixtape over MCP (using Mixtape's Remote MCP OAuth 2.1 endpoint `<hub>/mcp`, or local `mxtp mcp-stdio` when Dot has local computer access):
+
+1. Open **Agents** (`/agents`), click **Connect agent**, and select **Dot (OpenAI)**.
+2. Click **Copy URL** to copy `<hub>/mcp` and add Mixtape as an MCP server in Dot (sign in with your Hub passkey and grant **Read & write** access so Dot can push backups).
+3. Click **Copy backup prompt** and paste it into Dot (or a Dot routine) to back up your workspace via [`backup_agent_workspace`](/mcp-tools/#backupagentworkspace). You can optionally register the Dot workspace's display name and slug up front in the form, or skip registration and let Dot create `workspaces/<slug>/` automatically on its first backup.
+
+Dot workspaces display **Dot** and **MCP push** provenance on `/agents` and `/agents/<slug>`, stay strictly in `backup` mode (no daemon polling or hub-initiated pushes), support full Markdown browsing, secret-free `.zip` downloads, and cross-platform migration to `openbot`, `grokbot`, `muse`, or `mixtape-global`. `backup_agent_workspace` enforces strict provider isolation (it never overwrites an existing `openbot`, `grokbot`, or `muse` workspace) and refuses any file containing secret-shaped tokens or private keys before anything touches disk or git.
 
 Disconnecting a workspace from `/agents/<slug>` removes `<knowledge>/workspaces/<slug>/` from git and cleans up its out-of-git sync state (`<state_dir>/agents/<slug>.json`) without touching the external agent's own files or database.
 
@@ -1865,7 +1875,7 @@ Depending on the provider and what the external agent maintains on disk or in it
 
 - **Zero-config local discovery & batch import:** Paired machines report sanitized metadata and aggregate counts (`agents_discovered`, max 32 per machine, zero prompt/memory bodies or credentials) for local OpenBot, Grok Build, and Muse installs. Inspect unimported agents via `GET /api/admin/agents/discovered`, `mxtp agents discovered`, or Core MCP `list_discovered_agents`, and connect 1–32 agents atomically in one git commit via `POST /api/admin/agents/batch-connect` or `mxtp agents import-discovered`.
 - **Remote endpoint probing & Hub-initiated sync:** Probe remote OpenBot/GrokBot/Muse endpoints (`GET /v1/agents`, `/v1/bots`, or Streamable HTTP MCP `resources/list` fallback) via `POST /api/admin/agents/probe` or `mxtp agents probe <url>`. Supply an existing keystore `secret_key` or pipe a write-only token via `--secret-stdin` (`secret_value`, immediately wiped from `[]byte` buffers and stored in the hub keystore without ever echoing back). Pull snapshots on demand via `POST /api/admin/agents/{slug}/sync-remote`.
-- **Cross-platform migration, compensating undo & portable `.zip` bundles:** Preview any migration to `openbot`, `grokbot`, `muse`, or `mixtape-global` (including schema-v1 `routines/` conversion) with exact/adapted/relink buckets and a deterministic `plan_hash` via `POST /api/admin/agents/{slug}/migrate/preview`, `mxtp agents migrate <slug> --target <target>`, or Core MCP `preview_agent_migration`. Apply with `--apply` (`POST /api/admin/agents/{slug}/migrate`): secret-bearing files block migration, all written files are strictly `0644` non-executable and symlink-refused, `move` mode marks the source `workspace.toml` `paused = true` without deleting backup files, and the pre-migration Knowledge `HEAD` SHA is stored in `<state_dir>/agents/<slug>.json` (`last_migration_undo_sha`). Undo cleanly via `POST /api/admin/agents/{slug}/migrate/undo` or `mxtp agents migrate-undo <slug>`, which creates a compensating git commit restoring the pre-migration snapshot (never `git reset --hard` or force-push). Download deterministic, secret-free `.zip` archives via `GET /api/admin/agents/{slug}/bundle.zip` or `mxtp agents export <slug>`.
+- **Cross-platform migration, compensating undo & portable `.zip` bundles:** Preview any migration to `openbot`, `grokbot`, `muse`, `dot`, or `mixtape-global` (including schema-v1 `routines/` conversion and honest MCP-push notes when targeting `dot`) with exact/adapted/relink buckets and a deterministic `plan_hash` via `POST /api/admin/agents/{slug}/migrate/preview`, `mxtp agents migrate <slug> --target <target>`, or Core MCP `preview_agent_migration`. Apply with `--apply` (`POST /api/admin/agents/{slug}/migrate`): secret-bearing files block migration, all written files are strictly `0644` non-executable and symlink-refused, `move` mode marks the source `workspace.toml` `paused = true` without deleting backup files, and the pre-migration Knowledge `HEAD` SHA is stored in `<state_dir>/agents/<slug>.json` (`last_migration_undo_sha`). Undo cleanly via `POST /api/admin/agents/{slug}/migrate/undo` or `mxtp agents migrate-undo <slug>`, which creates a compensating git commit restoring the pre-migration snapshot (never `git reset --hard` or force-push). Download deterministic, secret-free `.zip` archives via `GET /api/admin/agents/{slug}/bundle.zip` or `mxtp agents export <slug>`.
 - **Opt-in two-way sync, per-agent native skills, conflict resolution & dual-consent push worker:** Workspaces start in `backup` mode. Switching `backup` → `two-way` on `/agents/<slug>` (`POST /agents/{slug}/mode` or `POST /api/admin/agents/{slug}/mode`) enforces trust asymmetry — requiring explicit owner confirmation (`confirm=1`) and passkey verification — while downgrading `two-way` → `backup` works immediately on either owner passkey or CLI token.
   - **What two-way sync writes natively per provider:**
     - **Local OpenBot:** Pushes `INSTRUCTIONS.md` (`AGENTS.md`, or existing `CLAUDE.md`) and selected Mixtape skills natively into the OpenBot workspace (`.claude/skills/` for Claude providers, `.agents/skills/` otherwise) with `.mixtape-managed.json` ownership markers. Memories, routines, channels, MCP inventories, and `openbot.db` always stay strictly read-only backups and are never modified.
@@ -1879,7 +1889,7 @@ Depending on the provider and what the external agent maintains on disk or in it
 Every Hub UI action has full CLI and MCP parity for headless servers and scripts:
 
 - **CLI reference:** See [External agent workspaces (`mxtp agents`)](/cli/#external-agent-workspaces-mxtp-agents) for `mxtp agents list`, `show`, `connect`, `discovered`, `import-discovered`, `probe`, `sync`, `migrate`, `migrate-undo`, `export`, `push`, and `remove`.
-- **MCP reference:** Agents connected to the built-in `mixtape` MCP server (including read-only `mixtape:read` OAuth grants) can inspect workspaces, discovered agents, and migration previews with [`list_agent_workspaces`](/mcp-tools/#listagentworkspaces), [`read_agent_workspace`](/mcp-tools/#readagentworkspace), [`list_discovered_agents`](/mcp-tools/#listdiscoveredagents), and [`preview_agent_migration`](/mcp-tools/#previewagentmigration). All mutating agent actions stay owner-only and are never exposed on Core MCP.
+- **MCP reference:** Agents connected to the built-in `mixtape` MCP server (including read-only `mixtape:read` OAuth grants) can inspect workspaces, discovered agents, and migration previews with [`list_agent_workspaces`](/mcp-tools/#listagentworkspaces), [`read_agent_workspace`](/mcp-tools/#readagentworkspace), [`list_discovered_agents`](/mcp-tools/#listdiscoveredagents), and [`preview_agent_migration`](/mcp-tools/#previewagentmigration). With write access (`mixtape:write` or a paired machine gateway token), OpenAI Dot backs up its workspace via [`backup_agent_workspace`](/mcp-tools/#backupagentworkspace). Owner-only mutations (applying migrations, changing sync modes, probing endpoints, and hub-initiated pushes) are never exposed on Core MCP.
 
 ### Automatic daemon backups & custom `client.toml` overrides
 
@@ -2086,16 +2096,16 @@ Lists connected external agent workspaces (`<knowledge>/workspaces/<slug>/`) wit
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
-| `provider` | `string` | No | Filter by `"all"` (default), `"openbot"`, `"grokbot"`, or `"muse"`. |
+| `provider` | `string` | No | Filter by `"all"` (default), `"openbot"`, `"grokbot"`, `"muse"`, or `"dot"`. |
 
 ### `read_agent_workspace`
 
-Reads an external agent workspace's metadata, sync state, and file listing — or one specific file inside `<knowledge>/workspaces/<slug>/` (never secret values). Permitted under read-only `mixtape:read` OAuth scope.
+Reads an external agent workspace's metadata, sync state, and file listing — or one specific file inside `<knowledge>/workspaces/<slug>/` (supports `openbot`, `grokbot`, `muse`, and `dot`; never secret values). Permitted under read-only `mixtape:read` OAuth scope.
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
 | `slug` | `string` | Yes | Agent workspace slug (lowercase letters, digits, single hyphens). |
-| `file` | `string` | No | Optional workspace-relative file path (e.g. `"INSTRUCTIONS.md"`, `"memory/notes.md"`, `"mcp-servers.md"`, `"skills.md"`). Omit to return metadata, sync state, and file listing. |
+| `file` | `string` | No | Optional workspace-relative file path (e.g. `"INSTRUCTIONS.md"`, `"memory/notes.md"`, `"routines/daily.md"`, `"mcp-servers.md"`, `"skills.md"`). Omit to return metadata, sync state, and file listing. |
 
 ### `list_discovered_agents`
 
@@ -2103,7 +2113,7 @@ Lists unimported external agents auto-discovered across paired machines (bounded
 
 | Argument | Type | Required | Description |
 |---|---|---|---|
-| `provider` | `string` | No | Filter by `"all"` (default), `"openbot"`, `"grokbot"`, or `"muse"`. |
+| `provider` | `string` | No | Filter by `"all"` (default), `"openbot"`, `"grokbot"`, `"muse"`, or `"dot"`. |
 | `machine` | `string` | No | Optional paired machine name filter. |
 
 ### `preview_agent_migration`
@@ -2113,7 +2123,7 @@ Previews a read-only cross-platform migration plan for a connected external agen
 | Argument | Type | Required | Description |
 |---|---|---|---|
 | `slug` | `string` | Yes | Source agent workspace slug. |
-| `target` | `string` | Yes | Destination platform: `"openbot"`, `"grokbot"`, `"muse"`, or `"mixtape-global"`. |
+| `target` | `string` | Yes | Destination platform: `"openbot"`, `"grokbot"`, `"muse"`, `"dot"`, or `"mixtape-global"`. |
 | `mode` | `string` | No | Migration mode: `"copy"` (default) or `"move"`. |
 | `target_slug` | `string` | No | Optional target workspace slug (for agent platform targets). |
 | `display_name` | `string` | No | Optional target display name. |
@@ -2314,6 +2324,20 @@ Creates or updates a store memory note under `memory/` in the Knowledge repo in 
 |---|---|---|---|
 | `name` | `string` | Yes | Note slug (e.g. `"deploy-notes"` → `memory/deploy-notes.md`) or relative path under `memory/`. |
 | `content` | `string` | Yes | Full markdown content (with optional YAML frontmatter). |
+
+### `backup_agent_workspace`
+
+*(Write — requires `mixtape:write` or a paired machine gateway token; hidden from `tools/list` and refused under read-only `mixtape:read` OAuth scope.)* Backs up an **OpenAI Dot** agent workspace's Markdown files into `<knowledge>/workspaces/<slug>/` in one atomic git commit (`Mixtape-Change: mcp`) and updates the workspace's out-of-git sync metadata.
+
+- **Provider isolation:** Creates a `provider = "dot"` (`mode = "backup"`) workspace on first call. If `slug` already exists with a non-Dot provider (`openbot`, `grokbot`, or `muse`), the call is refused cleanly so another platform's workspace is never overwritten.
+- **Zero secrets in git:** Runs Mixtape's secret detector and content scanner across every submitted file before touching disk or git. If any file contains a secret-shaped line, token, or private key, the entire call is rejected naming only the offending relative path (never echoing or logging secret values). Non-secret content-scanner warnings are returned in `scanner_warnings` and surfaced normally on `/agents`.
+
+| Argument | Type | Required | Description |
+|---|---|---|---|
+| `slug` | `string` | Yes | Agent workspace slug (lowercase `a-z`, `0-9`, single hyphens). |
+| `files` | `array` | Yes | Non-empty array (1–500 entries) of `{ "path": "...", "content": "..." }` UTF-8 Markdown files (max 512 KiB each, 8 MiB total). Allowlisted paths: `INSTRUCTIONS.md`, `memory/*.md`, `routines/*.md`, `skills.md`, and `mcp-servers.md` (no path traversal, dotfiles, or `workspace.toml`). |
+| `display_name` | `string` | No | Optional human-friendly display name for the Dot workspace. |
+| `replace_missing` | `boolean` | No | Defaults to `false` (incremental push preserves untouched notes). Set `true` to remove previously backed-up Markdown files omitted from this snapshot. |
 
 ### `bring_in`
 

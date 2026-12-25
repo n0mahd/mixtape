@@ -18,6 +18,7 @@
         {{if .V.LastSyncText}}<span class="muted">· {{.V.LastSyncText}}</span>{{end}}
       </span>
       <span class="badge agent-prov-{{.V.ProviderID}}">{{.V.Provider}}</span>
+      {{if .V.IsDot}}<span class="badge badge-muted">MCP push</span>{{end}}
       <span class="badge{{if .V.IsTwoWay}} agent-mode-twoway{{else}} badge-muted{{end}}" data-agent-mode-pill>{{.V.ModeLabel}}</span>
       {{if gt .V.ConflictCount 0}}<span class="badge badge-warn">{{.V.ConflictCount}} {{if eq .V.ConflictCount 1}}conflict{{else}}conflicts{{end}}</span>{{end}}
       {{if .V.Paused}}<span class="badge badge-warn">Paused</span>{{end}}
@@ -30,6 +31,7 @@
       {{if .Page.LocalMode}}
         {{if .Page.HubOrigin}}<a class="button-ink button-small" href="{{hubURL .Page.HubOrigin (printf "/agents/%s?live=1" .V.Slug)}}">Manage on Hub</a>{{end}}
       {{else if .Page.SignedIn}}
+        {{if .V.IsDot}}<a class="button-plain button-small" href="{{route .Page.Base .V.BundleHref}}" download="{{.V.Slug}}-bundle.zip" data-no-pjax>Export .zip</a>{{end}}
         <a class="button-ink button-small" href="{{route .Page.Base .V.MigrateHref}}" data-open-migrate="{{.V.Slug}}" data-no-pjax data-agent-name="{{.V.DisplayName}}" data-agent-provider="{{.V.Provider}}" data-agent-provider-id="{{.V.ProviderID}}" data-agent-machine="{{.V.Machine}}" data-agent-inventory="{{.V.InventoryText}}" data-agent-notes="{{.V.MemoryCount}}" data-agent-skills="{{.V.SkillCount}}" data-agent-routines="{{.V.RoutineCount}}" data-agent-mcp="{{.V.MCPCount}}">Migrate / Copy</a>
         {{template "confirm_cancel" (confirmCancel (printf "remove-agent-%s" .V.Slug) "Disconnect" .V.RemoveAction .Page.CSRF "Disconnect " .V.DisplayName " and remove its backed-up workspace from Mixtape?" "Disconnect" "button-plain button-small warn-btn" "Disconnect agent workspace" (printf "Disconnect %s" .V.DisplayName) "" "button-small" "button-ink button-small danger" (printf "Confirm disconnect %s" .V.DisplayName) false)}}
       {{end}}
@@ -73,6 +75,21 @@
   {{end}}
 
   {{if and (not .Page.LocalMode) .Page.SignedIn}}
+  {{if .V.IsDot}}
+  <section class="section agent-sync-card" id="agent-sync-controls" aria-labelledby="agent-sync-heading">
+    <div class="section-head">
+      <h2 id="agent-sync-heading">MCP backup</h2>
+      <span class="badge badge-muted">MCP push</span>
+      <div class="agent-sync-actions">
+        <button class="button-plain button-small copy-btn" type="button" data-copy="{{.V.RemoteMCPURL}}" hidden>Copy MCP URL</button>
+        <button class="button-ink button-small copy-btn" type="button" data-copy="{{.V.DotPrompt}}" hidden>Copy backup prompt</button>
+      </div>
+    </div>
+    <div class="agent-sync-foot">
+      <p class="agent-sync-hint">Dot backs up this workspace by calling <code class="mono">backup_agent_workspace</code> over <code class="mono">{{.V.RemoteMCPURL}}</code>. Secrets are rejected before anything reaches git.</p>
+    </div>
+  </section>
+  {{else}}
   <section class="section agent-sync-card" id="agent-sync-controls" aria-labelledby="agent-sync-heading">
     <div class="section-head">
       <h2 id="agent-sync-heading">Sync mode</h2>
@@ -137,6 +154,7 @@
     </div>
     {{end}}
   </section>
+  {{end}}
   {{end}}
 
   {{if gt .V.ConflictCount 0}}
@@ -365,7 +383,15 @@
           {{end}}
         </section>
       {{else if eq .V.ActiveTab "skills"}}
-        {{if and (not .Page.LocalMode) .Page.SignedIn}}
+        {{if .V.IsDot}}
+        <section class="section agent-skills-readonly-section" id="agent-skills-linked" aria-labelledby="agent-skills-linked-heading">
+          <div class="section-head">
+            <h2 id="agent-skills-linked-heading">Mixtape skills</h2>
+            <span class="badge badge-muted">MCP live</span>
+          </div>
+          <p class="agent-skills-note">Dot reads your enabled global Mixtape skills directly over MCP (<code class="mono">read_skill</code> and MCP prompts) — no local disk sync needed.</p>
+        </section>
+        {{else if and (not .Page.LocalMode) .Page.SignedIn}}
         <section class="section agent-skills-picker-section" id="agent-skills-picker" aria-labelledby="agent-skills-picker-heading">
           <div class="section-head">
             <h2 id="agent-skills-picker-heading">Mixtape skills</h2>
@@ -573,6 +599,13 @@
             <span class="badge badge-muted">{{if .V.IsTwoWay}}Two-way sync{{else}}Synced backup (read-only){{end}}</span>
           </div>
           <div class="agent-empty-panel">
+            {{if .V.IsDot}}
+            <p class="agent-empty-copy">No Markdown files have been pushed into <code class="mono">workspaces/{{.V.Slug}}/</code> yet. Connect Dot to <code class="mono">{{.V.RemoteMCPURL}}</code> and paste the backup prompt below to push <code class="mono">INSTRUCTIONS.md</code>, <code class="mono">memory/*.md</code>, <code class="mono">routines/*.md</code>, <code class="mono">skills.md</code>, and <code class="mono">mcp-servers.md</code>.</p>
+            <div class="agent-cli-box agent-dot-prompt-box">
+              <pre class="mono agent-cli-pre">{{.V.DotPrompt}}</pre>
+              <button class="button-ink button-small copy-btn" type="button" data-copy="{{.V.DotPrompt}}" hidden>Copy backup prompt</button>
+            </div>
+            {{else}}
             <p class="agent-empty-copy">No Markdown files have been synced into <code class="mono">workspaces/{{.V.Slug}}/</code> yet. Run a sync from your paired machine to capture <code class="mono">INSTRUCTIONS.md</code>, <code class="mono">SOUL.md</code>, <code class="mono">IDENTITY.md</code>, <code class="mono">memory/*.md</code>, and channel backups.</p>
             <details class="cli-disclosure agent-cli-disclosure" open>
               <summary>Advanced / CLI</summary>
@@ -581,6 +614,7 @@
                 <button class="button-plain button-small copy-btn" type="button" data-copy="{{.V.CLISyncSnippet}}" hidden>Copy</button>
               </div>
             </details>
+            {{end}}
           </div>
         </section>
         {{end}}
@@ -593,8 +627,10 @@
         <dl class="facts">
           <dt>Slug</dt><dd class="mono">{{.V.Slug}}</dd>
           <dt>Provider</dt><dd>{{.V.Provider}}</dd>
+          {{if .V.IsDot}}<dt>Source</dt><dd>MCP push</dd>{{end}}
           <dt>Mode</dt><dd>{{.V.ModeLabel}}</dd>
           <dt>Files</dt><dd class="mono">{{.V.FileCount}}</dd>
+          {{if not .V.IsDot}}
           {{if .V.Machine}}<dt>Machine</dt><dd>{{.V.Machine}}</dd>{{end}}
           {{if .V.Endpoint}}<dt>Endpoint</dt><dd class="mono">{{breakable .V.Endpoint}}</dd>{{end}}
           {{if .V.SecretKey}}<dt>Keystore key</dt><dd class="mono">{{.V.SecretKey}}</dd>{{end}}
@@ -602,6 +638,7 @@
           {{if .V.ProviderName}}<dt>Upstream</dt><dd>{{.V.ProviderName}}</dd>{{end}}
           {{if .V.ExternalID}}<dt>Agent ID</dt><dd class="mono">{{.V.ExternalID}}</dd>{{end}}
           {{if .V.AllowTailnet}}<dt>Tailnet HTTP</dt><dd>Allowed</dd>{{end}}
+          {{end}}
           {{if .V.MigratedTo}}<dt>Migrated to</dt><dd class="mono">{{.V.MigratedTo}}</dd>{{end}}
         </dl>
       </div>
@@ -627,6 +664,17 @@
         {{end}}
       </div>
 
+      {{if .V.IsDot}}
+      <details class="cli-disclosure agent-cli-disclosure">
+        <summary>Advanced / MCP</summary>
+        <div class="agent-cli-box">
+          <pre class="mono agent-cli-pre">{{.V.RemoteMCPURL}}
+# Local computer access:
+{{.V.DotStdioSnippet}}</pre>
+          <button class="button-plain button-small copy-btn" type="button" data-copy="{{.V.RemoteMCPURL}}" hidden>Copy URL</button>
+        </div>
+      </details>
+      {{else}}
       <details class="cli-disclosure agent-cli-disclosure">
         <summary>Advanced / CLI</summary>
         <div class="agent-cli-box">
@@ -634,6 +682,7 @@
           <button class="button-plain button-small copy-btn" type="button" data-copy="{{.V.CLISyncSnippet}}" hidden>Copy</button>
         </div>
       </details>
+      {{end}}
     </aside>
   </div>
 

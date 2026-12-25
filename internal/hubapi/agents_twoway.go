@@ -90,6 +90,9 @@ func (s *State) SetAgentSyncMode(
 	}
 
 	if targetMode == coreagents.SyncModeTwoWay && view.Config.Mode != coreagents.SyncModeTwoWay {
+		if view.Config.Provider == coreagents.ProviderDot {
+			return store.ChangeOutcome{}, coreagents.WorkspaceConfig{}, http.StatusBadRequest, errors.New("dot workspaces use MCP push backups and do not support two-way sync")
+		}
 		if !opts.Confirm {
 			return store.ChangeOutcome{}, coreagents.WorkspaceConfig{}, http.StatusBadRequest, errors.New("enabling two-way sync requires explicit confirmation (confirm=true)")
 		}
@@ -577,6 +580,9 @@ func (s *State) computeAgentPushPlanLocked(ctx context.Context, slug kernel.Slug
 	view, found := loadWorkspaceViewBySlug(s.Sources.Knowledge, slug)
 	if !found {
 		return computedPushPlan{}, http.StatusNotFound, fmt.Errorf("agent workspace %q was not found", slug)
+	}
+	if view.Config.Provider == coreagents.ProviderDot {
+		return computedPushPlan{}, http.StatusBadRequest, errors.New("dot workspaces use MCP push backups and do not support hub-initiated pushes")
 	}
 	base, hasBase, loadErr := s.AgentStates.Load(slug)
 	if loadErr != nil {

@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -2543,5 +2544,360 @@ func TestLocalOpenBotTwoWayInstructionsAllowlist(t *testing.T) {
 		Files:     []coreagents.RemoteFile{{RelPath: "memory/ops.md", Kind: coreagents.FileKindMemory, Content: "# Denied\n"}},
 	}, now); err == nil {
 		t.Fatalf("expected saveQueuedAgentPush to refuse memory/ops.md on local OpenBot")
+	}
+}
+
+func TestCoreMCPBackupAgentWorkspaceDotLifecycleAndSecurity(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+
+	// Seed existing OpenBot, GrokBot, and Muse workspaces to test strict provider isolation.
+	for _, seed := range []struct {
+		slug     string
+		provider string
+	}{
+		{"ob-iso", "openbot"},
+		{"gb-iso", "grokbot"},
+		{"ms-iso", "muse"},
+	} {
+		req := newReq(http.MethodPost, "/api/admin/agents", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+			"slug":         seed.slug,
+			"provider":     seed.provider,
+			"display_name": "Protected " + seed.provider,
+		})))
+		req.Header.Set("Authorization", "Bearer "+th.cliToken)
+		rec := th.do(req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("seed %s: %d %s", seed.slug, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Mint a real OAuth 2.1 mixtape:read token via PKCE S256 flow to verify
+	// backup_agent_workspace is hidden from tools/list and refused on tools/call.
+	redirectURI := "http://127.0.0.1:49156/cb"
+	regRec := th.do(newReq(http.MethodPost, "/oauth/register", bytes.NewReader(mustMarshalJSON(t, map[string]any{
+		"client_name":                "DotRO",
+		"redirect_uris":              []string{redirectURI},
+		"token_endpoint_auth_method": "none",
+	}))))
+	if regRec.Code != http.StatusCreated {
+		t.Fatalf("register oauth client: %d %s", regRec.Code, regRec.Body.String())
+	}
+	var regResp map[string]any
+	if err := json.Unmarshal(regRec.Body.Bytes(), &regResp); err != nil {
+		t.Fatalf("decode regResp: %v", err)
+	}
+	clientID := mustString(t, regResp["client_id"], "client_id")
+	verifier := "dot-ro-verifier-123456789012345678901234567890123456"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	form := url.Values{
+		"csrf":                  {webauth.MaskCSRF(th.csrf)},
+		"client_id":             {clientID},
+		"redirect_uri":          {redirectURI},
+		"state":                 {"st-dot-ro"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"requested_scope":       {OAuthScopeRead},
+		"scope":                 {"read"},
+		"decision":              {"allow"},
+		"resource":              {testOrigin + "/mcp"},
+	}
+	authReq := newReq(http.MethodPost, "/oauth/authorize", bytes.NewReader([]byte(form.Encode())))
+	authReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	authReq.Header.Set("Cookie", th.session)
+	authReq.Header.Set("Origin", testOrigin)
+	authRec := th.do(authReq)
+	if authRec.Code != http.StatusSeeOther {
+		t.Fatalf("oauth authorize: %d %s", authRec.Code, authRec.Body.String())
+	}
+	locURL, err := url.Parse(authRec.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("parse redirect: %v", err)
+	}
+	tokForm := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {locURL.Query().Get("code")},
+		"client_id":     {clientID},
+		"redirect_uri":  {redirectURI},
+		"code_verifier": {verifier},
+		"resource":      {testOrigin + "/mcp"},
+	}
+	tokReq := newReq(http.MethodPost, "/oauth/token", bytes.NewReader([]byte(tokForm.Encode())))
+	tokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	tokRec := th.do(tokReq)
+	if tokRec.Code != http.StatusOK {
+		t.Fatalf("oauth token: %d %s", tokRec.Code, tokRec.Body.String())
+	}
+	var tokResp map[string]any
+	if uErr := json.Unmarshal(tokRec.Body.Bytes(), &tokResp); uErr != nil {
+		t.Fatalf("decode token: %v", uErr)
+	}
+	roToken := mustString(t, tokResp["access_token"], "access_token")
+
+	// 1. Under mixtape:read, backup_agent_workspace MUST be hidden from tools/list AND refused on tools/call.
+	rec, roList := th.mcpCall("/mcp", roToken, "tools/list", map[string]any{})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ro tools/list: %d", rec.Code)
+	}
+	for _, item := range mustSlice(t, mustMap(t, roList["result"], "result")["tools"], "tools") {
+		if mustString(t, mustMap(t, item, "tool")["name"], "name") == "backup_agent_workspace" {
+			t.Fatal("backup_agent_workspace must be hidden under mixtape:read scope")
+		}
+	}
+	rec, roCall := th.mcpCall("/mcp", roToken, "tools/call", map[string]any{
+		"name": "backup_agent_workspace",
+		"arguments": map[string]any{
+			"slug": "dot-ro-denied",
+			"files": []map[string]any{
+				{"path": "INSTRUCTIONS.md", "content": "# Should not write\n"},
+			},
+		},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ro tools/call: %d", rec.Code)
+	}
+	if mustMap(t, roCall["result"], "result")["isError"] != true {
+		t.Fatalf("expected isError=true calling backup_agent_workspace under mixtape:read, got %+v", roCall)
+	}
+	if _, statErr := os.Stat(filepath.Join(th.knowledge, "workspaces", "dot-ro-denied")); !os.IsNotExist(statErr) {
+		t.Fatalf("read-only call must not create workspace directory")
+	}
+
+	// Issue a write-capable gateway token for full lifecycle tests.
+	paired, err := th.state.Writer.Clients.Pair("dot-host", "dev", "")
+	if err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+	gwTok, err := th.state.Gateway.Tokens.Issue(paired.ID, paired.Machine, "dev")
+	if err != nil {
+		t.Fatalf("issue gateway token: %v", err)
+	}
+
+	callBackup := func(args map[string]any) (map[string]any, bool, string) {
+		t.Helper()
+		rec, resp := th.mcpCall("/gateway/mixtape", gwTok, "tools/call", map[string]any{
+			"name":      "backup_agent_workspace",
+			"arguments": args,
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("backup_agent_workspace HTTP %d: %s", rec.Code, rec.Body.String())
+		}
+		res := mustMap(t, resp["result"], "result")
+		isErrVal, okBool := res["isError"].(bool)
+		isErr := okBool && isErrVal
+		txt := mustString(t, mustMap(t, mustSlice(t, res["content"], "content")[0], "c0")["text"], "text")
+		if isErr {
+			return nil, true, txt
+		}
+		var parsed map[string]any
+		if uErr := json.Unmarshal([]byte(txt), &parsed); uErr != nil {
+			t.Fatalf("decode backup response JSON: %v\n%s", uErr, txt)
+		}
+		return parsed, false, txt
+	}
+
+	// 2. Provider isolation: MUST refuse overwriting existing openbot, grokbot, and muse workspaces.
+	for _, existingSlug := range []string{"ob-iso", "gb-iso", "ms-iso"} {
+		_, isErr, errTxt := callBackup(map[string]any{
+			"slug": existingSlug,
+			"files": []map[string]any{
+				{"path": "INSTRUCTIONS.md", "content": "# Hijack\n"},
+			},
+		})
+		if !isErr || !strings.Contains(errTxt, "backup_agent_workspace only writes Dot workspaces") {
+			t.Fatalf("expected provider mismatch refusal for %s, got isErr=%v txt=%q", existingSlug, isErr, errTxt)
+		}
+		if _, statErr := os.Stat(filepath.Join(th.knowledge, "workspaces", existingSlug, "INSTRUCTIONS.md")); !os.IsNotExist(statErr) {
+			t.Fatalf("refused backup wrote file into non-dot workspace %s", existingSlug)
+		}
+	}
+
+	// 3. Secret detection: MUST reject entire call naming offending path with ZERO secret leakage and ZERO disk writes.
+	syntheticSecret := "sk-" + "proj-" + strings.Repeat("A9b2C3d4", 6)
+	_, isErr, secTxt := callBackup(map[string]any{
+		"slug":         "dot-secret-test",
+		"display_name": "Dot Secret Test",
+		"files": []map[string]any{
+			{"path": "INSTRUCTIONS.md", "content": "# Safe instructions\n"},
+			{"path": "memory/leaked.md", "content": "API_KEY=" + syntheticSecret + "\n"},
+		},
+	})
+	if !isErr {
+		t.Fatal("expected secret-bearing backup to be refused")
+	}
+	if !strings.Contains(secTxt, "memory/leaked.md") {
+		t.Fatalf("expected offending path memory/leaked.md in refusal message, got %q", secTxt)
+	}
+	if strings.Contains(secTxt, syntheticSecret) {
+		t.Fatalf("refusal message MUST NEVER echo secret value: %q", secTxt)
+	}
+	if _, statErr := os.Stat(filepath.Join(th.knowledge, "workspaces", "dot-secret-test")); !os.IsNotExist(statErr) {
+		t.Fatal("secret-refused backup must not create workspace or write safe sibling files")
+	}
+
+	// 4. Path traversal, workspace.toml, dotfiles, and non-allowlisted paths MUST all be rejected.
+	for _, badPath := range []string{
+		"../outside.md",
+		"workspace.toml",
+		".hidden.md",
+		"memory/.secret.md",
+		"README.md",
+		"channels/general.md",
+		"routines/run.sh",
+	} {
+		_, badIsErr, badTxt := callBackup(map[string]any{
+			"slug": "dot-bad-path",
+			"files": []map[string]any{
+				{"path": badPath, "content": "# Bad\n"},
+			},
+		})
+		if !badIsErr {
+			t.Fatalf("expected bad path %q to be refused, got ok (%s)", badPath, badTxt)
+		}
+	}
+
+	mustNum := func(m map[string]any, key string) int {
+		t.Helper()
+		f, okNum := m[key].(float64)
+		if !okNum {
+			t.Fatalf("expected numeric %q in %+v", key, m)
+		}
+		return int(f)
+	}
+
+	// 5. Create new Dot workspace on first call + commit with Mixtape-Change: mcp + update AgentStates.
+	out1, isErr, txt1 := callBackup(map[string]any{
+		"slug":         "dot-main",
+		"display_name": "Dot · Personal",
+		"files": []map[string]any{
+			{"path": "INSTRUCTIONS.md", "content": "# Dot Personal\n\nKeep daily triage calm.\n"},
+			{"path": "memory/prefs.md", "content": "# Preferences\n\nPrefers concise bullet summaries.\n"},
+			{"path": "routines/morning.md", "content": "# Morning brief\n\n- **Schedule:** cron `0 8 * * *`\n"},
+			{"path": "skills.md", "content": "# Skills\n\n- `mixtape`\n"},
+			{"path": "mcp-servers.md", "content": "# MCP Servers\n\n- `mixtape` (Remote MCP OAuth)\n"},
+		},
+	})
+	if isErr {
+		t.Fatalf("first Dot backup failed: %s", txt1)
+	}
+	if out1["created"] != true || out1["committed"] != true || out1["provider"] != "dot" {
+		t.Fatalf("unexpected first backup output: %+v", out1)
+	}
+	if mustNum(out1, "written") != 5 {
+		t.Fatalf("expected written=5, got %+v", out1)
+	}
+
+	// Verify git commit carries Mixtape-Change: mcp trailer.
+	logCmd := exec.CommandContext(t.Context(), "git", "-C", th.knowledge, "log", "-1", "--format=%B") // #nosec G204 -- test dir
+	logOut, err := logCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git log: %v\n%s", err, string(logOut))
+	}
+	if !strings.Contains(string(logOut), "Mixtape-Change: mcp") {
+		t.Fatalf("expected Mixtape-Change: mcp trailer in commit:\n%s", string(logOut))
+	}
+
+	// Verify AgentStates recorded LastSyncAt and 5 files.
+	st, ok, stErr := th.state.AgentStates.Load("dot-main")
+	if stErr != nil || !ok || st.Provider != coreagents.ProviderDot || st.LastSyncAt <= 0 || len(st.Files) != 5 {
+		t.Fatalf("unexpected AgentState after first Dot backup: ok=%v err=%v st=%+v", ok, stErr, st)
+	}
+
+	// 6. Incremental update (replace_missing omitted/false) preserves untouched memory/prefs.md and routines/morning.md.
+	out2, isErr, txt2 := callBackup(map[string]any{
+		"slug": "dot-main",
+		"files": []map[string]any{
+			{"path": "INSTRUCTIONS.md", "content": "# Dot Personal v2\n\nUpdated instructions.\n"},
+			{"path": "memory/new-note.md", "content": "# New Note\n\nAdded incrementally.\n"},
+		},
+	})
+	if isErr {
+		t.Fatalf("incremental Dot backup failed: %s", txt2)
+	}
+	if out2["created"] != false || mustNum(out2, "written") != 2 || mustNum(out2, "removed") != 0 || mustNum(out2, "file_count") != 6 {
+		t.Fatalf("unexpected incremental backup output: %+v", out2)
+	}
+	if _, statErr := os.Stat(filepath.Join(th.knowledge, "workspaces", "dot-main", "memory", "prefs.md")); statErr != nil {
+		t.Fatalf("incremental backup must preserve untouched memory/prefs.md: %v", statErr)
+	}
+
+	// 7. Full mirror update (replace_missing: true) removes omitted files while preserving workspace.toml.
+	out3, isErr, txt3 := callBackup(map[string]any{
+		"slug":            "dot-main",
+		"replace_missing": true,
+		"files": []map[string]any{
+			{"path": "INSTRUCTIONS.md", "content": "# Dot Personal v3\n\nMirrored snapshot.\n"},
+			{"path": "memory/only-note.md", "content": "# Only Note\n\nFull mirror.\n"},
+		},
+	})
+	if isErr {
+		t.Fatalf("replace_missing Dot backup failed: %s", txt3)
+	}
+	if mustNum(out3, "written") != 2 || mustNum(out3, "removed") != 5 || mustNum(out3, "file_count") != 2 {
+		t.Fatalf("unexpected replace_missing backup output: %+v", out3)
+	}
+	if _, statErr := os.Stat(filepath.Join(th.knowledge, "workspaces", "dot-main", "memory", "prefs.md")); !os.IsNotExist(statErr) {
+		t.Fatalf("replace_missing=true should remove omitted memory/prefs.md")
+	}
+	if _, statErr := os.Stat(filepath.Join(th.knowledge, "workspaces", "dot-main", "workspace.toml")); statErr != nil {
+		t.Fatalf("replace_missing=true must preserve workspace.toml: %v", statErr)
+	}
+
+	// 8. Portable .zip export succeeds on the backed-up Dot workspace.
+	zipReq := newReq(http.MethodGet, "/api/admin/agents/dot-main/bundle.zip", nil)
+	zipReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	zipRec := th.do(zipReq)
+	if zipRec.Code != http.StatusOK {
+		t.Fatalf("GET bundle.zip for dot-main = %d: %s", zipRec.Code, zipRec.Body.String())
+	}
+	zr, zErr := zip.NewReader(bytes.NewReader(zipRec.Body.Bytes()), int64(zipRec.Body.Len()))
+	if zErr != nil {
+		t.Fatalf("zip.NewReader: %v", zErr)
+	}
+	zipNames := map[string]bool{}
+	for _, zf := range zr.File {
+		zipNames[zf.Name] = true
+	}
+	for _, want := range []string{"manifest.json", "INSTRUCTIONS.md", "memory/only-note.md"} {
+		if !zipNames[want] {
+			t.Fatalf("Dot bundle.zip missing %q (got %+v)", want, zipNames)
+		}
+	}
+
+	// 9. list_agent_workspaces(provider="dot"), read_agent_workspace, and preview_agent_migration work cleanly.
+	_, listDotResp := th.mcpCall("/gateway/mixtape", gwTok, "tools/call", map[string]any{
+		"name":      "list_agent_workspaces",
+		"arguments": map[string]any{"provider": "dot"},
+	})
+	listDotTxt := mustString(t, mustMap(t, mustSlice(t, mustMap(t, listDotResp["result"], "result")["content"], "content")[0], "c0")["text"], "text")
+	if !strings.Contains(listDotTxt, `"dot-main"`) || strings.Contains(listDotTxt, `"ob-iso"`) {
+		t.Fatalf("unexpected list_agent_workspaces(provider=dot): %s", listDotTxt)
+	}
+
+	_, migResp := th.mcpCall("/gateway/mixtape", gwTok, "tools/call", map[string]any{
+		"name": "preview_agent_migration",
+		"arguments": map[string]any{
+			"slug":   "dot-main",
+			"target": "openbot",
+		},
+	})
+	migTxt := mustString(t, mustMap(t, mustSlice(t, mustMap(t, migResp["result"], "result")["content"], "content")[0], "c0")["text"], "text")
+	if !strings.Contains(migTxt, `"plan_hash"`) {
+		t.Fatalf("unexpected preview_agent_migration(dot -> openbot): %s", migTxt)
+	}
+
+	// 10. Two-way mode upgrade, remote pull, and remote probe MUST refuse Dot cleanly.
+	if _, _, status, mErr := th.state.SetAgentSyncMode(t.Context(), OwnerActor(http.Header{"Cookie": {th.session}, "Origin": {testOrigin}}, webauth.MaskCSRF(th.csrf)), "dot-main", coreagents.SyncModeTwoWay, AgentModeUpdateOptions{
+		Confirm:         true,
+		PasskeyVerified: true,
+	}); mErr == nil || status != http.StatusBadRequest {
+		t.Fatalf("SetAgentSyncMode(dot, two-way) = (%d, %v), want 400 error", status, mErr)
+	}
+	if _, status, errMsg := th.state.SyncRemoteAgentWorkspace(t.Context(), "dot-main"); errMsg == "" || status != http.StatusBadRequest {
+		t.Fatalf("SyncRemoteAgentWorkspace(dot) = (%d, %q), want 400 error", status, errMsg)
+	}
+	if _, status, errMsg := th.state.ProbeRemoteAgents(t.Context(), "dot", "https://dot.example.test", false, "", nil, "", ""); errMsg == "" || status != http.StatusBadRequest {
+		t.Fatalf("ProbeRemoteAgents(dot) = (%d, %q), want 400 error", status, errMsg)
 	}
 }

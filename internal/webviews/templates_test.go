@@ -2248,6 +2248,7 @@ func TestAgentTwoWayHelpersAndSkillsPickerTemplate(t *testing.T) {
 		{"local_grokbot", coreagents.WorkspaceConfig{Slug: "gb", Provider: coreagents.ProviderGrokBot}, true, true, "~/.grok"},
 		{"remote_grokbot", coreagents.WorkspaceConfig{Slug: "gb", Provider: coreagents.ProviderGrokBot, Endpoint: "https://gb.example.test"}, true, false, "~/.grok"},
 		{"local_muse", coreagents.WorkspaceConfig{Slug: "ms", Provider: coreagents.ProviderMuse}, true, true, "~/.config/muse"},
+		{"dot_mcp_push", coreagents.WorkspaceConfig{Slug: "dot-main", Provider: coreagents.ProviderDot}, false, false, "~/.grok"},
 		{"invalid_provider", coreagents.WorkspaceConfig{Slug: "bad", Provider: coreagents.ProviderKind("unknown")}, false, false, "~/.grok"},
 	} {
 		if got := AgentCanTwoWay(tc.cfg); got != tc.wantTwo {
@@ -2457,6 +2458,41 @@ func TestConfirmRemoveCancelButtons(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestAgentDotProvidersAndTemplates(t *testing.T) {
+	t.Parallel()
+
+	providers := AgentProvidersList("dot")
+	if len(providers) != 4 {
+		t.Fatalf("AgentProvidersList len = %d, want 4", len(providers))
+	}
+	if providers[3].ID != "dot" || providers[3].Name != "Dot (OpenAI)" || !providers[3].Checked {
+		t.Fatalf("unexpected Dot provider option: %+v", providers[3])
+	}
+	signInProviders := AgentSignInProvidersList("dot")
+	if len(signInProviders) != 3 {
+		t.Fatalf("AgentSignInProvidersList len = %d, want 3 (dot excluded from remote polling)", len(signInProviders))
+	}
+	for _, p := range signInProviders {
+		if p.ID == "dot" {
+			t.Fatalf("AgentSignInProvidersList must not include dot")
+		}
+	}
+
+	dotIcon := string(AgentProviderIcon(coreagents.ProviderDot))
+	for _, other := range []coreagents.ProviderKind{coreagents.ProviderOpenBot, coreagents.ProviderGrokBot, coreagents.ProviderMuse} {
+		if dotIcon == string(AgentProviderIcon(other)) {
+			t.Fatalf("Dot provider icon must be distinct from %s", other)
+		}
+	}
+	if got := AgentRouteSummary(coreagents.WorkspaceConfig{Slug: "dot-main", Provider: coreagents.ProviderDot}); got != "MCP push" {
+		t.Fatalf("AgentRouteSummary(dot) = %q, want %q", got, "MCP push")
+	}
+	prompt := AgentDotBackupPrompt("dot-main", "Dot Personal")
+	if !strings.Contains(prompt, "backup_agent_workspace") || !strings.Contains(prompt, `"dot-main"`) || !strings.Contains(prompt, "INSTRUCTIONS.md") {
+		t.Fatalf("unexpected AgentDotBackupPrompt: %q", prompt)
 	}
 }
 
