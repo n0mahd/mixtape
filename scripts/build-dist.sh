@@ -270,13 +270,35 @@ mkdir -p -- "$out_dir"
 out_dir="$(cd -- "$out_dir" && pwd)"
 
 tmp_files=()
+bg_pids=()
+tmp_logs="$(mktemp -d "${TMPDIR:-/tmp}/mixtape-build-dist-logs.XXXXXX")"
+chmod 700 "$tmp_logs"
+
 cleanup_tmps() {
-  local f
-  for f in "${tmp_files[@]:-}"; do
-    if [ -n "$f" ] && [ -e "$f" ]; then
-      rm -f -- "$f"
-    fi
-  done
+  local pid f
+  if [ "${#bg_pids[@]}" -gt 0 ]; then
+    for pid in "${bg_pids[@]}"; do
+      if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+        pkill -TERM -P "$pid" 2>/dev/null || true
+        kill -TERM "$pid" 2>/dev/null || true
+      fi
+    done
+    for pid in "${bg_pids[@]}"; do
+      if [ -n "$pid" ]; then
+        wait "$pid" 2>/dev/null || true
+      fi
+    done
+  fi
+  if [ "${#tmp_files[@]}" -gt 0 ]; then
+    for f in "${tmp_files[@]}"; do
+      if [ -n "$f" ] && [ -e "$f" ]; then
+        rm -f -- "$f"
+      fi
+    done
+  fi
+  if [ -n "${tmp_logs:-}" ] && [ -d "$tmp_logs" ]; then
+    rm -rf -- "$tmp_logs"
+  fi
 }
 trap cleanup_tmps EXIT
 trap 'exit 130' INT
@@ -285,6 +307,10 @@ trap 'exit 143' TERM
 echo "Building canonical mxtp targets (version=${version}) into ${out_dir}..."
 cd -- "$repo_root"
 
+target_names=()
+target_go_pairs=()
+target_logs=()
+
 for spec in "${TARGET_SPECS[@]}"; do
   go_pair="${spec%%:*}"
   target="${spec##*:}"
@@ -292,16 +318,48 @@ for spec in "${TARGET_SPECS[@]}"; do
   goarch="${go_pair#*/}"
   dest="${out_dir}/mxtp-${target}"
   tmp="$(mktemp "${out_dir}/.mxtp-${target}.tmp.XXXXXX")"
+  log_file="${tmp_logs}/${target}.log"
   tmp_files+=("$tmp")
+  target_names+=("$target")
+  target_go_pairs+=("$go_pair")
+  target_logs+=("$log_file")
 
-  echo "  -> mxtp-${target} (${goos}/${goarch})"
-  GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 \
-    go build -trimpath \
-      -ldflags "-s -w -X github.com/n0mahd/mixtape/internal/client.Version=${version}" \
-      -o "$tmp" ./cmd/mxtp
-  chmod -- 0755 "$tmp"
-  mv -f -- "$tmp" "$dest"
+  (
+    GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 \
+      go build -trimpath \
+        -ldflags "-s -w -X github.com/n0mahd/mixtape/internal/client.Version=${version}" \
+        -o "$tmp" ./cmd/mxtp &&
+      chmod -- 0755 "$tmp" &&
+      mv -f -- "$tmp" "$dest"
+  ) >"$log_file" 2>&1 &
+  bg_pids+=("$!")
 done
+
+build_failures=0
+i=0
+while [ "$i" -lt "${#bg_pids[@]}" ]; do
+  pid="${bg_pids[$i]}"
+  target="${target_names[$i]}"
+  go_pair="${target_go_pairs[$i]}"
+  log_file="${target_logs[$i]}"
+  rc=0
+  wait "$pid" || rc=$?
+  echo "  -> mxtp-${target} (${go_pair})"
+  if [ -s "$log_file" ]; then
+    cat "$log_file"
+  fi
+  if [ "$rc" -ne 0 ]; then
+    echo "error: build failed for mxtp-${target} (${go_pair}) (exit ${rc})" >&2
+    build_failures=$((build_failures + 1))
+  fi
+  i=$((i + 1))
+done
+bg_pids=()
+
+if [ "$build_failures" -gt 0 ]; then
+  echo "FAILED: ${build_failures} target build(s) failed." >&2
+  exit 1
+fi
 
 # Remove any stray non-canonical mxtp-darwin-* files or symlinks.
 while IFS= read -r -d '' stray; do
