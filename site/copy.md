@@ -1,8 +1,10 @@
 # Mixtape landing page copy
 
 Target: the public landing page at `https://mxtp.dev/` (the Worker `mixtape-site` in
-`wrangler.jsonc` serves `mxtp.dev` and 301-redirects `www.mxtp.dev`, `mixtapeai.dev`, and
-`www.mixtapeai.dev`; the canonical URL is the bare domain). Brand spec: `documents/design.md`.
+`wrangler.jsonc` serves `mxtp.dev`, 301-redirects `www.mxtp.dev`, `mixtapeai.dev`, and
+`www.mixtapeai.dev`, and passes `/assets/hero.mp4` straight through `env.ASSETS.fetch(request)`
+so Cloudflare Workers Static Assets natively serves `video/mp4` with HTTP `206 Partial Content`
+range requests). Brand spec: `documents/design.md`.
 
 ## Voice
 
@@ -13,90 +15,105 @@ supercharge, unlock, effortless, magic*), no exclamation marks. A light music no
 of saying what something does.
 
 The retro style lives in the hero (emblem, `MIXTAPE` wordmark in Alfa Slab One, the red
-tagline, faint scanlines), the five scroll-linked cassette ribbons, and the rotating `mxtp hub`
-core in the footer. Everything else is calm Inter and IBM Plex Mono on a dark ground. All caps
-only for the wordmark and the tagline.
+tagline), the five scroll-linked cassette ribbons, and the rotating `mxtp hub` core in the
+closing band. Everything else is calm Inter and IBM Plex Mono across dark (default) and light
+themes (`site.js` zero-FOUC switcher). All caps only for the wordmark and the tagline.
 
 ---
 
 ## Metadata
 
-- **Title tag:** `Mixtape: one setup for every AI agent, on every machine`
-- **Meta description:** `Self-hosted git hub for your AI agents' skills, instructions, memory, hooks and MCP servers. Passkey-signed updates, written to each agent's own files.`
-- **Sharing:** canonical and `og:url` `https://mxtp.dev/`; `og:image` `https://mxtp.dev/logo-512.png`
-  (the emblem, 512×512) with a `summary` Twitter card.
+- **Home title tag:** `Mixtape: one setup for every AI agent, on every machine`
+- **Home meta description:** `One self-hosted git hub that syncs every AI agent's own files automatically across every machine.`
+- **Sharing:** canonical and `og:url` `https://mxtp.dev/` (and `https://mxtp.dev/download/` on
+  Download); `og:image` `https://mxtp.dev/logo-512.png` (512×512 emblem) with a `summary`
+  Twitter card.
 
 ## 1. Hero (Act 1 · Record)
 
-- **Header:** cassette mark + `MIXTAPE` wordmark (`/`) · links `Download` (`/download/`), `Docs` (`https://docs.mxtp.dev/`), `GitHub` (all visible on mobile and desktop)
+- **Header:** cassette mark + `MIXTAPE` wordmark (`/`) · links `Overview` (`/`), `Download` (`/download/`), `Docs` (`https://docs.mxtp.dev/`), theme toggle, `GitHub` (all visible on mobile and desktop).
 - **Tagline:** `RECORD ONCE · PLAY EVERYWHERE`
 - **Heading:** `One setup for every AI agent, on every machine.`
-- **Subhead:** `One git repo on your own hub, written into each agent's own files.`
-- **Buttons:** `View on GitHub` (with the live star count), `Download` (`/download/`)
-- **Trust strip:** `Self-hosted` · `Git-backed` · `Passkey-signed` · `Works offline`
-- **Cassette & five ribbon lanes** (colours from `documents/design.md`, fixed top-to-bottom order):
-  1. **Skills** (red) · `SKILL.md`
-  2. **Instructions** (orange) · `AGENTS.md`
-  3. **Memory** (amber) · `memory/`
-  4. **Hooks** (green) · `hooks/`
-  5. **MCP servers** (cyan) · `mcp.toml`
+- **Subhead:** `One self-hosted git hub that syncs every agent's own files automatically.`
+- **Buttons:** `Download` (`/download/`), `View on GitHub`
+- **Trust strip:** `Self-hosted · Git-backed · Passkey-protected · Works offline`
+- **Cassette & Option 1's five ribbon lanes** (colours from `documents/design.md`, fixed top-to-bottom order):
+  1. **Skills & Instructions** (red) · `SKILL.md · AGENTS.md`
+  2. **Memory** (orange) · `memory/`
+  3. **Hooks** (amber) · `hooks/`
+  4. **Tools & Sign-ins** (green) · `MCP · Cookies`
+  5. **Agents** (cyan) · `workspaces · Board`
 - **Plays on dock (above the fold):** Claude Code, Codex, Cursor, OpenCode, Copilot CLI,
   Antigravity, Pi, T3 Code, Conductor, Grok Build, Amp, Muse, Kiro, Herdr.
 
-## 2. How an update travels (Act 2 · Hub sync)
+## 1b. Product walkthrough video (Act 1b · Walkthrough)
+
+- **Stage:** explicit `16:9` matte-dark hardware bezel (`width="1920" height="1080"`, zero CLS; stays dark in both dark and light themes).
+- **Media:** Hero Video v5 at `/assets/hero.mp4` (`0:40`, 1920×1080 @ 60fps H.264/AAC `+faststart`) with poster `/assets/hero-poster.png` (`Models change. Your setup stays. MIXTAPE mxtp.dev`).
+- **Controls:** bottom-center `Play walkthrough (0:40)` overlay button positioned at `bottom: 11%` (above the poster's neon soundwave, clear of the centered typography). Clicking the poster or button hides the overlay, enables native controls, and plays inline with audio; ending restores a `Replay walkthrough (0:40)` overlay; `<noscript>` hides the custom overlay so native browser controls work without JavaScript.
+
+## 2. How an update travels (Act 2 · Sync)
 
 - **Eyebrow:** `how an update travels`
 - **Heading:** `Record once, play everywhere`
-- **Lede:** `Edit on your hub, sign once, and sync every installed agent on every machine.`
 - **Four beats:**
-  - `01` **Edit:** `Pick a capability on your hub. Every save is a git commit.` (`git commit · staged on hub`)
-  - `02` **Sign:** `One passkey tap approves the update before it leaves.` (`passkey signed · update #12`)
-  - `03` **Sync:** `Each machine pulls it and writes every installed agent's own files.` (`Tailscale pull → native paths`)
-  - `04` **Report:** `Machines report back and send new memory home.` (`3/3 in step · 0 faults`)
-- **Interactive braided hub exhibit:** `Your hub` lists all five clickable capabilities (`Skills`,
-  `Instructions`, `Memory`, `Hooks`, `MCP servers`) plus `Tap to sign` and `Trigger sync pulse`.
-  Three twisting 5-colour braids carry signed capability packets out to `Laptop`, `Desktop`, and
-  `Server` (with agent marks and `+ more` counts) while `status · memory` packets return upward.
+  - `01` **Edit:** `Change a skill, note, hook, or tool once in git on your hub.`
+  - `02` **Auto-sync:** `Routine edits sync automatically; hooks and sign-ins ask for your passkey.`
+  - `03` **Native files:** `Every machine writes each installed agent's own local config files.`
+  - `04` **Bring work home:** `Machines send back memory, status, agent backups, and browser sessions.`
+- **Interactive braided hub exhibit:** `Your hub` lists Option 1's five clickable lanes
+  (`Skills & Instructions`, `Memory`, `Hooks`, `Tools & Sign-ins`, `Agents`) plus an `Auto-sync on`
+  status bar (switching to a green `Passkey` badge for `Hooks` and `Tools & Sign-ins`) and
+  `Trigger sync pulse`. Three twisting 5-colour braids carry signed updates down to `Laptop`,
+  `Desktop`, and `Server` while `memory · backups · sessions` packets return upward.
 
-## 3. Five capabilities, three machines (Act 3 · Drift)
+## 3. See it in action (Act 3 · Showcase)
 
-- **Eyebrow:** `five capabilities · three machines`
-- **Heading:** `Copies drift. One source doesn't.`
-- **Lede:** `Skills, instructions, memory, hooks and MCP servers across three machines.`
-- **5×3 matrix** (rows: Skills `SKILL.md`, Instructions `AGENTS.md`, Memory `memory/`, Hooks `hooks/`,
-  MCP servers `mcp.toml`; columns: `Laptop`, `Desktop`, `Server`; sweeps from drifted to synced on scroll):
-  - **Without:** mixed versions, stale/edited files, split/empty memory, missing hooks, raw keys on disk · caption `Drifting copies, missing scripts and raw keys on disk.`
-  - **With:** `v4`, `synced`, `active`, `gateway` across all 15 cells · caption `One source, current everywhere. Keys stay in the hub keystore.`
+- **Eyebrow:** `inside the hub`
+- **Heading:** `See it in action`
+- **Single-row 5-tab bar:** `Agents`, `Cookies`, `Board`, `Skills`, `MCP & Hooks` (scroll-safe single row on mobile).
+- **Theme-synced Hub screenshots** (`1600×1000` light & dark pairs under `/assets/`, plus `Desktop` / `Mobile` toggle on `Board` using the `600×1298` mobile Work Board capture):
+  - **Agents:** `Back up persistent OpenBot, GrokBot, Muse, and Dot workspaces to git — read-only by default.`
+  - **Cookies:** `Share allowlisted browser sign-ins into an isolated sink. Agents never see cookies.`
+  - **Board:** `Triage waiting decisions and reply from your desktop or phone.`
+  - **Skills:** `One catalog of skills with per-agent toggles and GitHub import.`
+  - **MCP & Hooks:** `Sandboxed MCP servers, encrypted keys, and passkey-reviewed hooks.`
 
-## 4. What is a Hub? (Act 4 · Hub)
+## 4. Copies drift. One source doesn't. (Act 4 · Drift)
+
+- **Heading:** `Copies drift. One source doesn't.` (no eyebrow above heading)
+- **Interactive toggle:** `Without Mixtape` / `With Mixtape`, paired with scroll-linked beam sweep.
+- **5×3 matrix** (Option 1's five lanes across `Laptop`, `Desktop`, `Server`):
+  - **Without:** drifted/stale/missing copies, raw keys, no sign-in, unbacked/untracked agents · caption `Drifting copies, raw keys, and unbacked agents.`
+  - **With:** `v4`, `synced`, `active`, `protected`, `backed up` across all 15 cells · caption `One source across every machine. Secrets stay on the hub.`
+
+## 5. What is a Hub? (Act 5 · Hub)
 
 - **Eyebrow:** `the hub`
 - **Heading:** `What is a Hub?`
-- **Lede:** `Whichever machine you pick to hold your source of truth and run your shared MCP servers. No cloud account — every other machine syncs with it.`
+- **Lede:** `Any machine you already own that holds your git source of truth — every other machine syncs with it.`
 - **Five ribbon-wired channels:**
-  1. `01` **Any machine you pick:** `Run it on a home box, desktop, or small VPS. Always private on your own network.`
-  2. `02` **One source of truth:** `Keeps your skills, rules, memory, and hooks in one git repo you can edit or undo anytime.`
-  3. `03` **Approved by you:** `Every update waits for a quick passkey tap before leaving the hub.`
-  4. `04` **Syncs every machine:** `Laptops, desktops, and servers pull updates automatically — and keep working offline.`
-  5. `05` **Holds your MCPs:** `Runs shared MCP servers on the hub and keeps their API keys locked away, never in git.`
-- **Optional extras line** (under the lede, muted, no ribbon or stripe of its own):
-  `Optional on the hub, off until you turn them on: Cookies carries browser sign-ins to your agent machines, site by site, and Artifacts publishes the pages your agents make, with every version kept.`
-  (`Cookies` links to `https://docs.mxtp.dev/cookies/`, `Artifacts` to `https://docs.mxtp.dev/artifacts/`.)
+  1. `01` **Any machine you own:** `Run it on a Mac, Linux box, or small server — over Tailscale or standalone HTTPS.`
+  2. `02` **Automatic signed sync:** `Routine edits sync in the background; hooks, passkeys, and cookies ask for your passkey.`
+  3. `03` **Secrets stay off your agents:** `API keys stay encrypted in the hub keystore; browser sign-ins stay inside a cookie-blind sink.`
+  4. `04` **Desktop, overlays, and phone:** `Lightweight native desktop app, T3 Code & Herdr overlays, and mobile Work Board with Face ID.`
+  5. `05` **Plain git, works offline:** `Every machine keeps native agent files locally — undo any change, anytime.`
 
-## 5. Hub core and footer
+## 6. Hub core and footer
 
 - **Brand sign-off:** cassette mark, `MIXTAPE`, `RECORD ONCE · PLAY EVERYWHERE`,
-  `One tape loop keeps every machine current while keys never leave the hub.`
+  `One tape loop keeps every machine current while secrets never leave the hub.`
 - **Rotating hub core:** `mxtp hub` · `commit · sign · sync`
-- **Footer:** `Open source under the MIT licence · Home · Download · Docs · GitHub`
+- **Actions:** `Download` (`/download/`), `Docs` (`https://docs.mxtp.dev/`)
+- **Footer:** `Open source under the MIT licence · Overview · Download · Docs · GitHub`
 
 ---
 
-## 6. Download page (`/download/`)
+## 7. Download page (`/download/`)
 
-Target: `https://mxtp.dev/download/` (`site/public/download/index.html`). Plain-English, consumer-friendly entry point following Tactile Studio in both light and dark themes (`prefers-color-scheme`). Uses `mxtp` exclusively in technical disclosures; never legacy binary names. Shares the same top header (`MIXTAPE` → `/`, `Download`, `Docs`, `GitHub` visible on mobile and desktop) and footer (`Home · Download · Docs · GitHub`).
+Target: `https://mxtp.dev/download/` (`site/public/download/index.html`). Plain-English, consumer-friendly entry point following Tactile Studio in both dark and light themes (`site.js`). Shares the top header (`Overview`, `Download`, `Docs`, theme toggle, `GitHub`) and footer (`Overview · Download · Docs · GitHub`).
 
-- **Hero:** `One package for Mac & Linux.` with a prominent universal one-line installer (`curl -fsSL https://mxtp.dev/install.sh | sh`, served at `https://mxtp.dev/install.sh` as `text/plain`), an interactive OS switcher (`macOS`, `Linux`, `iPhone & iPad`, `Windows (WSL 2)`) that auto-detects the visitor's OS and CPU for direct binary downloads, degrades cleanly with no JavaScript, and sits above a 4-platform reassurance strip.
-- **Every device in your setup:** balanced 4-card 2×2 grid (`macOS` Apple Silicon/Intel, `Linux` x86_64/ARM64 explaining the single package runs both `mxtp hub init` and `mxtp pair`, `iPhone & iPad` Safari web + Xcode source, `Windows (WSL 2)` honest WSL 2 status) plus a quiet note on browser PWA / `desktop/` tray app source.
-- **How your devices stay in sync:** 3-step sequence (Start one private hub → Pair your other computers → Work anywhere, even offline).
-- **Terminal install, checksums & source:** collapsible `<details>` disclosures for the universal installer (`mxtp.dev/install.sh`) and legacy guided Tailscale hub bootstrap (`deploy/get.sh`), full `mxtp` release file & `SHA256SUMS` table, and building from source with Rust.
+- **Hero:** `Mixtape for Mac & Linux.` (`Install Mixtape Desktop to start a private hub or pair another machine — no terminal required.`), interactive OS switcher (`macOS`, `Linux`, `iPhone & iPad`, `Windows (WSL 2)`) with auto-detected spotlight for direct `Mixtape.app` / `Mixtape Desktop` / `mxtp` downloads, plus the universal one-line installer (`curl -fsSL https://mxtp.dev/install.sh | sh`, served at `https://mxtp.dev/install.sh` as `text/plain`).
+- **Every device in your setup:** balanced 4-card 2×2 grid (`macOS` Apple Silicon & Intel, `Linux` x86_64 & ARM64 desktop + static binary, `iPhone & iPad` Safari + Xcode source, `Windows (WSL 2)` honest WSL 2 status).
+- **Three steps to sync every machine:** concise 3-step sequence (`1 Start a hub`, `2 Pair machines`, `3 Sync offline`).
+- **Checksums & building from source:** collapsible `<details>` disclosures for release files & `SHA256SUMS` verification, and building from source with Go (`CGO_ENABLED=0 go build -o mxtp ./cmd/mxtp`).
