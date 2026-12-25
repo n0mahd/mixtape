@@ -12,6 +12,7 @@ import {
   combineMcpServers,
   computeAttentionCount,
   computeBrandSlotLayout,
+  computeDockPillLayout,
   computeHomeStageLayout,
   computeStatusState,
   computeVisibleTabs,
@@ -238,7 +239,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       position: relative !important;
       display: inline-flex !important;
       align-items: center !important;
-      flex: 0 1 var(--mx-home-brand-w, 80px) !important;
+      flex: 0 0 var(--mx-home-brand-w, 28px) !important;
       width: auto !important;
       min-width: 0 !important;
       max-width: 100% !important;
@@ -255,9 +256,17 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
         var(--workspace-controls-left, 10px) +
         var(--workspace-titlebar-control-size, 28px) +
         6px +
-        var(--mx-home-brand-compact-w, 80px) +
+        var(--mx-home-brand-compact-w, 28px) +
         8px
       ) !important;
+    }
+    [data-mixtape-dock-slot="1"]::after {
+      content: "" !important;
+      display: block !important;
+      flex: 0 0 var(--mx-dock-reserve, 0px) !important;
+      width: var(--mx-dock-reserve, 0px) !important;
+      height: 1px !important;
+      pointer-events: none !important;
     }
   `;
 
@@ -277,16 +286,17 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       left: var(--mx-brand-left, 50px);
       top: var(--mx-brand-top, 13px);
       height: 26px;
-      min-width: 0;
+      min-width: 26px;
       max-width: var(--mx-brand-max-w, calc(100vw - 16px));
-      padding: 0 5px 0 4px;
+      padding: 0 5px;
       border-radius: 6px;
       border: 1px solid transparent;
       background: transparent;
       color: var(--ink);
       display: inline-flex;
       align-items: center;
-      gap: 3.5px;
+      justify-content: center;
+      gap: 4px;
       overflow: hidden;
       cursor: pointer;
       user-select: none;
@@ -299,7 +309,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
     .mx-home-brand[data-mode="collapsed"] {
       background: var(--dock-bg);
       border-color: var(--dock-border);
-      padding: 0 5px 0 4px;
+      padding: 0 5px;
     }
     .mx-home-brand:hover {
       background: var(--dock-bg-hover);
@@ -313,8 +323,8 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       outline-offset: 2px;
     }
     .mx-home-brand[data-has-needs="true"] {
-      padding: 0 5px 0 3.5px;
-      gap: 3px;
+      padding: 0 6px 0 5px;
+      gap: 4px;
     }
     .mx-home-brand[data-has-needs="true"]:not([data-active="true"]) {
       border-color: var(--warn-border);
@@ -326,24 +336,12 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       box-shadow: var(--sheet-shadow);
     }
     .mx-home-brand-mark {
-      width: 15px;
-      height: 15px;
+      width: 16px;
+      height: 16px;
       display: block;
       flex-shrink: 0;
       border-radius: 3.5px;
       box-shadow: 0 0 0 1px rgba(255, 244, 220, 0.14), 0 1px 2px rgba(0, 0, 0, 0.22);
-    }
-    .mx-home-brand-word {
-      font-family: var(--display);
-      font-weight: 400;
-      font-size: 9.5px;
-      line-height: 1;
-      letter-spacing: 0.01em;
-      text-transform: uppercase;
-      color: var(--ink);
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
     }
     .mx-home-brand-needs {
       display: inline-flex;
@@ -450,6 +448,8 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       align-items: center;
       gap: 6px;
       height: 26px;
+      max-width: var(--mx-pill-max-w, none);
+      overflow: hidden;
       padding: 0 8px 0 6px;
       border-radius: 6px;
       border: 1px solid var(--dock-border);
@@ -463,10 +463,18 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       line-height: 1;
       cursor: pointer;
       user-select: none;
+      white-space: nowrap;
       transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
     }
     .mx-pill[data-compact="true"] { padding: 0 6px; gap: 5px; }
     .mx-pill[data-compact="true"] .mx-pill-label { display: none; }
+    .mx-pill[data-compact="micro"] { padding: 0 5px; gap: 4px; }
+    .mx-pill[data-compact="micro"] .mx-pill-label,
+    .mx-pill[data-compact="micro"] .mx-pill-badge { display: none; }
+    .mx-pill[data-compact="micro"][data-state="needs_attention"] {
+      border-color: var(--warn-border);
+      background: var(--warn-bg);
+    }
     .mx-pill:hover { background: var(--dock-bg-hover); border-color: var(--dock-border-hover); }
     .mx-pill:active { background: var(--dock-bg-active); }
     .mx-pill:focus-visible, .mx-status-chip:focus-visible, .mx-icon-opt:focus-visible, .mx-switch:focus-visible {
@@ -1490,91 +1498,248 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.syncHomeStageBounds();
     }
 
+    clearDockSlot(header) {
+      if (!header) return;
+      if (header.getAttribute("data-mixtape-dock-slot") === "1") {
+        header.removeAttribute("data-mixtape-dock-slot");
+      }
+      if (header.style && header.style.getPropertyValue("--mx-dock-reserve")) {
+        header.style.removeProperty("--mx-dock-reserve");
+      }
+      if (this._headerMutationObserver) this._headerMutationObserver.takeRecords();
+    }
+
+    canUseHeaderFlexSlot(header) {
+      if (!header) return false;
+      const cs = getComputedStyle(header);
+      if (!cs.display || !cs.display.includes("flex") || cs.flexDirection !== "row") return false;
+      if (cs.flexWrap && cs.flexWrap !== "nowrap") return false;
+      if (
+        cs.justifyContent === "space-between" ||
+        cs.justifyContent === "space-around" ||
+        cs.justifyContent === "space-evenly"
+      ) {
+        let visibleInFlow = 0;
+        for (const ch of header.children) {
+          if (this.isOwnOverlayNode(ch) || !this.isNodeVisible(ch)) continue;
+          const pos = getComputedStyle(ch).position;
+          if (pos === "fixed" || pos === "absolute") continue;
+          visibleInFlow++;
+        }
+        if (visibleInFlow > 1) return false;
+      }
+      if (!this._headerAfterFree) this._headerAfterFree = new WeakMap();
+      if (!this._headerAfterFree.has(header)) {
+        if (header.getAttribute("data-mixtape-dock-slot") === "1") {
+          this._headerAfterFree.set(header, true);
+        } else {
+          const afterContent = getComputedStyle(header, "::after").content;
+          const isFree = !afterContent || afterContent === "none" || afterContent === "normal";
+          this._headerAfterFree.set(header, isFree);
+        }
+      }
+      return Boolean(this._headerAfterFree.get(header));
+    }
+
+    measureHeaderContentMinWidth(header) {
+      if (!header) return 0;
+      const cs = getComputedStyle(header);
+      const padL = Number.parseFloat(cs.paddingLeft) || 0;
+      const borderL = Number.parseFloat(cs.borderLeftWidth) || 0;
+      const colGap = Number.parseFloat(cs.columnGap || cs.gap) || 0;
+      let total = padL + borderL;
+      let inFlowCount = 0;
+
+      for (const ch of header.children) {
+        if (this.isOwnOverlayNode(ch) || !this.isNodeVisible(ch)) continue;
+        const chStyle = getComputedStyle(ch);
+        if (chStyle.position === "fixed" || chStyle.position === "absolute") continue;
+        inFlowCount++;
+        const r = ch.getBoundingClientRect();
+        const shrink = Number.parseFloat(chStyle.flexShrink);
+        const isNav = ch.tagName === "NAV" || chStyle.overflowX === "auto" || chStyle.overflowX === "scroll";
+        if (isNav) {
+          total += Math.ceil(Math.max(ch.scrollWidth || 0, r.width));
+        } else if (shrink === 0 || ch.matches('button, a, [role="button"]')) {
+          total += Math.ceil(r.width);
+        } else {
+          // Flexible title/breadcrumb container: preserve comfortable minimum without letting
+          // very long titles force micro mode on wide panes, and without depending on --mx-dock-reserve.
+          const natural = Math.ceil(Math.max(ch.scrollWidth || 0, r.width));
+          total += Math.min(140, Math.max(72, natural));
+        }
+      }
+      if (inFlowCount > 1) total += colGap * (inFlowCount - 1);
+      return Math.ceil(total);
+    }
+
+    measurePillWidths() {
+      if (!this.pill) return { full: 132, compact: 64, micro: 36 };
+      if (this._pillWidths && !this._pillWidthsDirty) return this._pillWidths;
+
+      this._measuringPill = true;
+      const prevMode = this.pill.getAttribute("data-compact");
+      const prevMaxW = this.root.style.getPropertyValue("--mx-pill-max-w");
+      this.root.style.setProperty("--mx-pill-max-w", "none");
+
+      const measure = (attr) => {
+        this.pill.setAttribute("data-compact", attr);
+        return Math.ceil(this.pill.getBoundingClientRect().width);
+      };
+
+      const full = measure("false");
+      const compact = measure("true");
+      const micro = measure("micro");
+
+      if (prevMode === null) this.pill.removeAttribute("data-compact");
+      else this.pill.setAttribute("data-compact", prevMode);
+      if (prevMaxW) this.root.style.setProperty("--mx-pill-max-w", prevMaxW);
+      else this.root.style.removeProperty("--mx-pill-max-w");
+
+      this._measuringPill = false;
+      this._pillWidthsDirty = false;
+      this._pillWidths = {
+        full: Math.max(48, full || 132),
+        compact: Math.max(36, compact || 64),
+        micro: Math.max(28, micro || 36),
+      };
+      return this._pillWidths;
+    }
+
     syncDockPosition() {
       const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
       const pillH = 26;
       const header = this.findTopHeader();
       const titlebarControls = document.querySelector("[data-workspace-titlebar-controls]");
 
-      if (this._headerResizeObserver) {
-        for (const [prop, next] of [["_dockHeader", header], ["_dockControls", titlebarControls]]) {
-          if (next !== this[prop]) {
-            if (this[prop]) this._headerResizeObserver.unobserve(this[prop]);
-            this[prop] = next;
-            if (next) this._headerResizeObserver.observe(next);
+      if (header !== this._dockHeader) {
+        if (this._dockHeader) {
+          this.clearDockSlot(this._dockHeader);
+          if (this._headerResizeObserver) this._headerResizeObserver.unobserve(this._dockHeader);
+        }
+        if (this._headerMutationObserver) this._headerMutationObserver.disconnect();
+        this._dockHeader = header;
+        if (header) {
+          if (this._headerResizeObserver) this._headerResizeObserver.observe(header);
+          if (this._headerMutationObserver) {
+            this._headerMutationObserver.observe(header, {
+              childList: true,
+              subtree: true,
+              attributes: true,
+              attributeFilter: ["class", "style", "hidden", "aria-hidden"],
+            });
           }
         }
       }
+      if (titlebarControls !== this._dockControls) {
+        if (this._dockControls && this._headerResizeObserver) this._headerResizeObserver.unobserve(this._dockControls);
+        this._dockControls = titlebarControls;
+        if (titlebarControls && this._headerResizeObserver) this._headerResizeObserver.observe(titlebarControls);
+      }
 
+      let barRect = null;
       let barTop = 0, barHeight = 52, barLeft = 0, barRight = vw;
+      let headerPadRight = 12;
+      let headerBorderRight = 0;
+
       if (header) {
         const r = header.getBoundingClientRect();
         barTop = Math.max(0, r.top);
         barHeight = r.height;
         barLeft = Math.max(0, r.left);
         barRight = Math.min(vw, r.right);
+        barRect = { left: barLeft, right: barRight, top: barTop, bottom: barTop + barHeight, width: Math.max(0, barRight - barLeft), height: barHeight };
+        const cs = getComputedStyle(header);
+        headerPadRight = Number.parseFloat(cs.paddingRight) || 0;
+        headerBorderRight = Number.parseFloat(cs.borderRightWidth) || 0;
       } else {
         const parsed = this.parsePxCssVar(document.documentElement, "--workspace-topbar-height");
         if (parsed >= 32 && parsed <= 72) barHeight = parsed;
       }
 
       const barBottom = barTop + barHeight;
-      const top = Math.max(4, Math.round(barTop + (barHeight - pillH) / 2));
-      const barCenter = barLeft + (barRight - barLeft) * 0.45;
-      let rightObstacleLeft = barRight;
-      let foundRightControl = false;
-
-      const considerObstacle = (node) => {
-        if (!node || this.isOwnOverlayNode(node) || node.closest('[inert], [aria-hidden="true"]') || !this.isNodeVisible(node)) return;
+      const collectRect = (node) => {
+        if (!node || this.isOwnOverlayNode(node) || node.closest('[inert], [aria-hidden="true"]') || !this.isNodeVisible(node)) return null;
         const r = node.getBoundingClientRect();
-        if (r.width <= 0 || r.height <= 0 || r.bottom <= barTop + 2 || r.top >= barBottom - 2) return;
-        if (r.right > barRight + 8 || r.left < barCenter) return;
-        if (node.closest('nav, ol, [data-slot="workspace-breadcrumb-text"], h1, h2')) return;
-        if (r.left < rightObstacleLeft) {
-          rightObstacleLeft = r.left;
-          foundRightControl = true;
-        }
+        if (r.width <= 0 || r.height <= 0 || r.bottom <= barTop + 2 || r.top >= barBottom - 2) return null;
+        return { left: r.left, right: r.right };
       };
 
+      const externalObstacles = [];
       for (const ctrl of document.querySelectorAll(
-        '[data-workspace-titlebar-controls] button, [data-workspace-titlebar-controls] [role="button"], [data-panel-layout-controls], [data-right-panel-toggle]',
+        '[data-workspace-titlebar-controls] button, [data-workspace-titlebar-controls] [role="button"], [data-panel-layout-controls], [data-right-panel-toggle], [data-right-panel-tabbar]',
       )) {
-        considerObstacle(ctrl);
+        if (header && (ctrl === header || (header.contains(ctrl) && !["fixed", "absolute"].includes(getComputedStyle(ctrl).position)))) {
+          continue;
+        }
+        const rect = collectRect(ctrl);
+        if (rect) externalObstacles.push(rect);
       }
-      if (header) {
-        for (const ctrl of header.querySelectorAll('button, a, [role="button"]')) considerObstacle(ctrl);
+
+      const reservedSlotAvailable = this.canUseHeaderFlexSlot(header);
+      const headerObstacles = [];
+      if (header && !reservedSlotAvailable) {
+        for (const ctrl of header.querySelectorAll(
+          'button, a, [role="button"], [role="tab"], ol > li, h1, h2, [data-slot="workspace-breadcrumb-text"]',
+        )) {
+          const rect = collectRect(ctrl);
+          if (rect) headerObstacles.push(rect);
+        }
       }
 
       const maxInset = Math.max(24, Math.floor((barRight - barLeft) * 0.4));
       let fallbackInset;
       if (header) {
-        fallbackInset = Math.max(12, Math.min(Number.parseFloat(getComputedStyle(header).paddingRight) || 12, maxInset));
+        fallbackInset = Math.max(12, Math.min(headerPadRight || 12, maxInset));
       } else {
         const nativeInset = this.parsePxCssVar(document.documentElement, "--workspace-native-controls-inset");
         const controlsRight = this.parsePxCssVar(document.documentElement, "--workspace-controls-right");
         fallbackInset = Math.max(16, Math.min(Math.max(nativeInset, controlsRight), maxInset));
       }
 
-      let rightEdge = foundRightControl ? rightObstacleLeft - 8 : barRight - fallbackInset;
-      if (foundRightControl && barRight >= vw - 4) rightEdge = Math.min(rightEdge, barRight - fallbackInset);
+      const pillWidths = this.measurePillWidths();
+      const headerContentMinWidth = reservedSlotAvailable ? this.measureHeaderContentMinWidth(header) : 0;
 
-      let leftContentRight = barLeft + 12;
+      const layout = computeDockPillLayout({
+        viewportWidth: vw,
+        barRect,
+        headerPadRight,
+        headerBorderRight,
+        reservedSlotAvailable,
+        headerContentMinWidth,
+        pillWidths,
+        externalObstacles,
+        headerObstacles,
+        fallbackInset,
+        pillHeight: pillH,
+      });
+
       if (header) {
-        for (const leftEl of header.querySelectorAll('ol > li, h1, h2, [data-slot="workspace-breadcrumb-text"]')) {
-          if (!this.isNodeVisible(leftEl)) continue;
-          const r = leftEl.getBoundingClientRect();
-          if (r.width > 0 && r.bottom > barTop && r.top < barBottom && r.left < rightEdge) {
-            leftContentRight = Math.max(leftContentRight, Math.min(r.right, rightEdge));
+        if (layout.useFlexSlot && layout.reserveWidth > 0) {
+          const nextReserve = `${layout.reserveWidth}px`;
+          const hadSlot = header.getAttribute("data-mixtape-dock-slot") === "1";
+          const prevReserve = header.style.getPropertyValue("--mx-dock-reserve");
+          if (!hadSlot) header.setAttribute("data-mixtape-dock-slot", "1");
+          if (prevReserve !== nextReserve) header.style.setProperty("--mx-dock-reserve", nextReserve);
+          if ((!hadSlot || prevReserve !== nextReserve) && this._headerMutationObserver) {
+            this._headerMutationObserver.takeRecords();
           }
+        } else {
+          this.clearDockSlot(header);
         }
       }
 
-      const compact = rightEdge - leftContentRight < 220 || barRight - barLeft < 580;
-      this._lastDockRightEdge = rightEdge;
+      const compactAttr = layout.mode === "full" ? "false" : layout.mode === "compact" ? "true" : "micro";
+      this._lastDockRightEdge = layout.rightEdge;
       this._lastTopbarHeight = barHeight;
-      this.root.style.setProperty("--mx-dock-top", `${top}px`);
-      this.root.style.setProperty("--mx-dock-right", `${Math.max(8, Math.round(vw - rightEdge))}px`);
-      this.pill.setAttribute("data-compact", compact ? "true" : "false");
+      this.root.style.setProperty("--mx-dock-top", `${layout.top}px`);
+      this.root.style.setProperty("--mx-dock-right", `${Math.max(8, Math.round(vw - layout.rightEdge))}px`);
+      if (layout.maxWidth && Number.isFinite(layout.maxWidth)) {
+        this.root.style.setProperty("--mx-pill-max-w", `${layout.maxWidth}px`);
+      } else {
+        this.root.style.removeProperty("--mx-pill-max-w");
+      }
+      this.pill.setAttribute("data-compact", compactAttr);
     }
 
     syncBrandSlot() {
@@ -1723,8 +1888,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
           title: `Mixtape Home (${HOME_SHORTCUT_HINT})`,
           onClick: () => this.toggleHome(),
         },
-        cassetteMarkSvg("mx-home-brand-mark", 15),
-        el("span", { class: "mx-home-brand-word" }, "MIXTAPE"),
+        cassetteMarkSvg("mx-home-brand-mark", 16),
         this.homeBrandNeeds,
       );
       this.brandRoot.appendChild(this.homeBrandBtn);
@@ -1873,6 +2037,7 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.state.pillIcon = next;
       writePillIconPref(next);
       this.updatePillIcon();
+      this._pillWidthsDirty = true;
       this.scheduleDockSync();
     }
 
@@ -2028,11 +2193,30 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       window.addEventListener("click", this._onWindowClick, true);
 
       this._dockHeader = this._dockControls = this._observedInset = this._observedWrapper = null;
+      this._pillWidths = null;
+      this._pillWidthsDirty = true;
+      this._measuringPill = false;
+      this._headerAfterFree = new WeakMap();
       if (typeof ResizeObserver !== "undefined") {
-        this._headerResizeObserver = new ResizeObserver(() => this.scheduleDockSync());
+        this._headerResizeObserver = new ResizeObserver(() => {
+          if (!this._measuringPill) this.scheduleDockSync();
+        });
         this._headerResizeObserver.observe(document.documentElement);
         if (this.homeBrandBtn) this._headerResizeObserver.observe(this.homeBrandBtn);
+        if (this.pill) {
+          this._pillResizeObserver = new ResizeObserver((entries) => {
+            if (this._measuringPill) return;
+            const entry = entries && entries[0];
+            const w = entry ? Math.ceil(entry.contentRect.width) : 0;
+            if (w > 0 && w !== this._lastObservedPillW) {
+              this._lastObservedPillW = w;
+              this.scheduleDockSync();
+            }
+          });
+          this._pillResizeObserver.observe(this.pill);
+        }
       }
+      this._headerMutationObserver = new MutationObserver(() => this.scheduleDockSync());
       this._sidebarObserver = new MutationObserver(() => this.scheduleDockSync());
       this._dockCheckTimer = window.setInterval(() => {
         if (
@@ -2096,9 +2280,18 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       }
       if (this._onWindowClick) window.removeEventListener("click", this._onWindowClick, true);
       if (this._mql && this._syncTheme) this._mql.removeEventListener("change", this._syncTheme);
-      for (const obs of [this._headerResizeObserver, this._sidebarObserver, this._themeObserver, this._bodyObserver]) {
+      for (const obs of [
+        this._headerResizeObserver,
+        this._pillResizeObserver,
+        this._headerMutationObserver,
+        this._sidebarObserver,
+        this._themeObserver,
+        this._bodyObserver,
+      ]) {
         if (obs) obs.disconnect();
       }
+      this.clearDockSlot(this._dockHeader);
+      this._dockHeader = null;
       if (this.brandDocStyle && this.brandDocStyle.parentNode) {
         this.brandDocStyle.parentNode.removeChild(this.brandDocStyle);
       }
@@ -2355,6 +2548,11 @@ if (!globalThis.__MIXTAPE_T3_OVERLAY__) {
       this.pillText.textContent = label;
       this.pillBadge.textContent = String(attention);
       this.pillBadge.classList.toggle("mx-hidden", attention <= 0);
+      const pillSummary = attention > 0 ? `${label} (${attention})` : label;
+      this.pill.setAttribute("aria-label", `Open Mixtape — ${pillSummary}`);
+      this.pill.title = `Mixtape · ${pillSummary} (Alt+M)`;
+      this._pillWidthsDirty = true;
+      this.scheduleDockSync();
 
       this.drawerLed.setAttribute("data-state", stateKey);
       this.drawerStatusText.textContent = label;

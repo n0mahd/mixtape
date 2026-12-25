@@ -305,7 +305,7 @@ mxtp t3-overlay status --json | tee "$OUT/status.json"
      document.fonts.check('16px "Alfa Slab One"'); // MUST be true
      ```
 2. **Capture real T3 Code window PNGs** (using `hyprctl clients -j` matching T3 Code + `grim -g` on Linux, or `screencapture -l` on macOS) for all required states:
-   - `$OUT/pill-dark.png` & `$OUT/pill-light.png` (top-left `MIXTAPE` Home brand button + docked Mixtape pill in Dark & Light modes, expanded & collapsed sidebar)
+   - `$OUT/pill-dark.png` & `$OUT/pill-light.png` (top-left cassette Home brand button + responsive docked Mixtape pill in Dark & Light modes, expanded & collapsed sidebar across wide/medium/narrow widths, zero overlap with `←`/`→`, `<nav>`/`Skills`/`Pin`, or titlebar controls)
    - `$OUT/home-board-dark.png` & `$OUT/home-board-light.png` (open **Home Work Board** stage via `⌘⇧H`/`Ctrl+⇧H`, plus inline preview embed / lightbox if present)
    - `$OUT/drawer-dark.png` & `$OUT/drawer-light.png` (open slide-over drawer via `Alt+M` + every affected tab in Dark & Light modes)
 

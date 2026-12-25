@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -1675,4 +1676,236 @@ func TestFrontendDirLayeringProxy(t *testing.T) {
 	}
 	closeQuietly(upLn)
 	upWG.Wait()
+}
+
+func TestOverlayCoreLayoutAndAssets(t *testing.T) {
+	// 1. Static asset invariants: top-left brand button is tape-only (no .mx-home-brand-word),
+	// drawer header wordmark (.mx-wordmark + "MIXTAPE") and Alfa Slab One font remain intact,
+	// and overlay-core.js stays zero-DOM / QuickJS-pure.
+	if strings.Contains(OverlayJSTemplate, "mx-home-brand-word") {
+		t.Fatal("overlay.js must not contain .mx-home-brand-word (top-left brand button is tape-only)")
+	}
+	if !strings.Contains(OverlayJSTemplate, `cassetteMarkSvg("mx-home-brand-mark", 16)`) {
+		t.Fatal("overlay.js must render 16px cassetteMarkSvg in top-left home brand button")
+	}
+	if !strings.Contains(OverlayJSTemplate, `class: "mx-wordmark" }, "MIXTAPE"`) {
+		t.Fatal("overlay.js must preserve drawer header .mx-wordmark MIXTAPE wordmark")
+	}
+	if len(AlfaSlabOneWOFF2) == 0 {
+		t.Fatal("AlfaSlabOneWOFF2 embedded font must remain intact")
+	}
+	for _, forbidden := range []string{"window.", "document.", "getComputedStyle", "HTMLElement", "node:"} {
+		if strings.Contains(OverlayCoreJS, forbidden) {
+			t.Fatalf("overlay-core.js must remain DOM-free and QuickJS-pure; found %q", forbidden)
+		}
+	}
+
+	// 2. Pure layout solver unit tests via node (computeDockPillLayout + computeBrandSlotLayout).
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; skipping JS layout solver unit tests")
+	}
+
+	tmpDir := t.TempDir()
+	corePath := filepath.Join(tmpDir, "overlay-core.mjs")
+	if wErr := os.WriteFile(corePath, []byte(OverlayCoreJS), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+
+	testScript := `
+import assert from "node:assert/strict";
+import { computeBrandSlotLayout, computeDockPillLayout } from "./overlay-core.mjs";
+
+const pillWidths = { full: 132, compact: 64, micro: 36 };
+
+// 1. Layer 1 (flex ::after slot): wide t3-openbot WorkspacePageHeader -> full mode, reserves space cleanly.
+{
+  const res = computeDockPillLayout({
+    viewportWidth: 1280,
+    barRect: { left: 240, right: 1280, top: 0, bottom: 52, width: 1040, height: 52 },
+    headerPadRight: 112,
+    headerBorderRight: 0,
+    reservedSlotAvailable: true,
+    headerContentMinWidth: 420,
+    pillWidths,
+    externalObstacles: [{ left: 1180, right: 1270 }],
+    headerObstacles: [],
+    fallbackInset: 112,
+  });
+  assert.equal(res.useFlexSlot, true);
+  assert.equal(res.mode, "full");
+  assert.equal(res.rightEdge, 1168);
+  assert.equal(res.reserveWidth, 140);
+  assert.equal(res.top, 13);
+}
+
+// 2. Layer 1: medium pane steps down smoothly to compact mode.
+{
+  const res = computeDockPillLayout({
+    viewportWidth: 780,
+    barRect: { left: 240, right: 780, top: 0, bottom: 52, width: 540, height: 52 },
+    headerPadRight: 16,
+    headerBorderRight: 0,
+    reservedSlotAvailable: true,
+    headerContentMinWidth: 430,
+    pillWidths,
+    externalObstacles: [],
+    headerObstacles: [],
+    fallbackInset: 16,
+  });
+  assert.equal(res.useFlexSlot, true);
+  assert.equal(res.mode, "compact");
+  assert.equal(res.rightEdge, 764);
+  assert.equal(res.reserveWidth, 72);
+}
+
+// 3. Layer 1: narrow pane steps down to micro mode and still reserves space.
+{
+  const res = computeDockPillLayout({
+    viewportWidth: 500,
+    barRect: { left: 0, right: 500, top: 0, bottom: 52, width: 500, height: 52 },
+    headerPadRight: 16,
+    headerBorderRight: 0,
+    reservedSlotAvailable: true,
+    headerContentMinWidth: 460,
+    pillWidths,
+    externalObstacles: [],
+    headerObstacles: [],
+    fallbackInset: 16,
+  });
+  assert.equal(res.useFlexSlot, true);
+  assert.equal(res.mode, "micro");
+  assert.equal(res.reserveWidth, 44);
+  assert.equal(res.rightEdge, 484);
+}
+
+// 4. Layer 1 with intruding external fixed titlebar control: shifts pill left and adds extraShift to reserveWidth.
+{
+  const res = computeDockPillLayout({
+    viewportWidth: 1280,
+    barRect: { left: 240, right: 1280, top: 0, bottom: 52, width: 1040, height: 52 },
+    headerPadRight: 12,
+    headerBorderRight: 0,
+    reservedSlotAvailable: true,
+    headerContentMinWidth: 380,
+    pillWidths,
+    externalObstacles: [{ left: 1180, right: 1272 }],
+    headerObstacles: [],
+    fallbackInset: 12,
+  });
+  assert.equal(res.useFlexSlot, true);
+  assert.equal(res.mode, "full");
+  assert.equal(res.rightEdge, 1172);
+  assert.ok(res.rightEdge <= 1180 - 8, "must clear external obstacle by >= 8px");
+  assert.ok(res.reserveWidth >= 132 + (1268 - 1172) + 8);
+}
+
+// 5. Layer 2 (fallback when ::after occupied or justify-between): avoids nav/Skills/Pin obstacles without barCenter blind spot.
+{
+  const res = computeDockPillLayout({
+    viewportWidth: 900,
+    barRect: { left: 240, right: 900, top: 0, bottom: 52, width: 660, height: 52 },
+    headerPadRight: 12,
+    headerBorderRight: 0,
+    reservedSlotAvailable: false,
+    headerContentMinWidth: 0,
+    pillWidths,
+    externalObstacles: [{ left: 820, right: 892 }],
+    headerObstacles: [
+      { left: 256, right: 360 }, // title
+      { left: 560, right: 720 }, // nav (Chat | Files | Skills)
+      { left: 732, right: 764 }, // Pin button
+    ],
+    fallbackInset: 12,
+  });
+  assert.equal(res.useFlexSlot, false);
+  assert.equal(res.mode, "full");
+  // Rightmost gap [764, 820] has usable 56-16=40px (< 132), so full picks [360, 560] with rightEdge = 560 - 8 = 552.
+  assert.equal(res.rightEdge, 552);
+  assert.ok(res.rightEdge <= 560 - 8);
+  assert.ok(res.rightEdge - pillWidths.full >= 360 + 8);
+}
+
+// 6. Layer 2: tight header where only compact fits between left title and right nav+pin.
+{
+  const res = computeDockPillLayout({
+    viewportWidth: 680,
+    barRect: { left: 240, right: 680, top: 0, bottom: 52, width: 440, height: 52 },
+    headerPadRight: 12,
+    headerBorderRight: 0,
+    reservedSlotAvailable: false,
+    headerContentMinWidth: 0,
+    pillWidths,
+    externalObstacles: [],
+    headerObstacles: [
+      { left: 256, right: 380 }, // title
+      { left: 470, right: 660 }, // nav + pin
+    ],
+    fallbackInset: 12,
+  });
+  assert.equal(res.useFlexSlot, false);
+  assert.equal(res.mode, "compact");
+  assert.equal(res.rightEdge, 462);
+  assert.equal(res.maxWidth, 74);
+}
+
+// 7. Layer 2: ultra-narrow header where only micro fits and maxWidth clamps cleanly.
+{
+  const res = computeDockPillLayout({
+    viewportWidth: 500,
+    barRect: { left: 0, right: 500, top: 0, bottom: 52, width: 500, height: 52 },
+    headerPadRight: 12,
+    headerBorderRight: 0,
+    reservedSlotAvailable: false,
+    headerContentMinWidth: 0,
+    pillWidths,
+    externalObstacles: [],
+    headerObstacles: [
+      { left: 16, right: 200 },
+      { left: 256, right: 484 },
+    ],
+    fallbackInset: 12,
+  });
+  assert.equal(res.useFlexSlot, false);
+  assert.equal(res.mode, "micro");
+  assert.equal(res.rightEdge, 248);
+  assert.equal(res.maxWidth, 40);
+}
+
+// 8. computeBrandSlotLayout expanded vs collapsed parity.
+{
+  const exp = computeBrandSlotLayout({
+    expanded: true,
+    logoRect: { left: 12, top: 12, width: 28, height: 28 },
+    brandHeight: 26,
+    viewportWidth: 1280,
+  });
+  assert.equal(exp.mode, "expanded");
+  assert.equal(exp.left, 12);
+  assert.equal(exp.top, 13);
+
+  const col = computeBrandSlotLayout({
+    expanded: false,
+    controlRect: { left: 10, right: 38, top: 12, width: 28, height: 28 },
+    brandHeight: 26,
+    viewportWidth: 900,
+  });
+  assert.equal(col.mode, "collapsed");
+  assert.equal(col.left, 44);
+  assert.equal(col.top, 13);
+}
+
+console.log("overlay-core layout tests passed");
+`
+	testScriptPath := filepath.Join(tmpDir, "test_layout.mjs")
+	if wErr := os.WriteFile(testScriptPath, []byte(testScript), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+
+	cmd := exec.CommandContext(context.Background(), nodePath, testScriptPath) // #nosec G204 -- node binary from LookPath running test temp script
+	cmd.Dir = tmpDir
+	out, runErr := cmd.CombinedOutput()
+	if runErr != nil {
+		t.Fatalf("node overlay-core layout tests failed: %v\n%s", runErr, string(out))
+	}
 }
