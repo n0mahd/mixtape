@@ -2901,3 +2901,143 @@ func TestCoreMCPBackupAgentWorkspaceDotLifecycleAndSecurity(t *testing.T) {
 		t.Fatalf("ProbeRemoteAgents(dot) = (%d, %q), want 400 error", status, errMsg)
 	}
 }
+
+func TestAgentSyncUpdatesDisplayNameOnRename(t *testing.T) {
+	th := newTestHub(t, PasskeyOnlyAccess())
+	paired, err := th.state.Writer.Clients.Pair("sync-host", "dev", "")
+	if err != nil {
+		t.Fatalf("pair: %v", err)
+	}
+
+	const agentUUID = "agent-22ad25e0-6b93-4f29-a833-b9f0dcfcb936"
+
+	// 1. Connect an OpenBot workspace named "Atlas" with slug "atlas".
+	connectReq := newReq(http.MethodPost, "/api/admin/agents", bytes.NewReader(mustMarshalJSON(t, AgentConnectRequest{
+		Slug:        "atlas",
+		Provider:    "openbot",
+		DisplayName: "Atlas",
+		Mode:        "backup",
+		Machine:     "sync-host",
+		ExternalID:  agentUUID,
+	})))
+	connectReq.Header.Set("Authorization", "Bearer "+th.cliToken)
+	if rec := th.do(connectReq); rec.Code != http.StatusOK {
+		t.Fatalf("connect atlas = %d: %s", rec.Code, rec.Body.String())
+	}
+
+	postSync := func(snap coreagents.RemoteSnapshot) (int, AgentSyncResponse, string) {
+		t.Helper()
+		req := newReq(http.MethodPost, "/api/agents/sync", bytes.NewReader(mustMarshalJSON(t, AgentSyncRequest{
+			Slug:     "atlas",
+			Snapshot: snap,
+		})))
+		req.Header.Set("Authorization", "Bearer "+paired.Token)
+		rec := th.do(req)
+		var resp AgentSyncResponse
+		if rec.Code == http.StatusOK {
+			if decErr := json.Unmarshal(rec.Body.Bytes(), &resp); decErr != nil {
+				t.Fatalf("decode sync response: %v", decErr)
+			}
+		}
+		return rec.Code, resp, rec.Body.String()
+	}
+
+	gitCommitCount := func() int {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), "git", "-C", th.knowledge, "rev-list", "--count", "HEAD") // #nosec G204 -- test dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git rev-list --count HEAD: %v\n%s", err, string(out))
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(string(out)))
+		if err != nil {
+			t.Fatalf("parse commit count %q: %v", string(out), err)
+		}
+		return n
+	}
+
+	readCfg := func() coreagents.WorkspaceConfig {
+		t.Helper()
+		raw, err := os.ReadFile(filepath.Join(th.knowledge, "workspaces", "atlas", "workspace.toml")) //nolint:gosec // test reads temp workspace
+		if err != nil {
+			t.Fatalf("read workspace.toml: %v", err)
+		}
+		cfg, err := coreagents.ParseWorkspaceConfig(kernel.Slug("atlas"), string(raw))
+		if err != nil {
+			t.Fatalf("ParseWorkspaceConfig: %v\n%s", err, string(raw))
+		}
+		return cfg
+	}
+
+	// 2. First sync with "Atlas" commits INSTRUCTIONS.md.
+	firstSnap := coreagents.RemoteSnapshot{
+		Provider:          coreagents.ProviderOpenBot,
+		ExternalID:        agentUUID,
+		DisplayName:       "Atlas",
+		CompleteInventory: true,
+		Files: []coreagents.RemoteFile{
+			{RelPath: "INSTRUCTIONS.md", Kind: coreagents.FileKindInstruction, Content: "# Atlas\n"},
+		},
+	}
+	code, resp, body := postSync(firstSnap)
+	if code != http.StatusOK || !resp.Committed || resp.Written != 1 {
+		t.Fatalf("first sync = (%d, %+v, %s), want 200 committed written=1", code, resp, body)
+	}
+	commitsBeforeRename := gitCommitCount()
+
+	// 3. Rename sync ("Atlas" -> "Beacon") with same agent_id and unchanged files updates workspace.toml,
+	// commits to git preserving slug and history, and invalidates Hub state immediately.
+	renameSnap := firstSnap
+	renameSnap.DisplayName = "Beacon"
+	code, resp, body = postSync(renameSnap)
+	if code != http.StatusOK || !resp.Committed {
+		t.Fatalf("rename sync = (%d, %+v, %s), want 200 committed=true", code, resp, body)
+	}
+	if cfg := readCfg(); cfg.DisplayName != "Beacon" || cfg.Slug != "atlas" || cfg.ExternalID != agentUUID {
+		t.Fatalf("post-rename workspace.toml mismatch: %+v", cfg)
+	}
+	if gotCommits := gitCommitCount(); gotCommits != commitsBeforeRename+1 {
+		t.Fatalf("git commit count = %d, want %d (history preserved)", gotCommits, commitsBeforeRename+1)
+	}
+	view, ok := loadWorkspaceViewBySlug(th.knowledge, kernel.Slug("atlas"))
+	if !ok || view.Config.DisplayName != "Beacon" {
+		t.Fatalf("loadWorkspaceViewBySlug after rename = (%v, %+v), want DisplayName=Beacon", ok, view.Config)
+	}
+
+	// 4. Re-syncing identical "Beacon" is a clean no-op.
+	code, resp, body = postSync(renameSnap)
+	if code != http.StatusOK || resp.Committed {
+		t.Fatalf("identical re-sync = (%d, %+v, %s), want 200 committed=false", code, resp, body)
+	}
+
+	// 5. Missing provider display_name ("") MUST NOT blank out existing DisplayName or overwrite with UUID.
+	emptyNameSnap := renameSnap
+	emptyNameSnap.DisplayName = ""
+	code, resp, body = postSync(emptyNameSnap)
+	if code != http.StatusOK || resp.Committed {
+		t.Fatalf("empty display_name sync = (%d, %+v, %s), want 200 committed=false", code, resp, body)
+	}
+	if cfg := readCfg(); cfg.DisplayName != "Beacon" {
+		t.Fatalf("empty display_name blanked out workspace.toml DisplayName: %+v", cfg)
+	}
+
+	// 6. Invalid (control chars, over-length, whitespace-only) and secret-like display_name values are rejected.
+	syntheticSecret := "ghp_" + strings.Repeat("A1b2C3d4E", 4)
+	for _, badName := range []string{
+		"Beacon\nEvil",
+		"Beacon\x00Evil",
+		"   ",
+		strings.Repeat("x", coreagents.MaxDisplayNameLen+1),
+		syntheticSecret,
+	} {
+		badSnap := renameSnap
+		badSnap.DisplayName = badName
+		badCode, _, badBody := postSync(badSnap)
+		if badCode != http.StatusBadRequest {
+			t.Errorf("bad display_name %q: got HTTP %d body=%s, want 400", badName, badCode, badBody)
+		}
+	}
+	if cfg := readCfg(); cfg.DisplayName != "Beacon" {
+		t.Fatalf("rejected display_name mutated workspace.toml: %+v", cfg)
+	}
+}

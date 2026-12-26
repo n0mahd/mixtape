@@ -261,6 +261,21 @@ func (s *State) applyAgentPullSnapshotLocked(
 			nextCfg.ExternalID = incomingExtID
 		}
 	}
+	if snap.DisplayName != "" {
+		cleanName := strings.TrimSpace(snap.DisplayName)
+		if cleanName == "" {
+			return AgentSyncResponse{}, http.StatusBadRequest, "display_name cannot be whitespace-only"
+		}
+		if vErr := coreagents.ValidateDisplayName(cleanName); vErr != nil {
+			return AgentSyncResponse{}, http.StatusBadRequest, vErr.Error()
+		}
+		if _, hasSecret := secret.FirstLine(cleanName); hasSecret {
+			return AgentSyncResponse{}, http.StatusBadRequest, "display_name looks like a secret and cannot be stored in workspace.toml"
+		}
+		if cleanName != nextCfg.DisplayName {
+			nextCfg.DisplayName = cleanName
+		}
+	}
 	if snap.AvatarColor != "" {
 		normColor, okColor := coreagents.NormalizeAvatarColor(snap.AvatarColor)
 		if !okColor {
@@ -340,6 +355,7 @@ func (s *State) applyAgentPullSnapshotLocked(
 	}
 
 	configChanged := nextCfg.ExternalID != view.Config.ExternalID ||
+		nextCfg.DisplayName != view.Config.DisplayName ||
 		nextCfg.AvatarColor != view.Config.AvatarColor ||
 		nextCfg.AvatarVariant != view.Config.AvatarVariant ||
 		nextCfg.AvatarFile != view.Config.AvatarFile

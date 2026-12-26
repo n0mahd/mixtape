@@ -441,3 +441,47 @@ func TestRemoteProviderReusesSharedHTTPClientsPerAllowTailnet(t *testing.T) {
 		t.Fatalf("strict and tailnet clients must be distinct instances")
 	}
 }
+
+func TestRemoteSnapshotDisplayName(t *testing.T) {
+	// Populates sanitized display_name from wire payload.
+	snap, err := parseAndRedactRemoteSnapshot([]byte(`{
+		"provider": "openbot",
+		"external_id": "agent-11111111-2222-3333-4444-555555555555",
+		"display_name": "  Beacon  ",
+		"files": [{"rel_path": "INSTRUCTIONS.md", "content": "# Beacon\n"}]
+	}`), coreagents.ProviderOpenBot, "agent-11111111-2222-3333-4444-555555555555")
+	if err != nil {
+		t.Fatalf("parseAndRedactRemoteSnapshot(display_name): %v", err)
+	}
+	if snap.DisplayName != "Beacon" {
+		t.Fatalf("snap.DisplayName = %q, want %q", snap.DisplayName, "Beacon")
+	}
+
+	// Missing display_name/name leaves DisplayName empty (never falls back to external_id).
+	snapEmpty, err := parseAndRedactRemoteSnapshot([]byte(`{
+		"provider": "openbot",
+		"external_id": "agent-11111111-2222-3333-4444-555555555555",
+		"files": [{"rel_path": "INSTRUCTIONS.md", "content": "# Beacon\n"}]
+	}`), coreagents.ProviderOpenBot, "agent-11111111-2222-3333-4444-555555555555")
+	if err != nil {
+		t.Fatalf("parseAndRedactRemoteSnapshot(missing display_name): %v", err)
+	}
+	if snapEmpty.DisplayName != "" {
+		t.Fatalf("snapEmpty.DisplayName = %q, want empty string", snapEmpty.DisplayName)
+	}
+
+	// Secret-like display_name fails closed to empty string.
+	syntheticSecret := "ghp_" + strings.Repeat("A1b2C3d4E", 4)
+	snapSecret, err := parseAndRedactRemoteSnapshot([]byte(`{
+		"provider": "openbot",
+		"external_id": "agent-11111111-2222-3333-4444-555555555555",
+		"display_name": "`+syntheticSecret+`",
+		"files": [{"rel_path": "INSTRUCTIONS.md", "content": "# Beacon\n"}]
+	}`), coreagents.ProviderOpenBot, "agent-11111111-2222-3333-4444-555555555555")
+	if err != nil {
+		t.Fatalf("parseAndRedactRemoteSnapshot(secret display_name): %v", err)
+	}
+	if snapSecret.DisplayName != "" {
+		t.Fatalf("expected secret display_name dropped, got %q", snapSecret.DisplayName)
+	}
+}

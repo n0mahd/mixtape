@@ -536,6 +536,11 @@ func ValidSecretKeyName(name string) bool {
 	return true
 }
 
+// ValidateDisplayName validates a workspace or snapshot display_name label.
+func ValidateDisplayName(s string) error {
+	return validatePlainLabel("display_name", s, MaxDisplayNameLen)
+}
+
 func validatePlainLabel(field, value string, maxRunes int) error {
 	if value != strings.TrimSpace(value) {
 		return fmt.Errorf("%s cannot have leading or trailing whitespace", field)
@@ -1600,6 +1605,7 @@ type RemoteSnapshot struct {
 	Provider           ProviderKind        `json:"provider"`
 	ExternalID         string              `json:"external_id,omitempty"`
 	ResolvedExternalID string              `json:"resolved_external_id,omitempty"`
+	DisplayName        string              `json:"display_name,omitempty"`
 	AvatarColor        string              `json:"avatar_color,omitempty"`
 	AvatarVariant      string              `json:"avatar_variant,omitempty"`
 	Avatar             *AgentAvatarPayload `json:"avatar,omitempty"`
@@ -1622,6 +1628,11 @@ func (s RemoteSnapshot) Validate() error {
 	}
 	if s.ResolvedExternalID != "" {
 		if err := validateExternalID(s.ResolvedExternalID); err != nil {
+			return err
+		}
+	}
+	if s.DisplayName != "" {
+		if err := ValidateDisplayName(s.DisplayName); err != nil {
 			return err
 		}
 	}
