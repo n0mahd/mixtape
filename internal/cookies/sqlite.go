@@ -1162,6 +1162,23 @@ func collapseSpacesUpper(s string) string {
 	return strings.ToUpper(strings.Join(strings.Fields(s), " "))
 }
 
+func isSQLIdentByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') ||
+		(b >= 'a' && b <= 'z') ||
+		(b >= '0' && b <= '9') ||
+		b == '_' || b == '$' || b >= 0x80
+}
+
+func hasConstraintPrefix(upper, pfx string) bool {
+	if !strings.HasPrefix(upper, pfx) {
+		return false
+	}
+	if len(upper) == len(pfx) {
+		return true
+	}
+	return !isSQLIdentByte(upper[len(pfx)])
+}
+
 // ParseCreateTableColumns extracts lowercase column names and the INTEGER PRIMARY KEY
 // column index (-1 if none) from a CREATE TABLE statement. Returns (_, -1, false) for
 // WITHOUT ROWID tables or malformed statements lacking parentheses.
@@ -1179,7 +1196,7 @@ func ParseCreateTableColumns(sql string) ([]string, int, bool) {
 		return nil, -1, false
 	}
 	constraintPrefixes := [...]string{
-		"CONSTRAINT ",
+		"CONSTRAINT",
 		"PRIMARY KEY",
 		"UNIQUE",
 		"CHECK",
@@ -1197,7 +1214,7 @@ func ParseCreateTableColumns(sql string) ([]string, int, bool) {
 		isConstraint := false
 		if !isQuotedStart {
 			for _, pfx := range constraintPrefixes {
-				if strings.HasPrefix(upper, pfx) {
+				if hasConstraintPrefix(upper, pfx) {
 					isConstraint = true
 					break
 				}
