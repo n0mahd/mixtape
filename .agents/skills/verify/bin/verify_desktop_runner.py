@@ -590,22 +590,196 @@ def capture_hypr_window(env: dict[str, str], png_path: Path, target_pid: int | N
     return info
 
 
+def _select_largest_macos_window(
+    windows: list[dict[str, Any]],
+    target_pid: int,
+    min_width: float = 100.0,
+    min_height: float = 100.0,
+) -> int | None:
+    best_id: int | None = None
+    best_area = 0.0
+    for w in windows:
+        if w.get("kCGWindowOwnerPID") != target_pid or w.get("kCGWindowLayer") != 0:
+            continue
+        win_num = w.get("kCGWindowNumber")
+        if win_num is None:
+            continue
+        bounds = w.get("kCGWindowBounds")
+        if bounds is None or not hasattr(bounds, "get"):
+            continue
+        try:
+            width = float(bounds.get("Width", 0) or 0)
+            height = float(bounds.get("Height", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if width < min_width or height < min_height:
+            continue
+        area = width * height
+        if area > best_area:
+            best_area = area
+            best_id = int(win_num)
+    return best_id
+
+
+def preflight_macos_capture(evidence_dir: Path, run_id: str) -> dict[str, Any] | None:
+    """Verify macOS Screen Recording TCC permission and unlocked Aqua session before building/launching.
+
+    Returns an `UNVERIFIED` summary dict (after writing `summary.json`) when capture is blocked
+    so the caller can exit cleanly with code 2, or `None` when preflight passes.
+    Raises RuntimeError with an actionable message if Swift/preflight cannot execute.
+    """
+    swift_code = """
+import CoreGraphics
+import Foundation
+
+let access = CGPreflightScreenCaptureAccess()
+var locked = false
+if let dict = CGSessionCopyCurrentDictionary() as? [String: Any],
+   let val = dict["CGSSessionScreenIsLocked"] {
+    if let b = val as? Bool {
+        locked = b
+    } else if let n = val as? NSNumber {
+        locked = n.boolValue
+    } else if let i = val as? Int {
+        locked = i != 0
+    }
+}
+let payload: [String: Any] = [
+    "screen_capture_access": access,
+    "screen_locked": locked,
+]
+if let data = try? JSONSerialization.data(withJSONObject: payload),
+   let text = String(data: data, encoding: .utf8) {
+    print(text)
+}
+"""
+    try:
+        proc = subprocess.run(
+            ["swift", "-e", swift_code],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            "macOS capture preflight failed: 'swift' not found in PATH — "
+            "install Xcode Command Line Tools (`xcode-select --install`) and retry"
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError(
+            "macOS capture preflight timed out running 'swift' — "
+            "verify Xcode Command Line Tools are installed and responsive"
+        ) from exc
+
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()[-400:]
+        raise RuntimeError(
+            f"macOS capture preflight failed (swift exited {proc.returncode}): {detail}"
+        )
+
+    raw_out = (proc.stdout or "").strip()
+    try:
+        # Parse the last non-empty line in case Swift emitted benign stdout preamble.
+        json_line = [ln.strip() for ln in raw_out.splitlines() if ln.strip()][-1]
+        data = json.loads(json_line)
+    except Exception as exc:
+        raise RuntimeError(
+            f"macOS capture preflight returned invalid JSON from swift: {raw_out!r}"
+        ) from exc
+
+    if not isinstance(data, dict) or "screen_capture_access" not in data or "screen_locked" not in data:
+        raise RuntimeError(
+            f"macOS capture preflight returned unexpected payload: {data!r}"
+        )
+
+    screen_capture_access = bool(data["screen_capture_access"])
+    screen_locked = bool(data["screen_locked"])
+
+    session_manager = ""
+    try:
+        mgr = subprocess.run(
+            ["launchctl", "managername"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if mgr.returncode == 0:
+            session_manager = (mgr.stdout or "").strip()
+    except Exception:
+        session_manager = ""
+
+    preflight = {
+        "screen_capture_access": screen_capture_access,
+        "screen_locked": screen_locked,
+        "session_manager": session_manager,
+    }
+
+    if screen_capture_access and not screen_locked:
+        log(
+            f"macOS capture preflight PASSED (screen_capture_access=true, "
+            f"screen_locked=false, session_manager={session_manager or 'unknown'})"
+        )
+        return None
+
+    reasons: list[str] = []
+    if not screen_capture_access:
+        reasons.append("Screen Recording TCC denied (CGPreflightScreenCaptureAccess()=false)")
+    if screen_locked:
+        reasons.append("screen is locked (CGSSessionScreenIsLocked=true)")
+    if session_manager:
+        reasons.append(f"session_manager={session_manager}")
+    reason = f"UNVERIFIED (macOS capture blocked: {'; '.join(reasons)})"
+
+    evidence_dir.mkdir(parents=True, exist_ok=True)
+    summary: dict[str, Any] = {
+        "ok": False,
+        "unverified": True,
+        "run_id": run_id,
+        "mode": "macos",
+        "reason": reason,
+        "preflight": preflight,
+    }
+    summary_path = evidence_dir / "summary.json"
+    summary_path.write_text(json.dumps(summary, indent=2) + "\n")
+
+    log(reason)
+    log(
+        "To fix macOS capture verification: grant 'Screen & System Audio Recording' in "
+        "System Settings -> Privacy & Security to 'sshd-keygen-wrapper' (for SSH/Remote Login) "
+        "or your terminal app, unlock the screen if locked, or run verify-desktop inside an "
+        "authorized local Aqua terminal."
+    )
+    log(f"Wrote {summary_path} (exiting with code 2).")
+    return summary
+
+
 def find_macos_window_id(target_pid: int) -> int | None:
     swift_code = f"""
 import CoreGraphics
 import Foundation
 let opts = CGWindowListOption(arrayLiteral: .optionOnScreenOnly, .excludeDesktopElements)
+var bestID: Int? = nil
+var bestArea: Double = 0
 if let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: Any]] {{
     for w in list {{
         let pid = (w[kCGWindowOwnerPID as String] as? Int) ?? 0
         let layer = (w[kCGWindowLayer as String] as? Int) ?? -1
-        if pid == {target_pid} && layer == 0 {{
-            if let num = w[kCGWindowNumber as String] as? Int {{
-                print(num)
-                exit(0)
-            }}
+        guard pid == {target_pid}, layer == 0 else {{ continue }}
+        guard let num = w[kCGWindowNumber as String] as? Int else {{ continue }}
+        guard let boundsDict = w[kCGWindowBounds as String] as? NSDictionary,
+              let rect = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else {{ continue }}
+        let width = Double(rect.size.width)
+        let height = Double(rect.size.height)
+        guard width >= 100.0 && height >= 100.0 else {{ continue }}
+        let area = width * height
+        if area > bestArea {{
+            bestArea = area
+            bestID = num
         }}
     }}
+}}
+if let bestID = bestID {{
+    print(bestID)
 }}
 """
     try:
@@ -620,12 +794,12 @@ if let list = CGWindowListCopyWindowInfo(opts, kCGNullWindowID) as? [[String: An
     try:
         import Quartz  # type: ignore
 
-        wins = Quartz.CGWindowListCopyWindowInfo(
-            Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID
+        opts = Quartz.kCGWindowListOptionOnScreenOnly | getattr(
+            Quartz, "kCGWindowListExcludeDesktopElements", 0
         )
-        for w in wins:
-            if w.get("kCGWindowOwnerPID") == target_pid and w.get("kCGWindowLayer") == 0:
-                return int(w["kCGWindowNumber"])
+        wins = Quartz.CGWindowListCopyWindowInfo(opts, Quartz.kCGNullWindowID)
+        if wins:
+            return _select_largest_macos_window(list(wins), target_pid)
     except Exception:
         pass
     return None
@@ -1176,6 +1350,14 @@ def main() -> int:
     signal.signal(signal.SIGTERM, _sig_handler)
 
     try:
+        # 0. macOS Screen Recording TCC & screen-lock preflight BEFORE building or spawning Hub/Desktop
+        if mode == "macos":
+            unverified = preflight_macos_capture(evidence_dir, run_id)
+            if unverified is not None:
+                if args.json:
+                    print(json.dumps(unverified, indent=2))
+                return 2
+
         # 1. Launch isolated real Hub via control-mixtape
         playwright_pkg = REPO_ROOT / "e2e" / "node_modules" / "@playwright" / "test"
         if not playwright_pkg.exists():
