@@ -1,0 +1,504 @@
+package nativeui
+
+import (
+	"image"
+	"image/color"
+	"strings"
+
+	"gioui.org/layout"
+	"gioui.org/op"
+	"gioui.org/op/clip"
+	"gioui.org/op/paint"
+	"gioui.org/unit"
+	"gioui.org/widget"
+)
+
+// NavSection identifies a destination in the Tactile Studio left rail.
+type NavSection string
+
+const (
+	NavHome         NavSection = "home"
+	NavBoard        NavSection = "board"
+	NavSkills       NavSection = "skills"
+	NavInstructions NavSection = "instructions"
+	NavMemory       NavSection = "memory"
+	NavHooks        NavSection = "hooks"
+	NavMCP          NavSection = "mcp"
+	NavCookies      NavSection = "cookies"
+	NavMachines     NavSection = "machines"
+	NavAgents       NavSection = "agents"
+	NavRoutines     NavSection = "routines"
+	NavArtifacts    NavSection = "artifacts"
+	NavThisMachine  NavSection = "this-machine"
+	NavSettings     NavSection = "settings"
+)
+
+// NavItem describes one hardware key in the sticky left rail.
+type NavItem struct {
+	ID        NavSection
+	Label     string
+	Stripe    color.NRGBA // Non-zero alpha draws a 12×4 stripe lamp; zero draws Icon.
+	Icon      IconKind
+	Badge     string
+	BadgeTone BadgeTone
+	Divider   bool // Draw a NavBezel separator before this item.
+}
+
+// SyncStatus summarizes the bottom-rail sync LED key.
+type SyncStatus struct {
+	Tone  LEDTone
+	Label string
+}
+
+// ChromeState holds interactive state for the persistent Mixtape AppChrome.
+type ChromeState struct {
+	ActiveSection   NavSection
+	Sync            SyncStatus
+	EditUnlocked    bool
+	EditUnlockLabel string
+	UpdateAvailable string
+	ThemeMode       ThemeMode
+
+	brandClick    widget.Clickable
+	navClicks     map[NavSection]*widget.Clickable
+	syncClick     widget.Clickable
+	unlockClick   widget.Clickable
+	updateClick   widget.Clickable
+	settingsClick widget.Clickable
+	themeSeg      SegmentedControl
+}
+
+// ChromeCallbacks wires rail actions to the caller.
+type ChromeCallbacks struct {
+	OnSelectSection func(NavSection)
+	OnToggleUnlock  func()
+	OnUpdate        func()
+	OnThemeMode     func(ThemeMode)
+}
+
+// DefaultNavItems returns the canonical Mixtape left rail section list.
+func DefaultNavItems(boardNeedsYou, skills, instructions, memory, hooks, mcp, machines int) []NavItem {
+	items := []NavItem{
+		{ID: NavBoard, Label: "Board", Stripe: BrandStripes[4], Badge: itoaPos(boardNeedsYou), BadgeTone: BadgeWarn},
+		{ID: NavSkills, Label: "Skills", Stripe: BrandStripes[0], Badge: itoaPos(skills), BadgeTone: BadgeNeutral},
+		{ID: NavInstructions, Label: "Instructions", Stripe: BrandStripes[1], Badge: itoaPos(instructions), BadgeTone: BadgeNeutral},
+		{ID: NavMemory, Label: "Memory", Stripe: BrandStripes[2], Badge: itoaPos(memory), BadgeTone: BadgeNeutral},
+		{ID: NavHooks, Label: "Hooks", Stripe: BrandStripes[3], Badge: itoaPos(hooks), BadgeTone: BadgeNeutral},
+		{ID: NavMCP, Label: "MCP", Stripe: BrandStripes[4], Badge: itoaPos(mcp), BadgeTone: BadgeNeutral},
+		{ID: NavMachines, Label: "Machines", Icon: IconMachines, Badge: itoaPos(machines), BadgeTone: BadgeNeutral, Divider: true},
+		{ID: NavAgents, Label: "Agents", Icon: IconAgents},
+		{ID: NavRoutines, Label: "Routines", Icon: IconRoutines},
+		{ID: NavArtifacts, Label: "Artifacts", Icon: IconArtifacts},
+		{ID: NavThisMachine, Label: "This machine", Icon: IconThisMachine},
+	}
+	return items
+}
+
+func itoaPos(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	const digits = "0123456789"
+	var buf [12]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = digits[n%10]
+		n /= 10
+	}
+	return string(buf[i:])
+}
+
+func (cs *ChromeState) clickFor(id NavSection) *widget.Clickable {
+	if cs.navClicks == nil {
+		cs.navClicks = make(map[NavSection]*widget.Clickable)
+	}
+	if c, ok := cs.navClicks[id]; ok {
+		return c
+	}
+	c := &widget.Clickable{}
+	cs.navClicks[id] = c
+	return c
+}
+
+// LayoutAppChrome renders the 3px 5-stripe top trim, sticky 204dp Tactile
+// Studio left rail, and the right content canvas with micro-dot grain.
+func LayoutAppChrome(
+	gtx layout.Context,
+	th *Theme,
+	state *ChromeState,
+	items []NavItem,
+	cb ChromeCallbacks,
+	content layout.Widget,
+) layout.Dimensions {
+	if state.brandClick.Clicked(gtx) && cb.OnSelectSection != nil {
+		cb.OnSelectSection(NavHome)
+	}
+	for _, it := range items {
+		if state.clickFor(it.ID).Clicked(gtx) && cb.OnSelectSection != nil {
+			cb.OnSelectSection(it.ID)
+		}
+	}
+	if state.syncClick.Clicked(gtx) && cb.OnSelectSection != nil {
+		cb.OnSelectSection(NavSettings)
+	}
+	if state.settingsClick.Clicked(gtx) && cb.OnSelectSection != nil {
+		cb.OnSelectSection(NavSettings)
+	}
+	if state.unlockClick.Clicked(gtx) && cb.OnToggleUnlock != nil {
+		cb.OnToggleUnlock()
+	}
+	if state.updateClick.Clicked(gtx) && cb.OnUpdate != nil {
+		cb.OnUpdate()
+	}
+	state.themeSeg.Selected = int(state.ThemeMode)
+
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(DrawTopBrandTrim),
+		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layoutRail(gtx, th, state, items, cb)
+				}),
+				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+					th.DrawGroundWithGrain(gtx, gtx.Constraints.Max)
+					return content(gtx)
+				}),
+			)
+		}),
+	)
+}
+
+func layoutRail(
+	gtx layout.Context,
+	th *Theme,
+	state *ChromeState,
+	items []NavItem,
+	cb ChromeCallbacks,
+) layout.Dimensions {
+	railW := gtx.Dp(unit.Dp(204))
+	railH := gtx.Constraints.Max.Y
+	gtx.Constraints.Min = image.Pt(railW, railH)
+	gtx.Constraints.Max = image.Pt(railW, railH)
+
+	// Brushed faceplate background + right bezel border.
+	st := clip.Rect(image.Rect(0, 0, railW, railH)).Push(gtx.Ops)
+	paint.Fill(gtx.Ops, th.Palette.NavPlate)
+	st.Pop()
+	bz := clip.Rect(image.Rect(railW-1, 0, railW, railH)).Push(gtx.Ops)
+	paint.Fill(gtx.Ops, th.Palette.NavBezel)
+	bz.Pop()
+
+	return layout.Inset{
+		Top:    unit.Dp(12),
+		Bottom: unit.Dp(10),
+		Left:   unit.Dp(11),
+		Right:  unit.Dp(12),
+	}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			// Brand header: cassette mark + MIXTAPE Alfa Slab One wordmark.
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return state.brandClick.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Top: unit.Dp(2), Bottom: unit.Dp(10), Left: unit.Dp(2)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return DrawCassetteMark(gtx, unit.Dp(26))
+									}),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(9)}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return th.Text(gtx, FontDisplay(), unit.Sp(17), th.Palette.BrandInk, "MIXTAPE")
+									}),
+								)
+							})
+						})
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						d := clip.Rect(image.Rect(0, 0, gtx.Constraints.Max.X, 1)).Push(gtx.Ops)
+						paint.Fill(gtx.Ops, th.Palette.NavBezel)
+						d.Pop()
+						return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 1)}
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+				)
+			}),
+			// Primary & secondary hardware nav keys.
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				var rows []layout.FlexChild
+				for i, item := range items {
+					it := item
+					if it.Divider {
+						rows = append(rows,
+							layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								d := clip.Rect(image.Rect(0, 0, gtx.Constraints.Max.X, 1)).Push(gtx.Ops)
+								paint.Fill(gtx.Ops, th.Palette.NavBezel)
+								d.Pop()
+								return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 1)}
+							}),
+							layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+						)
+					} else if i > 0 {
+						rows = append(rows, layout.Rigid(layout.Spacer{Height: unit.Dp(5)}.Layout))
+					}
+					rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layoutNavKey(gtx, th, it, state.ActiveSection == it.ID, state.clickFor(it.ID))
+					}))
+				}
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+			}),
+			// Flexible spacer pushes footer controls to the bottom of the rail.
+			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+				return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, gtx.Constraints.Min.Y)}
+			}),
+			// Bottom rail controls: Sync LED, Passkey Unlock/Lock, Update pill, Settings, Theme switch.
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						d := clip.Rect(image.Rect(0, 0, gtx.Constraints.Max.X, 1)).Push(gtx.Ops)
+						paint.Fill(gtx.Ops, th.Palette.NavBezel)
+						d.Pop()
+						return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 1)}
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layoutFooterKey(gtx, th, &state.syncClick, false, func(gtx layout.Context) layout.Dimensions {
+							lbl := state.Sync.Label
+							if lbl == "" {
+								lbl = "Synced"
+							}
+							return th.StatusLED(gtx, state.Sync.Tone, lbl)
+						})
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(5)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layoutFooterKey(gtx, th, &state.unlockClick, state.EditUnlocked, func(gtx layout.Context) layout.Dimensions {
+							icon := IconLock
+							col := th.Palette.Muted
+							lbl := state.EditUnlockLabel
+							if state.EditUnlocked {
+								icon = IconUnlock
+								col = th.Palette.Live
+								if lbl == "" {
+									lbl = "Edits unlocked"
+								}
+							} else if lbl == "" {
+								lbl = "Unlock edits"
+							}
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return DrawIcon(gtx, icon, unit.Dp(12), col)
+								}),
+								layout.Rigid(layout.Spacer{Width: unit.Dp(7)}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return th.Text(gtx, FontUIMedium(), unit.Sp(12), th.Palette.Ink, lbl)
+								}),
+							)
+						})
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if state.UpdateAvailable == "" {
+							return layout.Dimensions{}
+						}
+						return layout.Inset{Top: unit.Dp(5)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layoutFooterKey(gtx, th, &state.updateClick, false, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return DrawIcon(gtx, IconUpdate, unit.Dp(12), th.Palette.Accent)
+									}),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(7)}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return th.Text(gtx, FontUISemiBold(), unit.Sp(12), th.Palette.Accent, state.UpdateAvailable)
+									}),
+								)
+							})
+						})
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(5)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layoutFooterKey(gtx, th, &state.settingsClick, state.ActiveSection == NavSettings, func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return DrawIcon(gtx, IconSettings, unit.Dp(12), th.Palette.Muted)
+								}),
+								layout.Rigid(layout.Spacer{Width: unit.Dp(7)}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return th.Text(gtx, FontUIMedium(), unit.Sp(12), th.Palette.Ink, "Settings")
+								}),
+							)
+						})
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(7)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						state.themeSeg.Fill = true
+						dims, changed := state.themeSeg.Layout(gtx, th, []SegmentOption{
+							{Label: "Light"},
+							{Label: "Dark"},
+							{Label: "Auto"},
+						}, true)
+						if changed {
+							state.ThemeMode = ThemeMode(state.themeSeg.Selected)
+							if cb.OnThemeMode != nil {
+								cb.OnThemeMode(state.ThemeMode)
+							}
+						}
+						return dims
+					}),
+				)
+			}),
+		)
+	})
+}
+
+func layoutNavKey(gtx layout.Context, th *Theme, item NavItem, active bool, clk *widget.Clickable) layout.Dimensions {
+	pressed := active || clk.Pressed()
+	return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		w := gtx.Constraints.Max.X
+		h := gtx.Dp(unit.Dp(32))
+		rad := gtx.Dp(unit.Dp(4))
+		extrude := gtx.Dp(unit.Dp(2))
+		yOff := 0
+		if pressed {
+			yOff = gtx.Dp(unit.Dp(1))
+		}
+
+		if !pressed {
+			FillRoundedRect(gtx.Ops, image.Rect(0, extrude, w, h+extrude), rad, th.Palette.KeyExtrude)
+		}
+		face := image.Rect(0, yOff, w, h+yOff)
+		if pressed {
+			FillVerticalGradient(gtx.Ops, face, rad, th.Palette.KeyActiveTop, th.Palette.KeyActiveBottom)
+		} else {
+			FillVerticalGradient(gtx.Ops, face, rad, th.Palette.KeyBgTop, th.Palette.KeyBgBottom)
+			DrawTopBevel(gtx.Ops, face, rad, th.Palette.KeyHighlight)
+		}
+		StrokeRoundedRect(gtx.Ops, face, rad, 1, th.Palette.KeyBorder)
+
+		st := op.Offset(image.Pt(0, yOff)).Push(gtx.Ops)
+		inner := gtx
+		inner.Constraints.Min = image.Pt(w, h)
+		inner.Constraints.Max = image.Pt(w, h)
+		layout.Inset{Left: unit.Dp(10), Right: unit.Dp(8)}.Layout(inner, func(gtx layout.Context) layout.Dimensions {
+			return layout.W.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				gtx.Constraints.Min.Y = 0
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if item.Stripe.A > 0 {
+							return DrawStripeLamp(gtx, item.Stripe, active)
+						}
+						col := th.Palette.Muted
+						if active {
+							col = th.Palette.Ink
+						}
+						return DrawIcon(gtx, item.Icon, unit.Dp(13), col)
+					}),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(9)}.Layout),
+					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						return th.Text(gtx, FontUISemiBold(), unit.Sp(12.5), th.Palette.Ink, item.Label)
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if item.Badge == "" {
+							return layout.Dimensions{}
+						}
+						tone := item.BadgeTone
+						if active && tone == BadgeNeutral {
+							tone = BadgeAccent
+						}
+						return th.Badge(gtx, item.Badge, tone)
+					}),
+				)
+			})
+		})
+		st.Pop()
+		return layout.Dimensions{Size: image.Pt(w, h+extrude)}
+	})
+}
+
+func layoutFooterKey(gtx layout.Context, th *Theme, clk *widget.Clickable, active bool, body layout.Widget) layout.Dimensions {
+	pressed := active || clk.Pressed()
+	return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		w := gtx.Constraints.Max.X
+		h := gtx.Dp(unit.Dp(28))
+		rad := gtx.Dp(unit.Dp(4))
+		extrude := gtx.Dp(unit.Dp(1))
+		yOff := 0
+		if pressed {
+			yOff = gtx.Dp(unit.Dp(1))
+		}
+		if !pressed {
+			FillRoundedRect(gtx.Ops, image.Rect(0, extrude, w, h+extrude), rad, th.Palette.KeyExtrude)
+		}
+		face := image.Rect(0, yOff, w, h+yOff)
+		if pressed {
+			FillVerticalGradient(gtx.Ops, face, rad, th.Palette.KeyActiveTop, th.Palette.KeyActiveBottom)
+		} else {
+			FillVerticalGradient(gtx.Ops, face, rad, th.Palette.KeyBgTop, th.Palette.KeyBgBottom)
+			DrawTopBevel(gtx.Ops, face, rad, th.Palette.KeyHighlight)
+		}
+		StrokeRoundedRect(gtx.Ops, face, rad, 1, th.Palette.KeyBorder)
+
+		st := op.Offset(image.Pt(0, yOff)).Push(gtx.Ops)
+		inner := gtx
+		inner.Constraints.Min = image.Pt(w, h)
+		inner.Constraints.Max = image.Pt(w, h)
+		layout.Inset{Left: unit.Dp(9), Right: unit.Dp(9)}.Layout(inner, func(gtx layout.Context) layout.Dimensions {
+			return layout.W.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				gtx.Constraints.Min.Y = 0
+				return body(gtx)
+			})
+		})
+		st.Pop()
+		return layout.Dimensions{Size: image.Pt(w, h+extrude)}
+	})
+}
+
+// PageMasthead draws the clean single-row page header: optional 16×6dp stripe
+// dash, uppercase Alfa Slab One section title (or calm bold Inter detail title),
+// optional quiet count pill, and optional right-aligned action controls.
+type PageMasthead struct {
+	Title       string
+	DetailTitle bool // True uses calm 24sp bold Inter literal case (design.md Wave D).
+	Stripe      color.NRGBA
+	Count       string
+	Actions     layout.Widget
+}
+
+// Layout draws the masthead row.
+func (m PageMasthead) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
+	return layout.Inset{Bottom: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				if m.Stripe.A == 0 {
+					return layout.Dimensions{}
+				}
+				return layout.Inset{Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return DrawTitleStripeDash(gtx, m.Stripe)
+				})
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				if m.DetailTitle {
+					return th.Text(gtx, FontUIBold(), unit.Sp(22), th.Palette.Ink, m.Title)
+				}
+				return th.Text(gtx, FontDisplay(), unit.Sp(22), th.Palette.Ink, strings.ToUpper(m.Title))
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				if m.Count == "" {
+					return layout.Dimensions{}
+				}
+				return layout.Inset{Left: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return th.Badge(gtx, m.Count, BadgeNeutral)
+				})
+			}),
+			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+				return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 0)}
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				if m.Actions == nil {
+					return layout.Dimensions{}
+				}
+				return m.Actions(gtx)
+			}),
+		)
+	})
+}
