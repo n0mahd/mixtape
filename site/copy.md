@@ -49,8 +49,8 @@ themes (`site.js` zero-FOUC switcher). All caps only for the wordmark and the ta
 ## 1b. Product walkthrough video (Act 1b · Walkthrough)
 
 - **Stage:** explicit `16:9` matte-dark hardware bezel (`width="1920" height="1080"`, zero CLS; stays dark in both dark and light themes).
-- **Media:** Hero Video v5 at `/assets/hero.mp4` (`0:40`, 1920×1080 @ 60fps H.264/AAC `+faststart`) with poster `/assets/hero-poster.png` (`Models change. Your setup stays. MIXTAPE mxtp.dev`).
-- **Controls:** bottom-center `Play walkthrough (0:40)` overlay button positioned at `bottom: 11%` (above the poster's neon soundwave, clear of the centered typography). Clicking the poster or button hides the overlay, enables native controls, and plays inline with audio; ending restores a `Replay walkthrough (0:40)` overlay; `<noscript>` hides the custom overlay so native browser controls work without JavaScript.
+- **Media:** Hero Video v6 at `/assets/hero.mp4` (`0:40`, 1920×1080 @ 60fps H.264/AAC `+faststart`) with poster `/assets/hero-poster.png` (`Models change. Your setup stays. MIXTAPE mxtp.dev · Free & Open Source`).
+- **Controls:** bottom-center `Play walkthrough (0:40)` overlay button positioned at `bottom: 11%` on desktop (compact `bottom: 9.5%` on narrow mobile viewports), sitting cleanly between the poster's `Free & Open Source` pill and the bottom neon soundwave. Clicking the poster or button hides the overlay, enables native controls, and plays inline with audio; ending restores a `Replay walkthrough (0:40)` overlay; `<noscript>` hides the custom overlay so native browser controls work without JavaScript.
 
 ## 2. How an update travels (Act 2 · Sync)
 
