@@ -161,6 +161,148 @@ func TestColumnListsParse(t *testing.T) {
 	}
 }
 
+func TestParseCreateTableColumnsConstraintWordBoundary(t *testing.T) {
+	tests := []struct {
+		name      string
+		ddl       string
+		wantCols  []string
+		wantRowID int
+	}{
+		{
+			name:      "check without space before paren",
+			ddl:       `CREATE TABLE t (x INTEGER, CHECK(x > 0))`,
+			wantCols:  []string{"x"},
+			wantRowID: -1,
+		},
+		{
+			name:      "check with space before paren",
+			ddl:       `CREATE TABLE t (x INTEGER, CHECK (x > 0))`,
+			wantCols:  []string{"x"},
+			wantRowID: -1,
+		},
+		{
+			name:      "unique without space before paren",
+			ddl:       `CREATE TABLE t (a TEXT, b TEXT, UNIQUE(a, b))`,
+			wantCols:  []string{"a", "b"},
+			wantRowID: -1,
+		},
+		{
+			name:      "unique with space before paren",
+			ddl:       `CREATE TABLE t (a TEXT, b TEXT, UNIQUE (a, b))`,
+			wantCols:  []string{"a", "b"},
+			wantRowID: -1,
+		},
+		{
+			name:      "primary key without space before paren",
+			ddl:       `CREATE TABLE t (a INTEGER, b INTEGER, PRIMARY KEY(a, b))`,
+			wantCols:  []string{"a", "b"},
+			wantRowID: -1,
+		},
+		{
+			name:      "primary key with space before paren",
+			ddl:       `CREATE TABLE t (a INTEGER, PRIMARY KEY (a))`,
+			wantCols:  []string{"a"},
+			wantRowID: -1,
+		},
+		{
+			name:      "foreign key without space before paren",
+			ddl:       `CREATE TABLE t (a INTEGER, FOREIGN KEY(a) REFERENCES b(id))`,
+			wantCols:  []string{"a"},
+			wantRowID: -1,
+		},
+		{
+			name:      "foreign key with space before paren",
+			ddl:       `CREATE TABLE t (a INTEGER, FOREIGN KEY (a) REFERENCES b(id))`,
+			wantCols:  []string{"a"},
+			wantRowID: -1,
+		},
+		{
+			name:      "named constraint with unquoted name",
+			ddl:       `CREATE TABLE t (a INTEGER, CONSTRAINT chk_a CHECK(a > 0))`,
+			wantCols:  []string{"a"},
+			wantRowID: -1,
+		},
+		{
+			name:      "named constraint with quoted name",
+			ddl:       `CREATE TABLE t (a INTEGER, CONSTRAINT "chk" UNIQUE(a))`,
+			wantCols:  []string{"a"},
+			wantRowID: -1,
+		},
+		{
+			name:      "multiline and tabbed multi-word constraints",
+			ddl:       "CREATE TABLE t (a INTEGER, b INTEGER, PRIMARY\n\tKEY(a), FOREIGN\tKEY (b) REFERENCES other(id))",
+			wantCols:  []string{"a", "b"},
+			wantRowID: -1,
+		},
+		{
+			name:      "lookalike unquoted columns are preserved",
+			ddl:       `CREATE TABLE t (checked INTEGER, checksum TEXT, check_in INTEGER, check1 TEXT, check$flag INTEGER, unique_id TEXT, uniqueness REAL, constraint_name TEXT, primary_key TEXT, foreign_key TEXT)`,
+			wantCols:  []string{"checked", "checksum", "check_in", "check1", "check$flag", "unique_id", "uniqueness", "constraint_name", "primary_key", "foreign_key"},
+			wantRowID: -1,
+		},
+		{
+			name:      "quoted keyword column names are preserved",
+			ddl:       "CREATE TABLE t (\"check\" INTEGER, `unique` TEXT, [constraint] TEXT)",
+			wantCols:  []string{"check", "unique", "constraint"},
+			wantRowID: -1,
+		},
+		{
+			name: "rowidCol index preserved after lookalike columns",
+			ddl: `CREATE TABLE t (
+				checked INTEGER,
+				checksum TEXT,
+				check_in INTEGER,
+				unique_id TEXT,
+				uniqueness REAL,
+				constraint_name TEXT,
+				primary_key TEXT,
+				foreign_key TEXT,
+				id INTEGER PRIMARY KEY,
+				CHECK(checked >= 0),
+				CHECK (check_in >= 0),
+				UNIQUE(unique_id),
+				UNIQUE (checksum, primary_key),
+				CONSTRAINT chk_id CHECK(id > 0),
+				CONSTRAINT "u_fk" UNIQUE(foreign_key),
+				FOREIGN KEY(id) REFERENCES parent(id)
+			)`,
+			wantCols: []string{
+				"checked",
+				"checksum",
+				"check_in",
+				"unique_id",
+				"uniqueness",
+				"constraint_name",
+				"primary_key",
+				"foreign_key",
+				"id",
+			},
+			wantRowID: 8,
+		},
+		{
+			name:      "constraint before integer primary key does not shift rowidCol",
+			ddl:       `CREATE TABLE t (checked INTEGER, CHECK(checked >= 0), id INTEGER PRIMARY KEY)`,
+			wantCols:  []string{"checked", "id"},
+			wantRowID: 1,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			cols, rowid, ok := ParseCreateTableColumns(tc.ddl)
+			if !ok {
+				t.Fatalf("ParseCreateTableColumns returned ok=false")
+			}
+			if !slices.Equal(cols, tc.wantCols) {
+				t.Fatalf("cols = %v, want %v", cols, tc.wantCols)
+			}
+			if rowid != tc.wantRowID {
+				t.Fatalf("rowidCol = %d, want %d", rowid, tc.wantRowID)
+			}
+		})
+	}
+}
+
 func TestWALChecksumsFollowSpec(t *testing.T) {
 	s0, s1 := walChecksum(false, []byte{1, 0, 0, 0, 2, 0, 0, 0}, 0, 0)
 	if s0 != 1 || s1 != 3 {
