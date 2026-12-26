@@ -10,7 +10,7 @@ import (
 
 const (
 	// UIEventsKeepalive is the keepalive cadence on GET /ui/events.
-	UIEventsKeepalive = 30 * time.Second
+	UIEventsKeepalive = 15 * time.Second
 	// MaxUIStreams caps concurrent owner UI event streams on the hub.
 	MaxUIStreams = 16
 	uiBufCap     = 32

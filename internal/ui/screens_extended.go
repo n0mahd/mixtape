@@ -19,7 +19,7 @@ import (
 // ---------------------------------------------------------------- Work Board (/board)
 
 func (c *buildContext) buildBoard(normPath string) coreui.Screen {
-	s := c.baseScreen(normPath, "board", "Board", "board")
+	s := c.baseScreen(normPath, "board", "Board", "")
 	activeTab := c.tab
 	if activeTab != "running" && activeTab != "done" {
 		activeTab = "needs"
@@ -272,6 +272,7 @@ func (c *buildContext) cookiesKeptCount() int {
 func (c *buildContext) buildCookies(normPath string) coreui.Screen {
 	s := c.baseScreen(normPath, "cookies", "Cookies", "cookies")
 	if !c.live || c.state == nil || c.state.Cookies == nil {
+		s.CountLabel = countLabel(0, "site", "sites")
 		s.Sections = append(s.Sections, coreui.Section{
 			ID:        "cookies-offline",
 			Title:     "Browser sign-ins",
@@ -285,13 +286,27 @@ func (c *buildContext) buildCookies(normPath string) coreui.Screen {
 	if idxErr != nil {
 		idx = cookies.NewCookieIndex()
 	}
-	enabledStr := "false"
+	s.CountLabel = countLabel(len(idx.Policy.Rules), "site", "sites")
+
 	toggleLabel := "Turn on"
 	nextEnable := "true"
 	if c.cookiesOn {
-		enabledStr = "true"
 		toggleLabel = "Turn off"
 		nextEnable = "false"
+	} else {
+		s.Banners = append(s.Banners, coreui.Banner{
+			Tone:  coreui.ToneWarn,
+			Title: "Browser sign-ins are turned off",
+			Body:  "Turn on Cookies to sync selected browser sign-ins across your paired machines.",
+			Actions: []coreui.Action{{
+				ID:                 "cookies_toggle",
+				Label:              "Turn on",
+				Kind:               coreui.ActionMutate,
+				Payload:            map[string]string{"enabled": "true"},
+				Tone:               coreui.ActionTonePrimary,
+				RequiresEditUnlock: true,
+			}},
+		})
 	}
 
 	modeStr := string(idx.Policy.Mode)
@@ -307,14 +322,16 @@ func (c *buildContext) buildCookies(normPath string) coreui.Screen {
 			Payload:            map[string]string{"enabled": nextEnable},
 			RequiresEditUnlock: true,
 		},
-		{
+	}
+	if c.cookiesOn || len(idx.Policy.Rules) > 0 {
+		s.HeaderActions = append(s.HeaderActions, coreui.Action{
 			ID:                 "cookies_revoke_all",
 			Label:              "Revoke all",
 			Kind:               coreui.ActionMutate,
 			Tone:               coreui.ActionToneDanger,
 			RequiresEditUnlock: true,
 			ConfirmText:        "Revoke all synced browser cookies and empty the hub vault?",
-		},
+		})
 	}
 
 	s.Sections = append(s.Sections, coreui.Section{
@@ -333,7 +350,6 @@ func (c *buildContext) buildCookies(normPath string) coreui.Screen {
 				RequiresEditUnlock: true,
 			},
 			Fields: []coreui.Field{
-				{Name: "enabled", Label: "Enabled", Kind: coreui.FieldToggle, Value: enabledStr, ReadOnly: true},
 				{
 					Name:  "mode",
 					Label: "Mode",
@@ -404,6 +420,7 @@ func (c *buildContext) buildCookies(normPath string) coreui.Screen {
 				ID:     cl.ID,
 				Title:  cl.Machine,
 				Badges: []coreui.Badge{{Label: role, Tone: coreui.ToneNeutral}},
+				Route:  "/machines",
 			})
 		}
 	}
@@ -443,7 +460,7 @@ func (c *buildContext) buildMachines(normPath string) coreui.Screen {
 	s.CountLabel = countLabel(len(clients), "machine", "machines")
 	rows := make([]coreui.ListRow, 0, len(clients))
 	for _, cl := range clients {
-		tone := coreui.ToneLive
+		tone := coreui.ToneNeutral
 		status := "Synced"
 		if cl.Report != nil && len(cl.Report.Problems) > 0 {
 			tone = coreui.ToneProblem
@@ -468,7 +485,6 @@ func (c *buildContext) buildMachines(normPath string) coreui.Screen {
 	s.Sections = append(s.Sections, coreui.Section{
 		ID:        "machines-list",
 		Title:     "Paired machines",
-		Count:     len(rows),
 		Rows:      rows,
 		EmptyText: "No machines paired yet.",
 	})
@@ -522,11 +538,36 @@ func (c *buildContext) buildAgentsList(normPath string) coreui.Screen {
 			Route:       "/agents/" + url.PathEscape(string(ws.Config.Slug)),
 		})
 	}
+	var emptyActions []coreui.Action
+	if len(rows) == 0 {
+		if c.hubURL != "" {
+			emptyActions = []coreui.Action{{
+				ID:     "connect-agent",
+				Label:  "Connect agent",
+				Kind:   coreui.ActionOpenExternal,
+				Target: c.hubURL + "/agents?connect=1",
+				Tone:   coreui.ActionTonePrimary,
+			}}
+		} else {
+			emptyActions = []coreui.Action{{
+				ID:    "open-machines",
+				Label: "Pair machine",
+				Kind:  coreui.ActionNavigate,
+				Route: "/machines",
+				Tone:  coreui.ActionTonePrimary,
+			}}
+		}
+	}
+	secCount := 0
+	if c.query != "" {
+		secCount = len(rows)
+	}
 	s.Sections = append(s.Sections, coreui.Section{
 		ID:        "agents-list",
 		Title:     "Agent workspaces",
-		Count:     len(rows),
+		Count:     secCount,
 		Rows:      rows,
+		Actions:   emptyActions,
 		EmptyText: "No agent workspaces connected.",
 	})
 	return s
@@ -664,11 +705,36 @@ func (c *buildContext) buildRoutinesList(normPath string) coreui.Screen {
 			Route:      "/routines/" + url.PathEscape(string(r.Config.Slug)),
 		})
 	}
+	var emptyActions []coreui.Action
+	if len(rows) == 0 {
+		if c.hubURL != "" {
+			emptyActions = []coreui.Action{{
+				ID:     "configure-routines",
+				Label:  "Configure backups",
+				Kind:   coreui.ActionOpenExternal,
+				Target: c.hubURL + "/routines#t3-backup-settings",
+				Tone:   coreui.ActionTonePrimary,
+			}}
+		} else {
+			emptyActions = []coreui.Action{{
+				ID:    "open-machines",
+				Label: "Open Machines",
+				Kind:  coreui.ActionNavigate,
+				Route: "/machines",
+				Tone:  coreui.ActionTonePrimary,
+			}}
+		}
+	}
+	secCount := 0
+	if c.query != "" {
+		secCount = len(rows)
+	}
 	s.Sections = append(s.Sections, coreui.Section{
 		ID:        "routines-list",
 		Title:     "Routines",
-		Count:     len(rows),
+		Count:     secCount,
 		Rows:      rows,
+		Actions:   emptyActions,
 		EmptyText: "No routines backed up.",
 	})
 	return s
@@ -730,6 +796,34 @@ func (c *buildContext) buildArtifactsList(normPath string) coreui.Screen {
 	list := c.listArtifacts()
 	s := c.baseScreen(normPath, "list", "Artifacts", "")
 	s.CountLabel = countLabel(len(list), "artifact", "artifacts")
+	if !c.artifactsOn {
+		var bannerActions []coreui.Action
+		if c.live {
+			bannerActions = []coreui.Action{{
+				ID:                 "settings_save",
+				Label:              "Enable Artifacts",
+				Kind:               coreui.ActionMutate,
+				Target:             "/artifacts",
+				Payload:            map[string]string{"artifacts": "true"},
+				Tone:               coreui.ActionTonePrimary,
+				RequiresEditUnlock: true,
+			}}
+		} else {
+			bannerActions = []coreui.Action{{
+				ID:    "open-settings",
+				Label: "Open Settings",
+				Kind:  coreui.ActionNavigate,
+				Route: "/settings",
+				Tone:  coreui.ActionTonePrimary,
+			}}
+		}
+		s.Banners = append(s.Banners, coreui.Banner{
+			Tone:    coreui.ToneWarn,
+			Title:   "Artifacts are turned off",
+			Body:    "Enable Artifacts to publish, version, and share HTML reports, diagrams, and static pages from Mixtape Hub.",
+			Actions: bannerActions,
+		})
+	}
 	var rows []coreui.ListRow
 	for _, a := range list {
 		title := a.Title
@@ -753,11 +847,45 @@ func (c *buildContext) buildArtifactsList(normPath string) coreui.Screen {
 			}},
 		})
 	}
+	var emptyActions []coreui.Action
+	if len(rows) == 0 {
+		if c.artifactsOn {
+			if c.hubURL != "" {
+				emptyActions = []coreui.Action{{
+					ID:     "publish-artifact",
+					Label:  "Publish artifact",
+					Kind:   coreui.ActionOpenExternal,
+					Target: c.hubURL + "/artifacts#publish",
+					Tone:   coreui.ActionTonePrimary,
+				}}
+			} else {
+				emptyActions = []coreui.Action{{
+					ID:    "open-settings",
+					Label: "Open Settings",
+					Kind:  coreui.ActionNavigate,
+					Route: "/settings",
+					Tone:  coreui.ActionTonePrimary,
+				}}
+			}
+		} else {
+			emptyActions = []coreui.Action{{
+				ID:    "open-settings",
+				Label: "Open Settings",
+				Kind:  coreui.ActionNavigate,
+				Route: "/settings",
+			}}
+		}
+	}
+	secCount := 0
+	if c.query != "" {
+		secCount = len(rows)
+	}
 	s.Sections = append(s.Sections, coreui.Section{
 		ID:        "artifacts-list",
 		Title:     "Artifacts",
-		Count:     len(rows),
+		Count:     secCount,
 		Rows:      rows,
+		Actions:   emptyActions,
 		EmptyText: "No artifacts published yet.",
 	})
 	return s
@@ -865,6 +993,7 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 				ID:                 "passkey_window_save",
 				Label:              "Save window",
 				Kind:               coreui.ActionMutate,
+				Tone:               coreui.ActionToneDefault,
 				RequiresEditUnlock: true,
 			},
 			Fields: []coreui.Field{{
@@ -895,8 +1024,9 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 		{Value: "on", Label: "On"},
 	}
 	s.Sections = append(s.Sections, coreui.Section{
-		ID:    "dreaming",
-		Title: "Dreaming",
+		ID:          "dreaming",
+		Title:       "Dreaming",
+		InfoPopover: "Periodically consolidates memory notes, prunes stale instructions, and refines skills across your machines. Off disables consolidation; Suggest queues proposals for review; On applies updates automatically.",
 		Form: &coreui.Form{
 			ID:                 "dream-settings",
 			SubmitLabel:        "Save dreaming",
@@ -905,6 +1035,7 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 				ID:                 "dream_save",
 				Label:              "Save dreaming",
 				Kind:               coreui.ActionMutate,
+				Tone:               coreui.ActionToneDefault,
 				RequiresEditUnlock: true,
 			},
 			Fields: []coreui.Field{
@@ -918,8 +1049,9 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 	// 4. General & opt-in feature switches (Cookies, Artifacts, Push project repos).
 	st := c.state.Writer.Settings()
 	s.Sections = append(s.Sections, coreui.Section{
-		ID:    "features",
-		Title: "Features",
+		ID:          "features",
+		Title:       "Features",
+		InfoPopover: "Push project repos after save automatically pushes git commits to your configured remote after edits in Mixtape. Browser sign-ins (Cookies) and Artifacts are optional Hub features you can turn on anytime.",
 		Form: &coreui.Form{
 			ID:                 "settings-save",
 			SubmitLabel:        "Save settings",
@@ -928,6 +1060,7 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 				ID:                 "settings_save",
 				Label:              "Save settings",
 				Kind:               coreui.ActionMutate,
+				Tone:               coreui.ActionToneDefault,
 				RequiresEditUnlock: true,
 			},
 			Fields: []coreui.Field{
@@ -954,11 +1087,21 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 				Meta:     formatDay(k.Added),
 			})
 		}
+		var passkeyActions []coreui.Action
+		if c.hubURL != "" {
+			passkeyActions = []coreui.Action{{
+				ID:     "add-passkey",
+				Label:  "Add passkey",
+				Kind:   coreui.ActionOpenExternal,
+				Target: c.hubURL + "/settings#passkeys",
+			}}
+		}
 		s.Sections = append(s.Sections, coreui.Section{
 			ID:        "passkeys",
 			Title:     "Passkeys",
 			Count:     len(kRows),
 			Rows:      kRows,
+			Actions:   passkeyActions,
 			EmptyText: "No passkeys enrolled.",
 		})
 	}

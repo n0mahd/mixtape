@@ -99,13 +99,13 @@ func BuildAuthState(state *hubapi.State, sessionKey string, nowUnix int64) coreu
 			switch {
 			case wr.Delegation.IsPaused():
 				auth.SyncState = coreui.SyncPaused
-				auth.SyncLabel = "Sync paused"
+				auth.SyncLabel = "Paused"
 			case wr.Delegation.IsActive(nowU64):
 				auth.SyncState = coreui.SyncSynced
-				auth.SyncLabel = "Syncing automatically"
+				auth.SyncLabel = "Synced"
 			default:
 				auth.SyncState = coreui.SyncAttention
-				auth.SyncLabel = "Sign in to sync"
+				auth.SyncLabel = "Attention"
 			}
 		}
 	}
@@ -357,11 +357,15 @@ func (c *buildContext) buildShell(activeRoute string) coreui.Shell {
 				continue
 			}
 		}
+		stripe := r.Stripe
+		if r.ID == "board" {
+			stripe = ""
+		}
 		item := coreui.NavItem{
 			ID:     r.ID,
 			Label:  r.Title,
 			Route:  r.Path,
-			Stripe: r.Stripe,
+			Stripe: stripe,
 			Icon:   r.Icon,
 			Group:  r.Group,
 			Active: hasMeta && activeMeta.ID == r.ID,

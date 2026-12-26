@@ -476,8 +476,12 @@ func (s *Server) dispatchUnlockedUIAction(w http.ResponseWriter, r *http.Request
 		s.uiSaveSkill(w, r, sessKey, req)
 	case "delete_skill":
 		s.uiDeleteSkill(w, r, sessKey, req)
+	case "create_instruction":
+		s.uiCreateInstruction(w, r, sessKey, req)
 	case "save_instruction":
 		s.uiSaveInstruction(w, r, sessKey, req)
+	case "create_memory":
+		s.uiCreateMemory(w, r, sessKey, req)
 	case "save_memory":
 		s.uiSaveMemory(w, r, sessKey, req)
 	case "save_hook":
@@ -719,6 +723,83 @@ func repoKindForSkillHome(home catalog.SkillHome) catalog.RepoKind {
 	}
 }
 
+func (s *Server) uiCreateInstruction(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
+	scopeKey := strings.TrimSpace(payloadString(req.Payload, "scope"))
+	fileName := strings.TrimSpace(payloadString(req.Payload, "file"))
+	if fileName == "" {
+		fileName = "AGENTS.md"
+	}
+	if strings.ContainsAny(fileName, "/\\") || fileName == ".." {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid instruction file."})
+		return
+	}
+	body := payloadString(req.Payload, "body")
+	prepared, err := catalog.PrepareEdit(body, false)
+	if err != nil {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid instruction content."})
+		return
+	}
+	if secErr := hubapi.NoSecret(fileName, prepared); secErr != nil {
+		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
+		return
+	}
+	var (
+		repoKind catalog.RepoKind
+		root     string
+	)
+	if scopeKey == "" || strings.EqualFold(scopeKey, "global") {
+		if fileName != "AGENTS.md" {
+			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Global instructions only support AGENTS.md."})
+			return
+		}
+		scopeKey = "global"
+		repoKind = catalog.RepoKnowledge{}
+		root = s.state.Sources.Knowledge
+	} else {
+		sl, slErr := kernel.NewSlug(scopeKey)
+		if slErr != nil {
+			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid scope."})
+			return
+		}
+		if fileName != "AGENTS.md" && fileName != "CLAUDE.md" {
+			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Project instruction file must be AGENTS.md or CLAUDE.md."})
+			return
+		}
+		found := false
+		for _, p := range s.state.Sources.Projects {
+			if p.Name == sl {
+				root = p.Root
+				found = true
+				break
+			}
+		}
+		if !found || root == "" {
+			s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Project not found."})
+			return
+		}
+		scopeKey = string(sl)
+		repoKind = catalog.RepoProject{Slug: sl}
+	}
+	if root == "" {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Instruction repository is not configured."})
+		return
+	}
+	_, err = hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
+		Kind:    repoKind,
+		Root:    root,
+		Paths:   []string{fileName},
+		Message: "Add " + fileName,
+	}}, func() error {
+		return store.WriteFile(root, fileName, []byte(prepared))
+	})
+	if err != nil {
+		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	hubapi.NudgeSync(s.state)
+	s.uiOK(w, sessKey, "Instruction created.", "/instructions/"+scopeKey+"/"+fileName, nil)
+}
+
 func (s *Server) uiSaveInstruction(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
 	scopeKey := strings.TrimSpace(payloadString(req.Payload, "scope"))
 	fileName := strings.TrimSpace(payloadString(req.Payload, "file"))
@@ -774,6 +855,45 @@ func (s *Server) uiSaveInstruction(w http.ResponseWriter, r *http.Request, sessK
 	s.uiOK(w, sessKey, "Instructions saved.", "/instructions/"+scopeKey+"/"+fileName, nil)
 }
 
+func (s *Server) uiCreateMemory(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
+	nameRaw := strings.TrimSpace(payloadString(req.Payload, "name"))
+	nameRaw = strings.TrimSuffix(nameRaw, ".md")
+	slug, err := kernel.NewSlug(nameRaw)
+	if err != nil {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid memory note name."})
+		return
+	}
+	body := payloadString(req.Payload, "body")
+	prepared, err := catalog.PrepareEdit(body, true)
+	if err != nil {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid memory note content."})
+		return
+	}
+	rel := "memory/" + string(slug) + ".md"
+	if secErr := hubapi.NoSecret(rel, prepared); secErr != nil {
+		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
+		return
+	}
+	if s.state.Sources.Knowledge == "" {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Knowledge repository is not configured."})
+		return
+	}
+	_, err = hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
+		Kind:    catalog.RepoKnowledge{},
+		Root:    s.state.Sources.Knowledge,
+		Paths:   []string{rel},
+		Message: "Add memory " + string(slug),
+	}}, func() error {
+		return store.WriteFile(s.state.Sources.Knowledge, rel, []byte(prepared))
+	})
+	if err != nil {
+		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	hubapi.NudgeSync(s.state)
+	s.uiOK(w, sessKey, "Memory note created.", "/memory/"+string(slug), nil)
+}
+
 func (s *Server) uiSaveMemory(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
 	name := strings.TrimSpace(payloadString(req.Payload, "name"))
 	if name == "" {
@@ -788,7 +908,7 @@ func (s *Server) uiSaveMemory(w http.ResponseWriter, r *http.Request, sessKey st
 		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
 	}
-	loc, ok := store.LocateEdit(s.state.Sources, catalog.EditMemory{Name: name})
+	loc, ok := store.LocateEdit(s.state.Sources, catalog.EditMemory{Name: name, File: "memory/" + name + ".md"})
 	if !ok {
 		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Memory note not found."})
 		return
@@ -1335,7 +1455,11 @@ func (s *Server) uiSettingsSave(w http.ResponseWriter, r *http.Request, sessKey 
 			return
 		}
 	}
-	s.uiOK(w, sessKey, "Settings saved.", "/settings", nil)
+	redirect := "/settings"
+	if strings.TrimSpace(req.Target) == "/artifacts" {
+		redirect = "/artifacts"
+	}
+	s.uiOK(w, sessKey, "Settings saved.", redirect, nil)
 }
 
 func (s *Server) uiPasskeyWindowSave(w http.ResponseWriter, sessKey string, req uiActionRequest) {
