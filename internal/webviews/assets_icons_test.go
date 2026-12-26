@@ -475,3 +475,41 @@ func TestBoardJSReaderOnDemandClearsMissingOrFailedKey(t *testing.T) {
 		t.Errorf("loadReaderSheetOnDemand should clear open reader key on !html, !fresh, and catch (found %d calls)", count)
 	}
 }
+
+func TestSetPrecompressAssetsDisablesGzipAllocation(t *testing.T) {
+	t.Cleanup(func() {
+		SetPrecompressAssets(true)
+	})
+
+	sample := []byte(strings.Repeat("body { color: #17171A; background: #F5F2EB; }\n", 32))
+
+	SetPrecompressAssets(false)
+	aNoGzip := newAsset("sample.css", "text/css; charset=utf-8", sample, "deadbeef", true)
+	if len(aNoGzip.Gzip) != 0 {
+		t.Fatalf("newAsset with SetPrecompressAssets(false) allocated %d gzip bytes, want 0", len(aNoGzip.Gzip))
+	}
+
+	// Serving an asset built without precomputed gzip must return identity cleanly without Vary/Content-Encoding.
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, aNoGzip.URL, http.NoBody)
+	req.Header.Set("Accept-Encoding", "gzip, deflate")
+	rec := httptest.NewRecorder()
+	serveAsset(rec, req, aNoGzip, CacheImmutable)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("serveAsset(no-gzip) status = %d, want 200", rec.Code)
+	}
+	if ce := rec.Header().Get("Content-Encoding"); ce != "" {
+		t.Errorf("serveAsset(no-gzip) Content-Encoding = %q, want empty", ce)
+	}
+	if vary := rec.Header().Get("Vary"); vary != "" {
+		t.Errorf("serveAsset(no-gzip) Vary = %q, want empty", vary)
+	}
+	if !bytes.Equal(rec.Body.Bytes(), sample) {
+		t.Errorf("serveAsset(no-gzip) body mismatch")
+	}
+
+	SetPrecompressAssets(true)
+	aWithGzip := newAsset("sample.css", "text/css; charset=utf-8", sample, "deadbeef", true)
+	if len(aWithGzip.Gzip) == 0 || len(aWithGzip.Gzip) >= len(sample) {
+		t.Fatalf("newAsset with SetPrecompressAssets(true) gzip len = %d (raw=%d), want compressed bytes", len(aWithGzip.Gzip), len(sample))
+	}
+}

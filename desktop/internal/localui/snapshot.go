@@ -62,12 +62,68 @@ type snapshotCache struct {
 	mirror    *store.ArtifactMirror
 }
 
+const (
+	desktopMaxCachedScans = 512
+	desktopMaxCachedFiles = 512
+	desktopMaxCachedTrees = 256
+)
+
 func newSnapshotCache(home string) *snapshotCache {
 	return &snapshotCache{
 		home:      filepath.Clean(home),
 		paths:     makeLocalPaths(home),
 		readCache: store.NewReadCache(),
 	}
+}
+
+// trimReadCacheLocked keeps Desktop's in-memory ReadCache strictly bounded to
+// desktop-sized thresholds (512 scans / 512 files / 256 trees) rather than
+// growing toward the Hub's 16,384-entry ceiling.
+func (c *snapshotCache) trimReadCacheLocked() {
+	if c.readCache == nil {
+		c.readCache = store.NewReadCache()
+		return
+	}
+	scans, files, trees := c.readCache.Sizes()
+	if scans > desktopMaxCachedScans || files > desktopMaxCachedFiles || trees > desktopMaxCachedTrees {
+		c.readCache = store.NewReadCache()
+	}
+}
+
+// ReadCacheSizes returns the current (scans, files, trees) entry counts in ReadCache
+// while holding the snapshot cache read lock.
+func (c *snapshotCache) ReadCacheSizes() (scans, files, trees int) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.readCache == nil {
+		return 0, 0, 0
+	}
+	return c.readCache.Sizes()
+}
+
+// ShrinkForIdle releases cached scan/file/tree maps and lazy ArtifactMirror handles
+// when the Desktop window enters Soft Idle or Deep Hibernation.
+func (c *snapshotCache) ShrinkForIdle() {
+	c.mu.Lock()
+	if c.readCache != nil {
+		scans, files, trees := c.readCache.Sizes()
+		if scans > 0 || files > 0 || trees > 0 {
+			c.readCache = store.NewReadCache()
+		}
+	}
+	c.mu.Unlock()
+
+	c.mirrorMu.Lock()
+	c.mirrorSet = false
+	c.mirror = nil
+	c.mirrorMu.Unlock()
+}
+
+// CoreFingerprint computes an lstat-only fingerprint of Mixtape's own synced
+// sources, state, and harness paths while skipping ~/Projects git polling
+// (used when no SSE subscribers are connected).
+func (c *snapshotCache) CoreFingerprint() uint64 {
+	return computeLocalFingerprintWithRoots(c.paths, nil)
 }
 
 // Invalidate marks both the cached catalog snapshot and lazy ArtifactMirror handle
@@ -124,6 +180,7 @@ func (c *snapshotCache) Get() *Snapshot {
 		return c.snap
 	}
 	loaded := loadLocalSnapshot(c.paths, c.readCache, fp)
+	c.trimReadCacheLocked()
 	c.snap = loaded
 	c.dirty = false
 	return loaded

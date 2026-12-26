@@ -899,3 +899,103 @@ func TestBuildInitScriptWithLocalAndBuildLocalInitScript(t *testing.T) {
 		t.Error("BuildLocalInitScript accepted empty nonce, want empty")
 	}
 }
+
+func TestBridgeDesktopFormDirtyHelperAndUnsavedStateComposition(t *testing.T) {
+	const (
+		hubOrigin = "https://hub.example.ts.net:7443"
+		nonce     = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	)
+
+	// Build with LOCAL_MODE_ENABLED = false to confirm __MIXTAPE_DESKTOP_FORM_DIRTY__ is hoisted outside if (LOCAL_MODE_ENABLED).
+	script := BuildInitScript(hubOrigin, "encrypted-vault", "", nonce)
+	if !strings.Contains(script, `var LOCAL_MODE_ENABLED = false;`) {
+		t.Fatal("expected LOCAL_MODE_ENABLED = false in BuildInitScript")
+	}
+
+	dirtyDefIdx := strings.Index(script, "\n  try {\n    ObjectDefineProperty(window, \"__MIXTAPE_DESKTOP_FORM_DIRTY__\"")
+	localNavIfIdx := strings.Index(script, "\n  if (LOCAL_MODE_ENABLED) {")
+	if dirtyDefIdx == -1 {
+		t.Fatal("bridge.js must define top-level non-writable/non-configurable window.__MIXTAPE_DESKTOP_FORM_DIRTY__")
+	}
+	if localNavIfIdx == -1 || dirtyDefIdx >= localNavIfIdx {
+		t.Fatalf("__MIXTAPE_DESKTOP_FORM_DIRTY__ (%d) must be defined outside and before top-level if (LOCAL_MODE_ENABLED) (%d)", dirtyDefIdx, localNavIfIdx)
+	}
+
+	// Verify live non-sticky DOM inspection checks value/defaultValue, checked/defaultChecked, selected/defaultSelected.
+	for _, want := range []string{
+		`el.value !== el.defaultValue`,
+		`el.checked !== el.defaultChecked`,
+		`opts[k].selected !== opts[k].defaultSelected`,
+		`writable: false`,
+		`configurable: false`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("bridge.js missing live non-sticky dirty check construct %q", want)
+		}
+	}
+
+	// CRITICAL: bridge.js MUST NOT define or lock window.__MIXTAPE_HAS_UNSAVED_STATE__
+	// so hub mixtape.js can freely assign it.
+	if strings.Contains(script, "__MIXTAPE_HAS_UNSAVED_STATE__") {
+		t.Fatal("bridge.js must NOT define or lock window.__MIXTAPE_HAS_UNSAVED_STATE__")
+	}
+}
+
+func TestBridgeIPCSafetyTimeouts(t *testing.T) {
+	const (
+		hubOrigin   = "https://hub.example.ts.net:7443"
+		mainOrigin  = "http://127.0.0.1:41234"
+		localOrigin = "http://127.0.0.1:41235"
+		localBase   = "/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		nonce       = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	)
+
+	scripts := map[string]string{
+		"bridge.js":       BuildInitScript(hubOrigin, "encrypted-vault", "", nonce),
+		"local_bridge.js": BuildLocalInitScript(localOrigin, localBase, hubOrigin, nonce),
+		"main_bridge.js":  BuildMainInitScript(mainOrigin, nonce),
+	}
+	commonLong := []string{
+		"var IPC_TIMEOUT_MS = 60000;",
+		"var IPC_LONG_TIMEOUT_MS = 330000;",
+		"function timeoutForMethod(method)",
+		`case "install_linux_passkey_helper":`,
+		`case "sync_now":`,
+		`case "cli_status":`,
+		`case "sync_cookies_now":`,
+		`case "install_app_update":`,
+		`case "connect_local_hub":`,
+		`return IPC_LONG_TIMEOUT_MS;`,
+		"setTimeoutFn",
+		"clearTimeoutFn",
+		`code: "timeout"`,
+	}
+	for name, src := range scripts {
+		for _, want := range commonLong {
+			if !strings.Contains(src, want) {
+				t.Errorf("%s missing IPC timeout alignment construct %q", name, want)
+			}
+		}
+	}
+
+	// Interactive passkey ceremonies in bridge.js MUST opt out of IPC timeouts.
+	for _, want := range []string{
+		`case "passkey_create":`,
+		`case "passkey_get":`,
+		`callIpc(cmd, args, true)`,
+	} {
+		if !strings.Contains(scripts["bridge.js"], want) {
+			t.Errorf("bridge.js missing interactive passkey timeout exemption %q", want)
+		}
+	}
+
+	// Main onboarding long methods in main_bridge.js MUST use IPC_LONG_TIMEOUT_MS.
+	for _, want := range []string{
+		`case "pair_machine":`,
+		`case "setup_local_hub":`,
+	} {
+		if !strings.Contains(scripts["main_bridge.js"], want) {
+			t.Errorf("main_bridge.js missing long onboarding method %q", want)
+		}
+	}
+}

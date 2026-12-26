@@ -1911,3 +1911,74 @@ func TestLocalUIRetiredSubagentsSettingsCompat(t *testing.T) {
 		t.Fatalf("GET /subagents = %d, want 404", subResp.StatusCode)
 	}
 }
+
+func TestLocalUIWindowIdleBackoffAndReadCacheBound(t *testing.T) {
+	home := setupRichLocalHome(t)
+
+	srv, err := New(Config{
+		Home:               home,
+		WatchInterval:      30 * time.Millisecond,
+		NoSubWatchInterval: 2 * time.Second,
+		InitialOnline:      false,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer closeTestServer(t, srv)
+
+	// 1. With 0 SSE subscribers, watcher backs off to NoSubWatchInterval (does not fire every 30ms).
+	genBefore := srv.events.Current()
+	stateFile := filepath.Join(home, ".local", "state", "mixtape-client", "state.json")
+	mustWriteFile(t, stateFile, []byte(`{"applied":99,"last_run":"2026-12-25T12:00:00Z"}`), 0o600)
+	time.Sleep(120 * time.Millisecond)
+	if got := srv.events.Current(); got != genBefore {
+		t.Fatalf("0-subscriber watcher bumped early: gen %d -> %d", genBefore, got)
+	}
+
+	// 2. Populate ReadCache via Get() and verify ShrinkForIdle clears it cleanly.
+	_ = srv.cache.Get()
+	srv.SetWindowIdle(true)
+	scans, files, trees := srv.cache.ReadCacheSizes()
+	if scans != 0 || files != 0 || trees != 0 {
+		t.Fatalf("SetWindowIdle(true) left non-empty ReadCache: (%d, %d, %d)", scans, files, trees)
+	}
+
+	// 3. While window is idle, even with an SSE subscriber connected, watcher stays paused.
+	reqCtx, reqCancel := context.WithCancel(context.Background())
+	defer reqCancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, srv.LocalURL("/ui/events"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpClient := &http.Client{}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("open SSE: %v", err)
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			t.Logf("close SSE body: %v", closeErr)
+		}
+	}()
+
+	time.Sleep(60 * time.Millisecond)
+	genIdle := srv.events.Current()
+	mustWriteFile(t, stateFile, []byte(`{"applied":100,"last_run":"2026-12-25T12:05:00Z"}`), 0o600)
+	time.Sleep(120 * time.Millisecond)
+	if got := srv.events.Current(); got != genIdle {
+		t.Fatalf("idle watcher bumped while paused: gen %d -> %d", genIdle, got)
+	}
+
+	// 4. Exiting idle performs an immediate refresh and bumps the SSE generation!
+	srv.SetWindowIdle(false)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if srv.events.Current() > genIdle {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := srv.events.Current(); got <= genIdle {
+		t.Fatalf("SetWindowIdle(false) did not trigger immediate refresh: gen stayed %d", got)
+	}
+}

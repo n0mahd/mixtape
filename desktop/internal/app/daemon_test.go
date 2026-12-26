@@ -939,3 +939,72 @@ func TestDetectAgentsParityWithHarnessLayouts(t *testing.T) {
 		t.Fatalf("stale markers falsely detected agents: %+v", staleFound)
 	}
 }
+
+func TestLinuxUIEnvDefaults(t *testing.T) {
+	// 1. Empty base env receives all 5 low-RAM / stability defaults.
+	got := linuxUIEnvDefaults(nil)
+	wantDefaults := map[string]string{
+		"WEBKIT_DISABLE_DMABUF_RENDERER": "1",
+		"JSC_useDFGJIT":                  "0",
+		"JSC_useFTLJIT":                  "0",
+		"MALLOC_ARENA_MAX":               "2",
+		"GLIBC_TUNABLES":                 "glibc.malloc.trim_threshold=4194304:glibc.malloc.mmap_threshold=2097152",
+	}
+	if len(got) != len(wantDefaults) {
+		t.Fatalf("linuxUIEnvDefaults(nil) len = %d, want %d: %v", len(got), len(wantDefaults), got)
+	}
+	gotMap := make(map[string]string, len(got))
+	for _, entry := range got {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			t.Fatalf("malformed env entry %q", entry)
+		}
+		gotMap[k] = v
+	}
+	for k, wantV := range wantDefaults {
+		if gotMap[k] != wantV {
+			t.Errorf("default %s = %q, want %q", k, gotMap[k], wantV)
+		}
+	}
+
+	// 2. Explicit user overrides (including empty overrides) are strictly preserved and never duplicated.
+	base := []string{
+		"PATH=/usr/bin",
+		"WEBKIT_DISABLE_DMABUF_RENDERER=0",
+		"JSC_useDFGJIT=1",
+		"JSC_useFTLJIT=",
+		"MALLOC_ARENA_MAX=4",
+		"GLIBC_TUNABLES=custom.tunable=1",
+	}
+	baseSnap := append([]string(nil), base...)
+	preserved := linuxUIEnvDefaults(base)
+	if len(preserved) != len(base) {
+		t.Fatalf("linuxUIEnvDefaults(all overridden) len = %d, want %d: %v", len(preserved), len(base), preserved)
+	}
+	for i := range base {
+		if base[i] != baseSnap[i] {
+			t.Fatalf("linuxUIEnvDefaults mutated caller slice at index %d", i)
+		}
+		if preserved[i] != baseSnap[i] {
+			t.Errorf("override[%d] = %q, want %q", i, preserved[i], baseSnap[i])
+		}
+	}
+
+	// 3. Partial override injects only the unset defaults.
+	partial := linuxUIEnvDefaults([]string{"HOME=/tmp/test", "JSC_useDFGJIT=1"})
+	counts := make(map[string]int)
+	vals := make(map[string]string)
+	for _, entry := range partial {
+		k, v, _ := strings.Cut(entry, "=")
+		counts[k]++
+		vals[k] = v
+	}
+	if counts["JSC_useDFGJIT"] != 1 || vals["JSC_useDFGJIT"] != "1" {
+		t.Errorf("partial override JSC_useDFGJIT count=%d val=%q, want count=1 val=1", counts["JSC_useDFGJIT"], vals["JSC_useDFGJIT"])
+	}
+	for _, key := range []string{"WEBKIT_DISABLE_DMABUF_RENDERER", "JSC_useFTLJIT", "MALLOC_ARENA_MAX", "GLIBC_TUNABLES"} {
+		if counts[key] != 1 || vals[key] != wantDefaults[key] {
+			t.Errorf("partial default %s count=%d val=%q, want count=1 val=%q", key, counts[key], vals[key], wantDefaults[key])
+		}
+	}
+}

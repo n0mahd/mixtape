@@ -660,3 +660,156 @@ func TestDecideMainFrameResponseFailClosedMatrix(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveHibernationTimeouts(t *testing.T) {
+	env := func(vals map[string]string) func(string) string {
+		return func(k string) string { return vals[k] }
+	}
+
+	// Defaults in ModeHub.
+	idle, hib := resolveHibernationTimeouts(policy.ModeHub, env(nil))
+	if idle != 30 || hib != 300 {
+		t.Fatalf("ModeHub default timeouts = (%d, %d), want (30, 300)", idle, hib)
+	}
+
+	// Custom values & explicit 0 disable.
+	idle, hib = resolveHibernationTimeouts(policy.ModeHub, env(map[string]string{
+		"MIXTAPE_IDLE_SECS":      "1",
+		"MIXTAPE_HIBERNATE_SECS": "2",
+	}))
+	if idle != 1 || hib != 2 {
+		t.Fatalf("ModeHub custom timeouts = (%d, %d), want (1, 2)", idle, hib)
+	}
+
+	idle, hib = resolveHibernationTimeouts(policy.ModeHub, env(map[string]string{
+		"MIXTAPE_IDLE_SECS":      "0",
+		"MIXTAPE_HIBERNATE_SECS": "0",
+	}))
+	if idle != 0 || hib != 0 {
+		t.Fatalf("ModeHub disabled timeouts = (%d, %d), want (0, 0)", idle, hib)
+	}
+
+	// Invalid or negative values fall back to defaults.
+	idle, hib = resolveHibernationTimeouts(policy.ModeHub, env(map[string]string{
+		"MIXTAPE_IDLE_SECS":      "-5",
+		"MIXTAPE_HIBERNATE_SECS": "abc",
+	}))
+	if idle != 30 || hib != 300 {
+		t.Fatalf("ModeHub invalid timeouts = (%d, %d), want (30, 300)", idle, hib)
+	}
+
+	// Non-Hub modes NEVER hibernate regardless of env.
+	for _, mode := range []policy.WindowMode{policy.ModeMain, policy.ModePasskeyPrompt} {
+		idle, hib = resolveHibernationTimeouts(mode, env(map[string]string{
+			"MIXTAPE_IDLE_SECS":      "1",
+			"MIXTAPE_HIBERNATE_SECS": "2",
+		}))
+		if idle != 0 || hib != 0 {
+			t.Fatalf("%s timeouts = (%d, %d), want (0, 0)", mode, idle, hib)
+		}
+	}
+}
+
+func TestResolveHibernateCheckSecurityAndGuards(t *testing.T) {
+	const (
+		hubOrigin      = "https://hub.example.ts.net:7443"
+		localOrigin    = "http://127.0.0.1:41234"
+		artifactOrigin = "http://127.0.0.1:45678"
+	)
+	localBase := "/" + strings.Repeat("0123456789abcdef", 4)
+	artifactBase := "/" + strings.Repeat("fedcba9876543210", 4)
+
+	cfg := &Config{
+		WindowMode:     policy.ModeHub,
+		HubOrigin:      hubOrigin,
+		LocalOrigin:    localOrigin,
+		LocalBase:      localBase,
+		ArtifactOrigin: artifactOrigin,
+		ArtifactBase:   artifactBase,
+	}
+
+	// Verify hibernateCheckJS checks all three busy/unsaved guards and never reads location.href.
+	for _, want := range []string{
+		"__MIXTAPE_PASSKEY_BUSY__",
+		"__MIXTAPE_HAS_UNSAVED_STATE__",
+		"__MIXTAPE_DESKTOP_FORM_DIRTY__",
+	} {
+		if !strings.Contains(hibernateCheckJS, want) {
+			t.Errorf("hibernateCheckJS missing guard %q", want)
+		}
+	}
+	if strings.Contains(hibernateCheckJS, "location.href") {
+		t.Error("hibernateCheckJS must not read untrusted location.href from page JS")
+	}
+
+	// 1. Normal idle Hub page with scroll coordinates: trusted nativeURL wins; any poisoned JS url is ignored.
+	u, sx, sy, ok := resolveHibernateCheck(
+		cfg,
+		`{"busy":false,"url":"https://evil.example/phish","scrollX":12,"scrollY":420}`,
+		hubOrigin+"/skills",
+		hubOrigin+"/",
+	)
+	if !ok || u != hubOrigin+"/skills" || sx != 12 || sy != 420 {
+		t.Fatalf("resolveHibernateCheck(hub + poisoned JS url) = (%q, %d, %d, %t)", u, sx, sy, ok)
+	}
+
+	// 2. Normal idle LocalOrigin+LocalBase page is allowed; scroll is clamped.
+	localPage := localOrigin + localBase + "/skills"
+	u, sx, sy, ok = resolveHibernateCheck(
+		cfg,
+		`{"busy":false,"scrollX":-10,"scrollY":9999999}`,
+		localPage,
+		hubOrigin+"/",
+	)
+	if !ok || u != localPage || sx != 0 || sy != maxScrollRestorePX {
+		t.Fatalf("resolveHibernateCheck(local clamped) = (%q, %d, %d, %t)", u, sx, sy, ok)
+	}
+
+	// 3. Busy page (passkey ceremony or unsaved form) must refuse hibernation.
+	if _, _, _, busyOK := resolveHibernateCheck(cfg, `{"busy":true,"scrollX":0,"scrollY":100}`, hubOrigin+"/skills/new", hubOrigin+"/"); busyOK {
+		t.Fatal("resolveHibernateCheck(busy=true) = ok, want false")
+	}
+
+	// 4. Malformed JSON or nil config fails closed (skips hibernation).
+	if _, _, _, badOK := resolveHibernateCheck(cfg, `not-json`, hubOrigin+"/skills", hubOrigin+"/"); badOK {
+		t.Fatal("resolveHibernateCheck(malformed) = ok, want false")
+	}
+	if _, _, _, nilOK := resolveHibernateCheck(nil, `{"busy":false,"scrollX":0,"scrollY":0}`, hubOrigin+"/skills", hubOrigin+"/"); nilOK {
+		t.Fatal("resolveHibernateCheck(nil cfg) = ok, want false")
+	}
+
+	// 5. Poisoned / off-origin / ArtifactOrigin / non-http(s) nativeURL MUST NOT be returned.
+	//    When a validated lastValidURL exists, fall back cleanly with scroll zeroed.
+	//    When lastValidURL is also untrusted or empty, refuse hibernation (ok=false).
+	untrustedURLs := []string{
+		"",
+		"about:blank",
+		"about:srcdoc",
+		"javascript:alert(1)",
+		"file:///etc/passwd",
+		"data:text/html,<h1>xss</h1>",
+		"https://evil.example/steal",
+		"http://127.0.0.1:9999/other",
+		"https://user:pass@hub.example.ts.net:7443/skills",
+		localOrigin + "/",
+		localOrigin + "/wrongbase/skills",
+		localOrigin + localBase + "/../escape",
+		artifactOrigin + "/",
+		artifactOrigin + artifactBase + "/demo/index.html",
+	}
+	for _, bad := range untrustedURLs {
+		if _, vok := validateHibernateRestoreURL(cfg, bad); vok {
+			t.Errorf("validateHibernateRestoreURL(%q) = true, want false", bad)
+		}
+		// With valid fallback -> returns fallback with scroll (0, 0).
+		gotURL, gotX, gotY, gotOK := resolveHibernateCheck(cfg, `{"busy":false,"scrollX":50,"scrollY":200}`, bad, hubOrigin+"/board")
+		if !gotOK || gotURL != hubOrigin+"/board" || gotX != 0 || gotY != 0 {
+			t.Errorf("resolveHibernateCheck(bad=%q, valid fallback) = (%q, %d, %d, %t), want (%q, 0, 0, true)",
+				bad, gotURL, gotX, gotY, gotOK, hubOrigin+"/board")
+		}
+		// With untrusted fallback -> skips hibernation cleanly (ok=false).
+		if gotURL, _, _, gotOK := resolveHibernateCheck(cfg, `{"busy":false,"scrollX":0,"scrollY":0}`, bad, bad); gotOK {
+			t.Errorf("resolveHibernateCheck(bad=%q, bad fallback) = (%q, ok=true), want ok=false", bad, gotURL)
+		}
+	}
+}

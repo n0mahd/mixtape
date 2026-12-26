@@ -1112,6 +1112,35 @@ func isValidFragment(frag string) bool {
 	return true
 }
 
+// linuxUIEnvDefaults appends low-RAM and cross-GPU stability defaults for the
+// Linux WebKitGTK UI child process, strictly preserving any key already present
+// in baseEnv (including explicit empty overrides).
+func linuxUIEnvDefaults(baseEnv []string) []string {
+	defaults := [][2]string{
+		{"WEBKIT_DISABLE_DMABUF_RENDERER", "1"},
+		{"JSC_useDFGJIT", "0"},
+		{"JSC_useFTLJIT", "0"},
+		{"MALLOC_ARENA_MAX", "2"},
+		{"GLIBC_TUNABLES", "glibc.malloc.trim_threshold=4194304:glibc.malloc.mmap_threshold=2097152"},
+	}
+	out := make([]string, len(baseEnv), len(baseEnv)+len(defaults))
+	copy(out, baseEnv)
+	for _, kv := range defaults {
+		prefix := kv[0] + "="
+		found := false
+		for _, entry := range baseEnv {
+			if strings.HasPrefix(entry, prefix) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			out = append(out, prefix+kv[1])
+		}
+	}
+	return out
+}
+
 func (d *Daemon) launchChild(mode policy.WindowMode, hubOrigin, mainOrigin, initialURL, clientID, home, initialLocalPath string) {
 	if d.shuttingDown.Load() {
 		return
@@ -1178,6 +1207,9 @@ func (d *Daemon) launchChild(mode policy.WindowMode, hubOrigin, mainOrigin, init
 	}
 
 	cmd := exec.CommandContext(context.Background(), d.cfg.UIBin, "--bootstrap-fd", "3") // #nosec G204 -- configured mixtape-desktop-ui path
+	if runtime.GOOS == "linux" {
+		cmd.Env = linuxUIEnvDefaults(os.Environ())
+	}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	cmd.ExtraFiles = []*os.File{rPipe}
@@ -1328,6 +1360,9 @@ func (d *Daemon) newPromptPinProvider() passkey.PinProvider {
 			}
 
 			cmd := exec.CommandContext(context.Background(), d.cfg.UIBin, "--bootstrap-fd", "3") // #nosec G204 -- isolated passkey-prompt UI child
+			if runtime.GOOS == "linux" {
+				cmd.Env = linuxUIEnvDefaults(os.Environ())
+			}
 			cmd.ExtraFiles = []*os.File{rPipe}
 			if err := cmd.Start(); err != nil {
 				closeQuiet(rPipe)

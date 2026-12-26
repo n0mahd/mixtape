@@ -21,14 +21,16 @@ type sseSubscriber struct {
 }
 
 type eventHub struct {
-	gen    atomic.Uint64
-	stopCh chan struct{}
+	gen      atomic.Uint64
+	subCount atomic.Int64
+	stopCh   chan struct{}
 
-	mu       sync.Mutex
-	closed   bool
-	nextID   uint64
-	subs     map[uint64]*sseSubscriber
-	keepOpen time.Duration
+	mu          sync.Mutex
+	closed      bool
+	nextID      uint64
+	subs        map[uint64]*sseSubscriber
+	keepOpen    time.Duration
+	onSubChange func(count int)
 }
 
 func newEventHub() *eventHub {
@@ -39,6 +41,13 @@ func newEventHub() *eventHub {
 	}
 	h.gen.Store(1)
 	return h
+}
+
+func (h *eventHub) Count() int {
+	if h == nil {
+		return 0
+	}
+	return int(h.subCount.Load())
 }
 
 func (h *eventHub) Current() uint64 {
@@ -71,8 +80,8 @@ func (h *eventHub) Bump() uint64 {
 
 func (h *eventHub) Subscribe() (*sseSubscriber, uint64, bool) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.closed || len(h.subs) >= maxLocalSSEStreams {
+		h.mu.Unlock()
 		return nil, 0, false
 	}
 	h.nextID++
@@ -81,7 +90,15 @@ func (h *eventHub) Subscribe() (*sseSubscriber, uint64, bool) {
 		ch: make(chan uint64, 1),
 	}
 	h.subs[sub.id] = sub
-	return sub, h.gen.Load(), true
+	count := len(h.subs)
+	h.subCount.Store(int64(count))
+	cb := h.onSubChange
+	gen := h.gen.Load()
+	h.mu.Unlock()
+	if cb != nil {
+		cb(count)
+	}
+	return sub, gen, true
 }
 
 func (h *eventHub) Unsubscribe(sub *sseSubscriber) {
@@ -90,7 +107,13 @@ func (h *eventHub) Unsubscribe(sub *sseSubscriber) {
 	}
 	h.mu.Lock()
 	delete(h.subs, sub.id)
+	count := len(h.subs)
+	h.subCount.Store(int64(count))
+	cb := h.onSubChange
 	h.mu.Unlock()
+	if cb != nil {
+		cb(count)
+	}
 }
 
 func (h *eventHub) Close() {

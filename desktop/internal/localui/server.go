@@ -32,12 +32,13 @@ import (
 )
 
 const (
-	defaultWatchInterval = 2 * time.Second
-	shutdownTimeout      = 3 * time.Second
-	readHeaderTimeout    = 5 * time.Second
-	idleTimeout          = 60 * time.Second
-	artifactWriteTimeout = 30 * time.Second
-	maxArtifactBlobBytes = int64(artifacts.MaxFileBytes)
+	defaultWatchInterval      = 2 * time.Second
+	defaultNoSubWatchInterval = 30 * time.Second
+	shutdownTimeout           = 3 * time.Second
+	readHeaderTimeout         = 5 * time.Second
+	idleTimeout               = 60 * time.Second
+	artifactWriteTimeout      = 30 * time.Second
+	maxArtifactBlobBytes      = int64(artifacts.MaxFileBytes)
 
 	localCSPPreamble = "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self'; "
 	localCSPTrailer  = "; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self'"
@@ -47,6 +48,7 @@ const (
 type Config struct {
 	Home               string
 	WatchInterval      time.Duration
+	NoSubWatchInterval time.Duration
 	InitialOnline      bool
 	InitialStatusTitle string
 }
@@ -74,8 +76,13 @@ type Server struct {
 	online      bool
 	statusTitle string
 
-	watchInterval time.Duration
-	lastWatchFP   atomic.Uint64
+	watchInterval      time.Duration
+	noSubWatchInterval time.Duration
+	lastWatchFP        atomic.Uint64
+	lastCoreWatchFP    atomic.Uint64
+	windowIdle         atomic.Bool
+	watchWakeCh        chan struct{}
+	watchImmediate     atomic.Bool
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -140,27 +147,39 @@ func New(cfg Config) (*Server, error) {
 	if watchInterval <= 0 {
 		watchInterval = defaultWatchInterval
 	}
+	noSubWatchInterval := cfg.NoSubWatchInterval
+	if noSubWatchInterval <= 0 {
+		noSubWatchInterval = defaultNoSubWatchInterval
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		home:           home,
-		localAddr:      localAddr,
-		localOrigin:    localOrigin,
-		localBase:      localBase,
-		artifactAddr:   artifactAddr,
-		artifactOrigin: artifactOrigin,
-		artifactBase:   artifactBase,
-		localLn:        localLn,
-		artifactLn:     artifactLn,
-		cache:          newSnapshotCache(home),
-		events:         newEventHub(),
-		online:         cfg.InitialOnline,
-		statusTitle:    cfg.InitialStatusTitle,
-		watchInterval:  watchInterval,
-		ctx:            ctx,
-		cancel:         cancel,
+		home:               home,
+		localAddr:          localAddr,
+		localOrigin:        localOrigin,
+		localBase:          localBase,
+		artifactAddr:       artifactAddr,
+		artifactOrigin:     artifactOrigin,
+		artifactBase:       artifactBase,
+		localLn:            localLn,
+		artifactLn:         artifactLn,
+		cache:              newSnapshotCache(home),
+		events:             newEventHub(),
+		online:             cfg.InitialOnline,
+		statusTitle:        cfg.InitialStatusTitle,
+		watchInterval:      watchInterval,
+		noSubWatchInterval: noSubWatchInterval,
+		watchWakeCh:        make(chan struct{}, 1),
+		ctx:                ctx,
+		cancel:             cancel,
 	}
 	s.lastWatchFP.Store(s.cache.Fingerprint())
+	s.lastCoreWatchFP.Store(s.cache.CoreFingerprint())
+	s.events.onSubChange = func(count int) {
+		if count == 0 || count == 1 {
+			s.signalWatchLoop()
+		}
+	}
 
 	baseCtxFn := func(net.Listener) context.Context { return s.ctx }
 
@@ -193,21 +212,105 @@ func (s *Server) serveHTTP(srv *http.Server, ln net.Listener) {
 	}
 }
 
+func (s *Server) signalWatchLoop() {
+	if s == nil {
+		return
+	}
+	select {
+	case s.watchWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// SetWindowIdle pauses background filesystem polling and shrinks in-memory caches
+// while the Desktop window is unfocused/occluded or hibernated, and performs an
+// immediate refresh when focus returns.
+func (s *Server) SetWindowIdle(idle bool) {
+	if s == nil {
+		return
+	}
+	prev := s.windowIdle.Swap(idle)
+	if idle {
+		s.cache.ShrinkForIdle()
+		if !prev {
+			s.signalWatchLoop()
+		}
+		return
+	}
+	if prev {
+		s.watchImmediate.Store(true)
+		s.signalWatchLoop()
+	}
+}
+
+func (s *Server) pollWatchOnce() {
+	if s.events.Count() > 0 {
+		fp := s.cache.Fingerprint()
+		prev := s.lastWatchFP.Swap(fp)
+		if fp != prev {
+			s.events.Bump()
+		}
+		return
+	}
+	// With zero SSE subscribers, skip ~/Projects git polling and only check core Mixtape files.
+	cfp := s.cache.CoreFingerprint()
+	prev := s.lastCoreWatchFP.Swap(cfp)
+	if cfp != prev {
+		s.events.Bump()
+	}
+}
+
 func (s *Server) watchLoop() {
 	defer s.wg.Done()
-	ticker := time.NewTicker(s.watchInterval)
-	defer ticker.Stop()
 
+	var (
+		timer   *time.Timer
+		timerCh <-chan time.Time
+	)
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer = nil
+			timerCh = nil
+		}
+	}
+	defer stopTimer()
+
+	armTimer := func() {
+		stopTimer()
+		if s.windowIdle.Load() {
+			return
+		}
+		d := s.noSubWatchInterval
+		if s.events.Count() > 0 {
+			d = s.watchInterval
+		}
+		timer = time.NewTimer(d)
+		timerCh = timer.C
+	}
+
+	armTimer()
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
-		case <-ticker.C:
-			fp := s.cache.Fingerprint()
-			prev := s.lastWatchFP.Swap(fp)
-			if fp != prev {
-				s.events.Bump()
+		case <-timerCh:
+			timer = nil
+			timerCh = nil
+			if !s.windowIdle.Load() {
+				s.pollWatchOnce()
 			}
+			armTimer()
+		case <-s.watchWakeCh:
+			if s.watchImmediate.Swap(false) && !s.windowIdle.Load() {
+				s.pollWatchOnce()
+			}
+			armTimer()
 		}
 	}
 }
@@ -239,6 +342,7 @@ func (s *Server) NotifySynced() {
 	}
 	s.cache.Invalidate()
 	s.lastWatchFP.Store(s.cache.Fingerprint())
+	s.lastCoreWatchFP.Store(s.cache.CoreFingerprint())
 	s.events.Bump()
 }
 

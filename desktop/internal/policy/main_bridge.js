@@ -16,6 +16,35 @@
   var ObjectDefineProperty = Object.defineProperty;
   var ObjectFreeze = Object.freeze;
   var JsonStringify = JSON.stringify;
+  var setTimeoutFn = window.setTimeout.bind(window);
+  var clearTimeoutFn = window.clearTimeout.bind(window);
+  var IPC_TIMEOUT_MS = 60000;
+  var IPC_LONG_TIMEOUT_MS = 330000;
+
+  function timeoutForMethod(method) {
+    switch (method) {
+      case "install_linux_passkey_helper":
+        return 0;
+      case "sync_now":
+      case "cli_status":
+      case "sync_cookies_now":
+      case "set_cookie_consent":
+      case "launch_cookie_browser":
+      case "set_t3_overlay":
+      case "set_herdr_overlay":
+      case "set_board_remote_actions":
+      case "apply_app_theme":
+      case "remove_app_theme":
+      case "connect_local_hub":
+      case "pair_machine":
+      case "setup_local_hub":
+      case "check_for_updates":
+      case "install_app_update":
+        return IPC_LONG_TIMEOUT_MS;
+      default:
+        return IPC_TIMEOUT_MS;
+    }
+  }
 
   var nextReqId = 1;
   var pending = ObjectCreate(null);
@@ -27,6 +56,7 @@
         var entry = pending[id];
         if (!entry) return;
         delete pending[id];
+        if (entry.timer) clearTimeoutFn(entry.timer);
         if (ok) {
           entry.resolve(payload);
         } else {
@@ -58,11 +88,21 @@
   function invoke(method, args) {
     return new PromiseCtor(function (resolve, reject) {
       var id = String(nextReqId++);
-      pending[id] = { resolve: resolve, reject: reject };
+      var timeoutMs = timeoutForMethod(method);
+      var timer = null;
+      if (timeoutMs > 0) {
+        timer = setTimeoutFn(function () {
+          if (!pending[id]) return;
+          delete pending[id];
+          reject({ error: "Desktop IPC request timed out.", code: "timeout", domName: "TimeoutError" });
+        }, timeoutMs);
+      }
+      pending[id] = { resolve: resolve, reject: reject, timer: timer };
       try {
         postNative(JsonStringify({ id: id, nonce: BRIDGE_NONCE, method: method, params: args || {} }));
       } catch (e) {
         delete pending[id];
+        if (timer) clearTimeoutFn(timer);
         reject(e);
       }
     });

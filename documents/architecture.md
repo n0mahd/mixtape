@@ -188,6 +188,22 @@ Built in `desktop/` as an independent Go module (`desktop/go.mod`, `replace gith
   passkey bridge — zero `localui`, `internal/store`, `internal/webviews`, or WebKit imports,
   keeping idle RSS `<= 22 MiB`) spawns `desktop/cmd/mixtape-desktop-ui` (WebView child) only
   while a window is open, so closed-to-tray background RSS stays minimal.
+- Universal low-RAM engine & two-stage background hibernation (`desktop/internal/webview/`,
+  `desktop/cmd/mixtape-desktop-ui/`, `desktop/internal/localui/`): Linux WebKitGTK 4.1
+  injects overridable low-RAM/cross-GPU defaults (`WEBKIT_DISABLE_DMABUF_RENDERER=1`,
+  DFG/FTL JIT disabled, `MALLOC_ARENA_MAX=2`, glibc trim/mmap tunables), configures
+  per-process `WebKitMemoryPressureSettings` (`32 MiB` NetworkProcess / `96 MiB`
+  WebProcess), disables unused WebCore subsystems, and runs a rate-limited 12s
+  unresponsive-renderer watchdog; macOS `WKWebView` bounds `NSURLCache` (`4 MiB` RAM /
+  `16 MiB` disk), uses `nonPersistentDataStore` for onboarding/PIN windows, and purges only
+  memory/disk caches on idle; `ModeHub` windows run two-stage background hibernation
+  (Stage 1 Soft Idle at `MIXTAPE_IDLE_SECS=30` pausing `localui` polling and Hub
+  reachability probes, Stage 2 Deep Hibernation at `MIXTAPE_HIBERNATE_SECS=300` guarding
+  passkey/unsaved-form state before terminating the WebProcess or releasing `WKWebView` and
+  restoring URL + scroll position on wake), while `mixtape-desktop-ui` bounds its Go heap
+  (`GOGC=25`, `GOMEMLIMIT=16 MiB`), skips pre-allocating static gzip buffers via
+  `webviews.SetPrecompressAssets(false)`, bounds `localui` `ReadCache`, and enforces a 60s
+  IPC safety timeout in `desktop/internal/policy/` bridges (excluding passkey ceremonies).
 - Local-first browsing inside `mixtape-desktop-ui`: `desktop/internal/localui/` serves
   read-only synced pages (`Home`, `Skills`, `Instructions`, `Memory`, `Hooks`, `MCP`,
   `Agents`, `Artifacts`, `This machine`) directly from local synced files using shared
