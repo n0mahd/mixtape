@@ -288,11 +288,14 @@ func (c *buildContext) buildCookies(normPath string) coreui.Screen {
 	}
 	s.CountLabel = countLabel(len(idx.Policy.Rules), "site", "sites")
 
-	toggleLabel := "Turn on"
-	nextEnable := "true"
 	if c.cookiesOn {
-		toggleLabel = "Turn off"
-		nextEnable = "false"
+		s.HeaderActions = append(s.HeaderActions, coreui.Action{
+			ID:                 "cookies_toggle",
+			Label:              "Turn off",
+			Kind:               coreui.ActionMutate,
+			Payload:            map[string]string{"enabled": "false"},
+			RequiresEditUnlock: true,
+		})
 	} else {
 		s.Banners = append(s.Banners, coreui.Banner{
 			Tone:  coreui.ToneWarn,
@@ -314,15 +317,6 @@ func (c *buildContext) buildCookies(normPath string) coreui.Screen {
 		modeStr = string(cookies.ModeAllowlist)
 	}
 
-	s.HeaderActions = []coreui.Action{
-		{
-			ID:                 "cookies_toggle",
-			Label:              toggleLabel,
-			Kind:               coreui.ActionMutate,
-			Payload:            map[string]string{"enabled": nextEnable},
-			RequiresEditUnlock: true,
-		},
-	}
 	if c.cookiesOn || len(idx.Policy.Rules) > 0 {
 		s.HeaderActions = append(s.HeaderActions, coreui.Action{
 			ID:                 "cookies_revoke_all",

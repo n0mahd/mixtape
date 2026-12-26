@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/board"
@@ -712,7 +713,7 @@ func TestUIActionREV290SecurityAndParityRegressions(t *testing.T) {
 }
 
 func TestUIActionCreateInstructionMemoryAndArtifactsEnable(t *testing.T) {
-	if webauth.UIEventsKeepalive != 15*1e9 {
+	if webauth.UIEventsKeepalive != 15*time.Second {
 		t.Fatalf("UIEventsKeepalive = %v, want 15s", webauth.UIEventsKeepalive)
 	}
 

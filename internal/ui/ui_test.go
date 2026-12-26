@@ -419,13 +419,42 @@ func TestT187aAuditFixes(t *testing.T) {
 	if cookiesSc.CountLabel != "0 sites" {
 		t.Fatalf("cookies CountLabel = %q, want 0 sites", cookiesSc.CountLabel)
 	}
-	if len(cookiesSc.Banners) == 0 || len(cookiesSc.Banners[0].Actions) == 0 || cookiesSc.Banners[0].Actions[0].ID != "cookies_toggle" {
-		t.Fatalf("expected disabled-feature banner with cookies_toggle CTA, got %+v", cookiesSc.Banners)
+	if len(cookiesSc.Banners) == 0 || len(cookiesSc.Banners[0].Actions) == 0 ||
+		cookiesSc.Banners[0].Actions[0].ID != "cookies_toggle" || cookiesSc.Banners[0].Actions[0].Label != "Turn on" {
+		t.Fatalf("expected disabled-feature banner with Turn on cookies_toggle CTA, got %+v", cookiesSc.Banners)
 	}
 	for _, act := range cookiesSc.HeaderActions {
+		if act.ID == "cookies_toggle" {
+			t.Fatalf("Turn on must not be duplicated in HeaderActions when cookies is off: %+v", cookiesSc.HeaderActions)
+		}
 		if act.ID == "cookies_revoke_all" {
 			t.Fatalf("Revoke all must be omitted when cookies is off and 0 sites exist")
 		}
+	}
+	origSettings := wr.Settings()
+	enabledSettings := origSettings
+	enabledSettings.Cookies = true
+	if saveErr := wr.SaveSettings(enabledSettings); saveErr != nil {
+		t.Fatalf("SaveSettings(Cookies=true): %v", saveErr)
+	}
+	cookiesOnSc, err := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: snap, NowUnix: 1700000000}, "/cookies", "")
+	if err != nil {
+		t.Fatalf("BuildHubScreen(/cookies, enabled): %v", err)
+	}
+	if restoreErr := wr.SaveSettings(origSettings); restoreErr != nil {
+		t.Fatalf("restore SaveSettings: %v", restoreErr)
+	}
+	if len(cookiesOnSc.Banners) != 0 {
+		t.Fatalf("expected no disabled banner when cookies is on, got %+v", cookiesOnSc.Banners)
+	}
+	var gotTurnOff bool
+	for _, act := range cookiesOnSc.HeaderActions {
+		if act.ID == "cookies_toggle" && act.Label == "Turn off" && act.Payload["enabled"] == "false" {
+			gotTurnOff = true
+		}
+	}
+	if !gotTurnOff {
+		t.Fatalf("expected Turn off in HeaderActions when cookies is on, got %+v", cookiesOnSc.HeaderActions)
 	}
 	for _, sec := range cookiesSc.Sections {
 		if sec.ID == "cookies-mode" && sec.Form != nil {
