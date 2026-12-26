@@ -124,6 +124,9 @@ func main() {
 		cp := parsedPair
 		initialPendingPair = &cp
 	}
+	if runtime.GOOS == "linux" {
+		startupCmd.DisplayEnv = control.SanitizeDisplayEnv(os.Environ())
+	}
 
 	// Single-instance check: if a live instance responds ok\n, exit 0 cleanly.
 	if control.TryActivate(socketPath, startupCmd) {

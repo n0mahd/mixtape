@@ -2,15 +2,17 @@
 
 // Package control implements Mixtape Desktop's single-instance Unix control socket.
 //
-// Wire protocol (512-byte cap, 2-second I/O timeout, same-UID peer check):
+// Wire protocol (1024-byte cap, 2-second I/O timeout, same-UID peer check):
 //   - "open\n" or "open /<safe-rel-path>\n" -> replies "ok\n"
 //   - "pair mixtape://pair?hub=...&code=...\n" -> replies "ok\n"
+//   - JSON object line {"kind":...,"display_env":{...}}\n -> replies "ok\n"
 //   - any invalid/oversized command -> replies "err\n"
 package control
 
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -29,7 +31,7 @@ import (
 
 const (
 	// MaxCommandBytes is the maximum wire command length including trailing newline.
-	MaxCommandBytes = 512
+	MaxCommandBytes = 1024
 
 	socketIOTimeout = 2 * time.Second
 )
@@ -46,9 +48,17 @@ const (
 
 // Command is a validated command received on startup argv or the single-instance Unix socket.
 type Command struct {
-	Kind Kind
-	Path string
-	Pair policy.PairInput
+	Kind       Kind              `json:"kind"`
+	Path       string            `json:"path,omitempty"`
+	Pair       policy.PairInput  `json:"pair,omitempty"`
+	DisplayEnv map[string]string `json:"display_env,omitempty"`
+}
+
+type wireCommand struct {
+	Kind       Kind              `json:"kind"`
+	Path       string            `json:"path,omitempty"`
+	Pair       *policy.PairInput `json:"pair,omitempty"`
+	DisplayEnv map[string]string `json:"display_env,omitempty"`
 }
 
 // ResolveSocketPath resolves the single-instance socket path matching desktop/src/control_socket.rs:
@@ -87,6 +97,9 @@ func ParseCommand(raw string) (Command, error) {
 			return Command{}, errors.New("command contains control characters")
 		}
 	}
+	if strings.HasPrefix(line, "{") {
+		return parseJSONCommand(line)
+	}
 	if line == "open" {
 		return Command{Kind: KindOpen, Path: "/"}, nil
 	}
@@ -107,15 +120,75 @@ func ParseCommand(raw string) (Command, error) {
 	return Command{}, errors.New("unsupported command")
 }
 
+func parseJSONCommand(line string) (Command, error) {
+	dec := json.NewDecoder(strings.NewReader(line))
+	dec.DisallowUnknownFields()
+	var wc wireCommand
+	if err := dec.Decode(&wc); err != nil {
+		return Command{}, fmt.Errorf("invalid JSON command: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return Command{}, errors.New("unexpected trailing data in JSON command")
+	}
+	displayEnv := ValidateDisplayEnv(wc.DisplayEnv)
+	switch wc.Kind {
+	case KindOpen:
+		p := wc.Path
+		if p == "" {
+			p = "/"
+		}
+		valid, err := policy.ValidateOpenPath(p)
+		if err != nil {
+			return Command{}, err
+		}
+		return Command{Kind: KindOpen, Path: valid, DisplayEnv: displayEnv}, nil
+	case KindPair:
+		if wc.Pair == nil {
+			return Command{}, errors.New("missing pair payload")
+		}
+		hub, err := policy.HubOrigin(wc.Pair.Hub)
+		if err != nil {
+			return Command{}, fmt.Errorf("invalid pair hub: %w", err)
+		}
+		code, err := policy.PairingCode(wc.Pair.Code)
+		if err != nil {
+			return Command{}, fmt.Errorf("invalid pair code: %w", err)
+		}
+		return Command{
+			Kind:       KindPair,
+			Pair:       policy.PairInput{Hub: hub, Code: code},
+			DisplayEnv: displayEnv,
+		}, nil
+	default:
+		return Command{}, errors.New("unsupported command")
+	}
+}
+
 // FormatWireCommand encodes a Command as a single newline-terminated wire line.
 func FormatWireCommand(cmd Command) (string, error) {
+	displayEnv := ValidateDisplayEnv(cmd.DisplayEnv)
 	switch cmd.Kind {
 	case KindOpen:
 		valid, err := policy.ValidateOpenPath(cmd.Path)
 		if err != nil {
 			return "", err
 		}
-		return "open " + valid + "\n", nil
+		if len(displayEnv) == 0 {
+			return "open " + valid + "\n", nil
+		}
+		raw, err := json.Marshal(wireCommand{
+			Kind:       KindOpen,
+			Path:       valid,
+			DisplayEnv: displayEnv,
+		})
+		if err != nil {
+			return "", err
+		}
+		line := string(raw) + "\n"
+		if len(line) > MaxCommandBytes {
+			return "", fmt.Errorf("encoded open command exceeds %d bytes", MaxCommandBytes)
+		}
+		return line, nil
 	case KindPair:
 		hub, err := policy.HubOrigin(cmd.Pair.Hub)
 		if err != nil {
@@ -125,12 +198,28 @@ func FormatWireCommand(cmd Command) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		q := url.Values{}
-		q.Set("hub", hub)
-		q.Set("code", code)
-		line := "pair mixtape://pair?" + q.Encode() + "\n"
+		if len(displayEnv) == 0 {
+			q := url.Values{}
+			q.Set("hub", hub)
+			q.Set("code", code)
+			line := "pair mixtape://pair?" + q.Encode() + "\n"
+			if len(line) > MaxCommandBytes {
+				return "", fmt.Errorf("encoded pair command exceeds %d bytes", MaxCommandBytes)
+			}
+			return line, nil
+		}
+		pair := policy.PairInput{Hub: hub, Code: code}
+		raw, err := json.Marshal(wireCommand{
+			Kind:       KindPair,
+			Pair:       &pair,
+			DisplayEnv: displayEnv,
+		})
+		if err != nil {
+			return "", err
+		}
+		line := string(raw) + "\n"
 		if len(line) > MaxCommandBytes {
-			return "", errors.New("encoded pair command exceeds 512 bytes")
+			return "", fmt.Errorf("encoded pair command exceeds %d bytes", MaxCommandBytes)
 		}
 		return line, nil
 	default:
@@ -163,6 +252,30 @@ func writeQuiet(conn net.Conn, msg string) {
 	}
 }
 
+func sendWireCommand(socketPath, wire string) (ok, rejected bool) {
+	conn, err := dialUnixTimeout(socketPath, socketIOTimeout)
+	if err != nil {
+		return false, false
+	}
+	defer closeQuiet(conn)
+	if setErr := conn.SetDeadline(time.Now().Add(socketIOTimeout)); setErr != nil {
+		return false, false
+	}
+	if _, writeErr := conn.Write([]byte(wire)); writeErr != nil {
+		return false, false
+	}
+	var buf [32]byte
+	n, err := conn.Read(buf[:])
+	if err != nil && !errors.Is(err, io.EOF) {
+		return false, false
+	}
+	resp := string(buf[:n])
+	if strings.HasPrefix(resp, "ok\n") || resp == "ok" {
+		return true, false
+	}
+	return false, strings.HasPrefix(resp, "err\n") || resp == "err"
+}
+
 // TryActivate attempts to deliver cmd to an already-running instance on socketPath.
 // Returns true iff a live instance accepted the command and replied "ok\n".
 func TryActivate(socketPath string, cmd Command) bool {
@@ -170,24 +283,21 @@ func TryActivate(socketPath string, cmd Command) bool {
 	if err != nil {
 		return false
 	}
-	conn, err := dialUnixTimeout(socketPath, socketIOTimeout)
+	if ok, rejected := sendWireCommand(socketPath, wire); ok {
+		return true
+	} else if !rejected || len(ValidateDisplayEnv(cmd.DisplayEnv)) == 0 {
+		return false
+	}
+	// Backwards-compatibility fallback for an older resident daemon that only
+	// speaks plain-text "open"/"pair" wire lines.
+	legacyCmd := cmd
+	legacyCmd.DisplayEnv = nil
+	legacyWire, err := FormatWireCommand(legacyCmd)
 	if err != nil {
 		return false
 	}
-	defer closeQuiet(conn)
-	if setErr := conn.SetDeadline(time.Now().Add(socketIOTimeout)); setErr != nil {
-		return false
-	}
-	if _, writeErr := conn.Write([]byte(wire)); writeErr != nil {
-		return false
-	}
-	var buf [32]byte
-	n, err := conn.Read(buf[:])
-	if err != nil && !errors.Is(err, io.EOF) {
-		return false
-	}
-	resp := string(buf[:n])
-	return strings.HasPrefix(resp, "ok\n") || resp == "ok"
+	ok, _ := sendWireCommand(socketPath, legacyWire)
+	return ok
 }
 
 // PrepareSocketParent ensures the parent directory of socketPath exists, is a real non-symlink

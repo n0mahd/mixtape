@@ -58,6 +58,9 @@ type DesktopOpenConfig struct {
 	SocketCandidates []string
 	BinaryCandidates []string
 	SearchPath       bool
+
+	environFn        func() []string
+	systemdShowEnvFn func(ctx context.Context) (string, error)
 }
 
 // GatewayOverride supplies an explicit (hubURL, gatewayToken) pair bypassing local config files.
