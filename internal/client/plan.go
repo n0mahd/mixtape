@@ -1227,7 +1227,7 @@ func managedSkillSourceRoots(managedRoots []string, desired Desired) []string {
 		add(filepath.Join(clean, "knowledge", "skills"))
 		add(filepath.Join(clean, "public-skills"))
 		add(filepath.Join(clean, "skills"))
-		if base := filepath.Base(clean); base == "public-skills" || base == "skills" {
+		if base := filepath.Base(clean); base == "public-skills" || base == "skills" || base == "builtin-skills" {
 			add(clean)
 		}
 	}

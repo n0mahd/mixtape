@@ -450,42 +450,112 @@ func clientPlacedSkillRoots(home string) []placedSkillRoot {
 	}
 }
 
-// isPlacedGlobalSkillSymlink reports whether scanDir/entryName is a symlink
-// pointing directly to Mixtape's own checked-out global skill directory
-// (<home>/.local/share/mixtape/sources/{knowledge/skills,public-skills}/<entryName>).
-// It uses os.Readlink + filepath.Clean without chasing target symlinks.
-func isPlacedGlobalSkillSymlink(scanDir, entryName string, srcs Sources) bool {
-	if _, err := kernel.NewSlug(entryName); err != nil {
+func clientPlacedSkillRootDirs(home string) []string {
+	roots := clientPlacedSkillRoots(home)
+	if len(roots) == 0 {
+		return nil
+	}
+	dirs := make([]string, len(roots))
+	for i, r := range roots {
+		dirs[i] = r.dir
+	}
+	return dirs
+}
+
+// IsManagedSkillSymlink reports whether scanDir/entryName is a symlink whose
+// raw Readlink target is clean (no control bytes, backslashes, trailing slash,
+// empty segments, or mid-path "..") and points directly to <root>/<entryName>
+// for one of the absolute skillRoots. It never calls EvalSymlinks on the
+// symlink target itself; for relative targets it canonicalizes scanDir (or its
+// deepest existing ancestor), and for each skillRoot it compares against both
+// the cleaned root and its canonicalized existing-ancestor prefix so macOS
+// /var <-> /private/var symlinks remain symmetric even for broken/retired links.
+func IsManagedSkillSymlink(scanDir, entryName string, skillRoots []string) bool {
+	if len(skillRoots) == 0 {
 		return false
 	}
-	roots := clientPlacedSkillRoots(srcs.Home)
-	if len(roots) == 0 {
+	if _, err := kernel.NewSlug(entryName); err != nil {
 		return false
 	}
 	rawTarget, err := os.Readlink(filepath.Join(scanDir, entryName))
 	if err != nil || !isCleanSkillSymlinkTarget(rawTarget) {
 		return false
 	}
-	resolved := rawTarget
-	if !filepath.IsAbs(resolved) {
-		resolved = filepath.Join(scanDir, resolved)
+
+	var candidates [2]string
+	nCandidates := 0
+	if filepath.IsAbs(rawTarget) {
+		candidates[0] = filepath.Clean(rawTarget)
+		nCandidates = 1
+	} else {
+		rawResolved := filepath.Clean(filepath.Join(scanDir, rawTarget))
+		candidates[0] = rawResolved
+		nCandidates = 1
+		if canonScan := canonicalizeExistingPrefix(scanDir); canonScan != "" && canonScan != filepath.Clean(scanDir) {
+			canonResolved := filepath.Clean(filepath.Join(canonScan, rawTarget))
+			if canonResolved != rawResolved {
+				candidates[1] = canonResolved
+				nCandidates = 2
+			}
+		}
 	}
-	resolved = filepath.Clean(resolved)
-	for _, root := range roots {
-		cleanRoot := filepath.Clean(root.dir)
+
+	matches := func(root string) bool {
+		want := filepath.Join(root, entryName)
+		for i := range nCandidates {
+			if candidates[i] == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	for _, root := range skillRoots {
+		cleanRoot := filepath.Clean(root)
 		if cleanRoot == "" || !filepath.IsAbs(cleanRoot) {
 			continue
 		}
-		if resolved == filepath.Join(cleanRoot, entryName) {
+		if matches(cleanRoot) {
 			return true
 		}
-		if canonRoot, cerr := filepath.EvalSymlinks(cleanRoot); cerr == nil && canonRoot != cleanRoot {
-			if resolved == filepath.Join(canonRoot, entryName) {
+		if canonRoot := canonicalizeExistingPrefix(cleanRoot); canonRoot != "" && canonRoot != cleanRoot {
+			if matches(canonRoot) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+// canonicalizeExistingPrefix resolves symlinks in the deepest existing ancestor
+// of p without chasing any non-existent suffix. Returns filepath.Clean(p) when
+// no ancestor can be resolved.
+func canonicalizeExistingPrefix(p string) string {
+	clean := filepath.Clean(p)
+	if clean == "" {
+		return ""
+	}
+	if canon, err := filepath.EvalSymlinks(clean); err == nil {
+		return canon
+	}
+	cur := clean
+	var tail []string
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+		if canon, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := make([]string, 0, 1+len(tail))
+			parts = append(parts, canon)
+			for i := len(tail) - 1; i >= 0; i-- {
+				parts = append(parts, tail[i])
+			}
+			return filepath.Join(parts...)
+		}
+	}
 }
 
 func isCleanSkillSymlinkTarget(raw string) bool {

@@ -524,12 +524,16 @@ func (r *catalogReader) loadSkills(dir *safefs.Root, root, rel string, home cata
 	if rel != "." {
 		base = filepath.Join(root, filepath.FromSlash(rel))
 	}
+	var placedSkillRoots []string
+	if home.Kind == catalog.SkillHomeProject {
+		placedSkillRoots = clientPlacedSkillRootDirs(r.sources.Home)
+	}
 	count := 0
 	for _, entry := range r.listVisible(skills, base) {
 		shown := filepath.Join(base, entry.name)
 		switch entry.kind {
 		case dirEntrySymlink:
-			if home.Kind == catalog.SkillHomeProject && isPlacedGlobalSkillSymlink(base, entry.name, r.sources) {
+			if home.Kind == catalog.SkillHomeProject && IsManagedSkillSymlink(base, entry.name, placedSkillRoots) {
 				continue
 			}
 			r.problem(shown, "is a symlink; Mixtape doesn't follow links in the store")

@@ -127,7 +127,7 @@ func skillsInWithManagedRoots(dir, repo string, managedSkillRoots []string, prob
 			continue
 		}
 		isLink := meta.Mode()&os.ModeSymlink != 0
-		if isLink && len(managedSkillRoots) > 0 && isManagedSkillSymlink(dir, name, managedSkillRoots) {
+		if isLink && len(managedSkillRoots) > 0 && store.IsManagedSkillSymlink(dir, name, managedSkillRoots) {
 			continue
 		}
 		_, mdErr := os.Lstat(filepath.Join(path, "SKILL.md"))
@@ -150,70 +150,6 @@ func skillsInWithManagedRoots(dir, repo string, managedSkillRoots []string, prob
 		out[name] = path
 	}
 	return out
-}
-
-func isManagedSkillSymlink(scanDir, entryName string, skillRoots []string) bool {
-	if _, err := kernel.NewSlug(entryName); err != nil {
-		return false
-	}
-	rawTarget, err := os.Readlink(filepath.Join(scanDir, entryName))
-	if err != nil || !isCleanSymlinkTarget(rawTarget) {
-		return false
-	}
-	resolved := rawTarget
-	if !filepath.IsAbs(resolved) {
-		resolved = filepath.Join(scanDir, resolved)
-	}
-	resolved = filepath.Clean(resolved)
-	for _, root := range skillRoots {
-		cleanRoot := filepath.Clean(root)
-		if cleanRoot == "" || !filepath.IsAbs(cleanRoot) {
-			continue
-		}
-		if resolved == filepath.Join(cleanRoot, entryName) {
-			return true
-		}
-		if canonRoot, cerr := filepath.EvalSymlinks(cleanRoot); cerr == nil && canonRoot != cleanRoot {
-			if resolved == filepath.Join(canonRoot, entryName) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func isCleanSymlinkTarget(raw string) bool {
-	if raw == "" || strings.HasSuffix(raw, "/") || strings.Contains(raw, "//") {
-		return false
-	}
-	for i := range len(raw) {
-		b := raw[i]
-		if b < 0x20 || b == 0x7f || b == '\\' {
-			return false
-		}
-	}
-	if filepath.IsAbs(raw) {
-		for seg := range strings.SplitSeq(raw[1:], "/") {
-			if seg == "" || seg == "." || seg == ".." {
-				return false
-			}
-		}
-		return true
-	}
-	seenNonParent := false
-	for seg := range strings.SplitSeq(raw, "/") {
-		if seg == "" || seg == "." {
-			return false
-		}
-		if seg == ".." {
-			if seenNonParent {
-				return false
-			}
-			continue
-		}
-		seenNonParent = true
-	}
-	return seenNonParent
 }
 
 func skillRequires(skillDir string) []string {
