@@ -1,0 +1,144 @@
+// Package webview also hosts the zero-WebKit native OS passkey unlock PIN modal
+// used by mixtape-desktop-ui in policy.ModePasskeyPrompt.
+package webview
+
+import (
+	"crypto/subtle"
+	"strings"
+	"unicode/utf8"
+)
+
+const (
+	defaultPasskeyPromptWidth     = 420
+	defaultPasskeyPromptHeight    = 380
+	defaultPasskeyPromptMinWidth  = 380
+	defaultPasskeyPromptMinHeight = 340
+	passkeyPromptMinPINRunes      = 6
+	passkeyPromptLinuxHintText    = "Tip: Enable Fingerprint / Touch ID in Settings → Passkeys or This machine to unlock without a PIN." // #nosec G101 -- user-facing UI hint text, not a credential
+)
+
+// PasskeyPromptInfo is the non-secret metadata fetched from passkey_prompt_info.
+type PasskeyPromptInfo struct {
+	Kind            string `json:"kind"`
+	Origin          string `json:"origin"`
+	RPID            string `json:"rpId"`
+	LinuxHelperHint bool   `json:"linuxHelperHint"`
+}
+
+// PasskeyPromptConfig configures the zero-WebKit native OS passkey PIN modal.
+type PasskeyPromptConfig struct {
+	Title           string
+	Width           int
+	Height          int
+	MinWidth        int
+	MinHeight       int
+	NonResizable    bool
+	AlwaysOnTop     bool
+	DarkMode        bool
+	AutoCloseTestMS int
+
+	// FetchInfo retrieves passkey_prompt_info over the authenticated Unix-socket IPC.
+	FetchInfo func() (PasskeyPromptInfo, error)
+	// OnSubmit delivers the user-entered PIN bytes to passkey_prompt_submit.
+	// Callers zero pin immediately after OnSubmit returns.
+	OnSubmit func(pin []byte) error
+	// OnCancel notifies passkey_prompt_cancel when dismissed, escaped, or closed.
+	OnCancel func()
+}
+
+type passkeyPromptView struct {
+	WindowTitle  string
+	Heading      string
+	Lede         string
+	OriginLine   string
+	PINLabel     string
+	ConfirmLabel string
+	ShowConfirm  bool
+	SubmitLabel  string
+	CancelLabel  string
+	HelperHint   string
+	InitialError string
+}
+
+func normalizePasskeyPromptDimensions(cfg *PasskeyPromptConfig) {
+	if cfg == nil {
+		return
+	}
+	if strings.TrimSpace(cfg.Title) == "" {
+		cfg.Title = "Mixtape · Passkey"
+	}
+	if cfg.Width <= 0 {
+		cfg.Width = defaultPasskeyPromptWidth
+	}
+	if cfg.Height <= 0 {
+		cfg.Height = defaultPasskeyPromptHeight
+	}
+	if cfg.MinWidth <= 0 {
+		cfg.MinWidth = defaultPasskeyPromptMinWidth
+	}
+	if cfg.MinHeight <= 0 {
+		cfg.MinHeight = defaultPasskeyPromptMinHeight
+	}
+}
+
+func buildPasskeyPromptView(windowTitle string, info PasskeyPromptInfo, fetchErr error) passkeyPromptView {
+	title := strings.TrimSpace(windowTitle)
+	if title == "" {
+		title = "Mixtape · Passkey"
+	}
+	v := passkeyPromptView{
+		WindowTitle:  title,
+		Heading:      "Verify Mixtape passkey",
+		Lede:         "Unlock your Mixtape Desktop passkey vault.",
+		PINLabel:     "Unlock PIN or passphrase",
+		ConfirmLabel: "Confirm PIN or passphrase",
+		SubmitLabel:  "Continue",
+		CancelLabel:  "Cancel",
+	}
+	if fetchErr != nil {
+		v.InitialError = fetchErr.Error()
+		return v
+	}
+
+	if info.Origin != "" || info.RPID != "" {
+		v.OriginLine = info.Origin + " (" + info.RPID + ")"
+	}
+	switch info.Kind {
+	case "create-first-pin":
+		v.Heading = "Create Mixtape passkey"
+		v.Lede = "Choose an unlock PIN or passphrase (at least 6 characters) to encrypt your device passkey."
+		v.PINLabel = "New unlock PIN or passphrase"
+		v.ShowConfirm = true
+		v.SubmitLabel = "Create passkey"
+	case "unlock-for-create":
+		v.Heading = "Create Mixtape passkey"
+		v.Lede = "Enter your Mixtape Desktop unlock PIN or passphrase to add a passkey for this hub."
+		v.SubmitLabel = "Create passkey"
+	default:
+		v.Heading = "Confirm Mixtape action"
+		v.Lede = "Enter your Mixtape Desktop unlock PIN or passphrase to sign with your passkey."
+		v.SubmitLabel = "Confirm"
+	}
+	if info.LinuxHelperHint {
+		v.HelperHint = passkeyPromptLinuxHintText
+	}
+	return v
+}
+
+type promptFocusTarget int
+
+const (
+	promptFocusNone promptFocusTarget = iota
+	promptFocusPIN
+	promptFocusConfirm
+)
+
+func validatePasskeyPromptInput(pin, confirm []byte, requireConfirm bool) (string, promptFocusTarget) {
+	if utf8.RuneCount(pin) < passkeyPromptMinPINRunes {
+		return "Use at least 6 characters.", promptFocusPIN
+	}
+	if requireConfirm && subtle.ConstantTimeCompare(pin, confirm) != 1 {
+		return "PIN entries do not match.", promptFocusConfirm
+	}
+	return "", promptFocusNone
+}

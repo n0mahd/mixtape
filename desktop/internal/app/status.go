@@ -134,6 +134,7 @@ type Status struct {
 // TraySummary is the lightweight status summary used to update the 9-item tray menu.
 type TraySummary struct {
 	Paired        bool
+	LED           LED
 	Headline      string
 	HubURL        string
 	HubHost       string
@@ -433,6 +434,7 @@ func TraySummaryFromMachine(machine MachineStatus, syncing bool) TraySummary {
 	}
 	return TraySummary{
 		Paired:        machine.Paired,
+		LED:           led,
 		Headline:      Headline(led, machine.AppliedUpdate),
 		HubURL:        hubURL,
 		HubHost:       hubHost,

@@ -59,6 +59,7 @@ type linuxTray struct {
 	props   *prop.Properties
 	menu    *dbusMenuService
 	pixmaps []sniPixmap
+	dedup   stateDedup
 	mu      sync.Mutex
 	closed  bool
 }
@@ -80,6 +81,9 @@ func (t *linuxTray) Update(state MenuState) {
 	t.mu.Unlock()
 
 	if menu == nil {
+		return
+	}
+	if !t.dedup.shouldUpdate(state) {
 		return
 	}
 	rev := menu.setState(state)

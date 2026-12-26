@@ -257,17 +257,19 @@ int mixtapeTouchIDEvaluate(const char *reasonUTF8) {
         [ctx evaluatePolicy:LAPolicyDeviceOwnerAuthentication
             localizedReason:reason
                       reply:^(BOOL success, NSError * _Nullable evalErr) {
-                          if (success) {
-                              outcome = 1;
-                          } else if (evalErr != nil &&
-                                     (evalErr.code == LAErrorUserCancel ||
-                                      evalErr.code == LAErrorAppCancel ||
-                                      evalErr.code == LAErrorSystemCancel)) {
-                              outcome = -2;
-                          } else {
-                              outcome = 0;
+                          @autoreleasepool {
+                              if (success) {
+                                  outcome = 1;
+                              } else if (evalErr != nil &&
+                                         (evalErr.code == LAErrorUserCancel ||
+                                          evalErr.code == LAErrorAppCancel ||
+                                          evalErr.code == LAErrorSystemCancel)) {
+                                  outcome = -2;
+                              } else {
+                                  outcome = 0;
+                              }
+                              dispatch_semaphore_signal(sem);
                           }
-                          dispatch_semaphore_signal(sem);
                       }];
         long timedOut = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_SEC)));
         if (timedOut != 0) {

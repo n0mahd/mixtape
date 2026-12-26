@@ -33,8 +33,8 @@ import (
 )
 
 const (
-	gcPercentTarget = 30
-	memoryLimit     = 24 << 20 // 24 MiB soft Go runtime memory limit
+	gcPercentTarget = 25
+	memoryLimit     = 16 << 20 // 16 MiB soft Go runtime memory limit
 )
 
 func init() {

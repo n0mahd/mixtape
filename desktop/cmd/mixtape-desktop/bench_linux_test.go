@@ -21,7 +21,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/n0mahd/mixtape/desktop/internal/app"
 	"github.com/n0mahd/mixtape/desktop/internal/control"
+	"github.com/n0mahd/mixtape/desktop/internal/ipc"
+	"github.com/n0mahd/mixtape/desktop/internal/passkey"
+	"github.com/n0mahd/mixtape/desktop/internal/policy"
 )
 
 type procMem struct {
@@ -1104,5 +1108,336 @@ body{margin:0;background:var(--ground);color:var(--ink);font:14px/1.5 system-ui,
 	// private anonymous heap (Pss_Anon) must drop and stay <= 60 MiB with zero WebKit subprocesses.
 	if hibSub.PSSAnonKiB > maxHibernatedAnonKiB {
 		t.Errorf("FAIL: hibernated subtree private anonymous PSS = %.2f MiB (> 60 MiB target)", float64(hibSub.PSSAnonKiB)/1024.0)
+	}
+}
+
+func TestNativePasskeyPromptZeroWebKit(t *testing.T) {
+	if os.Getenv("MIXTAPE_WEBVIEW_BENCH") != "1" {
+		t.Skip("set MIXTAPE_WEBVIEW_BENCH=1 to run live native zero-WebKit passkey prompt benchmark")
+	}
+	broadwayBin, err := exec.LookPath("broadwayd")
+	if err != nil {
+		t.Skip("broadwayd not installed")
+	}
+
+	tmp, err := os.MkdirTemp("", "mxtp-pin-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if rmErr := os.RemoveAll(tmp); rmErr != nil {
+			t.Logf("remove temp dir: %v", rmErr)
+		}
+	}()
+
+	ctx := context.Background()
+	uiBin := filepath.Join(tmp, "mixtape-desktop-ui")
+	buildUI := exec.CommandContext(ctx, "go", "build", "-trimpath", "-ldflags=-s -w", "-o", uiBin, "../mixtape-desktop-ui") // #nosec G204 -- test binary build
+	buildUI.Env = append(os.Environ(), "CGO_ENABLED=1")
+	if out, bErr := buildUI.CombinedOutput(); bErr != nil {
+		t.Fatalf("build mixtape-desktop-ui: %v\n%s", bErr, out)
+	}
+
+	rtDir := filepath.Join(tmp, "rt")
+	ipcDir := filepath.Join(rtDir, "ipc")
+	if mkErr := os.MkdirAll(ipcDir, 0o700); mkErr != nil {
+		t.Fatal(mkErr)
+	}
+
+	const broadwayDisplay = ":23"
+	broadwayCmd := exec.CommandContext(ctx, broadwayBin, "--address=127.0.0.1", broadwayDisplay) // #nosec G204 -- test broadwayd
+	broadwayCmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + tmp,
+		"XDG_RUNTIME_DIR=" + rtDir,
+	}
+	if startErr := broadwayCmd.Start(); startErr != nil {
+		t.Fatalf("start broadwayd: %v", startErr)
+	}
+	defer func() {
+		if kErr := broadwayCmd.Process.Kill(); kErr != nil {
+			_ = kErr
+		}
+		if wErr := broadwayCmd.Wait(); wErr != nil {
+			_ = wErr
+		}
+	}()
+	time.Sleep(300 * time.Millisecond)
+
+	const promptOrigin = "http://127.0.0.1:1"
+	const promptURL = promptOrigin + "/passkey-prompt.html"
+
+	d := app.NewDaemon(app.Config{
+		Home:   tmp,
+		UIBin:  uiBin,
+		IPCDir: ipcDir,
+	})
+	defer d.Shutdown()
+	pm := d.PromptManager()
+
+	cleanEnv := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + tmp,
+		"XDG_RUNTIME_DIR=" + rtDir,
+		"XDG_CACHE_HOME=" + filepath.Join(tmp, "cache"),
+		"XDG_CONFIG_HOME=" + filepath.Join(tmp, "config"),
+		"XDG_DATA_HOME=" + filepath.Join(tmp, "data"),
+		"GDK_BACKEND=broadway",
+		"BROADWAY_DISPLAY=" + broadwayDisplay,
+		"MALLOC_ARENA_MAX=2",
+	}
+
+	runLivePrompt := func(name string, req passkey.PinPromptRequest, darkMode bool, closeBySignal bool) {
+		t.Helper()
+		promptID, resCh, beginErr := pm.Begin(req)
+		if beginErr != nil {
+			t.Fatalf("%s: PromptManager.Begin: %v", name, beginErr)
+		}
+
+		infoCalled := make(chan struct{}, 2)
+		cancelCalled := make(chan struct{}, 2)
+		ipcSrv, token, srvErr := ipc.NewServerWithConfig(ipc.ServerConfig{
+			SocketDir:  ipcDir,
+			Mode:       policy.ModePasskeyPrompt,
+			MainOrigin: promptOrigin,
+			Handler: func(method, pageURL string, params json.RawMessage) (any, error) {
+				res, hErr := d.HandlePromptIPC(method, pageURL, params)
+				if method == "passkey_prompt_info" && hErr == nil {
+					select {
+					case infoCalled <- struct{}{}:
+					default:
+					}
+				}
+				if method == "passkey_prompt_cancel" && hErr == nil {
+					select {
+					case cancelCalled <- struct{}{}:
+					default:
+					}
+				}
+				return res, hErr
+			},
+		})
+		if srvErr != nil {
+			t.Fatalf("%s: ipc.NewServerWithConfig: %v", name, srvErr)
+		}
+		defer func() {
+			if cErr := ipcSrv.Close(); cErr != nil {
+				_ = cErr
+			}
+		}()
+
+		rPipe, pipeErr := ipc.NewBootstrapPipe(ipc.Bootstrap{
+			IPCSocket:    ipcSrv.SocketPath(),
+			Token:        token,
+			WindowMode:   policy.ModePasskeyPrompt,
+			MainOrigin:   promptOrigin,
+			InitialURL:   promptURL,
+			Title:        "Mixtape · Passkey",
+			Width:        420,
+			Height:       380,
+			MinWidth:     380,
+			MinHeight:    340,
+			NonResizable: true,
+			AlwaysOnTop:  true,
+			DarkMode:     darkMode,
+		})
+		if pipeErr != nil {
+			t.Fatalf("%s: NewBootstrapPipe: %v", name, pipeErr)
+		}
+
+		cmd := exec.CommandContext(ctx, uiBin, "--bootstrap-fd", "3") // #nosec G204 -- test native prompt child
+		cmd.Env = cleanEnv
+		cmd.ExtraFiles = []*os.File{rPipe}
+		var childStderr strings.Builder
+		cmd.Stderr = &childStderr
+		if startErr := cmd.Start(); startErr != nil {
+			if closeErr := rPipe.Close(); closeErr != nil {
+				_ = closeErr
+			}
+			t.Fatalf("%s: start prompt child: %v", name, startErr)
+		}
+		if closeErr := rPipe.Close(); closeErr != nil {
+			_ = closeErr
+		}
+
+		// 1. Wait for passkey_prompt_info IPC + live event subscriber.
+		select {
+		case <-infoCalled:
+		case <-time.After(5 * time.Second):
+			if killErr := cmd.Process.Kill(); killErr != nil {
+				_ = killErr
+			}
+			if waitErr := cmd.Wait(); waitErr != nil {
+				_ = waitErr
+			}
+			t.Fatalf("%s: timed out waiting for passkey_prompt_info (stderr: %s)", name, childStderr.String())
+		}
+		subDeadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(subDeadline) && !ipcSrv.HasSubscriber() {
+			time.Sleep(20 * time.Millisecond)
+		}
+		time.Sleep(350 * time.Millisecond)
+
+		// 2. Measure prompt RSS/PSS and verify ZERO WebKit subprocesses exist.
+		pid := cmd.Process.Pid
+		mem, memErr := readProcMem(pid)
+		if memErr != nil {
+			t.Fatalf("%s: readProcMem(%d): %v", name, pid, memErr)
+		}
+		descs := descendantsOf(pid)
+		var webkitWebCount, webkitNetCount int
+		var descNames []string
+		for _, p := range descs {
+			descNames = append(descNames, fmt.Sprintf("%s(%d)", p.Comm, p.PID))
+			if strings.Contains(p.Comm, "WebKitWebProces") {
+				webkitWebCount++
+			}
+			if strings.Contains(p.Comm, "WebKitNetworkPr") {
+				webkitNetCount++
+			}
+		}
+
+		t.Logf("NATIVE PASSKEY PROMPT [%s]: PID=%d RSS=%.2f MiB PSS=%.2f MiB (anon=%.2f file=%.2f) | WebKitWebProcess=%d WebKitNetworkProcess=%d | descendants=%d [%s]",
+			name, pid,
+			float64(mem.RSSKiB)/1024.0, float64(mem.PSSKiB)/1024.0,
+			float64(mem.PSSAnonKiB)/1024.0, float64(mem.PSSFileKiB)/1024.0,
+			webkitWebCount, webkitNetCount, len(descs), strings.Join(descNames, ", "))
+
+		if webkitWebCount != 0 || webkitNetCount != 0 {
+			t.Errorf("%s: FAIL expected 0 WebKitWebProcess and 0 WebKitNetworkProcess, got web=%d net=%d (%v)",
+				name, webkitWebCount, webkitNetCount, descNames)
+		}
+
+		// 3. Close cleanly via EventClose or SIGTERM and verify exit 0 + PromptManager cancellation + 0 lingering PIDs.
+		if closeBySignal {
+			if sigErr := cmd.Process.Signal(syscall.SIGTERM); sigErr != nil {
+				t.Fatalf("%s: SIGTERM prompt child: %v", name, sigErr)
+			}
+		} else {
+			if !ipcSrv.SendEvent(ipc.ControlEvent{Kind: ipc.EventClose}) {
+				t.Fatalf("%s: SendEvent(EventClose) returned false", name)
+			}
+		}
+
+		waitDone := make(chan error, 1)
+		go func() {
+			waitDone <- cmd.Wait()
+		}()
+		select {
+		case wErr := <-waitDone:
+			if wErr != nil {
+				t.Fatalf("%s: prompt child exited with error: %v (stderr: %s)", name, wErr, childStderr.String())
+			}
+		case <-time.After(5 * time.Second):
+			if killErr := cmd.Process.Kill(); killErr != nil {
+				_ = killErr
+			}
+			if wErr := <-waitDone; wErr != nil {
+				_ = wErr
+			}
+			t.Fatalf("%s: timed out waiting for prompt child clean exit 0 (stderr: %s)", name, childStderr.String())
+		}
+
+		select {
+		case <-cancelCalled:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("%s: prompt child did not send passkey_prompt_cancel before exit", name)
+		}
+
+		pin, waitErr := pm.Wait(promptID, resCh)
+		if pin != nil {
+			pin.Zero()
+			t.Fatalf("%s: expected cancelled prompt, got PIN", name)
+		}
+		if waitErr == nil {
+			t.Fatalf("%s: expected cancellation error from PromptManager.Wait", name)
+		}
+		if pm.IsActive() {
+			t.Fatalf("%s: PromptManager still active after cancel", name)
+		}
+		if lingering := waitZeroDescendants(t, pid, 2*time.Second); lingering != 0 {
+			t.Fatalf("%s: found %d lingering descendant PIDs after exit", name, lingering)
+		}
+	}
+
+	runLivePrompt("create-first-pin-EventClose", passkey.PinPromptRequest{
+		Kind:            passkey.PinPromptCreateFirstPin,
+		Origin:          "https://hub.example.ts.net:7443",
+		RPID:            "hub.example.ts.net",
+		LinuxHelperHint: true,
+	}, false, false)
+
+	runLivePrompt("unlock-for-get-SIGTERM", passkey.PinPromptRequest{
+		Kind:   passkey.PinPromptUnlockForGet,
+		Origin: "https://hub.example.ts.net:7443",
+		RPID:   "hub.example.ts.net",
+	}, true, true)
+
+	// 4. Verify full PromptManager IPC round-trip (info -> submit -> PromptManager.Wait -> fail-closed method guard).
+	promptID, resCh, err := pm.Begin(passkey.PinPromptRequest{
+		Kind:   passkey.PinPromptUnlockForCreate,
+		Origin: "https://hub.example.ts.net:7443",
+		RPID:   "hub.example.ts.net",
+	})
+	if err != nil {
+		t.Fatalf("PromptManager.Begin round-trip: %v", err)
+	}
+	ipcSrv, token, err := ipc.NewServerWithConfig(ipc.ServerConfig{
+		SocketDir:  ipcDir,
+		Mode:       policy.ModePasskeyPrompt,
+		MainOrigin: promptOrigin,
+		Handler:    d.HandlePromptIPC,
+	})
+	if err != nil {
+		t.Fatalf("round-trip ipc server: %v", err)
+	}
+	defer func() {
+		if cErr := ipcSrv.Close(); cErr != nil {
+			_ = cErr
+		}
+	}()
+	client := ipc.NewClient(ipc.Bootstrap{
+		IPCSocket:  ipcSrv.SocketPath(),
+		Token:      token,
+		WindowMode: policy.ModePasskeyPrompt,
+		MainOrigin: promptOrigin,
+	})
+	defer client.Close()
+
+	infoResp, err := client.Call("passkey_prompt_info", promptURL, nil)
+	if err != nil || !infoResp.OK {
+		t.Fatalf("passkey_prompt_info failed: %v", err)
+	}
+	var gotInfo passkey.PinPromptRequest
+	if uErr := json.Unmarshal(infoResp.Result, &gotInfo); uErr != nil {
+		t.Fatalf("unmarshal passkey_prompt_info: %v", uErr)
+	}
+	if gotInfo.Kind != passkey.PinPromptUnlockForCreate || gotInfo.RPID != "hub.example.ts.net" {
+		t.Fatalf("unexpected prompt info: %+v", gotInfo)
+	}
+
+	// Non-prompt method and foreign origin must be rejected fail-closed.
+	if _, badErr := client.CallRaw("get_status", promptURL, nil); badErr == nil {
+		t.Fatal("ModePasskeyPrompt must reject get_status")
+	}
+	if _, badErr := client.CallRaw("passkey_prompt_info", "https://evil.example/passkey-prompt.html", nil); badErr == nil {
+		t.Fatal("ModePasskeyPrompt must reject foreign origin")
+	}
+
+	// Submit valid PIN and verify PromptManager.Wait receives exact bytes.
+	if resp, subErr := client.Call("passkey_prompt_submit", promptURL, json.RawMessage(`{"pin":"t172-secret-pin"}`)); subErr != nil || !resp.OK {
+		t.Fatalf("passkey_prompt_submit failed: %v", subErr)
+	}
+	secretPIN, err := pm.Wait(promptID, resCh)
+	if err != nil || secretPIN == nil {
+		t.Fatalf("PromptManager.Wait failed: %v", err)
+	}
+	if string(secretPIN.Bytes()) != "t172-secret-pin" {
+		secretPIN.Zero()
+		t.Fatalf("received wrong PIN bytes")
+	}
+	secretPIN.Zero()
+	if pm.IsActive() {
+		t.Fatal("PromptManager still active after submit")
 	}
 }
