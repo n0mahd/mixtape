@@ -1,0 +1,289 @@
+package nativeui
+
+import (
+	"image"
+	"image/color"
+	"math"
+
+	"gioui.org/f32"
+	"gioui.org/layout"
+	"gioui.org/op/clip"
+	"gioui.org/op/paint"
+	"gioui.org/unit"
+)
+
+// DrawTopBrandTrim paints the canonical 3px five-brand-stripe cassette trim
+// across the full width at the top of every window.
+func DrawTopBrandTrim(gtx layout.Context) layout.Dimensions {
+	w := gtx.Constraints.Max.X
+	h := max(gtx.Dp(unit.Dp(3)), 3)
+	if w <= 0 {
+		return layout.Dimensions{Size: image.Pt(0, h)}
+	}
+	for i, c := range BrandStripes {
+		x0 := (w * i) / len(BrandStripes)
+		x1 := (w * (i + 1)) / len(BrandStripes)
+		st := clip.Rect(image.Rect(x0, 0, x1, h)).Push(gtx.Ops)
+		paint.Fill(gtx.Ops, c)
+		st.Pop()
+	}
+	return layout.Dimensions{Size: image.Pt(w, h)}
+}
+
+// DrawCassetteMark draws the exact Mixtape cassette mark vector matching
+// internal/webviews/static/mark.svg (viewBox 0 0 64 64) at size×size dp.
+func DrawCassetteMark(gtx layout.Context, size unit.Dp) layout.Dimensions {
+	px := gtx.Dp(size)
+	if px <= 0 {
+		return layout.Dimensions{}
+	}
+	scale := float32(px) / 64.0
+	rectF := func(x, y, w, h float32) image.Rectangle {
+		return image.Rect(
+			int(math.Round(float64(x*scale))),
+			int(math.Round(float64(y*scale))),
+			int(math.Round(float64((x+w)*scale))),
+			int(math.Round(float64((y+h)*scale))),
+		)
+	}
+
+	cream := hexNRGBA(0xFFF4DC, 0xFF)
+	tape := hexNRGBA(0x0A0A0C, 0xFF)
+
+	// Outer cassette body: x=5 y=13 w=54 h=38 rx=5
+	bodyRect := rectF(5, 13, 54, 38)
+	bodyRad := max(int(math.Round(float64(5*scale))), 2)
+	FillRoundedRect(gtx.Ops, bodyRect, bodyRad, cream)
+	// Crisp subtle dark hairline so the cream body pops cleanly on light mode too.
+	StrokeRoundedRect(gtx.Ops, bodyRect, bodyRad, 1, hexNRGBA(0x17171A, 0x45))
+
+	// Five brand cassette stripes clipped to the body width.
+	bodyClip := clip.UniformRRect(bodyRect, bodyRad).Push(gtx.Ops)
+	stripeYs := [5]float32{16.0, 19.3, 22.6, 25.9, 29.2}
+	for i, sy := range stripeYs {
+		sr := rectF(5, sy, 54, 2.6)
+		if sr.Dy() < 1 {
+			sr.Max.Y = sr.Min.Y + 1
+		}
+		st := clip.Rect(sr).Push(gtx.Ops)
+		paint.Fill(gtx.Ops, BrandStripes[i])
+		st.Pop()
+	}
+	bodyClip.Pop()
+
+	// Tape window pill: x=17 y=35 w=30 h=10 rx=5
+	winRect := rectF(17, 35, 30, 10)
+	winRad := max(winRect.Dy()/2, 2)
+	FillRoundedRect(gtx.Ops, winRect, winRad, tape)
+
+	// Two reel holes: cx=24.5, cy=40, r=3.2 and cx=39.5, cy=40, r=3.2
+	for _, cx := range []float32{24.5, 39.5} {
+		r := max(int(math.Round(float64(3.2*scale))), 1)
+		pxX := int(math.Round(float64(cx * scale)))
+		pxY := int(math.Round(float64(40 * scale)))
+		hole := image.Rect(pxX-r, pxY-r, pxX+r, pxY+r)
+		FillRoundedRect(gtx.Ops, hole, r, cream)
+	}
+
+	return layout.Dimensions{Size: image.Pt(px, px)}
+}
+
+// DrawStripeLamp draws a 12×4dp nav stripe lamp with optional active glow.
+func DrawStripeLamp(gtx layout.Context, c color.NRGBA, active bool) layout.Dimensions {
+	w := gtx.Dp(unit.Dp(12))
+	h := gtx.Dp(unit.Dp(4))
+	if active {
+		// Soft 2px halo around active lamp.
+		glow := image.Rect(-2, -2, w+2, h+2)
+		FillRoundedRect(gtx.Ops, glow, 3, withAlpha(c, 0x55))
+	} else {
+		c = withAlpha(c, 0xC8)
+	}
+	FillRoundedRect(gtx.Ops, image.Rect(0, 0, w, h), 2, c)
+	return layout.Dimensions{Size: image.Pt(w, h)}
+}
+
+// DrawTileStripeBar draws the canonical 28×4dp top bar on Home count tiles.
+func DrawTileStripeBar(gtx layout.Context, c color.NRGBA) layout.Dimensions {
+	w := gtx.Dp(unit.Dp(28))
+	h := gtx.Dp(unit.Dp(4))
+	FillRoundedRect(gtx.Ops, image.Rect(0, 0, w, h), 2, c)
+	return layout.Dimensions{Size: image.Pt(w, h)}
+}
+
+// DrawTitleStripeDash draws the canonical 16×6dp dash before a section masthead title.
+func DrawTitleStripeDash(gtx layout.Context, c color.NRGBA) layout.Dimensions {
+	w := gtx.Dp(unit.Dp(16))
+	h := gtx.Dp(unit.Dp(6))
+	FillRoundedRect(gtx.Ops, image.Rect(0, 0, w, h), 2, c)
+	return layout.Dimensions{Size: image.Pt(w, h)}
+}
+
+// IconKind identifies crisp monochrome vector icons used in the rail and controls.
+type IconKind uint8
+
+const (
+	IconNone IconKind = iota
+	IconMachines
+	IconAgents
+	IconRoutines
+	IconArtifacts
+	IconThisMachine
+	IconSettings
+	IconLock
+	IconUnlock
+	IconSearch
+	IconChevronRight
+	IconChevronDown
+	IconExternal
+	IconInfo
+	IconUpdate
+)
+
+// DrawIcon draws a crisp monochrome vector icon inside a square of size dp.
+func DrawIcon(gtx layout.Context, kind IconKind, size unit.Dp, c color.NRGBA) layout.Dimensions {
+	px := gtx.Dp(size)
+	if px <= 0 || kind == IconNone {
+		return layout.Dimensions{Size: image.Pt(px, px)}
+	}
+	s := float32(px)
+	strokeW := max(s*0.11, 1.35)
+
+	strokePath := func(p clip.PathSpec) {
+		st := clip.Stroke{Path: p, Width: strokeW}.Op().Push(gtx.Ops)
+		paint.Fill(gtx.Ops, c)
+		st.Pop()
+	}
+
+	switch kind {
+	case IconMachines, IconThisMachine:
+		// Monitor + stand base.
+		mon := image.Rect(int(s*0.12), int(s*0.16), int(s*0.88), int(s*0.68))
+		StrokeRoundedRect(gtx.Ops, mon, 2, strokeW, c)
+		var p clip.Path
+		p.Begin(gtx.Ops)
+		p.MoveTo(f32.Pt(s*0.50, s*0.68))
+		p.LineTo(f32.Pt(s*0.50, s*0.84))
+		p.MoveTo(f32.Pt(s*0.30, s*0.84))
+		p.LineTo(f32.Pt(s*0.70, s*0.84))
+		strokePath(p.End())
+
+	case IconAgents:
+		// Two-node agent badge (head + shoulders).
+		head := image.Rect(int(s*0.32), int(s*0.14), int(s*0.68), int(s*0.50))
+		StrokeRoundedRect(gtx.Ops, head, head.Dx()/2, strokeW, c)
+		body := image.Rect(int(s*0.18), int(s*0.56), int(s*0.82), int(s*0.86))
+		StrokeRoundedRect(gtx.Ops, body, int(s*0.14), strokeW, c)
+
+	case IconRoutines:
+		// Clock ring + hands.
+		ring := image.Rect(int(s*0.14), int(s*0.14), int(s*0.86), int(s*0.86))
+		StrokeRoundedRect(gtx.Ops, ring, ring.Dx()/2, strokeW, c)
+		var p clip.Path
+		p.Begin(gtx.Ops)
+		p.MoveTo(f32.Pt(s*0.50, s*0.30))
+		p.LineTo(f32.Pt(s*0.50, s*0.52))
+		p.LineTo(f32.Pt(s*0.68, s*0.60))
+		strokePath(p.End())
+
+	case IconArtifacts:
+		// Stacked document / card frame.
+		box := image.Rect(int(s*0.16), int(s*0.14), int(s*0.84), int(s*0.86))
+		StrokeRoundedRect(gtx.Ops, box, 2, strokeW, c)
+		var p clip.Path
+		p.Begin(gtx.Ops)
+		p.MoveTo(f32.Pt(s*0.30, s*0.38))
+		p.LineTo(f32.Pt(s*0.70, s*0.38))
+		p.MoveTo(f32.Pt(s*0.30, s*0.58))
+		p.LineTo(f32.Pt(s*0.60, s*0.58))
+		strokePath(p.End())
+
+	case IconSettings:
+		// Studio sliders (two horizontal tracks with knobs).
+		var p clip.Path
+		p.Begin(gtx.Ops)
+		p.MoveTo(f32.Pt(s*0.14, s*0.32))
+		p.LineTo(f32.Pt(s*0.86, s*0.32))
+		p.MoveTo(f32.Pt(s*0.14, s*0.68))
+		p.LineTo(f32.Pt(s*0.86, s*0.68))
+		strokePath(p.End())
+		k1 := image.Rect(int(s*0.54), int(s*0.20), int(s*0.74), int(s*0.44))
+		k2 := image.Rect(int(s*0.26), int(s*0.56), int(s*0.46), int(s*0.80))
+		FillRoundedRect(gtx.Ops, k1, k1.Dx()/2, c)
+		FillRoundedRect(gtx.Ops, k2, k2.Dx()/2, c)
+
+	case IconLock, IconUnlock:
+		body := image.Rect(int(s*0.20), int(s*0.46), int(s*0.80), int(s*0.86))
+		StrokeRoundedRect(gtx.Ops, body, 2, strokeW, c)
+		var p clip.Path
+		p.Begin(gtx.Ops)
+		p.MoveTo(f32.Pt(s*0.34, s*0.46))
+		p.LineTo(f32.Pt(s*0.34, s*0.28))
+		p.LineTo(f32.Pt(s*0.66, s*0.28))
+		if kind == IconLock {
+			p.LineTo(f32.Pt(s*0.66, s*0.46))
+		}
+		strokePath(p.End())
+
+	case IconSearch:
+		lens := image.Rect(int(s*0.16), int(s*0.16), int(s*0.68), int(s*0.68))
+		StrokeRoundedRect(gtx.Ops, lens, lens.Dx()/2, strokeW, c)
+		var p clip.Path
+		p.Begin(gtx.Ops)
+		p.MoveTo(f32.Pt(s*0.62, s*0.62))
+		p.LineTo(f32.Pt(s*0.86, s*0.86))
+		strokePath(p.End())
+
+	case IconChevronRight:
+		var p clip.Path
+		p.Begin(gtx.Ops)
+		p.MoveTo(f32.Pt(s*0.36, s*0.22))
+		p.LineTo(f32.Pt(s*0.66, s*0.50))
+		p.LineTo(f32.Pt(s*0.36, s*0.78))
+		strokePath(p.End())
+
+	case IconChevronDown:
+		var p clip.Path
+		p.Begin(gtx.Ops)
+		p.MoveTo(f32.Pt(s*0.22, s*0.36))
+		p.LineTo(f32.Pt(s*0.50, s*0.66))
+		p.LineTo(f32.Pt(s*0.78, s*0.36))
+		strokePath(p.End())
+
+	case IconExternal:
+		var p clip.Path
+		p.Begin(gtx.Ops)
+		p.MoveTo(f32.Pt(s*0.46, s*0.22))
+		p.LineTo(f32.Pt(s*0.80, s*0.22))
+		p.LineTo(f32.Pt(s*0.80, s*0.56))
+		p.MoveTo(f32.Pt(s*0.80, s*0.22))
+		p.LineTo(f32.Pt(s*0.38, s*0.64))
+		p.MoveTo(f32.Pt(s*0.58, s*0.80))
+		p.LineTo(f32.Pt(s*0.20, s*0.80))
+		p.LineTo(f32.Pt(s*0.20, s*0.42))
+		strokePath(p.End())
+
+	case IconInfo:
+		ring := image.Rect(int(s*0.12), int(s*0.12), int(s*0.88), int(s*0.88))
+		StrokeRoundedRect(gtx.Ops, ring, ring.Dx()/2, strokeW, c)
+		dot := image.Rect(int(s*0.45), int(s*0.28), int(s*0.55), int(s*0.38))
+		FillRoundedRect(gtx.Ops, dot, 2, c)
+		var p clip.Path
+		p.Begin(gtx.Ops)
+		p.MoveTo(f32.Pt(s*0.50, s*0.46))
+		p.LineTo(f32.Pt(s*0.50, s*0.72))
+		strokePath(p.End())
+
+	case IconUpdate:
+		var p clip.Path
+		p.Begin(gtx.Ops)
+		p.MoveTo(f32.Pt(s*0.50, s*0.78))
+		p.LineTo(f32.Pt(s*0.50, s*0.22))
+		p.MoveTo(f32.Pt(s*0.28, s*0.44))
+		p.LineTo(f32.Pt(s*0.50, s*0.22))
+		p.LineTo(f32.Pt(s*0.72, s*0.44))
+		strokePath(p.End())
+	}
+
+	return layout.Dimensions{Size: image.Pt(px, px)}
+}
