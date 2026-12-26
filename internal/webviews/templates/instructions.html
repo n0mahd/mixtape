@@ -1,7 +1,7 @@
 {{define "content"}}
 {{if and .Page.LocalMode .Page.HubOrigin}}
 <div class="toolbar toolbar-end">
-  <span class="tools"><a class="tool" href="{{hubURL .Page.HubOrigin "/instructions?live=1"}}">Manage on Hub</a></span>
+  <span class="tools"><a class="tool" href="{{hubURL .Page.HubOrigin "/instructions?live=1"}}">Manage</a></span>
 </div>
 {{end}}
 <div class="sections" id="instructions-sections">
@@ -129,7 +129,7 @@
               <span class="mono muted">{{.SizeTitle}}</span>
               <span class="drawer-links">
                 <a class="link-cap" href="{{route $.Page.Base .Href}}">Open {{.Name}}</a>
-                {{if and $.Page.SignedIn .Editable}}<a class="link-cap" href="{{.Href}}/edit">Edit</a>{{else if and $.Page.LocalMode $.Page.HubOrigin .Editable}}<a class="link-cap" href="{{hubURL $.Page.HubOrigin (printf "%s/edit" .Href)}}">Edit on Hub</a>{{end}}
+                {{if and $.Page.SignedIn .Editable}}<a class="link-cap" href="{{.Href}}/edit">Edit</a>{{else if and $.Page.LocalMode $.Page.HubOrigin .Editable}}<a class="link-cap" href="{{hubURL $.Page.HubOrigin (printf "%s/edit" .Href)}}">Edit</a>{{end}}
               </span>
             </div>
           </div>
@@ -172,7 +172,7 @@
           </span>
           <span class="row-flag">{{.Note}}</span>
           <span class="marks"><span class="mark" role="img" aria-label="{{.Agent}}" title="{{.Agent}}">{{.Icon}}</span></span>
-          <span class="instr-go link-cap">{{if $.Page.SignedIn}}Use Global instead{{else if $.Page.LocalMode}}Manage on Hub{{else}}Sign in to import{{end}}</span>
+          <span class="instr-go link-cap">{{if $.Page.SignedIn}}Use Global instead{{else if $.Page.LocalMode}}Manage{{else}}Sign in to import{{end}}</span>
           <span class="chev right" aria-hidden="true"></span>
         </a>
         {{else}}
@@ -237,7 +237,7 @@
             {{else if and $.Page.CanSignIn (or (eq .State "new") (eq .State "pending"))}}
             <a class="link-cap" href="/signin?next=/instructions%23outside">Sign in to import</a>
             {{else if and $.Page.LocalMode $.Page.HubOrigin (or (eq .State "new") (eq .State "pending"))}}
-            <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/instructions?live=1#outside"}}">Manage on Hub</a>
+            <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/instructions?live=1#outside"}}">Manage</a>
             {{end}}
           </div>
         </details>

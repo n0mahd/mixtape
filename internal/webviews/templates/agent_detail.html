@@ -29,7 +29,7 @@
       <a class="button-plain button-small" href="{{route .Page.Base .V.InstructionsHref}}">Instructions</a>
       <a class="button-plain button-small" href="{{route .Page.Base .V.MemoryHref}}">Memory</a>
       {{if .Page.LocalMode}}
-        {{if .Page.HubOrigin}}<a class="button-ink button-small" href="{{hubURL .Page.HubOrigin (printf "/agents/%s?live=1" .V.Slug)}}">Manage on Hub</a>{{end}}
+        {{if .Page.HubOrigin}}<a class="button-ink button-small" href="{{hubURL .Page.HubOrigin (printf "/agents/%s?live=1" .V.Slug)}}">Manage</a>{{end}}
       {{else if .Page.SignedIn}}
         {{if .V.IsDot}}<a class="button-plain button-small" href="{{route .Page.Base .V.BundleHref}}" download="{{.V.Slug}}-bundle.zip" data-no-pjax>Export .zip</a>{{end}}
         <a class="button-ink button-small" href="{{route .Page.Base .V.MigrateHref}}" data-open-migrate="{{.V.Slug}}" data-no-pjax data-agent-name="{{.V.DisplayName}}" data-agent-provider="{{.V.Provider}}" data-agent-provider-id="{{.V.ProviderID}}" data-agent-machine="{{.V.Machine}}" data-agent-inventory="{{.V.InventoryText}}" data-agent-notes="{{.V.MemoryCount}}" data-agent-skills="{{.V.SkillCount}}" data-agent-routines="{{.V.RoutineCount}}" data-agent-mcp="{{.V.MCPCount}}">Migrate / Copy</a>
@@ -44,7 +44,7 @@
       <strong>Local offline backup (read-only) · {{.V.ModeLabel}}</strong>
       <span class="agent-banner-sub">{{if gt .V.ConflictCount 0}}{{.V.ConflictCount}} open sync {{if eq .V.ConflictCount 1}}conflict{{else}}conflicts{{end}} waiting on Hub. {{end}}Viewing backed-up files from your local Mixtape mirror.{{if .Page.HubOrigin}} Open on Hub to switch sync mode, resolve conflicts, push edits, migrate, or disconnect.{{end}}</span>
     </div>
-    {{if .Page.HubOrigin}}<a class="button-plain button-small" href="{{hubURL .Page.HubOrigin (printf "/agents/%s?live=1" .V.Slug)}}">Manage on Hub</a>{{end}}
+    {{if .Page.HubOrigin}}<a class="button-plain button-small" href="{{hubURL .Page.HubOrigin (printf "/agents/%s?live=1" .V.Slug)}}">Manage</a>{{end}}
   </div>
   {{end}}
 
@@ -447,7 +447,7 @@
             <h2 id="agent-skills-linked-heading">Mixtape skills</h2>
             <span class="count">{{len .V.SkillItems}}</span>
             {{if and .Page.LocalMode .Page.HubOrigin}}
-              <a class="button-plain button-small agent-head-link" href="{{hubURL .Page.HubOrigin (printf "/agents/%s?tab=skills&live=1" .V.Slug)}}">Manage on Hub</a>
+              <a class="button-plain button-small agent-head-link" href="{{hubURL .Page.HubOrigin (printf "/agents/%s?tab=skills&live=1" .V.Slug)}}">Manage</a>
             {{else if and (not .Page.LocalMode) .Page.CanSignIn .V.SignInHref}}
               <a class="button-plain button-small agent-head-link" href="{{.V.SignInHref}}">Sign in to manage</a>
             {{else}}

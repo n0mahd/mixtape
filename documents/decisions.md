@@ -5481,3 +5481,29 @@ machine fault at all: a global skill whose only project has its own skill of tha
   `WebKitNetworkProcess` subprocesses with no unused loopback HTTP server, macOS idle
   tray autorelease leaks are eliminated, and closed-to-tray background wakeups drop 4×
   when healthy and idle while keeping `mixtape-desktop` strictly `CGO_ENABLED=0` on Linux.
+
+## 00XX · 2026-12-26 · Shared UI Model & Pure-Go Native Desktop UI
+
+- **Context.** Mixtape Desktop's WebView-based UI split browsing into a "Local" mode
+  with `"View live on Hub"`, `"Edit on Hub"`, and `"Manage on Hub"` hand-off links that
+  confused users and duplicated layout/token definitions across CSS and desktop code,
+  while open WebKit windows still carried heavy multi-process memory overhead.
+- **Decision.**
+  - Introduce a pure, zero-I/O `internal/core/ui/` package (strictly compliant with
+    `depguard` `core-purity`) as the single source of truth shared by Mixtape Hub web
+    views and the upcoming pure-Go native Desktop UI:
+    - Embedded Tactile Studio Light & Dark color/stripe/layout tokens (`tokens.json` +
+      `DefaultTokens()` + `HexColor()`), guarded against drift by
+      `internal/webviews/tokens_parity_test.go` against `internal/webviews/static/mixtape.css`.
+    - Unified, JSON-serializable declarative component models (`Screen`, `Shell`,
+      `AuthState`, `Section`, `Form`, `BoardScreen`, etc.) with unified passkey/edit-unlock
+      state and zero Local-vs-Live mode fields.
+    - Canonical 14-surface route registry with multi-pass traversal/scheme validation
+      (`IsSafeRoute` / `NormalizeRoute`) and a zero-I/O safe Markdown block parser
+      (`ParseMarkdown`, refusing `javascript:`/`data:`/`vbscript:` links).
+  - Remove the confusing `"View live on Hub"` footer link (`Page.LiveHref`,
+    `a[data-live-href]` in `base.html` and `mixtape.js`) and `"Edit on Hub"` /
+    `"Manage on Hub"` split-mode copy from `internal/webviews/`.
+- **Consequences.** Web Hub and native Pure-Go Desktop share one verified Tactile Studio
+  token contract and declarative screen vocabulary, cannot drift visually, and present one
+  unified editing model without split-mode `"View live on Hub"` confusion.

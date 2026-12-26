@@ -13,7 +13,7 @@
     </div>
     <div class="agent-deck-right">
       {{if .Page.LocalMode}}
-        {{if .Page.HubOrigin}}<a class="button-ink button-small" href="{{hubURL .Page.HubOrigin (printf "/routines/%s?live=1" .V.Slug)}}">Manage on Hub</a>{{end}}
+        {{if .Page.HubOrigin}}<a class="button-ink button-small" href="{{hubURL .Page.HubOrigin (printf "/routines/%s?live=1" .V.Slug)}}">Manage</a>{{end}}
       {{else if .Page.SignedIn}}
         {{template "confirm_cancel" (confirmCancel (printf "remove-routine-%s" .V.Slug) "Remove backup" .V.RemoveAction .Page.CSRF "Remove " .V.Title " backup from Mixtape? Git history is preserved." "Remove backup" "button-plain button-small warn-btn" "Remove routine backup" (printf "Remove %s backup" .V.Title) "" "button-small" "button-ink button-small danger" (printf "Confirm remove %s backup" .V.Title) false)}}
       {{end}}

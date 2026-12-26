@@ -2352,7 +2352,7 @@ func TestAgentTwoWayHelpersAndSkillsPickerTemplate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("render local skills tab: %v", err)
 	}
-	for _, want := range []string{"Mixtape skills", "daily-brief", "Private version", "Manage on Hub"} {
+	for _, want := range []string{"Mixtape skills", "daily-brief", "Private version", ">Manage<"} {
 		if !strings.Contains(htmlLocal, want) {
 			t.Errorf("local agent_detail.html missing %q", want)
 		}

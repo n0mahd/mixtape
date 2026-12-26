@@ -9,7 +9,7 @@
   {{end}}
   {{if .Page.LocalMode}}
   {{if .Page.HubOrigin}}
-  <a class="button-plain button-small" href="{{hubURL .Page.HubOrigin "/mcp?live=1"}}">Manage on Hub</a>
+  <a class="button-plain button-small" href="{{hubURL .Page.HubOrigin "/mcp?live=1"}}">Manage</a>
   <a class="button-plain button-small" href="{{hubURL .Page.HubOrigin "/mcp/activity"}}">Activity log</a>
   {{end}}
   {{else}}
@@ -174,7 +174,7 @@ tools = ["search"]</pre>
             </div>
             {{else if and $.Page.LocalMode $.Page.HubOrigin}}
             <div class="drawer-foot">
-              <a class="button-plain button-small" href="{{hubURL $.Page.HubOrigin (printf "/mcp/%s/edit" .Name)}}">Edit on Hub</a>
+              <a class="button-plain button-small" href="{{hubURL $.Page.HubOrigin (printf "/mcp/%s/edit" .Name)}}">Edit</a>
             </div>
             {{end}}
           </div>
@@ -234,7 +234,7 @@ tools = ["search"]</pre>
             </div>
             {{else if and $.Page.LocalMode $.Page.HubOrigin}}
             <div class="drawer-foot">
-              <a class="button-plain button-small" href="{{hubURL $.Page.HubOrigin (printf "/mcp/%s/edit" .Name)}}">Edit on Hub</a>
+              <a class="button-plain button-small" href="{{hubURL $.Page.HubOrigin (printf "/mcp/%s/edit" .Name)}}">Edit</a>
               <a class="button-plain button-small" href="{{hubURL $.Page.HubOrigin (printf "/mcp/%s/tools" .Name)}}">Tools &amp; Try on Hub</a>
             </div>
             {{end}}
@@ -301,7 +301,7 @@ tools = ["search"]</pre>
               </form>
             </div>
             {{else if and $.Page.LocalMode $.Page.HubOrigin}}
-            <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/mcp?live=1#outside-mixtape"}}">Manage on Hub</a>
+            <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/mcp?live=1#outside-mixtape"}}">Manage</a>
             {{end}}
             {{else if .AlsoInMixtape}}
             <p class="drawer-note">A server of this name is already in Mixtape. Remove this copy in {{.Agent.Name}} to avoid duplicates.</p>
@@ -314,7 +314,7 @@ tools = ["search"]</pre>
               </form>
             </div>
             {{else if and $.Page.LocalMode $.Page.HubOrigin}}
-            <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/mcp?live=1#outside-mixtape"}}">Manage on Hub</a>
+            <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/mcp?live=1#outside-mixtape"}}">Manage</a>
             {{end}}
             {{else if and .ImportableKeyless $.Page.SignedIn}}
             <p class="drawer-note">Goes to every agent in your next signed update; this copy stays.</p>
@@ -342,7 +342,7 @@ tools = ["search"]</pre>
               </form>
             </div>
             {{else if and $.Page.LocalMode $.Page.HubOrigin}}
-            <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/mcp?live=1#outside-mixtape"}}">Manage on Hub</a>
+            <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/mcp?live=1#outside-mixtape"}}">Manage</a>
             {{end}}
             {{end}}
           </div>
@@ -415,7 +415,7 @@ tools = ["search"]</pre>
             {{else if and $.Page.CanSignIn (not .AlsoInMixtape)}}
             <a class="link-cap" href="/signin?next=/mcp%23outside-mixtape">Sign in to import</a>
             {{else if and $.Page.LocalMode $.Page.HubOrigin (not .AlsoInMixtape)}}
-            <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/mcp?live=1#outside-mixtape"}}">Manage on Hub</a>
+            <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/mcp?live=1#outside-mixtape"}}">Manage</a>
             {{end}}
           </div>
         </details>

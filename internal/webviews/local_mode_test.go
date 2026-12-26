@@ -233,7 +233,6 @@ func TestLocalModeBasePrefixAndChrome(t *testing.T) {
 		LocalOnline:      true,
 		LocalStatusTitle: testStatusOnline,
 		HubOrigin:        testHubOrigin,
-		LiveHref:         testHubOrigin + "/skills/private/demo",
 	}
 
 	html, err := eng.RenderString("skill.html", SkillPage{
@@ -280,7 +279,6 @@ func TestLocalModeBasePrefixAndChrome(t *testing.T) {
 		`href="` + testHubOrigin + `/settings"`,
 		`href="` + testHubOrigin + `/skills/private/demo/edit"`,
 		`href="` + testHubOrigin + `/skills/private/demo"`,
-		`View live on Hub`,
 		`Local · Online`,
 		testStatusOnline,
 		`href="` + testHexBase + `/skills/private/demo/files/run.sh"`,
@@ -296,6 +294,8 @@ func TestLocalModeBasePrefixAndChrome(t *testing.T) {
 		`href="/signin"`,
 		`Sign in`,
 		`rel="manifest"`,
+		`View live on Hub`,
+		`data-live-href`,
 	}
 	for _, bad := range forbidden {
 		if strings.Contains(html, bad) {
@@ -325,7 +325,6 @@ func TestLocalModeMCPSecretGuardAndOutsideRelaxation(t *testing.T) {
 		LocalMode:   true,
 		LocalOnline: true,
 		HubOrigin:   testHubOrigin,
-		LiveHref:    testHubOrigin + "/mcp?live=1",
 	}
 
 	// Deliberately pass Set: false on both Keys and Gateway.Keys to prove template
@@ -414,7 +413,6 @@ func TestLocalModeArtifactsAndDesktopThisMachine(t *testing.T) {
 		LocalMode:   true,
 		LocalOnline: true,
 		HubOrigin:   testHubOrigin,
-		LiveHref:    testHubOrigin + "/artifacts?live=1",
 	}
 
 	listHTML, err := eng.RenderString("artifacts.html", ArtifactsPage{
@@ -436,7 +434,7 @@ func TestLocalModeArtifactsAndDesktopThisMachine(t *testing.T) {
 		t.Errorf("local artifacts.html must prefix row href with Base")
 	}
 	if !strings.Contains(listHTML, `href="`+testHubOrigin+`/artifacts?live=1"`) {
-		t.Errorf("local artifacts.html must include Manage on Hub link")
+		t.Errorf("local artifacts.html must include Manage link")
 	}
 
 	frameURL := testArtifactOrig + "/a/demo-report/v/1/"
@@ -1918,7 +1916,7 @@ func TestBuildAgentLocalUIReadOnlyTwoWayPillAndConflicts(t *testing.T) {
 		"Two-way sync",
 		"2 conflicts",
 		"2 open sync conflicts waiting on Hub.",
-		"Manage on Hub",
+		">Manage<",
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("localui agent_detail.html missing %q", want)

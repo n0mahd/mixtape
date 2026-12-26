@@ -72,7 +72,7 @@
           {{else if and $.Page.CanSignIn $f.Importable}}
           <a class="link-cap" href="/signin?next=/hooks%23outside">Sign in to import</a>
           {{else if and $.Page.LocalMode $.Page.HubOrigin}}
-          <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/hooks?live=1#outside"}}">Manage on Hub</a>
+          <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/hooks?live=1#outside"}}">Manage</a>
           {{end}}
         </div>
       </details>
@@ -152,7 +152,7 @@
           {{else if and $.Page.CanSignIn $r.Importable}}
           <a class="link-cap" href="/signin?next=/hooks%23outside">Sign in to import</a>
           {{else if and $.Page.LocalMode $.Page.HubOrigin}}
-          <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/hooks?live=1#outside"}}">Manage on Hub</a>
+          <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/hooks?live=1#outside"}}">Manage</a>
           {{end}}
         </div>
       </details>

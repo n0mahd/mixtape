@@ -13,7 +13,7 @@
     <a class="tool" href="{{.AddGitHubHref}}">Add from GitHub</a>
     <a class="tool tool-primary" href="{{.V.NewHref}}">New skill</a>
     {{else if and .Page.LocalMode .Page.HubOrigin}}
-    <a class="tool" href="{{hubURL .Page.HubOrigin "/skills?live=1"}}">Manage on Hub</a>
+    <a class="tool" href="{{hubURL .Page.HubOrigin "/skills?live=1"}}">Manage</a>
     <a class="tool tool-primary" href="{{hubURL .Page.HubOrigin "/skills/new"}}">New skill</a>
     {{end}}
   </span>

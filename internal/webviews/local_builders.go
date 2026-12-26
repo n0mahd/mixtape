@@ -228,16 +228,6 @@ func localScopeChoices(section string, projects []catalog.ProjectView, workspace
 	return BuildScopeChoicesAndGroups(section, projects, workspaces, active)
 }
 
-func localLivePath(section, scope string) string {
-	if section == "" || section == "/" {
-		return "/?live=1"
-	}
-	if scope != "" && scope != "global" && (section == "/skills" || section == "/instructions" || section == "/memory") {
-		return section + "?scope=" + url.QueryEscape(scope) + "&live=1"
-	}
-	return section + "?live=1"
-}
-
 // BuildLocalNav constructs the left navigation rail items for LocalMode.
 // Base.html resolves local-first routes via Route(Page.Base, ...) and Hub-only
 // routes (/board, /machines, /cookies, /settings) via HubURL(Page.HubOrigin, ...).
@@ -328,10 +318,6 @@ func BuildLocalPage(in LocalInput, section, title, scope string, showScope bool)
 			statusTitle = "Serving locally from synced cache · Offline"
 		}
 	}
-	liveHref := ""
-	if hubOrigin != "" {
-		liveHref = HubURL(hubOrigin, localLivePath(section, normScope))
-	}
 	return Page{
 		Title:            title,
 		Section:          section,
@@ -350,7 +336,6 @@ func BuildLocalPage(in LocalInput, section, title, scope string, showScope bool)
 		LocalOnline:      in.LocalOnline,
 		LocalStatusTitle: statusTitle,
 		HubOrigin:        hubOrigin,
-		LiveHref:         liveHref,
 	}
 }
 
@@ -869,9 +854,6 @@ func BuildSkillDetailView(in LocalInput, home catalog.SkillHome, name kernel.Slu
 	if found.Home.Kind != catalog.SkillHomePublic {
 		page.EditHref = fmt.Sprintf("/skills/%s/%s/edit", homeStr, found.Name.String())
 	}
-	if page.HubOrigin != "" {
-		page.LiveHref = HubURL(page.HubOrigin, fmt.Sprintf("/skills/%s/%s", homeStr, found.Name.String()))
-	}
 
 	present := localPresentHarnesses(in.Harnesses)
 	_, _, agents := localSkillAgentMarks(in, *found, cat, present)
@@ -969,9 +951,6 @@ func BuildSkillFileView(in LocalInput, home catalog.SkillHome, name kernel.Slug,
 	page := BuildLocalPage(in, "/skills", rel, "global", false)
 	page.IsDetail = true
 	page.BackHref = skillHref
-	if page.HubOrigin != "" {
-		page.LiveHref = HubURL(page.HubOrigin, skillHref+"/files/"+rel)
-	}
 
 	var htmlOut template.HTML
 	var textOut, notice, shown string
@@ -1264,9 +1243,6 @@ func BuildInstructionDetailView(in LocalInput, scope, file string) (InstructionP
 	page.IsDetail = true
 	page.BackHref = "/instructions"
 	page.EditHref = fmt.Sprintf("/instructions/%s/%s/edit", scope, found.FileName)
-	if page.HubOrigin != "" {
-		page.LiveHref = HubURL(page.HubOrigin, fmt.Sprintf("/instructions/%s/%s", scope, found.FileName))
-	}
 
 	raw := string(found.Body.Raw())
 	sizeBytes := uint64(len(raw))
@@ -1530,9 +1506,6 @@ func BuildMemoryPageView(in LocalInput, name string) (MemoryDetailPage, bool) {
 	page.IsDetail = true
 	page.BackHref = "/memory"
 	page.EditHref = "/memory/" + found.Name + "/edit"
-	if page.HubOrigin != "" {
-		page.LiveHref = HubURL(page.HubOrigin, "/memory/"+found.Name)
-	}
 
 	raw := string(found.Body.Raw())
 	_, _, bodyText, splitErr := catalog.SplitFrontmatter(raw)
@@ -2132,9 +2105,6 @@ func BuildArtifactDetailView(in LocalInput, slug artifacts.SiteSlug, tab string,
 	page := BuildLocalPage(in, "/artifacts", slug.String(), "global", false)
 	page.IsDetail = true
 	page.BackHref = "/artifacts"
-	if page.HubOrigin != "" {
-		page.LiveHref = HubURL(page.HubOrigin, "/artifacts/"+slug.String())
-	}
 
 	versions := make([]ArtifactVersionRow, 0, len(sum.vers))
 	for _, m := range sum.vers {
@@ -2418,20 +2388,6 @@ func BuildAgentDetailViewWithTab(in LocalInput, slug kernel.Slug, tabParam, file
 	page := BuildLocalPage(in, "/agents", ws.Config.EffectiveDisplayName(), "global", false)
 	page.IsDetail = true
 	page.BackHref = "/agents"
-	if page.HubOrigin != "" {
-		livePath := "/agents/" + string(slug)
-		q := url.Values{}
-		if activeTab != "" && activeTab != "identity" {
-			q.Set("tab", activeTab)
-		}
-		if strings.TrimSpace(fileParam) != "" {
-			q.Set("file", selectedPath)
-		}
-		if enc := q.Encode(); enc != "" {
-			livePath += "?" + enc
-		}
-		page.LiveHref = HubURL(page.HubOrigin, livePath)
-	}
 
 	var preview *AgentFilePreview
 	if matched != nil {
@@ -2680,12 +2636,6 @@ func BuildLocalRoutinesList(in LocalInput, source string) RoutinesPage {
 	page.IsDetail = true
 	if page.HubOrigin != "" {
 		page.BackHref = HubURL(page.HubOrigin, "/settings#t3-routines")
-		q := url.Values{}
-		if strings.TrimSpace(source) != "" {
-			q.Set("source", strings.TrimSpace(source))
-		}
-		q.Set("live", "1")
-		page.LiveHref = HubURL(page.HubOrigin, "/routines?"+q.Encode())
 	} else {
 		page.BackHref = "/"
 	}
@@ -2739,9 +2689,6 @@ func BuildLocalRoutineDetail(in LocalInput, slug kernel.Slug) (RoutineDetailPage
 	page.IsDetail = true
 	page.BackHref = "/routines"
 	page.Totals = v.ScheduleText
-	if page.HubOrigin != "" {
-		page.LiveHref = HubURL(page.HubOrigin, "/routines/"+url.PathEscape(string(slug))+"?live=1")
-	}
 
 	return RoutineDetailPage{
 		Page: page,

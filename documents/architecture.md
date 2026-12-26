@@ -32,7 +32,7 @@ about which `internal/` packages exist or when any living doc names a path that 
 | Creating, moving, deleting skills | `internal/web/skills_handlers.go`, `internal/store/skill_folder.go`, `internal/store/skill_files.go` |
 | Editing hooks | `internal/web/hooks_handlers.go`, `internal/store/hook_files.go` |
 | Deleting memory notes and hooks | `internal/web/instructions_memory_handlers.go`, `internal/web/hooks_handlers.go` |
-| The look: design system, theme switch, folding, (i) popovers | `documents/design.md`, `internal/webviews/static/mixtape.css`, `internal/webviews/static/mixtape.js`, `internal/webviews/templates/base.html` |
+| The look: design system, theme switch, folding, (i) popovers | `documents/design.md`, `internal/core/ui/` (shared Tactile Studio tokens, declarative `Screen` model, safe routes & Markdown parser), `internal/webviews/static/mixtape.css`, `internal/webviews/static/mixtape.js`, `internal/webviews/templates/base.html` |
 | Switches that change at once and save in the background | `internal/webviews/static/optimistic.js`, `internal/hubapi/change.go`, `internal/webviews/fragments.go` |
 | Built-in files, their versioned URLs and the icon sprite | `internal/webviews/` (`/static/<version>/<name>`, cached for good; `icons.svg` sprite built from `internal/webviews/icons.go`), `internal/webviews/static/fonts/LICENSES.md` |
 | Parts of a page that refresh themselves | `data-live`, `data-poll`, `data-load` in `internal/webviews/static/mixtape.js`; `e2e/journeys/security/live-swap.spec.mjs` |
@@ -83,7 +83,7 @@ Built:
 
 | Package | Role |
 |---|---|
-| `internal/core` | Pure domain types, wire formats, content scanner (`scan/`), secret detector (`secret/`), catalog rules (`catalog/`), dreaming policy (`dream/`), shared kernel (`kernel/`), and hexagonal ports (`agents/`, `artifacts/`, `cookies/`, `board/`, `routines/`). Zero I/O enforced by `depguard` in `.golangci.yml` (with `internal/core/architecture_map_test.go` verifying doc/repo parity). |
+| `internal/core` | Pure domain types, wire formats, content scanner (`scan/`), secret detector (`secret/`), catalog rules (`catalog/`), dreaming policy (`dream/`), shared UI model & Tactile Studio tokens (`ui/`), shared kernel (`kernel/`), and hexagonal ports (`agents/`, `artifacts/`, `cookies/`, `board/`, `routines/`). Zero I/O enforced by `depguard` in `.golangci.yml` (with `internal/core/architecture_map_test.go` verifying doc/repo parity). |
 | `internal/crypto` | Post-quantum and classical cryptography: hybrid `ML-KEM-768 + X25519` age encryption, strict Ed25519 + FIPS 204 ML-DSA-87 release/delegation signing & verification (`VerifiedRelease`), WebAuthn COSE/ES256/EdDSA verification, T3 overlay ML-DSA-44 proofs, and PBKDF2 share passwords. |
 | `internal/safefs` | Symlink-refused bounded file I/O (`Lstat` + `O_NOFOLLOW|O_NONBLOCK` + `(dev, ino)` check), `os.Root` containment, crash-safe atomic writes (`O_CREATE|O_EXCL` + `Sync` + `Rename`), advisory `flock` locking, and read-only sealing (APFS-safe rename-before-`0555` order). |
 | `internal/git` | Git through the `git` CLI (`exec.go`, `repo.go`, `objects.go`, `pack.go`, `checkout.go`, `trailers.go`): commit, push, clone, fetch, batched `git cat-file --batch`, bounded tree packs with `?have=` deltas, and strict staging unpack + tree-hash verification. |
@@ -136,6 +136,7 @@ In `internal/core`:
 - **Agent Workspaces** (`internal/core/agents/`): external agent workspace config (`workspace.toml`), bounded remote snapshots, deterministic three-way reconciliation, and `StateStore` / `Provider` ports.
 - **Routines** (`internal/core/routines/`): schema v1 routine config (`routine.toml`), deterministic slug derivation, bounded remote snapshots, backup-only three-way reconciliation with independent secret refusal and scanning, and `StateStore` port.
 - **Dreaming** (`internal/core/dream/`): `mixtape/dream.toml` policy, 3-way `Off`/`Suggest`/`On` scopes, allowlisted agents, and report wire types.
+- **Shared UI** (`internal/core/ui/`): embedded Tactile Studio Light/Dark design tokens (`tokens.json`), declarative JSON-serializable `Screen`/`Shell`/`Section`/`BoardScreen` view models, canonical 14-surface route validation, and zero-I/O safe Markdown block parsing shared by Web and native Desktop.
 - **Shared kernel** (`internal/core/kernel/`): IDs, `Scope`, `HarnessKind`, `TreeHash`, problem kinds, contact errors.
 
 ## How a change travels
