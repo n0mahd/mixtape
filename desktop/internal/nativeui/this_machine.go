@@ -3,11 +3,14 @@ package nativeui
 import (
 	"encoding/json"
 	"fmt"
+	"image"
 	"strconv"
 	"strings"
 	"sync"
 
 	"gioui.org/layout"
+	"gioui.org/op/clip"
+	"gioui.org/op/paint"
 	"gioui.org/unit"
 	"gioui.org/widget"
 
@@ -17,6 +20,20 @@ import (
 // DaemonIPC abstracts authenticated Unix-socket RPC calls to the resident mixtape-desktop daemon.
 type DaemonIPC interface {
 	Call(method, pageURL string, params json.RawMessage) (json.RawMessage, error)
+}
+
+// AppThemeStatusView mirrors catalog.AppThemeStatus for one external host app.
+type AppThemeStatusView struct {
+	Detected  bool    `json:"detected"`
+	Installed bool    `json:"installed"`
+	Active    bool    `json:"active"`
+	Mode      *string `json:"mode"`
+}
+
+// AppThemesStatusView mirrors catalog.AppThemesStatus from daemon `get_status`.
+type AppThemesStatusView struct {
+	HerdrDesktop AppThemeStatusView `json:"herdr_desktop"`
+	T3           AppThemeStatusView `json:"t3"`
 }
 
 // MachineStatusView mirrors the JSON payload returned by daemon `get_status`.
@@ -54,6 +71,7 @@ type MachineStatusView struct {
 		Enabled       bool `json:"enabled"`
 		Listening     bool `json:"listening"`
 	} `json:"herdr_overlay"`
+	AppThemes          *AppThemesStatusView `json:"app_themes"`
 	LinuxPasskeyHelper *struct {
 		Installed  bool `json:"installed"`
 		CanInstall bool `json:"can_install"`
@@ -82,38 +100,50 @@ type DesktopUpdateStatus struct {
 type ThisMachineView struct {
 	mu           sync.RWMutex
 	status       MachineStatusView
+	statusRev    int
 	statusLoaded bool
 	update       DesktopUpdateStatus
 	busyMsg      string
 	resultMsg    string
 	resultErr    bool
 	unpairedMode bool
+	showRepair   bool
 
-	ipc      DaemonIPC
-	ipcURL   string
-	updURL   string
-	onNotify func()
+	cookieSyncedRev int
 
-	scroll           widget.List
-	syncBtn          widget.Clickable
-	cliStatusBtn     widget.Clickable
-	t3ToggleBtn      widget.Clickable
-	herdrToggleBtn   widget.Clickable
-	boardToggleBtn   widget.Clickable
-	cookieSrcBtn     widget.Clickable
-	cookieSinkBtn    widget.Clickable
-	cookieSyncBtn    widget.Clickable
-	cookieBrowserBtn widget.Clickable
-	passkeyHelperBtn widget.Clickable
-	connectLocalBtn  widget.Clickable
-	checkUpdateBtn   widget.Clickable
-	installUpdateBtn widget.Clickable
-	restartUpdateBtn widget.Clickable
-	pairBtn          widget.Clickable
-	setupHubBtn      widget.Clickable
-	pairInput        TextInput
-	machineNameInput TextInput
-	advancedCLI      CollapsibleDisclosure
+	ipc       DaemonIPC
+	ipcURL    string
+	updURL    string
+	onNotify  func()
+	onSignOut func()
+
+	scroll              widget.List
+	syncBtn             widget.Clickable
+	cliStatusBtn        widget.Clickable
+	bgSyncRepairBtn     widget.Clickable
+	signOutBtn          widget.Clickable
+	repairHubBtn        widget.Clickable
+	t3ToggleBtn         widget.Clickable
+	herdrToggleBtn      widget.Clickable
+	boardToggleBtn      widget.Clickable
+	t3ThemeApplyBtn     widget.Clickable
+	t3ThemeRemoveBtn    widget.Clickable
+	herdrThemeApplyBtn  widget.Clickable
+	herdrThemeRemoveBtn widget.Clickable
+	cookieSrcToggle     widget.Bool
+	cookieSinkToggle    widget.Bool
+	cookieSyncBtn       widget.Clickable
+	cookieBrowserBtn    widget.Clickable
+	passkeyHelperBtn    widget.Clickable
+	connectLocalBtn     widget.Clickable
+	checkUpdateBtn      widget.Clickable
+	installUpdateBtn    widget.Clickable
+	restartUpdateBtn    widget.Clickable
+	pairBtn             widget.Clickable
+	setupHubBtn         widget.Clickable
+	pairInput           TextInput
+	machineNameInput    TextInput
+	advancedCLI         CollapsibleDisclosure
 }
 
 // NewThisMachineView creates a native This Machine controller bound to daemon IPC.
@@ -125,11 +155,11 @@ func NewThisMachineView(ipcClient DaemonIPC, ipcURL, updURL string, unpaired boo
 		unpairedMode: unpaired,
 		onNotify:     onNotify,
 		pairInput: TextInput{
-			Placeholder: "Paste mixtape://pair link, mxtp pair command, or hub install command…",
+			Placeholder: "mixtape://pair/... or mxtp pair ...",
 			Mono:        true,
 		},
 		machineNameInput: TextInput{
-			Placeholder: "Optional machine name (defaults to hostname)",
+			Placeholder: "Defaults to this computer's hostname",
 		},
 		advancedCLI: CollapsibleDisclosure{
 			Title: "Advanced / CLI",
@@ -140,10 +170,18 @@ func NewThisMachineView(ipcClient DaemonIPC, ipcURL, updURL string, unpaired boo
 	return v
 }
 
+// SetOnSignOut wires the Hub sign-out action into the Hub connection row.
+func (v *ThisMachineView) SetOnSignOut(fn func()) {
+	v.mu.Lock()
+	v.onSignOut = fn
+	v.mu.Unlock()
+}
+
 // SetDemoStatus populates synthetic data for headless visual proof tests.
 func (v *ThisMachineView) SetDemoStatus(st MachineStatusView, upd DesktopUpdateStatus) {
 	v.mu.Lock()
 	v.status = st
+	v.statusRev++
 	v.statusLoaded = true
 	v.update = upd
 	v.mu.Unlock()
@@ -209,6 +247,7 @@ func (v *ThisMachineView) Refresh() {
 			if json.Unmarshal(raw, &st) == nil {
 				v.mu.Lock()
 				v.status = st
+				v.statusRev++
 				v.statusLoaded = true
 				v.mu.Unlock()
 			}
@@ -272,6 +311,9 @@ func (v *ThisMachineView) finishOp(msg string, isErr bool) {
 	v.busyMsg = ""
 	v.resultMsg = msg
 	v.resultErr = isErr
+	if isErr {
+		v.statusRev++
+	}
 	v.mu.Unlock()
 	v.notify()
 }
@@ -307,17 +349,247 @@ func formatIPCResult(method string, raw json.RawMessage) string {
 	return "Done."
 }
 
-// Layout renders the native This Machine / Onboarding view.
+// backgroundSyncSummary maps raw systemd/launchd service states into plain English
+// and reports whether Machine status should be downgraded to amber Attention.
+func backgroundSyncSummary(timer, wake string) (label string, needsAttention bool) {
+	t := strings.ToLower(strings.TrimSpace(timer))
+	w := strings.ToLower(strings.TrimSpace(wake))
+	switch {
+	case t == "active" && (w == "active" || w == ""):
+		return "Active", false
+	case t == "active":
+		return "Active (instant wake off)", false
+	case t == "" || t == "missing":
+		return "Background sync not installed", true
+	case t == "stopped" || t == "inactive" || t == "failed":
+		return "Background sync paused", true
+	default:
+		return "Background sync needs repair", true
+	}
+}
+
+func appThemeSummary(st AppThemeStatusView) string {
+	if !st.Detected {
+		return "Not detected on this machine"
+	}
+	if st.Active {
+		if st.Mode != nil && strings.TrimSpace(*st.Mode) != "" {
+			return "Active (" + strings.TrimSpace(*st.Mode) + ")"
+		}
+		return "Active"
+	}
+	if st.Installed {
+		return "Installed"
+	}
+	return "Not installed"
+}
+
+func honestVersionFooter(upd DesktopUpdateStatus, mxtpVer string) string {
+	ver := strings.TrimSpace(upd.CurrentVersion)
+	if ver != "" && ver != "0.1.0" && ver != "0.0.0" && !strings.EqualFold(ver, "dev") {
+		return "Mixtape Desktop v" + strings.TrimPrefix(ver, "v")
+	}
+	v := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(mxtpVer), "mxtp"))
+	v = strings.TrimPrefix(v, "v")
+	if v != "" && v != "0.1.0" && v != "0.0.0" && !strings.EqualFold(v, "dev") {
+		return "Mixtape Desktop · mxtp v" + v
+	}
+	return "Mixtape Desktop"
+}
+
+// LayoutUnpaired renders the dedicated rail-free Tactile Studio pairing frame
+// (~540dp centered sheet) for ModeMain / unpaired onboarding.
+func (v *ThisMachineView) LayoutUnpaired(gtx layout.Context, th *Theme) layout.Dimensions {
+	v.mu.RLock()
+	st := v.status
+	upd := v.update
+	busy := v.busyMsg
+	resMsg := v.resultMsg
+	resErr := v.resultErr
+	v.mu.RUnlock()
+
+	if v.connectLocalBtn.Clicked(gtx) {
+		v.runIPC("Connecting to local Hub…", "connect_local_hub", v.ipcURL, nil)
+	}
+	if v.pairBtn.Clicked(gtx) {
+		rawText := strings.TrimSpace(v.pairInput.Editor.Text())
+		machine := strings.TrimSpace(v.machineNameInput.Editor.Text())
+		if parsed, err := policy.ParsePairCommand(rawText); err != nil {
+			v.finishOp(err.Error(), true)
+		} else {
+			v.runIPC("Pairing this machine…", "pair_machine", v.ipcURL, map[string]string{
+				"hub":     parsed.Hub,
+				"code":    parsed.Code,
+				"machine": machine,
+			})
+		}
+	}
+
+	v.scroll.Axis = layout.Vertical
+	return v.scroll.Layout(gtx, 1, func(gtx layout.Context, _ int) layout.Dimensions {
+		return layout.Inset{
+			Top:    unit.Dp(18),
+			Bottom: unit.Dp(24),
+			Left:   unit.Dp(24),
+			Right:  unit.Dp(24),
+		}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				maxW := min(gtx.Constraints.Max.X, gtx.Dp(unit.Dp(540)))
+				gtx.Constraints.Min.X = maxW
+				gtx.Constraints.Max.X = maxW
+				gtx.Constraints.Min.Y = 0
+
+				var children []layout.FlexChild
+				children = append(children,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return th.Text(gtx, FontDisplay(), unit.Sp(22), th.Palette.Ink, "PAIR THIS MACHINE")
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return th.Text(gtx, FontUI(), unit.Sp(13.5), th.Palette.Muted, "Connect this computer to your Mixtape Hub to sync skills, instructions, memory, hooks, and MCP servers.")
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout),
+				)
+
+				if busy != "" || resMsg != "" {
+					tone := LEDAccent
+					txt := busy
+					if busy == "" {
+						txt = resMsg
+						if resErr {
+							tone = LEDProblem
+						} else {
+							tone = LEDLive
+						}
+					}
+					children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Bottom: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return SectionCard{}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+								return th.StatusLED(gtx, tone, txt)
+							})
+						})
+					}))
+				}
+
+				children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return SectionCard{
+						Title: "Connect to your Mixtape Hub",
+					}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+						return v.layoutPairingFormBody(gtx, th)
+					})
+				}))
+
+				children = append(children,
+					layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return v.advancedCLI.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+							return SectionCard{}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+								return th.Text(gtx, FontMono(), unit.Sp(12), th.Palette.Muted, "mxtp pair <hub-url> <pairing-code>\nmxtp status --json")
+							})
+						})
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(18)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return th.Text(gtx, FontMono(), unit.Sp(11.5), th.Palette.Muted, honestVersionFooter(upd, st.MxtpVersion))
+					}),
+				)
+
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
+			})
+		})
+	})
+}
+
+func (v *ThisMachineView) layoutPairingFormBody(gtx layout.Context, th *Theme) layout.Dimensions {
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return th.Text(gtx, FontUI(), unit.Sp(13), th.Palette.Muted, "Paste the pairing link or command from your Hub's Machines page.")
+		}),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Bottom: unit.Dp(5)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return th.Text(gtx, FontUIMedium(), unit.Sp(12.5), th.Palette.Ink, "Pairing link or command")
+			})
+		}),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			gtx.Constraints.Max.X = min(gtx.Constraints.Max.X, gtx.Dp(unit.Dp(500)))
+			return v.pairInput.Layout(gtx, th)
+		}),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Bottom: unit.Dp(5)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return th.Text(gtx, FontUIMedium(), unit.Sp(12.5), th.Palette.Ink, "Machine name (optional)")
+			})
+		}),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			gtx.Constraints.Max.X = min(gtx.Constraints.Max.X, gtx.Dp(unit.Dp(500)))
+			return v.machineNameInput.Layout(gtx, th)
+		}),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(14)}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return HardwareButton{
+						Label:   "Pair this machine",
+						Variant: ButtonPrimary,
+					}.Layout(gtx, th, &v.pairBtn)
+				}),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return HardwareButton{
+						Label:   "Connect local Hub",
+						Variant: ButtonSecondary,
+					}.Layout(gtx, th, &v.connectLocalBtn)
+				}),
+			)
+		}),
+	)
+}
+
+// Layout renders the native /_desktop/this-machine view inside the paired Hub chrome.
 func (v *ThisMachineView) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 	v.mu.RLock()
 	st := v.status
+	statusRev := v.statusRev
 	loaded := v.statusLoaded
 	upd := v.update
 	busy := v.busyMsg
 	resMsg := v.resultMsg
 	resErr := v.resultErr
 	unpaired := v.unpairedMode || (loaded && !st.Paired)
+	showRepair := v.showRepair
+	onSignOut := v.onSignOut
 	v.mu.RUnlock()
+
+	if unpaired {
+		return v.LayoutUnpaired(gtx, th)
+	}
+
+	// Keep cookie PillSwitches in sync with daemon status when status updates,
+	// without clobbering an in-flight toggle click on intermediate frames.
+	if v.cookieSyncedRev != statusRev {
+		v.cookieSrcToggle.Value = st.Cookies.Source
+		v.cookieSinkToggle.Value = st.Cookies.Sink
+		v.cookieSyncedRev = statusRev
+	}
+
+	// Process cookie PillSwitch toggles BEFORE PillSwitch.Layout drains click events.
+	if v.cookieSrcToggle.Update(gtx) {
+		if busy != "" {
+			v.cookieSrcToggle.Value = !v.cookieSrcToggle.Value
+		} else {
+			busy = "Updating browser sign-in sharing…"
+			v.runIPC(busy, "set_cookie_consent", v.ipcURL, map[string]any{"role": "source", "enabled": v.cookieSrcToggle.Value})
+		}
+	}
+	if v.cookieSinkToggle.Update(gtx) {
+		if busy != "" {
+			v.cookieSinkToggle.Value = !v.cookieSinkToggle.Value
+		} else {
+			busy = "Updating browser sign-in receiving…"
+			v.runIPC(busy, "set_cookie_consent", v.ipcURL, map[string]any{"role": "sink", "enabled": v.cookieSinkToggle.Value})
+		}
+	}
 
 	// Process button clicks.
 	if v.syncBtn.Clicked(gtx) {
@@ -325,6 +597,21 @@ func (v *ThisMachineView) Layout(gtx layout.Context, th *Theme) layout.Dimension
 	}
 	if v.cliStatusBtn.Clicked(gtx) {
 		v.runIPC("Running mxtp status…", "cli_status", v.ipcURL, nil)
+	}
+	if v.bgSyncRepairBtn.Clicked(gtx) {
+		v.mu.Lock()
+		v.showRepair = true
+		v.mu.Unlock()
+		v.finishOp("To install or repair background sync, re-pair this machine below or run the Hub install command.", false)
+	}
+	if v.signOutBtn.Clicked(gtx) && onSignOut != nil {
+		onSignOut()
+	}
+	if v.repairHubBtn.Clicked(gtx) {
+		v.mu.Lock()
+		v.showRepair = !v.showRepair
+		v.mu.Unlock()
+		v.notify()
 	}
 	if v.t3ToggleBtn.Clicked(gtx) && st.T3Overlay != nil {
 		v.runIPC("Updating T3 Code overlay…", "set_t3_overlay", v.ipcURL, map[string]bool{"enabled": !st.T3Overlay.Enabled})
@@ -335,11 +622,17 @@ func (v *ThisMachineView) Layout(gtx layout.Context, th *Theme) layout.Dimension
 	if v.boardToggleBtn.Clicked(gtx) {
 		v.runIPC("Updating Work Board remote replies…", "set_board_remote_actions", v.ipcURL, map[string]bool{"enabled": !st.BoardRemoteActions})
 	}
-	if v.cookieSrcBtn.Clicked(gtx) {
-		v.runIPC("Updating browser sign-in source…", "set_cookie_consent", v.ipcURL, map[string]any{"role": "source", "enabled": !st.Cookies.Source})
+	if v.t3ThemeApplyBtn.Clicked(gtx) {
+		v.runIPC("Applying Mixtape theme to T3 Code…", "apply_app_theme", v.ipcURL, map[string]any{"appId": "t3", "mode": "auto"})
 	}
-	if v.cookieSinkBtn.Clicked(gtx) {
-		v.runIPC("Updating browser sign-in sink…", "set_cookie_consent", v.ipcURL, map[string]any{"role": "sink", "enabled": !st.Cookies.Sink})
+	if v.t3ThemeRemoveBtn.Clicked(gtx) {
+		v.runIPC("Removing Mixtape theme from T3 Code…", "remove_app_theme", v.ipcURL, map[string]any{"appId": "t3"})
+	}
+	if v.herdrThemeApplyBtn.Clicked(gtx) {
+		v.runIPC("Applying Mixtape theme to Herdr Desktop…", "apply_app_theme", v.ipcURL, map[string]any{"appId": "herdr-desktop", "mode": "auto"})
+	}
+	if v.herdrThemeRemoveBtn.Clicked(gtx) {
+		v.runIPC("Removing Mixtape theme from Herdr Desktop…", "remove_app_theme", v.ipcURL, map[string]any{"appId": "herdr-desktop"})
 	}
 	if v.cookieSyncBtn.Clicked(gtx) {
 		v.runIPC("Syncing browser sign-ins…", "sync_cookies_now", v.ipcURL, nil)
@@ -348,7 +641,7 @@ func (v *ThisMachineView) Layout(gtx layout.Context, th *Theme) layout.Dimension
 		v.runIPC("Opening synced browser…", "launch_cookie_browser", v.ipcURL, nil)
 	}
 	if v.passkeyHelperBtn.Clicked(gtx) {
-		v.runIPC("Installing Fingerprint / Touch ID helper…", "install_linux_passkey_helper", v.ipcURL, nil)
+		v.runIPC("Installing local passkey helper…", "install_linux_passkey_helper", v.ipcURL, nil)
 	}
 	if v.connectLocalBtn.Clicked(gtx) {
 		v.runIPC("Connecting to local Hub…", "connect_local_hub", v.ipcURL, nil)
@@ -379,345 +672,474 @@ func (v *ThisMachineView) Layout(gtx layout.Context, th *Theme) layout.Dimension
 		v.runIPC("Opening local Hub setup…", "open_hub_first_run", v.ipcURL, nil)
 	}
 
+	bgLabel, bgNeedsAttention := backgroundSyncSummary(st.Services.Timer, st.Services.Wake)
+	statusTone := machineLEDTone(st.LED)
+	statusHeadline := st.Headline
+	if bgNeedsAttention && (statusTone == LEDLive || statusHeadline == "" || strings.EqualFold(statusHeadline, "Synced")) {
+		statusTone = LEDWarn
+		statusHeadline = "Attention"
+	}
+
 	v.scroll.Axis = layout.Vertical
-	return layout.Inset{
-		Top:    unit.Dp(20),
-		Bottom: unit.Dp(20),
-		Left:   unit.Dp(24),
-		Right:  unit.Dp(24),
-	}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		return v.scroll.Layout(gtx, 1, func(gtx layout.Context, _ int) layout.Dimensions {
-			var children []layout.FlexChild
-
-			// Masthead.
-			title := "This machine"
-			if unpaired {
-				title = "Pair this machine"
-			}
-			countBadge := st.MxtpVersion
-			children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return PageMasthead{
-					Title: title,
-					Count: countBadge,
-					Actions: func(gtx layout.Context) layout.Dimensions {
-						if unpaired {
-							return layout.Dimensions{}
-						}
-						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return HardwareButton{
-									Label:   "Sync now",
-									Variant: ButtonPrimary,
-									Compact: true,
-								}.Layout(gtx, th, &v.syncBtn)
-							}),
-							layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return HardwareButton{
-									Label:   "Check status",
-									Variant: ButtonSecondary,
-									Compact: true,
-								}.Layout(gtx, th, &v.cliStatusBtn)
-							}),
-						)
-					},
-				}.Layout(gtx, th)
-			}))
-
-			// Busy or operation feedback banner.
-			if busy != "" || resMsg != "" {
-				tone := LEDAccent
-				txt := busy
-				if busy == "" {
-					txt = resMsg
-					if resErr {
-						tone = LEDProblem
-					} else {
-						tone = LEDLive
-					}
+	return layout.Stack{}.Layout(gtx,
+		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+			return v.scroll.Layout(gtx, 1, func(gtx layout.Context, _ int) layout.Dimensions {
+				maxContentW := gtx.Dp(unit.Dp(1080))
+				padX := gtx.Dp(unit.Dp(24))
+				availW := gtx.Constraints.Max.X - padX*2
+				if availW > maxContentW {
+					padX = (gtx.Constraints.Max.X - maxContentW) / 2
 				}
-				children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return layout.Inset{Bottom: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return SectionCard{}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
-							return th.StatusLED(gtx, tone, txt)
-						})
-					})
-				}))
-			}
+				return layout.Inset{
+					Top:    unit.Dp(20),
+					Bottom: unit.Dp(24),
+					Left:   unit.Dp(float32(padX) / gtx.Metric.PxPerDp),
+					Right:  unit.Dp(float32(padX) / gtx.Metric.PxPerDp),
+				}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					var children []layout.FlexChild
 
-			// Unpaired onboarding card.
-			if unpaired {
-				children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return layout.Inset{Bottom: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return SectionCard{
-							Title: "Connect to your Mixtape Hub",
-						}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
-							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return th.Text(gtx, FontUI(), unit.Sp(13), th.Palette.Muted, "Paste the pairing link or command from your Hub's Machines page.")
-								}),
-								layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return v.pairInput.Layout(gtx, th)
-								}),
-								layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return v.machineNameInput.Layout(gtx, th)
-								}),
-								layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-											return HardwareButton{
-												Label:   "Pair this machine",
-												Variant: ButtonPrimary,
-											}.Layout(gtx, th, &v.pairBtn)
-										}),
-										layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
-										layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-											return HardwareButton{
-												Label:   "Connect local Hub",
-												Variant: ButtonSecondary,
-											}.Layout(gtx, th, &v.connectLocalBtn)
-										}),
-									)
-								}),
-							)
-						})
-					})
-				}))
-			}
-
-			// Sync & machine status card.
-			if !unpaired {
-				children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return layout.Inset{Bottom: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return SectionCard{
-							Title: "Machine status",
-							NoPad: true,
-							Trailing: func(gtx layout.Context) layout.Dimensions {
-								return th.StatusLED(gtx, machineLEDTone(st.LED), st.Headline)
-							},
-						}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
-							updateStr := "None yet"
-							if st.AppliedUpdate != nil {
-								updateStr = "Update #" + strconv.FormatInt(*st.AppliedUpdate, 10)
-							}
-							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return ListRow{
-										Title:    "Hub",
-										Subtitle: st.HubURL,
-										Meta:     st.MachineName,
-										Divider:  true,
-									}.Layout(gtx, th)
-								}),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return ListRow{
-										Title:    "Applied update",
-										Subtitle: updateStr,
-										Meta:     fmt.Sprintf("Timer: %s · Wake: %s", st.Services.Timer, st.Services.Wake),
-										Divider:  len(st.Agents) > 0,
-									}.Layout(gtx, th)
-								}),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									if len(st.Agents) == 0 {
-										return layout.Dimensions{}
-									}
-									names := make([]string, 0, len(st.Agents))
-									for _, a := range st.Agents {
-										names = append(names, a.Name)
-									}
-									return ListRow{
-										Title:    "Detected harnesses",
-										Subtitle: strings.Join(names, ", "),
-									}.Layout(gtx, th)
-								}),
-							)
-						})
-					})
-				}))
-
-				// Integrations: T3 Code overlay, Herdr overlay, Work Board remote replies, Cookies.
-				children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return layout.Inset{Bottom: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return SectionCard{
-							Title: "Local integrations",
-							NoPad: true,
-						}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
-							var rows []layout.FlexChild
-							if st.T3Overlay != nil {
-								lbl := "Enable"
-								status := "Off"
-								if st.T3Overlay.Enabled {
-									lbl = "Disable"
-									status = "Active"
-								}
-								rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return ListRow{
-										Title:    "T3 Code overlay",
-										Subtitle: "Zero-fork sidebar status pill and drawer inside T3 Code",
-										Meta:     status,
-										Divider:  true,
-										Trailing: func(gtx layout.Context) layout.Dimensions {
-											return HardwareButton{Label: lbl, Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &v.t3ToggleBtn)
-										},
-									}.Layout(gtx, th)
-								}))
-							}
-							if st.HerdrOverlay != nil {
-								lbl := "Enable"
-								status := "Off"
-								if st.HerdrOverlay.Enabled {
-									lbl = "Disable"
-									status = "Active"
-								}
-								rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return ListRow{
-										Title:    "Herdr Desktop overlay",
-										Subtitle: "Native panel integration in Herdr Desktop",
-										Meta:     status,
-										Divider:  true,
-										Trailing: func(gtx layout.Context) layout.Dimensions {
-											return HardwareButton{Label: lbl, Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &v.herdrToggleBtn)
-										},
-									}.Layout(gtx, th)
-								}))
-							}
-							boardLbl := "Enable"
-							boardMeta := "Off"
-							if st.BoardRemoteActions {
-								boardLbl = "Disable"
-								boardMeta = "Enabled"
-							}
-							rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return ListRow{
-									Title:    "Work Board remote replies",
-									Subtitle: "Allow sending replies to local T3 threads from Hub and iOS",
-									Meta:     boardMeta,
-									Divider:  true,
-									Trailing: func(gtx layout.Context) layout.Dimensions {
-										return HardwareButton{Label: boardLbl, Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &v.boardToggleBtn)
-									},
-								}.Layout(gtx, th)
-							}))
-
-							srcLbl := "Enable source"
-							if st.Cookies.Source {
-								srcLbl = "Disable source"
-							}
-							sinkLbl := "Enable sink"
-							if st.Cookies.Sink {
-								sinkLbl = "Disable sink"
-							}
-							hasHelper := st.LinuxPasskeyHelper != nil && (st.LinuxPasskeyHelper.Installed || st.LinuxPasskeyHelper.CanInstall)
-							rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return ListRow{
-									Title:    "Browser sign-ins (Cookies)",
-									Subtitle: fmt.Sprintf("Source: %t · Sink: %t", st.Cookies.Source, st.Cookies.Sink),
-									Divider:  hasHelper,
-									Trailing: func(gtx layout.Context) layout.Dimensions {
-										return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-												return HardwareButton{Label: srcLbl, Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &v.cookieSrcBtn)
-											}),
-											layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
-											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-												return HardwareButton{Label: sinkLbl, Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &v.cookieSinkBtn)
-											}),
-											layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
-											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-												return HardwareButton{Label: "Sync", Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &v.cookieSyncBtn)
-											}),
-										)
-									},
-								}.Layout(gtx, th)
-							}))
-
-							if st.LinuxPasskeyHelper != nil && (st.LinuxPasskeyHelper.Installed || st.LinuxPasskeyHelper.CanInstall) {
-								helperSub := "Fingerprint / Touch ID Polkit helper for hardware passkey unlock"
-								helperMeta := "Not installed"
-								if st.LinuxPasskeyHelper.Installed {
-									helperMeta = "Installed"
-								}
-								rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return ListRow{
-										Title:    "Linux Fingerprint helper",
-										Subtitle: helperSub,
-										Meta:     helperMeta,
-										Trailing: func(gtx layout.Context) layout.Dimensions {
-											if st.LinuxPasskeyHelper.Installed {
-												return th.Badge(gtx, "Ready", BadgeSuccess)
-											}
-											return HardwareButton{Label: "Install", Variant: ButtonPrimary, Compact: true}.Layout(gtx, th, &v.passkeyHelperBtn)
-										},
-									}.Layout(gtx, th)
-								}))
-							}
-
-							return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
-						})
-					})
-				}))
-			}
-
-			// App updates card.
-			children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return layout.Inset{Bottom: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					verMeta := upd.CurrentVersion
-					if verMeta == "" {
-						verMeta = "dev"
-					}
-					statusText := "Up to date"
-					switch upd.State {
-					case "available":
-						if upd.LatestVersion != nil {
-							statusText = "Update v" + strings.TrimPrefix(*upd.LatestVersion, "v") + " available"
-						} else {
-							statusText = "Update available"
-						}
-					case "ready_to_restart":
-						statusText = "Ready to restart"
-					case "checking":
-						statusText = "Checking for updates…"
-					case "downloading", "installing":
-						statusText = "Installing update…"
-					}
-					return SectionCard{
-						Title: "Mixtape Desktop",
-						Count: verMeta,
-						NoPad: true,
-					}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
-						return ListRow{
-							Title:    "App updates",
-							Subtitle: statusText,
-							Trailing: func(gtx layout.Context) layout.Dimensions {
-								switch upd.State {
-								case "ready_to_restart":
-									return HardwareButton{Label: "Restart to update", Variant: ButtonPrimary, Compact: true}.Layout(gtx, th, &v.restartUpdateBtn)
-								case "available":
-									return HardwareButton{Label: "Update", Variant: ButtonPrimary, Compact: true}.Layout(gtx, th, &v.installUpdateBtn)
-								default:
-									return HardwareButton{Label: "Check for updates", Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &v.checkUpdateBtn)
-								}
+					// Masthead.
+					children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return PageMasthead{
+							Title: "This machine",
+							Count: st.MxtpVersion,
+							Actions: func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return HardwareButton{
+											Label:   "Sync now",
+											Variant: ButtonPrimary,
+											Compact: true,
+										}.Layout(gtx, th, &v.syncBtn)
+									}),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return HardwareButton{
+											Label:   "Check status",
+											Variant: ButtonSecondary,
+											Compact: true,
+										}.Layout(gtx, th, &v.cliStatusBtn)
+									}),
+								)
 							},
 						}.Layout(gtx, th)
-					})
-				})
-			}))
+					}))
 
-			// Collapsible Advanced / CLI commands.
-			children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return v.advancedCLI.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
-					return SectionCard{}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
-						return th.Text(gtx, FontMono(), unit.Sp(12), th.Palette.Muted, "mxtp status --json\nmxtp run --summary")
-					})
-				})
-			}))
+					// Busy or operation feedback banner.
+					if busy != "" || resMsg != "" {
+						tone := LEDAccent
+						txt := busy
+						if busy == "" {
+							txt = resMsg
+							if resErr {
+								tone = LEDProblem
+							} else {
+								tone = LEDLive
+							}
+						}
+						children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Bottom: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return SectionCard{}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+									return th.StatusLED(gtx, tone, txt)
+								})
+							})
+						}))
+					}
 
-			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
-		})
-	})
+					// Machine status card: split Hub row, This machine row, Background sync row, Applied update, Harnesses.
+					children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Bottom: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return SectionCard{
+								Title: "Machine status",
+								NoPad: true,
+								Trailing: func(gtx layout.Context) layout.Dimensions {
+									return th.StatusLED(gtx, statusTone, statusHeadline)
+								},
+							}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+								updateStr := "None yet"
+								if st.AppliedUpdate != nil {
+									updateStr = "Update #" + strconv.FormatInt(*st.AppliedUpdate, 10)
+								}
+								machineName := strings.TrimSpace(st.MachineName)
+								if machineName == "" {
+									machineName = "Unnamed machine"
+								}
+								hubStatus := "Connected"
+								if st.HubURL == "" {
+									hubStatus = "Not connected"
+								}
+								return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return ListRow{
+											Title:    "Hub",
+											Subtitle: st.HubURL,
+											Meta:     hubStatus,
+											Divider:  true,
+											Trailing: func(gtx layout.Context) layout.Dimensions {
+												var btns []layout.FlexChild
+												if onSignOut != nil {
+													btns = append(btns,
+														layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+															return HardwareButton{Label: "Sign out", Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &v.signOutBtn)
+														}),
+														layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+													)
+												}
+												repairLbl := "Re-pair / Change Hub"
+												if showRepair {
+													repairLbl = "Hide re-pair"
+												}
+												btns = append(btns, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+													return HardwareButton{Label: repairLbl, Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &v.repairHubBtn)
+												}))
+												return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, btns...)
+											},
+										}.Layout(gtx, th)
+									}),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return ListRow{
+											Title:    "This machine",
+											Subtitle: machineName,
+											Divider:  true,
+										}.Layout(gtx, th)
+									}),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										var trailing layout.Widget
+										if bgNeedsAttention {
+											btnLabel := "Install background sync"
+											if strings.TrimSpace(st.Services.Timer) != "" && strings.TrimSpace(st.Services.Timer) != "missing" {
+												btnLabel = "Repair"
+											}
+											trailing = func(gtx layout.Context) layout.Dimensions {
+												return HardwareButton{Label: btnLabel, Variant: ButtonPrimary, Compact: true}.Layout(gtx, th, &v.bgSyncRepairBtn)
+											}
+										}
+										return ListRow{
+											Title:    "Background sync",
+											Subtitle: bgLabel,
+											Meta:     updateStr,
+											Divider:  len(st.Agents) > 0,
+											Trailing: trailing,
+										}.Layout(gtx, th)
+									}),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										if len(st.Agents) == 0 {
+											return layout.Dimensions{}
+										}
+										names := make([]string, 0, len(st.Agents))
+										for _, a := range st.Agents {
+											names = append(names, a.Name)
+										}
+										return ListRow{
+											Title:    "Detected harnesses",
+											Subtitle: strings.Join(names, ", "),
+										}.Layout(gtx, th)
+									}),
+								)
+							})
+						})
+					}))
+
+					// Optional inline Re-pair / Change Hub sheet.
+					if showRepair {
+						children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Bottom: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return SectionCard{
+									Title: "Re-pair or change Hub",
+								}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+									return v.layoutPairingFormBody(gtx, th)
+								})
+							})
+						}))
+					}
+
+					// App themes sheet (T3 Code & Herdr Desktop).
+					children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Bottom: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							var t3St, herdrSt AppThemeStatusView
+							if st.AppThemes != nil {
+								t3St = st.AppThemes.T3
+								herdrSt = st.AppThemes.HerdrDesktop
+							}
+							return SectionCard{
+								Title: "App themes",
+								NoPad: true,
+							}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return v.layoutAppThemeRow(gtx, th, "T3 Code", "Install Mixtape Tactile Studio Light & Dark themes in T3 Code", t3St, true, &v.t3ThemeApplyBtn, &v.t3ThemeRemoveBtn)
+									}),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return v.layoutAppThemeRow(gtx, th, "Herdr Desktop", "Install Mixtape Tactile Studio theme and look in Herdr Desktop", herdrSt, false, &v.herdrThemeApplyBtn, &v.herdrThemeRemoveBtn)
+									}),
+								)
+							})
+						})
+					}))
+
+					// Local integrations: T3 Code overlay (always shown), Herdr overlay (if present), Work Board remote replies, Browser sign-ins (PillSwitches), Biometric/Local passkey helper (always shown).
+					children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Bottom: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return SectionCard{
+								Title: "Local integrations",
+								NoPad: true,
+							}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+								var rows []layout.FlexChild
+
+								// Always render T3 Code overlay row.
+								rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									status := "Not detected"
+									var trailing layout.Widget
+									if st.T3Overlay != nil {
+										if st.T3Overlay.Enabled {
+											status = "Active"
+											trailing = func(gtx layout.Context) layout.Dimensions {
+												return HardwareButton{Label: "Disable", Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &v.t3ToggleBtn)
+											}
+										} else if st.T3Overlay.T3Detected {
+											status = "Off"
+											trailing = func(gtx layout.Context) layout.Dimensions {
+												return HardwareButton{Label: "Enable", Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &v.t3ToggleBtn)
+											}
+										} else {
+											status = "T3 Code not detected"
+										}
+									}
+									return ListRow{
+										Title:    "T3 Code overlay",
+										Subtitle: "Sidebar status pill and drawer inside T3 Code",
+										Meta:     status,
+										Divider:  true,
+										Trailing: trailing,
+									}.Layout(gtx, th)
+								}))
+
+								if st.HerdrOverlay != nil {
+									lbl := "Enable"
+									status := "Off"
+									if st.HerdrOverlay.Enabled {
+										lbl = "Disable"
+										status = "Active"
+									}
+									rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return ListRow{
+											Title:    "Herdr Desktop overlay",
+											Subtitle: "Native panel integration in Herdr Desktop",
+											Meta:     status,
+											Divider:  true,
+											Trailing: func(gtx layout.Context) layout.Dimensions {
+												return HardwareButton{Label: lbl, Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &v.herdrToggleBtn)
+											},
+										}.Layout(gtx, th)
+									}))
+								}
+
+								boardLbl := "Enable"
+								boardMeta := "Off"
+								if st.BoardRemoteActions {
+									boardLbl = "Disable"
+									boardMeta = "Enabled"
+								}
+								rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return ListRow{
+										Title:    "Work Board remote replies",
+										Subtitle: "Allow sending replies to local T3 threads from Hub and iOS",
+										Meta:     boardMeta,
+										Divider:  true,
+										Trailing: func(gtx layout.Context) layout.Dimensions {
+											return HardwareButton{Label: boardLbl, Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &v.boardToggleBtn)
+										},
+									}.Layout(gtx, th)
+								}))
+
+								// Plain-English Browser sign-ins with PillSwitches + Sync now.
+								rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+										return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+												return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+													layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+														return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+															layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																return th.Text(gtx, FontUISemiBold(), unit.Sp(13.5), th.Palette.Ink, "Browser sign-ins")
+															}),
+															layout.Rigid(layout.Spacer{Height: unit.Dp(2)}.Layout),
+															layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+																return th.Text(gtx, FontUI(), unit.Sp(12.5), th.Palette.Muted, "Choose whether this machine shares or receives allowlisted browser sessions.")
+															}),
+														)
+													}),
+													layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+													layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+														return HardwareButton{Label: "Sync now", Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &v.cookieSyncBtn)
+													}),
+												)
+											}),
+											layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+												return PillSwitch{Label: "Share sign-ins from this machine"}.Layout(gtx, th, &v.cookieSrcToggle)
+											}),
+											layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+												return PillSwitch{Label: "Receive sign-ins on this machine"}.Layout(gtx, th, &v.cookieSinkToggle)
+											}),
+										)
+									})
+								}))
+
+								// Divider before Biometric / Local passkey helper row.
+								rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									st := clip.Rect(image.Rect(0, 0, gtx.Constraints.Max.X, 1)).Push(gtx.Ops)
+									paint.Fill(gtx.Ops, th.Palette.Hair)
+									st.Pop()
+									return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 1)}
+								}))
+								rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									// Always render Biometric / Local passkey helper row cleanly.
+									helperSub := "Fingerprint / Touch ID helper for local hardware passkey unlock"
+									helperMeta := "Using system prompt"
+									var trailing layout.Widget
+									if st.LinuxPasskeyHelper != nil {
+										if st.LinuxPasskeyHelper.Installed {
+											helperMeta = "Installed"
+											trailing = func(gtx layout.Context) layout.Dimensions {
+												return th.Badge(gtx, "Ready", BadgeSuccess)
+											}
+										} else if st.LinuxPasskeyHelper.CanInstall {
+											helperMeta = "Not installed"
+											trailing = func(gtx layout.Context) layout.Dimensions {
+												return HardwareButton{Label: "Install", Variant: ButtonPrimary, Compact: true}.Layout(gtx, th, &v.passkeyHelperBtn)
+											}
+										} else {
+											helperMeta = "Unavailable on this system"
+										}
+									}
+									return ListRow{
+										Title:    "Local passkey helper",
+										Subtitle: helperSub,
+										Meta:     helperMeta,
+										Trailing: trailing,
+									}.Layout(gtx, th)
+								}))
+
+								return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+							})
+						})
+					}))
+
+					// App updates card.
+					children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Bottom: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							verMeta := strings.TrimSpace(upd.CurrentVersion)
+							if verMeta == "0.1.0" || verMeta == "0.0.0" {
+								verMeta = ""
+							}
+							statusText := "Not checked yet"
+							switch upd.State {
+							case "up_to_date":
+								statusText = "Up to date"
+							case "available":
+								if upd.LatestVersion != nil {
+									statusText = "Update v" + strings.TrimPrefix(*upd.LatestVersion, "v") + " available"
+								} else {
+									statusText = "Update available"
+								}
+							case "ready_to_restart":
+								statusText = "Ready to restart"
+							case "checking":
+								statusText = "Checking for updates…"
+							case "downloading", "installing":
+								statusText = "Installing update…"
+							case "unsupported":
+								statusText = "Managed by system package"
+							}
+							return SectionCard{
+								Title: "Mixtape Desktop",
+								Count: verMeta,
+								NoPad: true,
+							}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+								return ListRow{
+									Title:    "App updates",
+									Subtitle: statusText,
+									Trailing: func(gtx layout.Context) layout.Dimensions {
+										switch upd.State {
+										case "ready_to_restart":
+											return HardwareButton{Label: "Restart to update", Variant: ButtonPrimary, Compact: true}.Layout(gtx, th, &v.restartUpdateBtn)
+										case "available":
+											return HardwareButton{Label: "Update", Variant: ButtonPrimary, Compact: true}.Layout(gtx, th, &v.installUpdateBtn)
+										default:
+											return HardwareButton{Label: "Check for updates", Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &v.checkUpdateBtn)
+										}
+									},
+								}.Layout(gtx, th)
+							})
+						})
+					}))
+
+					// Collapsible Advanced / CLI commands.
+					children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return v.advancedCLI.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+							return SectionCard{}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+								return th.Text(gtx, FontMono(), unit.Sp(12), th.Palette.Muted, "mxtp status --json\nmxtp run --summary")
+							})
+						})
+					}))
+
+					return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
+				})
+			})
+		}),
+		layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+			DrawScrollbarIndicator(gtx, th, v.scroll.Position)
+			return layout.Dimensions{Size: gtx.Constraints.Max}
+		}),
+	)
+}
+
+func (v *ThisMachineView) layoutAppThemeRow(
+	gtx layout.Context,
+	th *Theme,
+	title, subtitle string,
+	st AppThemeStatusView,
+	divider bool,
+	applyBtn, removeBtn *widget.Clickable,
+) layout.Dimensions {
+	meta := appThemeSummary(st)
+	var trailing layout.Widget
+	if st.Detected {
+		trailing = func(gtx layout.Context) layout.Dimensions {
+			var btns []layout.FlexChild
+			applyLabel := "Install & apply"
+			if st.Active {
+				applyLabel = "Re-apply"
+			} else if st.Installed {
+				applyLabel = "Apply"
+			}
+			btns = append(btns, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				variant := ButtonPrimary
+				if st.Active {
+					variant = ButtonSecondary
+				}
+				return HardwareButton{Label: applyLabel, Variant: variant, Compact: true}.Layout(gtx, th, applyBtn)
+			}))
+			if st.Installed || st.Active {
+				btns = append(btns,
+					layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return HardwareButton{Label: "Remove", Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, removeBtn)
+					}),
+				)
+			}
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, btns...)
+		}
+	}
+	return ListRow{
+		Title:    title,
+		Subtitle: subtitle,
+		Meta:     meta,
+		Divider:  divider,
+		Trailing: trailing,
+	}.Layout(gtx, th)
 }
 
 func machineLEDTone(led string) LEDTone {
@@ -727,7 +1149,7 @@ func machineLEDTone(led string) LEDTone {
 	case "syncing", "waiting":
 		return LEDAccent
 	case "attention":
-		return LEDProblem
+		return LEDWarn
 	default:
 		return LEDMuted
 	}

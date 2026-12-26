@@ -1368,3 +1368,63 @@ func TestDaemonUIChildNonZeroExitLogsBoundedSanitizedStderr(t *testing.T) {
 type writerFunc func([]byte) (int, error)
 
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+func TestDaemonStopUISuppressesIntentionalTerminationErrorLog(t *testing.T) {
+	tmp, err := os.MkdirTemp("/tmp", "mt-ui-stop-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(tmp); err != nil {
+			t.Logf("cleanup %s: %v", tmp, err)
+		}
+	})
+
+	// Fake UI script sleeps until SIGTERM.
+	fakeUI := filepath.Join(tmp, "sleep-ui.sh")
+	if err := os.WriteFile(fakeUI, []byte("#!/bin/sh\nsleep 30\n"), 0o700); err != nil { // #nosec G306 -- executable test helper script
+		t.Fatal(err)
+	}
+	ipcDir := filepath.Join(tmp, "ipc")
+	if err := os.MkdirAll(ipcDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	var logMu sync.Mutex
+	var logBuf bytes.Buffer
+	d := NewDaemon(Config{
+		Home:   tmp,
+		UIBin:  fakeUI,
+		IPCDir: ipcDir,
+	})
+	d.baseEnvFn = func() []string { return []string{"PATH=" + os.Getenv("PATH"), "WAYLAND_DISPLAY=wayland-1"} }
+	d.stderrLog = writerFunc(func(p []byte) (int, error) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		return logBuf.Write(p)
+	})
+	defer d.Shutdown()
+
+	d.HandleControlCommand(control.Command{Kind: control.KindOpen, Path: "/"})
+
+	// Wait until the child is active.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		d.childMu.Lock()
+		active := d.activeCmd != nil
+		d.childMu.Unlock()
+		if active {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	d.StopUI()
+
+	logMu.Lock()
+	logged := logBuf.String()
+	logMu.Unlock()
+	if strings.Contains(logged, "UI child exited with error") {
+		t.Fatalf("StopUI() must suppress intentional termination error log, got %q", logged)
+	}
+}

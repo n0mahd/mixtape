@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,9 +15,37 @@ import (
 )
 
 const (
-	sessionCookieName  = "__Host-mixtape"
-	maxSessionFileSize = 16 * 1024
+	httpsSessionCookieName    = "__Host-mixtape"
+	loopbackSessionCookieName = "mixtape"
+	maxSessionFileSize        = 16 * 1024
 )
+
+// sessionCookieNameForOrigin returns the exact session cookie name for hubOrigin:
+//   - "__Host-mixtape" for https:// origins
+//   - "mixtape" strictly for loopback http:// origins (127.0.0.1, [::1], localhost)
+//   - ("", false) for non-loopback http:// or invalid origins (cookies refused)
+func sessionCookieNameForOrigin(hubOrigin string) (string, bool) {
+	canon, ok := policy.ParseOriginString(hubOrigin)
+	if !ok {
+		return "", false
+	}
+	u, err := url.Parse(canon)
+	if err != nil {
+		return "", false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return httpsSessionCookieName, true
+	case "http":
+		host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+		if host == "127.0.0.1" || host == "::1" || host == "localhost" {
+			return loopbackSessionCookieName, true
+		}
+		return "", false
+	default:
+		return "", false
+	}
+}
 
 // SessionStore persists the paired Hub's __Host-mixtape session cookie in a
 // 0700 directory / 0600 regular file using symlink-refusing safefs I/O.
@@ -86,6 +115,9 @@ func (s *SessionStore) Load(hubOrigin string) ([]byte, error) {
 	if !ok {
 		return nil, nil
 	}
+	if _, allowed := sessionCookieNameForOrigin(wantOrigin); !allowed {
+		return nil, nil
+	}
 	if err := safefs.CheckNoSymlinksAlong(s.dir); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, nil
@@ -134,6 +166,9 @@ func (s *SessionStore) Save(hubOrigin string, cookieVal []byte) error {
 	canonOrigin, ok := policy.ParseOriginString(hubOrigin)
 	if !ok {
 		return errors.New("nativeui: invalid hub origin for session save")
+	}
+	if _, allowed := sessionCookieNameForOrigin(canonOrigin); !allowed {
+		return errors.New("nativeui: refusing to persist session cookie for non-loopback HTTP origin")
 	}
 	trimmed := bytes.TrimSpace(cookieVal)
 	if len(trimmed) == 0 || !isSafeCookieBytes(trimmed) {

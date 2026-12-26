@@ -128,12 +128,14 @@ type IconKind uint8
 
 const (
 	IconNone IconKind = iota
+	IconBoard
 	IconMachines
 	IconAgents
 	IconRoutines
 	IconArtifacts
 	IconThisMachine
 	IconSettings
+	IconSignOut
 	IconLock
 	IconUnlock
 	IconSearch
@@ -161,6 +163,37 @@ func DrawIcon(gtx layout.Context, kind IconKind, size unit.Dp, c color.NRGBA) la
 	}
 
 	switch kind {
+	case IconBoard:
+		// Three-column kanban board frame.
+		outer := image.Rect(int(s*0.12), int(s*0.16), int(s*0.88), int(s*0.84))
+		StrokeRoundedRect(gtx.Ops, outer, 2, strokeW, c)
+		strokeCached(func(ops *op.Ops) clip.PathSpec {
+			var p clip.Path
+			p.Begin(ops)
+			p.MoveTo(f32.Pt(s*0.38, s*0.18))
+			p.LineTo(f32.Pt(s*0.38, s*0.82))
+			p.MoveTo(f32.Pt(s*0.64, s*0.18))
+			p.LineTo(f32.Pt(s*0.64, s*0.62))
+			return p.End()
+		})
+
+	case IconSignOut:
+		// Door frame + exit arrow pointing right.
+		strokeCached(func(ops *op.Ops) clip.PathSpec {
+			var p clip.Path
+			p.Begin(ops)
+			p.MoveTo(f32.Pt(s*0.52, s*0.18))
+			p.LineTo(f32.Pt(s*0.20, s*0.18))
+			p.LineTo(f32.Pt(s*0.20, s*0.82))
+			p.LineTo(f32.Pt(s*0.52, s*0.82))
+			p.MoveTo(f32.Pt(s*0.44, s*0.50))
+			p.LineTo(f32.Pt(s*0.84, s*0.50))
+			p.MoveTo(f32.Pt(s*0.66, s*0.32))
+			p.LineTo(f32.Pt(s*0.84, s*0.50))
+			p.LineTo(f32.Pt(s*0.66, s*0.68))
+			return p.End()
+		})
+
 	case IconMachines, IconThisMachine:
 		// Monitor + stand base.
 		mon := image.Rect(int(s*0.12), int(s*0.16), int(s*0.88), int(s*0.68))

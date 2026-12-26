@@ -68,6 +68,7 @@ type ChromeState struct {
 	unlockClick   widget.Clickable
 	updateClick   widget.Clickable
 	settingsClick widget.Clickable
+	signOutClick  widget.Clickable
 	themeSeg      SegmentedControl
 }
 
@@ -76,13 +77,14 @@ type ChromeCallbacks struct {
 	OnSelectSection func(NavSection)
 	OnToggleUnlock  func()
 	OnUpdate        func()
+	OnSignOut       func()
 	OnThemeMode     func(ThemeMode)
 }
 
 // DefaultNavItems returns the canonical Mixtape left rail section list.
 func DefaultNavItems(boardNeedsYou, skills, instructions, memory, hooks, mcp, machines int) []NavItem {
 	items := []NavItem{
-		{ID: NavBoard, Label: "Board", Stripe: BrandStripes[4], Badge: posCountStr(boardNeedsYou), BadgeTone: BadgeWarn},
+		{ID: NavBoard, Label: "Board", Icon: IconBoard, Badge: posCountStr(boardNeedsYou), BadgeTone: BadgeWarn},
 		{ID: NavSkills, Label: "Skills", Stripe: BrandStripes[0], Badge: posCountStr(skills), BadgeTone: BadgeNeutral},
 		{ID: NavInstructions, Label: "Instructions", Stripe: BrandStripes[1], Badge: posCountStr(instructions), BadgeTone: BadgeNeutral},
 		{ID: NavMemory, Label: "Memory", Stripe: BrandStripes[2], Badge: posCountStr(memory), BadgeTone: BadgeNeutral},
@@ -91,7 +93,6 @@ func DefaultNavItems(boardNeedsYou, skills, instructions, memory, hooks, mcp, ma
 		{ID: NavMachines, Label: "Machines", Icon: IconMachines, Badge: posCountStr(machines), BadgeTone: BadgeNeutral, Divider: true},
 		{ID: NavAgents, Label: "Agents", Icon: IconAgents},
 		{ID: NavRoutines, Label: "Routines", Icon: IconRoutines},
-		{ID: NavArtifacts, Label: "Artifacts", Icon: IconArtifacts},
 		{ID: NavThisMachine, Label: "This machine", Icon: IconThisMachine},
 	}
 	return items
@@ -112,10 +113,14 @@ func NavItemsFromShell(shell coreui.Shell) []NavItem {
 			sawSecondary = true
 			divider = len(items) > 0
 		}
+		stripe := StripeColor(n.Stripe)
+		if n.ID == "board" {
+			stripe = color.NRGBA{}
+		}
 		items = append(items, NavItem{
 			ID:        sec,
 			Label:     n.Label,
-			Stripe:    StripeColor(n.Stripe),
+			Stripe:    stripe,
 			Icon:      iconForNavID(n.ID),
 			Badge:     posCountStr(n.Count),
 			BadgeTone: badgeToneFromCore(n.BadgeTone),
@@ -133,6 +138,8 @@ func NavItemsFromShell(shell coreui.Shell) []NavItem {
 
 func iconForNavID(id string) IconKind {
 	switch id {
+	case "board":
+		return IconBoard
 	case "machines":
 		return IconMachines
 	case "agents":
@@ -207,6 +214,9 @@ func LayoutAppChrome(
 	}
 	if state.settingsClick.Clicked(gtx) && cb.OnSelectSection != nil {
 		cb.OnSelectSection(NavSettings)
+	}
+	if state.signOutClick.Clicked(gtx) && cb.OnSignOut != nil {
+		cb.OnSignOut()
 	}
 	if state.unlockClick.Clicked(gtx) && cb.OnToggleUnlock != nil {
 		cb.OnToggleUnlock()
@@ -315,57 +325,18 @@ func layoutRail(
 			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 				return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, gtx.Constraints.Min.Y)}
 			}),
-			// Bottom rail controls: Sync LED, Passkey Unlock/Lock, Update pill, Settings, Theme switch.
+			// Bottom rail controls: reserved Update slot (no vertical shift), Sync LED, Passkey Unlock/Lock, Settings, Sign out, Theme switch.
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						d := clip.Rect(image.Rect(0, 0, gtx.Constraints.Max.X, 1)).Push(gtx.Ops)
-						paint.Fill(gtx.Ops, th.Palette.NavBezel)
-						d.Pop()
-						return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 1)}
-					}),
-					layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layoutFooterKey(gtx, th, &state.syncClick, false, func(gtx layout.Context) layout.Dimensions {
-							lbl := state.Sync.Label
-							if lbl == "" {
-								lbl = "Synced"
-							}
-							return th.StatusLED(gtx, state.Sync.Tone, lbl)
-						})
-					}),
-					layout.Rigid(layout.Spacer{Height: unit.Dp(5)}.Layout),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layoutFooterKey(gtx, th, &state.unlockClick, state.EditUnlocked, func(gtx layout.Context) layout.Dimensions {
-							icon := IconLock
-							col := th.Palette.Muted
-							lbl := state.EditUnlockLabel
-							if state.EditUnlocked {
-								icon = IconUnlock
-								col = th.Palette.Live
-								if lbl == "" {
-									lbl = "Edits unlocked"
-								}
-							} else if lbl == "" {
-								lbl = "Unlock edits"
-							}
-							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return DrawIcon(gtx, icon, unit.Dp(12), col)
-								}),
-								layout.Rigid(layout.Spacer{Width: unit.Dp(7)}.Layout),
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return th.Text(gtx, FontUIMedium(), unit.Sp(12), th.Palette.Ink, lbl)
-								}),
-							)
-						})
-					}),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						// Reserve a fixed height slot above the footer divider so async update
+						// availability never shifts the footer controls vertically.
+						slotH := gtx.Dp(unit.Dp(35))
 						if state.UpdateAvailable == "" {
-							return layout.Dimensions{}
+							return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, slotH)}
 						}
-						return layout.Inset{Top: unit.Dp(5)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return layoutFooterKey(gtx, th, &state.updateClick, false, func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Bottom: unit.Dp(5)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layoutFooterKey(gtx, th, &state.updateClick, false, color.NRGBA{}, func(gtx layout.Context) layout.Dimensions {
 								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 										return DrawIcon(gtx, IconUpdate, unit.Dp(12), th.Palette.Accent)
@@ -378,18 +349,87 @@ func layoutRail(
 							})
 						})
 					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						d := clip.Rect(image.Rect(0, 0, gtx.Constraints.Max.X, 1)).Push(gtx.Ops)
+						paint.Fill(gtx.Ops, th.Palette.NavBezel)
+						d.Pop()
+						return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 1)}
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layoutFooterKey(gtx, th, &state.syncClick, false, color.NRGBA{}, func(gtx layout.Context) layout.Dimensions {
+							lbl := state.Sync.Label
+							if lbl == "" {
+								lbl = "Synced"
+							}
+							return th.StatusLED(gtx, state.Sync.Tone, lbl)
+						})
+					}),
 					layout.Rigid(layout.Spacer{Height: unit.Dp(5)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layoutFooterKey(gtx, th, &state.settingsClick, state.ActiveSection == NavSettings, func(gtx layout.Context) layout.Dimensions {
+						// Render unlocked state as a beveled clickable keycap with a live border
+						// and lock icon so users can tell at a glance it is clickable to lock edits.
+						borderAccent := color.NRGBA{}
+						if state.EditUnlocked {
+							borderAccent = th.Palette.LiveBorder
+						}
+						return layoutFooterKey(gtx, th, &state.unlockClick, false, borderAccent, func(gtx layout.Context) layout.Dimensions {
+							icon := IconLock
+							col := th.Palette.Muted
+							lbl := state.EditUnlockLabel
+							if state.EditUnlocked {
+								col = th.Palette.Live
+								if lbl == "" {
+									lbl = "Edits unlocked"
+								}
+							} else if lbl == "" {
+								lbl = "Unlock editing"
+							}
 							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return DrawIcon(gtx, IconSettings, unit.Dp(12), th.Palette.Muted)
+									return DrawIcon(gtx, icon, unit.Dp(12), col)
+								}),
+								layout.Rigid(layout.Spacer{Width: unit.Dp(7)}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return th.Text(gtx, FontUIMedium(), unit.Sp(12), th.Palette.Ink, lbl)
+								}),
+							)
+						})
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(5)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layoutFooterKey(gtx, th, &state.settingsClick, state.ActiveSection == NavSettings, color.NRGBA{}, func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									col := th.Palette.Muted
+									if state.ActiveSection == NavSettings {
+										col = th.Palette.Ink
+									}
+									return DrawIcon(gtx, IconSettings, unit.Dp(12), col)
 								}),
 								layout.Rigid(layout.Spacer{Width: unit.Dp(7)}.Layout),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									return th.Text(gtx, FontUIMedium(), unit.Sp(12), th.Palette.Ink, "Settings")
 								}),
 							)
+						})
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if cb.OnSignOut == nil {
+							return layout.Dimensions{}
+						}
+						return layout.Inset{Top: unit.Dp(5)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layoutFooterKey(gtx, th, &state.signOutClick, false, color.NRGBA{}, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return DrawIcon(gtx, IconSignOut, unit.Dp(12), th.Palette.Muted)
+									}),
+									layout.Rigid(layout.Spacer{Width: unit.Dp(7)}.Layout),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return th.Text(gtx, FontUIMedium(), unit.Sp(12), th.Palette.InkSoft, "Sign out")
+									}),
+								)
+							})
 						})
 					}),
 					layout.Rigid(layout.Spacer{Height: unit.Dp(7)}.Layout),
@@ -436,7 +476,18 @@ func layoutNavKey(gtx layout.Context, th *Theme, item NavItem, active bool, clk 
 			FillVerticalGradient(gtx.Ops, face, rad, th.Palette.KeyBgTop, th.Palette.KeyBgBottom)
 			DrawTopBevel(gtx.Ops, face, rad, th.Palette.KeyHighlight)
 		}
-		StrokeRoundedRect(gtx.Ops, face, rad, 1, th.Palette.KeyBorder)
+		borderCol := th.Palette.KeyBorder
+		if active {
+			accentBar := item.Stripe
+			if accentBar.A == 0 {
+				accentBar = th.Palette.Accent
+			}
+			barW := gtx.Dp(unit.Dp(3))
+			barRect := image.Rect(1, yOff+3, 1+barW, h+yOff-3)
+			FillRoundedRect(gtx.Ops, barRect, 2, accentBar)
+			borderCol = withAlpha(accentBar, 0x99)
+		}
+		StrokeRoundedRect(gtx.Ops, face, rad, 1, borderCol)
 
 		st := op.Offset(image.Pt(0, yOff)).Push(gtx.Ops)
 		inner := gtx
@@ -478,13 +529,13 @@ func layoutNavKey(gtx layout.Context, th *Theme, item NavItem, active bool, clk 
 	})
 }
 
-func layoutFooterKey(gtx layout.Context, th *Theme, clk *widget.Clickable, active bool, body layout.Widget) layout.Dimensions {
+func layoutFooterKey(gtx layout.Context, th *Theme, clk *widget.Clickable, active bool, borderOverride color.NRGBA, body layout.Widget) layout.Dimensions {
 	pressed := active || clk.Pressed()
 	return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		w := gtx.Constraints.Max.X
 		h := gtx.Dp(unit.Dp(28))
 		rad := gtx.Dp(unit.Dp(4))
-		extrude := gtx.Dp(unit.Dp(1))
+		extrude := gtx.Dp(unit.Dp(2))
 		yOff := 0
 		if pressed {
 			yOff = gtx.Dp(unit.Dp(1))
@@ -499,7 +550,16 @@ func layoutFooterKey(gtx layout.Context, th *Theme, clk *widget.Clickable, activ
 			FillVerticalGradient(gtx.Ops, face, rad, th.Palette.KeyBgTop, th.Palette.KeyBgBottom)
 			DrawTopBevel(gtx.Ops, face, rad, th.Palette.KeyHighlight)
 		}
-		StrokeRoundedRect(gtx.Ops, face, rad, 1, th.Palette.KeyBorder)
+		borderCol := th.Palette.KeyBorder
+		if borderOverride.A > 0 {
+			borderCol = borderOverride
+		} else if active {
+			barW := gtx.Dp(unit.Dp(3))
+			barRect := image.Rect(1, yOff+3, 1+barW, h+yOff-3)
+			FillRoundedRect(gtx.Ops, barRect, 2, th.Palette.Accent)
+			borderCol = withAlpha(th.Palette.Accent, 0x99)
+		}
+		StrokeRoundedRect(gtx.Ops, face, rad, 1, borderCol)
 
 		st := op.Offset(image.Pt(0, yOff)).Push(gtx.Ops)
 		inner := gtx

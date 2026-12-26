@@ -6,14 +6,24 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"image"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"gioui.org/f32"
+	"gioui.org/io/input"
+	"gioui.org/io/pointer"
+	"gioui.org/layout"
+	"gioui.org/op"
+	"gioui.org/unit"
+	"gioui.org/widget"
 
 	coreui "github.com/n0mahd/mixtape/internal/core/ui"
 )
@@ -175,11 +185,11 @@ func TestHubClientAuthUnlockActionAndSSE(t *testing.T) {
 			})
 		case "/auth/app/poll":
 			signedIn.Store(true)
-			w.Header().Set("Set-Cookie", "__Host-mixtape=live-sess-abc; Path=/; HttpOnly; SameSite=Strict")
+			w.Header().Set("Set-Cookie", "mixtape=live-sess-abc; Path=/; HttpOnly; SameSite=Lax")
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]string{"next": "/skills"})
 		case "/api/ui/screen":
-			if !signedIn.Load() || !strings.Contains(r.Header.Get("Cookie"), "__Host-mixtape=live-sess-abc") {
+			if !signedIn.Load() || !strings.Contains(r.Header.Get("Cookie"), "mixtape=live-sess-abc") {
 				w.WriteHeader(http.StatusUnauthorized)
 				_ = json.NewEncoder(w).Encode(map[string]string{"error": "sign_in_required"})
 				return
@@ -608,4 +618,343 @@ func TestExecuteMutationRejectedGrantDoesNotLoopAndWipesSecret(t *testing.T) {
 		t.Fatalf("case 3 unexpected calls: action=%d confirmStart=%d", actionCalls.Load(), confirmStartCalls.Load())
 	}
 	assertAllZero(t, "sec3", sec3)
+}
+
+func TestSessionCookieNameForOriginAndNonLoopbackRefusal(t *testing.T) {
+	cases := []struct {
+		origin   string
+		wantName string
+		wantOK   bool
+	}{
+		{"https://hub.example.ts.net:7443", "__Host-mixtape", true},
+		{"https://127.0.0.1:7443", "__Host-mixtape", true},
+		{"http://127.0.0.1:7443", "mixtape", true},
+		{"http://[::1]:7443", "mixtape", true},
+		{"http://localhost:7443", "mixtape", true},
+		{"http://localhost.evil.com:7443", "", false},
+		{"http://127.0.0.1.evil.com:7443", "", false},
+		{"http://10.0.0.5:7443", "", false},
+		{"http://hub.example.com:7443", "", false},
+	}
+	for _, tc := range cases {
+		gotName, gotOK := sessionCookieNameForOrigin(tc.origin)
+		if gotName != tc.wantName || gotOK != tc.wantOK {
+			t.Errorf("sessionCookieNameForOrigin(%q) = (%q, %v), want (%q, %v)", tc.origin, gotName, gotOK, tc.wantName, tc.wantOK)
+		}
+	}
+
+	// SessionStore must refuse persisting cookies on non-loopback HTTP.
+	tmp := t.TempDir()
+	st, err := NewSessionStore(filepath.Join(tmp, "sess"), tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saveErr := st.Save("http://10.0.0.5:7443", []byte("tok-123456")); saveErr == nil {
+		t.Fatal("SessionStore.Save accepted non-loopback HTTP origin, want error")
+	}
+	if saveErr := st.Save("http://127.0.0.1:7443", []byte("tok-loopback")); saveErr != nil {
+		t.Fatalf("SessionStore.Save loopback HTTP failed: %v", saveErr)
+	}
+	got, err := st.Load("http://127.0.0.1:7443")
+	if err != nil || string(got) != "tok-loopback" {
+		t.Fatalf("SessionStore.Load loopback HTTP = (%q, %v), want tok-loopback", got, err)
+	}
+	clear(got)
+
+	// HubClient on HTTPS must use __Host-mixtape and ignore plain mixtape=.
+	httpsClient, err := NewHubClient("https://hub.example.ts.net:7443", "c1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer httpsClient.Close()
+	if httpsClient.cookieName != "__Host-mixtape" {
+		t.Fatalf("httpsClient.cookieName = %q, want __Host-mixtape", httpsClient.cookieName)
+	}
+	if httpsClient.http.Transport == httpsClient.sseHTTP.Transport {
+		t.Fatal("sseHTTP must use a separate cloned http.Transport from http")
+	}
+
+	// HubClient on non-loopback HTTP must refuse cookies completely.
+	badHTTPClient, err := NewHubClient("http://10.0.0.5:7443", "c1", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer badHTTPClient.Close()
+	badHTTPClient.setCookieBytes([]byte("should-not-stick"))
+	if badHTTPClient.HasSession() {
+		t.Fatal("non-loopback HTTP HubClient must refuse storing cookies")
+	}
+}
+
+func TestScreenRendererScreenSeqUpdatesSegmentedSameSecond(t *testing.T) {
+	sr := &ScreenRenderer{}
+	ts := int64(1700000000)
+
+	makeSettings := func(val string) coreui.Screen {
+		return coreui.Screen{
+			Route:           "/settings",
+			Kind:            "settings",
+			Title:           "Settings",
+			GeneratedAtUnix: ts,
+			Sections: []coreui.Section{
+				{
+					ID:    "passkey-window",
+					Title: "Passkey verification window",
+					Form: &coreui.Form{
+						ID: "passkey-window",
+						Fields: []coreui.Field{
+							{
+								Name:  "ttl_secs",
+								Label: "Window",
+								Kind:  coreui.FieldSegmented,
+								Value: val,
+								Options: []coreui.FieldOption{
+									{Value: "0", Label: "Always ask"},
+									{Value: "3600", Label: "1 hour"},
+									{Value: "86400", Label: "24 hours"},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	// Frame-0 local cache arrives with ttl_secs=0 ("Always ask").
+	sr.ScreenSeq = 1
+	sr.ResetForScreen(makeSettings("0"))
+	if got := sr.segments["passkey-window:ttl_secs"].Selected; got != 0 {
+		t.Fatalf("initial selected = %d, want 0", got)
+	}
+
+	// Same-second live Hub screen arrives with ttl_secs=86400 ("24 hours") and bumped ScreenSeq.
+	sr.ScreenSeq = 2
+	sr.ResetForScreen(makeSettings("86400"))
+	if got := sr.segments["passkey-window:ttl_secs"].Selected; got != 2 {
+		t.Fatalf("after live same-second refresh selected = %d, want 2", got)
+	}
+}
+
+func TestShouldReloadForSSEGen(t *testing.T) {
+	var lastGen int64
+	if shouldReloadForSSEGen(&lastGen, 0) {
+		t.Fatal("gen=0 must be ignored")
+	}
+	if shouldReloadForSSEGen(&lastGen, 5) {
+		t.Fatal("initial handshake gen=5 must record lastGen without triggering reload")
+	}
+	if lastGen != 5 {
+		t.Fatalf("lastGen = %d, want 5", lastGen)
+	}
+	if shouldReloadForSSEGen(&lastGen, 5) {
+		t.Fatal("duplicate gen=5 must be ignored")
+	}
+	if shouldReloadForSSEGen(&lastGen, 4) {
+		t.Fatal("stale gen=4 must be ignored")
+	}
+	if !shouldReloadForSSEGen(&lastGen, 6) {
+		t.Fatal("newer gen=6 must trigger reload")
+	}
+	if lastGen != 6 {
+		t.Fatalf("lastGen = %d, want 6", lastGen)
+	}
+}
+
+func TestDarkPaletteNoOliveWashAndBackgroundSyncSummary(t *testing.T) {
+	if dark := DarkPalette(); dark.Wash.A != 0 {
+		t.Fatalf("DarkPalette().Wash.A = %d, want 0 (no olive-brown wash)", dark.Wash.A)
+	}
+	if lbl, attn := backgroundSyncSummary("missing", "missing"); lbl != "Background sync not installed" || !attn {
+		t.Fatalf("backgroundSyncSummary(missing, missing) = (%q, %v)", lbl, attn)
+	}
+	if lbl, attn := backgroundSyncSummary("active", "active"); lbl != "Active" || attn {
+		t.Fatalf("backgroundSyncSummary(active, active) = (%q, %v)", lbl, attn)
+	}
+}
+
+type fakeDaemonIPC struct {
+	mu      sync.Mutex
+	calls   []fakeIPCCall
+	onCall  func(method string, params json.RawMessage) (json.RawMessage, error)
+	consent chan fakeIPCCall
+}
+
+type fakeIPCCall struct {
+	method string
+	params json.RawMessage
+}
+
+func (f *fakeDaemonIPC) Call(method, _ string, params json.RawMessage) (json.RawMessage, error) {
+	c := fakeIPCCall{method: method, params: append(json.RawMessage(nil), params...)}
+	f.mu.Lock()
+	f.calls = append(f.calls, c)
+	f.mu.Unlock()
+	if method == "set_cookie_consent" && f.consent != nil {
+		f.consent <- c
+	}
+	if f.onCall != nil {
+		return f.onCall(method, params)
+	}
+	return json.RawMessage(`{"ok":true}`), nil
+}
+
+func TestThisMachineCookiePillSwitchDispatchesIPC(t *testing.T) {
+	var curStatus MachineStatusView
+	curStatus.Paired = true
+	curStatus.MachineName = "test-box"
+	curStatus.HubHost = "hub.example.ts.net"
+	curStatus.Cookies.Source = false
+	curStatus.Cookies.Sink = true
+
+	var stMu sync.Mutex
+	ipc := &fakeDaemonIPC{consent: make(chan fakeIPCCall, 4)}
+	ipc.onCall = func(method string, params json.RawMessage) (json.RawMessage, error) {
+		stMu.Lock()
+		defer stMu.Unlock()
+		switch method {
+		case "set_cookie_consent":
+			var p struct {
+				Role    string `json:"role"`
+				Enabled bool   `json:"enabled"`
+			}
+			if err := json.Unmarshal(params, &p); err == nil {
+				switch p.Role {
+				case "source":
+					curStatus.Cookies.Source = p.Enabled
+				case "sink":
+					curStatus.Cookies.Sink = p.Enabled
+				}
+			}
+			return json.RawMessage(`{"ok":true}`), nil
+		case "get_status":
+			return json.Marshal(curStatus)
+		default:
+			return json.RawMessage(`{}`), nil
+		}
+	}
+
+	view := NewThisMachineView(ipc, "https://hub.example.ts.net:7443/_desktop/this-machine", "https://hub.example.ts.net:7443/_desktop/update", false, nil)
+	view.SetDemoStatus(curStatus, DesktopUpdateStatus{State: "up_to_date"})
+
+	shaper, err := NewShaper()
+	if err != nil {
+		t.Fatalf("NewShaper: %v", err)
+	}
+	th := NewTheme(shaper, false)
+	var router input.Router
+	var ops op.Ops
+	viewport := image.Pt(1024, 2400)
+	render := func() {
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Constraints: layout.Exact(viewport),
+			Source:      router.Source(),
+		}
+		view.Layout(gtx, th)
+		router.Frame(&ops)
+	}
+
+	// Initial frame registers hit areas.
+	render()
+
+	// Helper to locate a PillSwitch hit area via pointer hover.
+	locateSwitch := func(b *widget.Bool, name string) f32.Point {
+		t.Helper()
+		for y := 200; y < viewport.Y; y += 8 {
+			pt := f32.Pt(60, float32(y))
+			router.Queue(pointer.Event{
+				Kind:     pointer.Move,
+				Source:   pointer.Mouse,
+				Position: pt,
+			})
+			render()
+			if b.Hovered() {
+				return pt
+			}
+		}
+		t.Fatalf("failed to locate %s PillSwitch", name)
+		return f32.Point{}
+	}
+
+	srcPt := locateSwitch(&view.cookieSrcToggle, "cookieSrcToggle")
+
+	waitIdle := func() {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			view.mu.RLock()
+			busy := view.busyMsg
+			view.mu.RUnlock()
+			if busy == "" {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatal("timed out waiting for ThisMachineView IPC to finish")
+	}
+
+	// Click Source toggle: false -> true.
+	router.Queue(
+		pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: srcPt},
+		pointer.Event{Kind: pointer.Release, Source: pointer.Mouse, Position: srcPt},
+	)
+	render()
+	if !view.cookieSrcToggle.Value {
+		t.Fatal("cookieSrcToggle snapped back to false on click frame")
+	}
+	select {
+	case c := <-ipc.consent:
+		var got struct {
+			Role    string `json:"role"`
+			Enabled bool   `json:"enabled"`
+		}
+		if err := json.Unmarshal(c.params, &got); err != nil {
+			t.Fatalf("unmarshal source params: %v", err)
+		}
+		if got.Role != "source" || !got.Enabled {
+			t.Fatalf("source set_cookie_consent = %+v, want {Role:source Enabled:true}", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for source set_cookie_consent IPC")
+	}
+	waitIdle()
+	// Intermediate frame must not snap back before/after refresh.
+	render()
+	if !view.cookieSrcToggle.Value {
+		t.Fatal("cookieSrcToggle snapped back after refresh")
+	}
+
+	// Re-locate Sink toggle after feedback banner appears, then click: true -> false.
+	sinkPt := locateSwitch(&view.cookieSinkToggle, "cookieSinkToggle")
+	router.Queue(
+		pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: sinkPt},
+		pointer.Event{Kind: pointer.Release, Source: pointer.Mouse, Position: sinkPt},
+	)
+	render()
+	if view.cookieSinkToggle.Value {
+		t.Fatal("cookieSinkToggle snapped back to true on click frame")
+	}
+	select {
+	case c := <-ipc.consent:
+		var got struct {
+			Role    string `json:"role"`
+			Enabled bool   `json:"enabled"`
+		}
+		if err := json.Unmarshal(c.params, &got); err != nil {
+			t.Fatalf("unmarshal sink params: %v", err)
+		}
+		if got.Role != "sink" || got.Enabled {
+			t.Fatalf("sink set_cookie_consent = %+v, want {Role:sink Enabled:false}", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for sink set_cookie_consent IPC")
+	}
+	waitIdle()
+	render()
+	if view.cookieSinkToggle.Value {
+		t.Fatal("cookieSinkToggle snapped back after refresh")
+	}
 }
