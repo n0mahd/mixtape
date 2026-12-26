@@ -1,48 +1,50 @@
 # Mixtape Desktop (`desktop/`)
 
-Mixtape Desktop is a two-process Go desktop app hosting the paired hub inside a single `"hub"` webview — including the native `/_desktop/this-machine` Hub tab (`internal/webviews/templates/desktop_this_machine.html`, `static/this-machine.js`) wired to a strictly origin/path-scoped `window.__MIXTAPE_DESKTOP__` IPC bridge — plus unpaired onboarding & offline fallback (`desktop/ui/`), a system tray icon with close-to-tray lifecycle, and a single-instance Unix `control.sock`.
+Mixtape Desktop is a two-process Pure-Go Gio native desktop app (`mixtape-desktop` resident daemon + disposable `mixtape-desktop-ui` Gio UI child; zero WebKit, zero GTK3, zero `WKWebView`) rendering all 14 Mixtape surfaces natively via shared `internal/core/ui` + `internal/ui` + Hub `/api/ui/*`, with instant frame-0 local cache, live Hub `/api/ui/screen` & `/api/ui/action` + `/ui/events` SSE sync, a native `/_desktop/this-machine` view, a system tray with close-to-tray + reopen lifecycle, and a single-instance Unix `control.sock`.
 
 ## Sub-features
-- **Single `"hub"` webview & native `/_desktop/this-machine` tab** (`desktop/cmd/mixtape-desktop-ui/main.go`, `desktop/internal/webview/`):
-  - Cold launch into the paired Hub (`"hub"`) or unpaired onboarding / Hub Setup Wizard (`desktop/ui/`). The retired dual-webview docked `"main"` pane is gone: `"This machine"` now renders natively inside the Hub rail and content area at `/_desktop/this-machine`.
-  - `ACTIVE_CLIENT_ID` tracks and refreshes the appended `MixtapeClient/<id>` product token on the constant `MixtapeDesktop/2` User-Agent (deferring webview recreation via `wait_for_post_pair_settlement` / `preserve_busy_hub_webview` so active passkey ceremonies and `SignInSync` settlement are never interrupted).
-- **App themes, overlay toggles, in-app updates & Linux Polkit helper (on `/_desktop/this-machine`)**:
-  - Calm **App updates** card (`#app-updates`, supporting `#app-updates` hash focus/highlight without clipping the masthead): shows current `Mixtape Desktop vX.Y.Z` status, quiet **Check now**, primary **Update**, and **Restart to update** (zero GitHub/Release notes links; collapsed **Advanced** CLI fallback only when externally managed).
-  - Unified bottom-left sidebar update button & popover (`#rail-update`, `#rail-update-btn`, `#rail-update-pop` in `base.html`/`mixtape.js`): replaces the legacy **This machine** rail dot; queries `window.__MIXTAPE_DESKTOP__.getUpdateStatus()` + `GET /updates/status` once on load on non-artifact paired Hub pages; 100% hidden when up to date; clicking **Restart to update** invokes `restartToUpdate()` directly from any page.
-  - Compact plain update strip (`#app-updates-bar`) in unpaired/offline `desktop/ui/` wired to `invoke("get_update_status" | "check_for_updates" | "install_app_update" | "restart_to_update")` and `"update-status-changed"` / `"focus-app-updates"` Desktop IPC events (zero GitHub/Release notes links).
-  - One-click **App themes** switches for `herdr-desktop` (Herdr Look + Tactile Studio Light/Dark themes) and `t3` (T3 Code dual-mode `mixtape.json` theme), including `Auto / Light / Dark` mode toggles, `Add to picker`, and `Remove`.
-  - One-click **Work Board remote replies** toggle (`set_board_remote_actions` → `mxtp board remote-actions enable|disable` + best-effort `mxtp board sync`), plus `#work-board` hash-focus mode (`#tm-back-board`, `#tm-focus-bar-board`) with graceful CLI fallback on older Desktop binaries.
-  - One-click **Herdr Desktop overlay** (`mxtp herdr-overlay`) and **T3 Code overlay** (`mxtp t3-overlay`) enable/disable/status toggles, plus `#browser-signins` hash-focus mode (`#tm-back-cookies`, `#tm-focus-bar`) and the unpaired local-Hub banner (`#tm-unpaired-banner` / `connect_local_hub`, which disables local controls when `paired === false`).
-  - Linux Polkit Fingerprint / Touch ID helper setup (`desktop/internal/passkey/linux_helper.go`, `desktop/cmd/mixtape-passkey-helper/`), uniquely allowed on both `/_desktop/this-machine` and `/settings`.
-- **Zero-terminal macOS & Linux Hub Setup Wizard (`desktop/internal/app/setup.go`, `desktop/internal/app/install.go`)**:
-  - Guided local Hub setup with 3 reach modes: **Tailscale**, **Cloudflare Tunnel**, and **This computer only (local)** (`http://localhost:7443`), plus paired-machine onboarding and native `dev.mxtp.hub.plist` / systemd user-service management.
-- **Local-Hub auto-pair, unpaired guard & startup auto-heal**:
-  - Unpaired guard & `connect_local_hub` detect and connect an already-running local hub cleanly.
-  - Post-passkey auto-pair pairs the local machine automatically after first-run passkey enrolment.
-  - Startup auto-heal (`StartupPlan`) reconciles stale services, missing local pairings, or offline transitions on cold launch.
-- **Single-instance Unix control socket & CLI args** (`$XDG_RUNTIME_DIR/mixtape-desktop.sock`, fallback `${XDG_STATE_HOME:-$HOME/.local/state}/mixtape-desktop/control.sock`): handles `open /`, `open /_desktop/this-machine`, `open /cookies`, `open /skills`, `pair mixtape://pair?...`, and startup CLI args (`--open-path <path>`, `mixtape://pair?...`).
-- **Tray Home/Reload recovery, updates, close-to-tray & automatic stuck-document escape**:
-  - Tray menu exposes **Open Mixtape**, **Home** (paired-only; forces `"hub"` to `/`), **Reload** (paired-only; native `wv.reload()` on hub origin or `/` if drifted off-origin), **This machine**, **Check for updates…** (or **Update available** / **Restart to finish update**; opens `/_desktop/this-machine#app-updates` when paired or emits `focus-app-updates` to `"main"` when unpaired), **Open Mixtape in browser**, **Sync now / Syncing…**, and **Quit Mixtape**.
-  - Closing the OS window hides it while keeping the tray process alive. Unhiding an existing `"hub"` with no explicit target (`Open Mixtape`, macOS Dock reopen, or `control.sock` `open` / `open /`) runs `plan_existing_hub_recovery`: it preserves healthy routes, `/setup/<token>`, `/a...`, `/s...`, and active passkey ceremonies (`__MIXTAPE_PASSKEY_BUSY__`), while automatically recovering off-origin/`about:blank` or non-HTML/broken-DOM documents back to `/`. Only tray **Home** forces `/` unconditionally.
-- **Chromeless keyboard navigation (`desktop/ui/passkey-bridge.js`)**: on the paired Hub origin, `Cmd/Ctrl+R` and `F5` reload globally; `Alt+ArrowLeft` / `Cmd+[` navigate back and `Alt+Home` navigates to `/` (both skipped when focus is inside `<input>`, `<textarea>`, `<select>`, or `contenteditable`).
-- **Native passkey prompt & Apple HIG icon**: native Touch ID / platform passkey integration (`desktop/internal/passkey/store.go`, `desktop/internal/passkey/prompt.go`, `desktop/internal/passkey/darwin_touchid.go`), Linux Polkit helper (`desktop/internal/passkey/linux_helper.go`), and crisp `1024px` Apple HIG macOS icon for Dock / Cmd+Tab.
+- **Pure-Go Gio Native UI & shared `internal/core/ui` + `internal/ui` (`desktop/cmd/mixtape-desktop-ui/`, `desktop/internal/nativeui/`)**:
+  - Instant frame-0 local cache (`LocalCache` + `ui.BuildLocalScreen`) paired with live Hub JSON screen loading (`GET /api/ui/screen`), masked CSRF (`GET /api/ui/csrf`), mutations (`POST /api/ui/action`), and live SSE refresh (`GET /ui/events`).
+  - Unified passkey sign-in (`/auth/app/start` → `/auth/app/approve/{id}` → `/auth/app/poll`) and sensitive-action confirmation (`/auth/app/confirm/start` → `/auth/app/confirm/poll`), persisting the session cookie in `0600` `session.json` inside a `0700` state directory via symlink-refusing `safefs` I/O.
+  - Zero WebKit, zero GTK3, zero `WKWebView` linked in either binary (`ldd` on Linux, `otool -L` on macOS).
+  - Native Tactile Studio Light (`#F5F2EB`) and Dark (`#0D0C10`) themes with embedded `Alfa Slab One`, `Inter`, and `IBM Plex Mono` fonts.
+- **Native `/_desktop/this-machine` view (`desktop/internal/nativeui/this_machine.go`)**:
+  - Machine sync status, one-click Sync now, App updates card (Check now, Update, Restart to update), App themes (`herdr-desktop`, `t3` Auto/Light/Dark), Work Board remote actions toggle, Herdr Desktop & T3 Code overlay toggles, Cookie Sync readiness, and Linux Polkit Fingerprint / Touch ID helper setup (`desktop/cmd/mixtape-passkey-helper/`).
+  - Unpaired onboarding & 3-mode Hub Setup Wizard (`desktop/internal/app/setup.go`, `desktop/internal/app/install.go`): Tailscale, Cloudflare Tunnel, and Local (`http://localhost:7443`), plus local-Hub auto-pair and startup auto-heal.
+- **Resident daemon, single-instance `control.sock` & close-to-tray lifecycle (`desktop/cmd/mixtape-desktop/`, `desktop/internal/app/`, `desktop/internal/control/`, `desktop/internal/tray/`)**:
+  - Resident daemon binds `$XDG_RUNTIME_DIR/mixtape-desktop.sock` (fallback `${XDG_STATE_HOME:-$HOME/.local/state}/mixtape-desktop/control.sock`) with peer-UID checks, handling `open /<safe-path>`, `pair mixtape://pair?...`, and allowlisted Linux display-env handoff.
+  - Closing the OS window exits the disposable `mixtape-desktop-ui` child cleanly so the OS kernel immediately reclaims UI/GPU RAM while the resident `mixtape-desktop` daemon stays alive in the tray and respawns `mixtape-desktop-ui` on `open /` or tray reopen.
 
 ## How to get to it (user POV)
-- Launch `mixtape-desktop` from the app launcher or freshly built Go binary (`target/debug/mixtape-desktop`, built from `desktop/cmd/mixtape-desktop` alongside `desktop/cmd/mixtape-desktop-ui`).
-- Click **"This machine"** in the Hub rail (`/_desktop/this-machine`) to manage sync, App themes (`herdr-desktop`, `t3`), Herdr/T3 overlay toggles, and Cookie Sync readiness, or click **"Open Hub"** from the T3 Code / Herdr overlay (which drives `control.sock`).
+- Launch `mixtape-desktop` from the app launcher or freshly built Go binary (`target/debug/mixtape-desktop` alongside `target/debug/mixtape-desktop-ui`).
+- Navigate across all 14 surfaces in the native Tactile Studio left rail (including **"This machine"** at `/_desktop/this-machine`), or trigger navigation via `control.sock` (for example from the T3 Code / Herdr overlay **"Open Hub"** action).
 - Close the window to tray and reopen from the tray menu or `control.sock`.
 
 ## Real-target verification (mandatory gate)
-Unit tests (`(cd desktop && go test -race -count=1 ./...)`) NEVER satisfy `$verify` on their own. Follow `## Desktop & Overlay Visual Verification` in `../SKILL.md`:
+**Go unit tests and offscreen widget renders (`(cd desktop && go test -race -count=1 ./...)`, `render_test.go`, or toy demo structs) NEVER satisfy `$verify` or merge proof.**
 
-1. Build the real Go binaries (`mkdir -p target/debug && (cd desktop && go build -o ../target/debug/mixtape-desktop ./cmd/mixtape-desktop && go build -o ../target/debug/mixtape-desktop-ui ./cmd/mixtape-desktop-ui)`, which embeds `desktop/ui/` directly) and launch `target/debug/mixtape-desktop` on a real display (local Wayland/Hyprland preserving `WAYLAND_DISPLAY`, `HYPRLAND_INSTANCE_SIGNATURE`, `XDG_RUNTIME_DIR`; macOS Aqua session; or a linked desktop host).
-2. Drive every affected path via `control.sock` (`open /`, `open /_desktop/this-machine`, `open /cookies`, etc.), verify close-to-tray + reopen (stuck-document escape preserves healthy routes on `open /` while recovering broken/off-origin documents to `/`), test tray **Reload** and **Home** recovery items, and verify chromeless keyboard shortcuts (`Cmd/Ctrl+R`, `F5`, `Alt+ArrowLeft`/`Cmd+[`, `Alt+Home`, plus editable-field guard).
-3. Capture exact window PNGs via `hyprctl clients -j` + `grim -g` (Linux) or `screencapture -l` (macOS) covering cold launch, native `/_desktop/this-machine` (App themes Auto/Light/Dark/Add-to-picker/Remove + Herdr/T3 overlay toggles), Hub Setup Wizard / unpaired onboarding when touched, Light & Dark themes, and post-tray reopen.
-4. Open and visually inspect **every** PNG with `read_file` confirming zero clipped borders, flush Hub rail alignment, correct active rail highlight, crisp `1024px` icon rendering (when icon assets change), correct Light & Dark colors, legible webfonts, and zero console/runtime errors in `desktop.log`.
-5. Stop only the spawned process via its saved `desktop.pid`.
+Use `.agents/skills/verify/bin/verify-desktop` as the primary verification command on both headless Linux / CI and macOS:
+
+```sh
+# Headless Linux / CI (isolated Hyprland + isolated control-mixtape Hub + real Gio binaries):
+.agents/skills/verify/bin/verify-desktop --run-id "desktop-$(date +%s)" --mode linux-headless
+
+# Active Linux Wayland/Hyprland desktop (isolated Hub + HOME + control.sock):
+.agents/skills/verify/bin/verify-desktop --run-id "desktop-$(date +%s)" --mode linux-live
+
+# macOS Aqua session (CGO_ENABLED=1 binaries + screencapture -l + otool -L + vmmap):
+.agents/skills/verify/bin/verify-desktop --run-id "desktop-$(date +%s)" --mode macos
+```
+
+What `verify-desktop` enforces end to end:
+1. Launches an isolated `control-mixtape` Hub world (`--run-id <run-id>-hub`), pairs an isolated `HOME` via real `mxtp pair` + `mxtp run`, and authenticates through the real `/auth/app/start` → virtual passkey approve → `/auth/app/poll` flow.
+2. Builds real `mixtape-desktop` and `mixtape-desktop-ui` binaries and verifies zero WebKit / GTK3 dynamic links (`ldd` / `otool -L`).
+3. Drives routes over the isolated `control.sock`, verifies real HTTP `200` `/api/ui/screen` responses from Hub, captures real compositor/window PNGs (`grim -g` on Linux, `screencapture -l` on macOS) in Light & Dark plus signed-out onboarding, and rejects blank/solid-color PNGs via pixel-variance checks.
+4. Verifies close-to-tray + reopen (window close → UI child exits cleanly while daemon stays alive → `control.sock` `open /` respawns UI → captures `reopen-<theme>.png`), records `smaps_rollup` PSS/RSS (Linux) or `vmmap --summary` `phys_footprint` (macOS), and cleans up every spawned PID while preserving `target/verify/<run-id>/evidence/desktop/*.png` and `summary.json`.
+5. **Independent reviewer inspection:** Both the implementer and the reviewer **MUST** independently open and inspect the preserved `target/verify/<run-id>/evidence/desktop/*.png` files via `read_file` before marking a PR Ready or merging.
 
 ## Gotchas
-- Build both `mixtape-desktop` and `mixtape-desktop-ui` from `desktop/` (embedded `desktop/ui/` assets are compiled in directly).
-- The `window.__MIXTAPE_DESKTOP__` IPC bridge is strictly origin- and path-scoped: write actions (including `checkForUpdates`, `installAppUpdate`, and `restartToUpdate`) are restricted to the paired Hub's `/_desktop/this-machine` (and `install_linux_passkey_helper` on `/_desktop/this-machine` and `/settings`); other non-artifact paired Hub pages receive ONLY read-only `getUpdateStatus()`; and untrusted artifact/preview paths (`/a/...`, `/s/...`, `/board/preview/...`) and other origins receive zero Desktop IPC capabilities. Test that no untrusted path or origin receives Desktop IPC capabilities.
-- Verify close-to-tray + `open /` (recovery/preserve) + tray **Home**/**Reload** + `open /_desktop/this-machine` after any window/visibility change so GTK3/Wayland or macOS window restoration never shows a blank view or stuck document.
-- **Headless fallback:** If no graphical display and no linked desktop host is reachable, report `UNVERIFIED (no display)` and keep the PR in draft — never mark visually verified.
+- Build both `mixtape-desktop` (`CGO_ENABLED=0` on Linux, `CGO_ENABLED=1` on macOS) and `mixtape-desktop-ui` (`CGO_ENABLED=1`, adding `-tags novulkan` on Linux when Vulkan headers are absent).
+- Never pass a long `XDG_RUNTIME_DIR` to isolated Hyprland: Unix socket paths are limited to 108 bytes, so `verify-desktop` places its isolated runtime directory under `/tmp/mvd-*/r`.
+- Local HTTP Hub cookie mismatch: `internal/hubapi/state.go` uses cookie name `mixtape` (not `__Host-mixtape`) on `http://localhost:*`, while `desktop/internal/nativeui/hubclient.go` currently sends `__Host-mixtape`. `verify-desktop` detects and records `local_http_cookie_mismatch_detected` in `summary.json` while bridging the local loopback telemetry proxy so live `/api/ui/screen` responses can still be verified end to end.
+- **Headless / missing-host fallback:** On Linux hosts with Hyprland + `grim` installed, `--mode linux-headless` runs real-binary visual verification directly without a physical monitor. If a host lacks both an active display and headless Hyprland/macOS Aqua, report `UNVERIFIED (no display)` and keep the PR in draft — never substitute unit-test renders.
