@@ -6,9 +6,10 @@ package webview
 #cgo CFLAGS: -x objective-c -fobjc-arc
 #cgo LDFLAGS: -framework Cocoa
 
+#include <stdint.h>
 #include <stdlib.h>
 
-extern void mixtape_prompt_cocoa_submit_done(int ok, const char *errUTF8);
+extern void mixtape_prompt_cocoa_submit_done(int ok, const char *errUTF8, uint64_t gen);
 extern void mixtape_prompt_cocoa_focus(void);
 extern void mixtape_prompt_cocoa_close(void);
 extern int  mixtape_run_passkey_prompt_cocoa(const char *windowTitleUTF8,
@@ -28,7 +29,8 @@ extern int  mixtape_run_passkey_prompt_cocoa(const char *windowTitleUTF8,
                                              int minWidth,
                                              int minHeight,
                                              int nonResizable,
-                                             int alwaysOnTop);
+                                             int alwaysOnTop,
+                                             uint64_t gen);
 */
 import "C"
 
@@ -37,21 +39,14 @@ import (
 	"os/signal"
 	"runtime"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
 )
 
-type activePromptState struct {
-	cfg            PasskeyPromptConfig
-	requireConfirm bool
-	submitted      atomic.Bool
-}
-
 var (
 	promptMu    sync.RWMutex
-	promptState *activePromptState
+	promptState *promptSubmitter
 )
 
 //export goPasskeyPromptSubmit
@@ -75,11 +70,18 @@ func goPasskeyPromptSubmit(pinPtr *C.char, pinLen C.int, confirmPtr *C.char, con
 		confirmBytes = C.GoBytes(unsafe.Pointer(confirmPtr), confirmLen)
 	}
 
-	errMsg, focusTarget := validatePasskeyPromptInput(pinBytes, confirmBytes, st.requireConfirm)
-	clear(confirmBytes)
-	if errMsg != "" {
-		clear(pinBytes)
-		if outErr != nil {
+	gen := st.gen
+	errMsg, focusTarget, started := st.startSubmit(pinBytes, confirmBytes, func(ok bool, msg string) {
+		if ok {
+			C.mixtape_prompt_cocoa_submit_done(1, nil, C.uint64_t(gen))
+			return
+		}
+		cErr := C.CString(msg)
+		defer C.free(unsafe.Pointer(cErr))
+		C.mixtape_prompt_cocoa_submit_done(0, cErr, C.uint64_t(gen))
+	})
+	if !started {
+		if outErr != nil && errMsg != "" {
 			*outErr = C.CString(errMsg)
 		}
 		if outFocus != nil {
@@ -87,27 +89,6 @@ func goPasskeyPromptSubmit(pinPtr *C.char, pinLen C.int, confirmPtr *C.char, con
 		}
 		return 0
 	}
-
-	if st.cfg.OnSubmit == nil {
-		clear(pinBytes)
-		if outErr != nil {
-			*outErr = C.CString("Passkey submit handler unavailable.")
-		}
-		return 0
-	}
-
-	go func(pin []byte, submitFn func([]byte) error) {
-		defer clear(pin)
-		err := submitFn(pin)
-		if err != nil {
-			cErr := C.CString(err.Error())
-			defer C.free(unsafe.Pointer(cErr))
-			C.mixtape_prompt_cocoa_submit_done(0, cErr)
-			return
-		}
-		st.submitted.Store(true)
-		C.mixtape_prompt_cocoa_submit_done(1, nil)
-	}(pinBytes, st.cfg.OnSubmit)
 	return 1
 }
 
@@ -136,10 +117,7 @@ func RunPasskeyPrompt(cfg PasskeyPromptConfig) error {
 	}
 	view := buildPasskeyPromptView(cfg.Title, info, fetchErr)
 
-	st := &activePromptState{
-		cfg:            cfg,
-		requireConfirm: view.ShowConfirm,
-	}
+	st := newPromptSubmitter(cfg, view.ShowConfirm)
 	promptMu.Lock()
 	promptState = st
 	promptMu.Unlock()
@@ -224,10 +202,9 @@ func RunPasskeyPrompt(cfg PasskeyPromptConfig) error {
 		C.int(cfg.Width), C.int(cfg.Height),
 		C.int(cfg.MinWidth), C.int(cfg.MinHeight),
 		C.int(nonRes), C.int(topMost),
+		C.uint64_t(st.gen),
 	)
 
-	if !st.submitted.Load() && cfg.OnCancel != nil {
-		cfg.OnCancel()
-	}
+	st.finish()
 	return nil
 }

@@ -765,7 +765,7 @@ func (d *Daemon) ensureMainUIServer() (*ui.Server, error) {
 	if d.mainUIServer != nil {
 		return d.mainUIServer, nil
 	}
-	srv, err := ui.Start(false)
+	srv, err := ui.Start()
 	if err != nil {
 		return nil, err
 	}

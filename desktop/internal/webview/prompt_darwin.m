@@ -1,6 +1,7 @@
 //go:build darwin && cgo
 
 #import <Cocoa/Cocoa.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -14,6 +15,14 @@ static void prompt_cocoa_volatile_zero(void *ptr, size_t len) {
     while (len--) {
         *p++ = 0;
     }
+}
+
+static NSString *prompt_cocoa_utf8(const char *s, NSString *fallback) {
+    if (s == NULL) {
+        return fallback;
+    }
+    NSString *str = [NSString stringWithUTF8String:s];
+    return str != nil ? str : fallback;
 }
 
 static void prompt_cocoa_activate_app(void) {
@@ -37,6 +46,8 @@ static void prompt_cocoa_activate_app(void) {
 @property (assign) BOOL requireConfirm;
 @property (assign) BOOL busy;
 @property (assign) BOOL closing;
+@property (assign) BOOL forceClose;
+@property (assign) uint64_t generation;
 - (void)clearSecretFields;
 - (void)showInlineError:(NSString *)message;
 - (void)clearInlineError;
@@ -104,11 +115,20 @@ static MixtapePasskeyPromptController *g_prompt_ctrl = nil;
         return;
     }
     self.closing = YES;
+    self.forceClose = YES;
     [self clearSecretFields];
     if (self.panel != nil) {
         [self.panel close];
     }
     [self stopRunLoop];
+}
+
+- (BOOL)windowShouldClose:(NSWindow *)sender {
+    (void)sender;
+    if (self.busy && !self.forceClose) {
+        return NO;
+    }
+    return YES;
 }
 
 - (void)windowWillClose:(NSNotification *)notification {
@@ -147,36 +167,49 @@ static MixtapePasskeyPromptController *g_prompt_ctrl = nil;
     }
     [self clearInlineError];
 
-    NSString *pinStr = self.pinField.stringValue ?: @"";
-    const char *pinUTF8 = [pinStr UTF8String];
-    size_t pinLen = pinUTF8 != NULL ? strlen(pinUTF8) : 0;
-    char *pinCopy = (char *)malloc(pinLen + 1);
-    if (pinCopy == NULL) {
-        [self showInlineError:@"Out of memory."];
-        return;
-    }
-    if (pinLen > 0 && pinUTF8 != NULL) {
-        memcpy(pinCopy, pinUTF8, pinLen);
-    }
-    pinCopy[pinLen] = '\0';
-
+    char *pinCopy = NULL;
+    size_t pinLen = 0;
     char *confirmCopy = NULL;
     size_t confirmLen = 0;
-    if (self.confirmField != nil && self.requireConfirm) {
-        NSString *cStr = self.confirmField.stringValue ?: @"";
-        const char *cUTF8 = [cStr UTF8String];
-        confirmLen = cUTF8 != NULL ? strlen(cUTF8) : 0;
-        confirmCopy = (char *)malloc(confirmLen + 1);
-        if (confirmCopy == NULL) {
+    BOOL oom = NO;
+
+    @autoreleasepool {
+        NSString *pinStr = self.pinField.stringValue ?: @"";
+        const char *pinUTF8 = [pinStr UTF8String];
+        pinLen = pinUTF8 != NULL ? strlen(pinUTF8) : 0;
+        pinCopy = (char *)malloc(pinLen + 1);
+        if (pinCopy == NULL) {
+            oom = YES;
+        } else {
+            if (pinLen > 0 && pinUTF8 != NULL) {
+                memcpy(pinCopy, pinUTF8, pinLen);
+            }
+            pinCopy[pinLen] = '\0';
+        }
+
+        if (!oom && self.confirmField != nil && self.requireConfirm) {
+            NSString *cStr = self.confirmField.stringValue ?: @"";
+            const char *cUTF8 = [cStr UTF8String];
+            confirmLen = cUTF8 != NULL ? strlen(cUTF8) : 0;
+            confirmCopy = (char *)malloc(confirmLen + 1);
+            if (confirmCopy == NULL) {
+                oom = YES;
+            } else {
+                if (confirmLen > 0 && cUTF8 != NULL) {
+                    memcpy(confirmCopy, cUTF8, confirmLen);
+                }
+                confirmCopy[confirmLen] = '\0';
+            }
+        }
+    }
+
+    if (oom) {
+        if (pinCopy != NULL) {
             prompt_cocoa_volatile_zero(pinCopy, pinLen + 1);
             free(pinCopy);
-            [self showInlineError:@"Out of memory."];
-            return;
         }
-        if (confirmLen > 0 && cUTF8 != NULL) {
-            memcpy(confirmCopy, cUTF8, confirmLen);
-        }
-        confirmCopy[confirmLen] = '\0';
+        [self showInlineError:@"Out of memory."];
+        return;
     }
 
     char *errMsg = NULL;
@@ -203,7 +236,7 @@ static MixtapePasskeyPromptController *g_prompt_ctrl = nil;
         self.submitButton.enabled = YES;
         self.cancelButton.enabled = YES;
         if (errMsg != NULL) {
-            NSString *msg = [NSString stringWithUTF8String:errMsg];
+            NSString *msg = prompt_cocoa_utf8(errMsg, @"Invalid input.");
             free(errMsg);
             [self showInlineError:msg];
         }
@@ -237,12 +270,12 @@ static MixtapePasskeyPromptController *g_prompt_ctrl = nil;
 
 @end
 
-void mixtape_prompt_cocoa_submit_done(int ok, const char *errUTF8) {
+void mixtape_prompt_cocoa_submit_done(int ok, const char *errUTF8, uint64_t gen) {
     @autoreleasepool {
-        NSString *errStr = (errUTF8 != NULL && errUTF8[0] != '\0') ? [NSString stringWithUTF8String:errUTF8] : nil;
+        NSString *errStr = (errUTF8 != NULL && errUTF8[0] != '\0') ? prompt_cocoa_utf8(errUTF8, @"Unlock failed.") : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
             @autoreleasepool {
-                if (g_prompt_ctrl != nil) {
+                if (g_prompt_ctrl != nil && g_prompt_ctrl.generation == gen) {
                     [g_prompt_ctrl applySubmitResultOK:(ok != 0) errorMessage:errStr];
                 }
             }
@@ -269,6 +302,7 @@ void mixtape_prompt_cocoa_close(void) {
         dispatch_async(dispatch_get_main_queue(), ^{
             @autoreleasepool {
                 if (g_prompt_ctrl != nil) {
+                    g_prompt_ctrl.forceClose = YES;
                     [g_prompt_ctrl closePanelAndTerminate];
                 } else if (NSApp != nil) {
                     [NSApp stop:nil];
@@ -295,7 +329,8 @@ int mixtape_run_passkey_prompt_cocoa(const char *windowTitleUTF8,
                                      int minWidth,
                                      int minHeight,
                                      int nonResizable,
-                                     int alwaysOnTop) {
+                                     int alwaysOnTop,
+                                     uint64_t gen) {
     @autoreleasepool {
         NSURLCache *zeroCache = nil;
         if (@available(macOS 10.15, *)) {
@@ -313,6 +348,7 @@ int mixtape_run_passkey_prompt_cocoa(const char *windowTitleUTF8,
 
         g_prompt_ctrl = [[MixtapePasskeyPromptController alloc] init];
         g_prompt_ctrl.requireConfirm = (showConfirm != 0);
+        g_prompt_ctrl.generation = gen;
         [NSApp setDelegate:g_prompt_ctrl];
 
         NSRect frame = NSMakeRect(0, 0, width, height);
@@ -324,7 +360,8 @@ int mixtape_run_passkey_prompt_cocoa(const char *windowTitleUTF8,
                                                     styleMask:style
                                                       backing:NSBackingStoreBuffered
                                                         defer:NO];
-        panel.title = windowTitleUTF8 != NULL ? [NSString stringWithUTF8String:windowTitleUTF8] : @"Mixtape · Passkey";
+        panel.releasedWhenClosed = NO;
+        panel.title = prompt_cocoa_utf8(windowTitleUTF8, @"Mixtape · Passkey");
         panel.minSize = NSMakeSize(minWidth, minHeight);
         if (alwaysOnTop) {
             panel.level = NSFloatingWindowLevel;
@@ -354,31 +391,33 @@ int mixtape_run_passkey_prompt_cocoa(const char *windowTitleUTF8,
         NSView *content = panel.contentView;
         NSMutableArray<NSView *> *rows = [NSMutableArray array];
 
-        NSString *headingStr = headingUTF8 != NULL ? [NSString stringWithUTF8String:headingUTF8] : @"Verify Mixtape passkey";
+        NSString *headingStr = prompt_cocoa_utf8(headingUTF8, @"Verify Mixtape passkey");
         NSTextField *titleLbl = [NSTextField wrappingLabelWithString:headingStr];
         titleLbl.font = [NSFont systemFontOfSize:15 weight:NSFontWeightSemibold];
         titleLbl.textColor = inkColor;
         [rows addObject:titleLbl];
 
-        NSString *ledeStr = ledeUTF8 != NULL ? [NSString stringWithUTF8String:ledeUTF8] : @"";
+        NSString *ledeStr = prompt_cocoa_utf8(ledeUTF8, @"");
         NSTextField *ledeLbl = [NSTextField wrappingLabelWithString:ledeStr];
         ledeLbl.font = [NSFont systemFontOfSize:13 weight:NSFontWeightRegular];
         ledeLbl.textColor = mutedColor;
         [rows addObject:ledeLbl];
 
         if (originLineUTF8 != NULL && originLineUTF8[0] != '\0') {
-            NSString *originStr = [NSString stringWithUTF8String:originLineUTF8];
-            NSTextField *originLbl = [NSTextField wrappingLabelWithString:originStr];
-            if (@available(macOS 10.15, *)) {
-                originLbl.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular];
-            } else {
-                originLbl.font = [NSFont userFixedPitchFontOfSize:12];
+            NSString *originStr = prompt_cocoa_utf8(originLineUTF8, @"");
+            if (originStr.length > 0) {
+                NSTextField *originLbl = [NSTextField wrappingLabelWithString:originStr];
+                if (@available(macOS 10.15, *)) {
+                    originLbl.font = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightRegular];
+                } else {
+                    originLbl.font = [NSFont userFixedPitchFontOfSize:12];
+                }
+                originLbl.textColor = inkColor;
+                [rows addObject:originLbl];
             }
-            originLbl.textColor = inkColor;
-            [rows addObject:originLbl];
         }
 
-        NSString *pinLblStr = pinLabelUTF8 != NULL ? [NSString stringWithUTF8String:pinLabelUTF8] : @"Unlock PIN or passphrase";
+        NSString *pinLblStr = prompt_cocoa_utf8(pinLabelUTF8, @"Unlock PIN or passphrase");
         NSTextField *pinLbl = [NSTextField labelWithString:pinLblStr];
         pinLbl.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
         pinLbl.textColor = inkColor;
@@ -392,7 +431,7 @@ int mixtape_run_passkey_prompt_cocoa(const char *windowTitleUTF8,
 
         NSSecureTextField *confirmField = nil;
         if (showConfirm) {
-            NSString *cLblStr = confirmLabelUTF8 != NULL ? [NSString stringWithUTF8String:confirmLabelUTF8] : @"Confirm PIN or passphrase";
+            NSString *cLblStr = prompt_cocoa_utf8(confirmLabelUTF8, @"Confirm PIN or passphrase");
             NSTextField *cLbl = [NSTextField labelWithString:cLblStr];
             cLbl.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
             cLbl.textColor = inkColor;
@@ -410,24 +449,30 @@ int mixtape_run_passkey_prompt_cocoa(const char *windowTitleUTF8,
         errLbl.textColor = problemColor;
         errLbl.hidden = YES;
         if (initialErrorUTF8 != NULL && initialErrorUTF8[0] != '\0') {
-            errLbl.stringValue = [NSString stringWithUTF8String:initialErrorUTF8];
-            errLbl.hidden = NO;
+            NSString *initErrStr = prompt_cocoa_utf8(initialErrorUTF8, @"");
+            if (initErrStr.length > 0) {
+                errLbl.stringValue = initErrStr;
+                errLbl.hidden = NO;
+            }
         }
         [rows addObject:errLbl];
 
         if (helperHintUTF8 != NULL && helperHintUTF8[0] != '\0') {
-            NSTextField *hintLbl = [NSTextField wrappingLabelWithString:[NSString stringWithUTF8String:helperHintUTF8]];
-            hintLbl.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
-            hintLbl.textColor = mutedColor;
-            [rows addObject:hintLbl];
+            NSString *hintStr = prompt_cocoa_utf8(helperHintUTF8, @"");
+            if (hintStr.length > 0) {
+                NSTextField *hintLbl = [NSTextField wrappingLabelWithString:hintStr];
+                hintLbl.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular];
+                hintLbl.textColor = mutedColor;
+                [rows addObject:hintLbl];
+            }
         }
 
-        NSString *cancelTitle = cancelLabelUTF8 != NULL ? [NSString stringWithUTF8String:cancelLabelUTF8] : @"Cancel";
+        NSString *cancelTitle = prompt_cocoa_utf8(cancelLabelUTF8, @"Cancel");
         NSButton *cancelBtn = [NSButton buttonWithTitle:cancelTitle target:g_prompt_ctrl action:@selector(onCancelClicked:)];
         cancelBtn.bezelStyle = NSBezelStyleRounded;
         cancelBtn.keyEquivalent = @"\033";
 
-        NSString *submitTitle = submitLabelUTF8 != NULL ? [NSString stringWithUTF8String:submitLabelUTF8] : @"Continue";
+        NSString *submitTitle = prompt_cocoa_utf8(submitLabelUTF8, @"Continue");
         NSButton *submitBtn = [NSButton buttonWithTitle:submitTitle target:g_prompt_ctrl action:@selector(onSubmitClicked:)];
         submitBtn.bezelStyle = NSBezelStyleRounded;
         submitBtn.keyEquivalent = @"\r";
@@ -470,6 +515,12 @@ int mixtape_run_passkey_prompt_cocoa(const char *windowTitleUTF8,
         [NSApp run];
 
         [g_prompt_ctrl clearSecretFields];
+        pinField.delegate = nil;
+        if (confirmField != nil) {
+            confirmField.delegate = nil;
+        }
+        panel.delegate = nil;
+        [NSApp setDelegate:nil];
         g_prompt_ctrl = nil;
     }
     return 0;

@@ -10,8 +10,8 @@ import (
 
 func TestEmbeddedUIServerHeadersAndIsolation(t *testing.T) {
 	ctx := context.Background()
-	mainHandler := NewHandler(false)
-	for _, path := range []string{"/", "/index.html", "/app.css", "/app.js", "/theme.js", "/mark.svg", "/passkey-prompt.html", "/passkey-prompt.js"} {
+	mainHandler := NewHandler()
+	for _, path := range []string{"/", "/index.html", "/app.css", "/app.js", "/theme.js", "/mark.svg"} {
 		req := httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil)
 		rec := httptest.NewRecorder()
 		mainHandler.ServeHTTP(rec, req)
@@ -37,27 +37,21 @@ func TestEmbeddedUIServerHeadersAndIsolation(t *testing.T) {
 		t.Fatalf("POST /index.html = %d, want 405", postRec.Code)
 	}
 
-	// promptOnly server blocks onboarding index.html & app.js while serving passkey-prompt.html.
-	promptHandler := NewHandler(true)
-	for _, blocked := range []string{"/", "/index.html", "/app.js"} {
+	// Removed legacy WebView passkey-prompt assets must return 404 (PIN modal is 100% native OS).
+	for _, removed := range []string{"/passkey-prompt.html", "/passkey-prompt.js"} {
 		rec := httptest.NewRecorder()
-		promptHandler.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, blocked, nil))
+		mainHandler.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, removed, nil))
 		if rec.Code != http.StatusNotFound {
-			t.Fatalf("promptOnly GET %s = %d, want 404", blocked, rec.Code)
+			t.Fatalf("GET removed asset %s = %d, want 404", removed, rec.Code)
 		}
-	}
-	rec := httptest.NewRecorder()
-	promptHandler.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/passkey-prompt.html", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("promptOnly GET /passkey-prompt.html = %d, want 200", rec.Code)
 	}
 }
 
 func TestEmbeddedUIServerHostPinning(t *testing.T) {
 	ctx := context.Background()
-	srv, err := Start(false)
+	srv, err := Start()
 	if err != nil {
-		t.Fatalf("Start(false) failed: %v", err)
+		t.Fatalf("Start() failed: %v", err)
 	}
 	t.Cleanup(func() {
 		if closeErr := srv.Close(); closeErr != nil {
@@ -106,7 +100,7 @@ func TestEmbeddedUIServerHostPinning(t *testing.T) {
 func TestMainRailMatchesLiveHubOrder(t *testing.T) {
 	ctx := context.Background()
 	rec := httptest.NewRecorder()
-	NewHandler(false).ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/index.html", nil))
+	NewHandler().ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/index.html", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /index.html = %d, want 200", rec.Code)
 	}
@@ -140,7 +134,7 @@ func TestMainRailMatchesLiveHubOrder(t *testing.T) {
 func TestAppJSInitialHashFocusAppUpdates(t *testing.T) {
 	ctx := context.Background()
 	rec := httptest.NewRecorder()
-	NewHandler(false).ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/app.js", nil))
+	NewHandler().ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/app.js", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("GET /app.js = %d, want 200", rec.Code)
 	}

@@ -14,9 +14,13 @@ func TestMarshalPINPayloadMatchesJSON(t *testing.T) {
 		"123456",
 		`p@ss"w\ord` + "\t\n\r\b\f\x01",
 		"αβγδεζ-passphrase",
+		`""""""""""""\\\\\\\\\\\\` + "\x00\x01\x02\x03\x04\x1f\t\n\r\b\f" + "🔑🔐日本語-passphrase",
 	}
 	for _, tc := range cases {
 		raw := marshalPINPayload([]byte(tc))
+		if cap(raw) != len(raw) {
+			t.Fatalf("marshalPINPayload(%q) reallocated or over-allocated: len=%d cap=%d (want cap==len for zero heap copies)", tc, len(raw), cap(raw))
+		}
 		var decoded struct {
 			PIN string `json:"pin"`
 		}
@@ -25,6 +29,12 @@ func TestMarshalPINPayloadMatchesJSON(t *testing.T) {
 		}
 		if decoded.PIN != tc {
 			t.Fatalf("decoded PIN = %q, want %q", decoded.PIN, tc)
+		}
+		clear(raw)
+		for i, b := range raw {
+			if b != 0 {
+				t.Fatalf("clear(raw) left non-zero byte at %d: %d", i, b)
+			}
 		}
 	}
 }

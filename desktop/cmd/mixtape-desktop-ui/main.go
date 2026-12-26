@@ -15,8 +15,10 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 
 	"github.com/n0mahd/mixtape/desktop/internal/ipc"
 	"github.com/n0mahd/mixtape/desktop/internal/localui"
@@ -24,6 +26,12 @@ import (
 	"github.com/n0mahd/mixtape/desktop/internal/webview"
 	"github.com/n0mahd/mixtape/internal/webviews"
 )
+
+func init() {
+	// Lock the main goroutine to OS thread 0 so macOS AppKit / Cocoa run loop always
+	// executes on the primary OS thread (matching mixtape-desktop).
+	runtime.LockOSThread()
+}
 
 func main() {
 	os.Exit(run())
@@ -149,13 +157,23 @@ func run() int {
 	}
 
 	subCtx, subCancel := context.WithCancel(context.Background())
-	defer subCancel()
+	var subWG sync.WaitGroup
+	defer func() {
+		subCancel()
+		subWG.Wait()
+	}()
 
 	if reach != nil {
-		go reach.Start(subCtx)
+		subWG.Add(1)
+		go func() {
+			defer subWG.Done()
+			reach.Start(subCtx)
+		}()
 	}
 
+	subWG.Add(1)
 	go func() {
+		defer subWG.Done()
 		if subErr := client.Subscribe(subCtx, ctrl.handleControlEvent); subErr != nil {
 			_ = subErr
 		}
@@ -250,11 +268,29 @@ func resolvePasskeyPromptPageURL(cfg ipc.Bootstrap) string {
 }
 
 // marshalPINPayload encodes {"pin":"..."} directly from raw UTF-8 PIN bytes into a
-// zeroable byte slice without creating an intermediate Go string copy of the PIN.
+// zeroable byte slice sized to the exact encoded length so append never reallocates or
+// leaves an un-wiped prefix copy on the Go heap.
 func marshalPINPayload(pin []byte) []byte {
-	const hexDigits = "0123456789abcdef"
-	buf := make([]byte, 0, len(pin)+16)
-	buf = append(buf, `{"pin":"`...)
+	const (
+		hexDigits = "0123456789abcdef"
+		prefix    = `{"pin":"`
+		suffix    = `"}`
+	)
+	exactLen := len(prefix) + len(suffix)
+	for _, b := range pin {
+		switch b {
+		case '"', '\\', '\b', '\f', '\n', '\r', '\t':
+			exactLen += 2
+		default:
+			if b < 0x20 {
+				exactLen += 6
+			} else {
+				exactLen++
+			}
+		}
+	}
+	buf := make([]byte, 0, exactLen)
+	buf = append(buf, prefix...)
 	for _, b := range pin {
 		switch b {
 		case '"':
@@ -279,7 +315,7 @@ func marshalPINPayload(pin []byte) []byte {
 			}
 		}
 	}
-	buf = append(buf, `"}`...)
+	buf = append(buf, suffix...)
 	return buf
 }
 
@@ -287,8 +323,14 @@ func runNativePasskeyPrompt(cfg ipc.Bootstrap, client *ipc.Client) int {
 	promptPageURL := resolvePasskeyPromptPageURL(cfg)
 
 	subCtx, subCancel := context.WithCancel(context.Background())
-	defer subCancel()
+	var subWG sync.WaitGroup
+	defer func() {
+		subCancel()
+		subWG.Wait()
+	}()
+	subWG.Add(1)
 	go func() {
+		defer subWG.Done()
 		if subErr := client.Subscribe(subCtx, func(ev ipc.ControlEvent) {
 			switch ev.Kind {
 			case ipc.EventFocus:

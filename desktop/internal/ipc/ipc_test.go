@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -469,5 +470,66 @@ func TestRegisterLocalOriginForbiddenInModeMain(t *testing.T) {
 	}
 	if resp, rErr := client.CallRaw(RegisterLocalOriginMethod, "", raw); rErr == nil || resp.OK || resp.Code != "security_error" {
 		t.Fatalf("register_local_origin in ModeMain = (%+v, %v), want security_error", resp, rErr)
+	}
+}
+
+func TestClientConcurrentCallSubscribeAndCloseRace(t *testing.T) {
+	const mainOrigin = "http://127.0.0.1:1"
+	const promptURL = mainOrigin + "/passkey-prompt.html"
+
+	tmp := shortTempDir(t)
+	ipcDir := filepath.Join(tmp, "ipc")
+	srv, token, err := NewServerWithConfig(ServerConfig{
+		SocketDir:  ipcDir,
+		Mode:       policy.ModePasskeyPrompt,
+		MainOrigin: mainOrigin,
+		Handler: func(_, _ string, _ json.RawMessage) (any, error) {
+			return map[string]bool{"ok": true}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServerWithConfig: %v", err)
+	}
+	defer closeQuiet(srv)
+
+	for i := range 12 {
+		client := NewClient(Bootstrap{
+			IPCSocket:  srv.SocketPath(),
+			Token:      token,
+			WindowMode: policy.ModePasskeyPrompt,
+			MainOrigin: mainOrigin,
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			if subErr := client.Subscribe(ctx, func(ControlEvent) {}); subErr != nil {
+				_ = subErr
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				if _, callErr := client.CallRaw("passkey_prompt_info", promptURL, nil); callErr != nil {
+					_ = callErr
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			time.Sleep(time.Duration(i%3) * time.Millisecond)
+			client.Close()
+			cancel()
+		}()
+		wg.Wait()
+
+		if _, callErr := client.CallRaw("passkey_prompt_info", promptURL, nil); callErr == nil {
+			t.Fatalf("iter %d: CallRaw succeeded after Close, want error", i)
+		}
+		if subErr := client.Subscribe(context.Background(), nil); subErr == nil {
+			t.Fatalf("iter %d: Subscribe succeeded after Close, want error", i)
+		}
 	}
 }

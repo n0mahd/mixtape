@@ -5,6 +5,8 @@ package webview
 import (
 	"crypto/subtle"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 )
 
@@ -141,4 +143,65 @@ func validatePasskeyPromptInput(pin, confirm []byte, requireConfirm bool) (strin
 		return "PIN entries do not match.", promptFocusConfirm
 	}
 	return "", promptFocusNone
+}
+
+var nextPromptGen atomic.Uint64
+
+// promptSubmitter coordinates validation, background OnSubmit execution, PIN zeroing,
+// and shutdown synchronization so EventClose / SIGTERM never races an in-flight submit
+// or fires OnCancel before OnSubmit has finished.
+type promptSubmitter struct {
+	cfg            PasskeyPromptConfig
+	requireConfirm bool
+	gen            uint64
+	submitted      atomic.Bool
+	closed         atomic.Bool
+	submitWG       sync.WaitGroup
+}
+
+func newPromptSubmitter(cfg PasskeyPromptConfig, requireConfirm bool) *promptSubmitter {
+	return &promptSubmitter{
+		cfg:            cfg,
+		requireConfirm: requireConfirm,
+		gen:            nextPromptGen.Add(1),
+	}
+}
+
+func (s *promptSubmitter) startSubmit(pinBytes, confirmBytes []byte, notifyDone func(ok bool, errMsg string)) (string, promptFocusTarget, bool) {
+	errMsg, focusTarget := validatePasskeyPromptInput(pinBytes, confirmBytes, s.requireConfirm)
+	clear(confirmBytes)
+	if errMsg != "" {
+		clear(pinBytes)
+		return errMsg, focusTarget, false
+	}
+	if s.cfg.OnSubmit == nil {
+		clear(pinBytes)
+		return "Passkey submit handler unavailable.", promptFocusNone, false
+	}
+
+	s.submitWG.Add(1)
+	go func(pin []byte, submitFn func([]byte) error) {
+		defer s.submitWG.Done()
+		defer clear(pin)
+		err := submitFn(pin)
+		if err != nil {
+			if !s.closed.Load() && notifyDone != nil {
+				notifyDone(false, err.Error())
+			}
+			return
+		}
+		s.submitted.Store(true)
+		if !s.closed.Load() && notifyDone != nil {
+			notifyDone(true, "")
+		}
+	}(pinBytes, s.cfg.OnSubmit)
+	return "", promptFocusNone, true
+}
+
+func (s *promptSubmitter) finish() {
+	s.closed.Store(true)
+	s.submitWG.Wait()
+	if !s.submitted.Load() && s.cfg.OnCancel != nil {
+		s.cfg.OnCancel()
+	}
 }

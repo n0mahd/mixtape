@@ -5,6 +5,7 @@ package webview
 /*
 #cgo pkg-config: gtk+-3.0
 
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <signal.h>
@@ -22,6 +23,8 @@ static GtkWidget *g_prompt_cancel_btn    = NULL;
 static GtkWidget *g_prompt_submit_btn    = NULL;
 static gboolean   g_prompt_busy          = FALSE;
 static gboolean   g_prompt_closing       = FALSE;
+static gboolean   g_prompt_force_close   = FALSE;
+static uint64_t   g_prompt_gen           = 0;
 
 static void prompt_volatile_zero(void *ptr, size_t len) {
     if (ptr == NULL || len == 0) {
@@ -39,14 +42,17 @@ static void prompt_wipe_entry(GtkWidget *entry) {
     }
     GtkEntryBuffer *buf = gtk_entry_get_buffer(GTK_ENTRY(entry));
     if (buf != NULL) {
-        guint nchars = gtk_entry_buffer_get_length(buf);
-        if (nchars > 0) {
-            gchar *overwrite = (gchar *)g_malloc(nchars + 1);
+        gsize nbytes = gtk_entry_buffer_get_bytes(buf);
+        if (nbytes > 0) {
+            if (nbytes > (gsize)G_MAXINT - 1) {
+                nbytes = (gsize)G_MAXINT - 1;
+            }
+            gchar *overwrite = (gchar *)g_malloc(nbytes + 1);
             if (overwrite != NULL) {
-                memset(overwrite, '0', nchars);
-                overwrite[nchars] = '\0';
-                gtk_entry_buffer_set_text(buf, overwrite, (gint)nchars);
-                prompt_volatile_zero(overwrite, nchars);
+                memset(overwrite, '0', nbytes);
+                overwrite[nbytes] = '\0';
+                gtk_entry_buffer_set_text(buf, overwrite, (gint)nbytes);
+                prompt_volatile_zero(overwrite, nbytes);
                 g_free(overwrite);
             }
             gtk_entry_buffer_delete_text(buf, 0, -1);
@@ -114,8 +120,21 @@ static void on_prompt_destroy(GtkWidget *widget, gpointer user_data) {
     }
 }
 
-static gboolean on_prompt_signal_quit(gpointer user_data) {
+static gboolean on_prompt_delete_event(GtkWidget *widget, GdkEvent *event, gpointer user_data) {
+    (void)widget;
+    (void)event;
     (void)user_data;
+    if (g_prompt_busy && !g_prompt_force_close) {
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static gboolean on_prompt_signal_quit(gpointer user_data) {
+    if (user_data != NULL) {
+        *(guint *)user_data = 0;
+    }
+    g_prompt_force_close = TRUE;
     prompt_request_destroy();
     return G_SOURCE_REMOVE;
 }
@@ -217,8 +236,9 @@ static void on_prompt_submit_triggered(GtkWidget *widget, gpointer user_data) {
 }
 
 typedef struct {
-    int   ok;
-    char *err_msg;
+    int      ok;
+    char    *err_msg;
+    uint64_t gen;
 } prompt_submit_result_t;
 
 static gboolean idle_prompt_submit_done(gpointer data) {
@@ -226,15 +246,18 @@ static gboolean idle_prompt_submit_done(gpointer data) {
     if (res == NULL) {
         return G_SOURCE_REMOVE;
     }
-    if (res->ok) {
-        g_prompt_busy = FALSE;
-        prompt_request_destroy();
-    } else if (!g_prompt_closing) {
-        g_prompt_busy = FALSE;
-        prompt_set_buttons_sensitive(TRUE);
-        prompt_show_error(res->err_msg != NULL ? res->err_msg : "Unlock failed.");
-        if (g_prompt_pin_entry != NULL) {
-            gtk_widget_grab_focus(g_prompt_pin_entry);
+    if (res->gen == g_prompt_gen) {
+        if (res->ok) {
+            g_prompt_busy = FALSE;
+            g_prompt_force_close = TRUE;
+            prompt_request_destroy();
+        } else if (!g_prompt_closing) {
+            g_prompt_busy = FALSE;
+            prompt_set_buttons_sensitive(TRUE);
+            prompt_show_error(res->err_msg != NULL ? res->err_msg : "Unlock failed.");
+            if (g_prompt_pin_entry != NULL) {
+                gtk_widget_grab_focus(g_prompt_pin_entry);
+            }
         }
     }
     if (res->err_msg != NULL) {
@@ -244,13 +267,14 @@ static gboolean idle_prompt_submit_done(gpointer data) {
     return G_SOURCE_REMOVE;
 }
 
-static void mixtape_prompt_gtk_submit_done(int ok, const char *err_msg) {
+static void mixtape_prompt_gtk_submit_done(int ok, const char *err_msg, uint64_t gen) {
     prompt_submit_result_t *res = (prompt_submit_result_t *)malloc(sizeof(prompt_submit_result_t));
     if (res == NULL) {
         return;
     }
     res->ok = ok;
     res->err_msg = (err_msg != NULL && err_msg[0] != '\0') ? strdup(err_msg) : NULL;
+    res->gen = gen;
     g_idle_add(idle_prompt_submit_done, res);
 }
 
@@ -268,6 +292,7 @@ static void mixtape_prompt_gtk_focus(void) {
 
 static gboolean idle_prompt_close(gpointer data) {
     (void)data;
+    g_prompt_force_close = TRUE;
     prompt_request_destroy();
     return G_SOURCE_REMOVE;
 }
@@ -295,7 +320,8 @@ static int mixtape_run_passkey_prompt_gtk(const char *wm_class,
                                           int min_width,
                                           int min_height,
                                           int non_resizable,
-                                          int always_on_top) {
+                                          int always_on_top,
+                                          uint64_t gen) {
     g_set_prgname(wm_class);
     gdk_set_program_class(wm_class);
     if (!gtk_init_check(0, NULL)) {
@@ -309,6 +335,8 @@ static int mixtape_run_passkey_prompt_gtk(const char *wm_class,
 
     g_prompt_busy = FALSE;
     g_prompt_closing = FALSE;
+    g_prompt_force_close = FALSE;
+    g_prompt_gen = gen;
     g_prompt_window = NULL;
     g_prompt_pin_entry = NULL;
     g_prompt_confirm_entry = NULL;
@@ -316,8 +344,10 @@ static int mixtape_run_passkey_prompt_gtk(const char *wm_class,
     g_prompt_cancel_btn = NULL;
     g_prompt_submit_btn = NULL;
 
-    g_unix_signal_add(SIGTERM, on_prompt_signal_quit, NULL);
-    g_unix_signal_add(SIGINT, on_prompt_signal_quit, NULL);
+    guint sigterm_id = 0;
+    guint sigint_id = 0;
+    sigterm_id = g_unix_signal_add(SIGTERM, on_prompt_signal_quit, &sigterm_id);
+    sigint_id = g_unix_signal_add(SIGINT, on_prompt_signal_quit, &sigint_id);
 
     GtkCssProvider *provider = NULL;
     GdkScreen *screen = gdk_screen_get_default();
@@ -398,7 +428,6 @@ static int mixtape_run_passkey_prompt_gtk(const char *wm_class,
     gtk_entry_set_visibility(GTK_ENTRY(pin_entry), FALSE);
     gtk_entry_set_input_purpose(GTK_ENTRY(pin_entry), GTK_INPUT_PURPOSE_PASSWORD);
     gtk_entry_set_activates_default(GTK_ENTRY(pin_entry), TRUE);
-    g_signal_connect(pin_entry, "activate", G_CALLBACK(on_prompt_submit_triggered), NULL);
     gtk_box_pack_start(GTK_BOX(pin_box), pin_entry, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(body), pin_box, FALSE, FALSE, 0);
 
@@ -415,7 +444,6 @@ static int mixtape_run_passkey_prompt_gtk(const char *wm_class,
         gtk_entry_set_visibility(GTK_ENTRY(confirm_entry), FALSE);
         gtk_entry_set_input_purpose(GTK_ENTRY(confirm_entry), GTK_INPUT_PURPOSE_PASSWORD);
         gtk_entry_set_activates_default(GTK_ENTRY(confirm_entry), TRUE);
-        g_signal_connect(confirm_entry, "activate", G_CALLBACK(on_prompt_submit_triggered), NULL);
         gtk_box_pack_start(GTK_BOX(c_box), confirm_entry, FALSE, FALSE, 0);
         gtk_box_pack_start(GTK_BOX(body), c_box, FALSE, FALSE, 0);
     }
@@ -465,6 +493,7 @@ static int mixtape_run_passkey_prompt_gtk(const char *wm_class,
     g_prompt_cancel_btn = cancel_btn;
     g_prompt_submit_btn = submit_btn;
 
+    g_signal_connect(win, "delete-event", G_CALLBACK(on_prompt_delete_event), NULL);
     g_signal_connect(win, "key-press-event", G_CALLBACK(on_prompt_key_press), NULL);
     g_signal_connect(win, "destroy", G_CALLBACK(on_prompt_destroy), NULL);
 
@@ -477,6 +506,15 @@ static int mixtape_run_passkey_prompt_gtk(const char *wm_class,
 
     gtk_main();
 
+    if (sigterm_id != 0) {
+        g_source_remove(sigterm_id);
+        sigterm_id = 0;
+    }
+    if (sigint_id != 0) {
+        g_source_remove(sigint_id);
+        sigint_id = 0;
+    }
+    g_prompt_gen = 0;
     prompt_wipe_all_entries();
     if (provider != NULL && screen != NULL) {
         gtk_style_context_remove_provider_for_screen(screen, GTK_STYLE_PROVIDER(provider));
@@ -491,7 +529,6 @@ import (
 	"errors"
 	"runtime"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -674,15 +711,9 @@ const (
 `
 )
 
-type activePromptState struct {
-	cfg            PasskeyPromptConfig
-	requireConfirm bool
-	submitted      atomic.Bool
-}
-
 var (
 	promptMu    sync.RWMutex
-	promptState *activePromptState
+	promptState *promptSubmitter
 )
 
 //export goPasskeyPromptSubmit
@@ -706,11 +737,18 @@ func goPasskeyPromptSubmit(pinPtr *C.char, pinLen C.int, confirmPtr *C.char, con
 		confirmBytes = C.GoBytes(unsafe.Pointer(confirmPtr), confirmLen)
 	}
 
-	errMsg, focusTarget := validatePasskeyPromptInput(pinBytes, confirmBytes, st.requireConfirm)
-	clear(confirmBytes)
-	if errMsg != "" {
-		clear(pinBytes)
-		if outErr != nil {
+	gen := st.gen
+	errMsg, focusTarget, started := st.startSubmit(pinBytes, confirmBytes, func(ok bool, msg string) {
+		if ok {
+			C.mixtape_prompt_gtk_submit_done(1, nil, C.uint64_t(gen))
+			return
+		}
+		cErr := C.CString(msg)
+		defer C.free(unsafe.Pointer(cErr))
+		C.mixtape_prompt_gtk_submit_done(0, cErr, C.uint64_t(gen))
+	})
+	if !started {
+		if outErr != nil && errMsg != "" {
 			*outErr = C.CString(errMsg)
 		}
 		if outFocus != nil {
@@ -718,27 +756,6 @@ func goPasskeyPromptSubmit(pinPtr *C.char, pinLen C.int, confirmPtr *C.char, con
 		}
 		return 0
 	}
-
-	if st.cfg.OnSubmit == nil {
-		clear(pinBytes)
-		if outErr != nil {
-			*outErr = C.CString("Passkey submit handler unavailable.")
-		}
-		return 0
-	}
-
-	go func(pin []byte, submitFn func([]byte) error) {
-		defer clear(pin)
-		err := submitFn(pin)
-		if err != nil {
-			cErr := C.CString(err.Error())
-			defer C.free(unsafe.Pointer(cErr))
-			C.mixtape_prompt_gtk_submit_done(0, cErr)
-			return
-		}
-		st.submitted.Store(true)
-		C.mixtape_prompt_gtk_submit_done(1, nil)
-	}(pinBytes, st.cfg.OnSubmit)
 	return 1
 }
 
@@ -767,10 +784,7 @@ func RunPasskeyPrompt(cfg PasskeyPromptConfig) error {
 	}
 	view := buildPasskeyPromptView(cfg.Title, info, fetchErr)
 
-	st := &activePromptState{
-		cfg:            cfg,
-		requireConfirm: view.ShowConfirm,
-	}
+	st := newPromptSubmitter(cfg, view.ShowConfirm)
 	promptMu.Lock()
 	promptState = st
 	promptMu.Unlock()
@@ -782,10 +796,18 @@ func RunPasskeyPrompt(cfg PasskeyPromptConfig) error {
 		promptMu.Unlock()
 	}()
 
+	doneCh := make(chan struct{})
+	defer close(doneCh)
+
 	if cfg.AutoCloseTestMS > 0 {
 		go func(ms int) {
-			time.Sleep(time.Duration(ms) * time.Millisecond)
-			ClosePasskeyPrompt()
+			timer := time.NewTimer(time.Duration(ms) * time.Millisecond)
+			defer timer.Stop()
+			select {
+			case <-timer.C:
+				ClosePasskeyPrompt()
+			case <-doneCh:
+			}
 		}(cfg.AutoCloseTestMS)
 	}
 
@@ -841,11 +863,10 @@ func RunPasskeyPrompt(cfg PasskeyPromptConfig) error {
 		C.int(cfg.Width), C.int(cfg.Height),
 		C.int(cfg.MinWidth), C.int(cfg.MinHeight),
 		C.int(nonRes), C.int(topMost),
+		C.uint64_t(st.gen),
 	)
 
-	if !st.submitted.Load() && cfg.OnCancel != nil {
-		cfg.OnCancel()
-	}
+	st.finish()
 
 	if rc != 0 {
 		return errors.New("GTK display initialization failed (no Wayland/X11/Broadway display available)")
