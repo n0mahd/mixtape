@@ -20,15 +20,90 @@
   var toastTimer = 0;
   var refreshing = false;
   var pendingRefresh = false;
+  var lastRefreshAt = 0;
+  var refreshCooldownTimer = 0;
+  var BOARD_REFRESH_COOLDOWN_MS = 1500;
+  var NEED_CACHE_MAX = 2;
+  var SESSION_REPLIES_MAX = 25;
   var needCache = {};
+  var needCacheOrder = [];
   var needInFlight = {};
   var readerInFlight = {};
   var pendingQuotes = {};
+  var draftCache = {};
   var activeSelectionQuote = null;
   var interactingWithQuotePrompt = false;
   var quoteSeq = 0;
   var embedActionSeq = 0;
   var pendingEmbedActions = {};
+  var windowIdle = document.documentElement.dataset.windowIdle === "1";
+
+  function isWindowIdle() {
+    return windowIdle || document.documentElement.dataset.windowIdle === "1";
+  }
+
+  function unloadIframes(container) {
+    if (!container || !container.querySelectorAll) return;
+    var frames = container.querySelectorAll("iframe");
+    for (var i = 0; i < frames.length; i++) {
+      try { frames[i].src = "about:blank"; } catch (_) {}
+      try { frames[i].remove(); } catch (_) {}
+    }
+  }
+
+  function clearNeedCache() {
+    needCache = {};
+    needCacheOrder = [];
+  }
+
+  function putNeedCache(needId, node) {
+    if (!needId || !node) return;
+    var existingIdx = needCacheOrder.indexOf(needId);
+    if (existingIdx !== -1) needCacheOrder.splice(existingIdx, 1);
+    while (needCacheOrder.length >= NEED_CACHE_MAX) {
+      var oldest = needCacheOrder.shift();
+      if (oldest !== undefined) delete needCache[oldest];
+    }
+    needCache[needId] = document.importNode(node, true);
+    needCacheOrder.push(needId);
+  }
+
+  function saveCardDraftToCache(card, key) {
+    if (!card || !key) return;
+    var ta = card.querySelector("textarea.board-reply-input");
+    if (!ta) return;
+    if (ta.value !== "") draftCache[key] = ta.value;
+    else delete draftCache[key];
+  }
+
+  function restoreCardDraftFromCache(card, key) {
+    if (!card || !key) return;
+    if (!Object.prototype.hasOwnProperty.call(draftCache, key)) return;
+    var ta = card.querySelector("textarea.board-reply-input");
+    if (ta && ta.value === "") {
+      ta.value = draftCache[key];
+      autoGrowTextarea(ta);
+    }
+  }
+
+  window.__MIXTAPE_BOARD_HAS_UNSAVED__ = function () {
+    if (!root.isConnected) return false;
+    var dlg = document.getElementById("board-lightbox");
+    if (dlg && dlg.open) return true;
+    var draftKeys = Object.keys(draftCache);
+    for (var d = 0; d < draftKeys.length; d++) {
+      if (draftCache[draftKeys[d]] && String(draftCache[draftKeys[d]]).trim() !== "") return true;
+    }
+    var quoteKeys = Object.keys(pendingQuotes);
+    for (var q = 0; q < quoteKeys.length; q++) {
+      if (pendingQuotes[quoteKeys[q]] && pendingQuotes[quoteKeys[q]].length > 0) return true;
+    }
+    var tas = root.querySelectorAll("textarea.board-reply-input");
+    for (var t = 0; t < tas.length; t++) {
+      if (tas[t].value && tas[t].value.trim() !== "") return true;
+    }
+    return false;
+  };
 
   var MAX_BOARD_ACTION_BYTES = 16000;
   var MAX_T3_CIT_TEXT = 8000;
@@ -966,11 +1041,22 @@
     imported.hidden = targetCard.hidden;
     imported.removeAttribute("data-need-lazy");
     targetCard.replaceWith(imported);
+    var id = imported.getAttribute("data-need-id");
+    if (id) restoreCardDraftFromCache(imported, "need:" + id);
     if (!imported.hidden) {
       var ta = imported.querySelector("textarea.board-reply-input");
       if (ta) autoGrowTextarea(ta);
     }
     renderCardQuotes(imported);
+  }
+
+  function dehydrateNeedCard(card) {
+    if (!card || card.hasAttribute("data-need-lazy")) return;
+    var id = card.getAttribute("data-need-id");
+    if (id) saveCardDraftToCache(card, "need:" + id);
+    unloadIframes(card);
+    card.replaceChildren();
+    card.setAttribute("data-need-lazy", "1");
   }
 
   function fetchNeedCard(needId, hydrateImmediately) {
@@ -1007,12 +1093,12 @@
         }
       });
       if (!fresh) return;
-      needCache[needId] = fresh;
+      putNeedCache(needId, fresh);
       if (hydrateImmediately || activeCardId === needId) {
         var cards = allNeedCards();
         for (var i = 0; i < cards.length; i++) {
           if (cards[i].getAttribute("data-need-id") === needId && cards[i].hasAttribute("data-need-lazy")) {
-            applyHydratedNeedCard(cards[i], fresh);
+            applyHydratedNeedCard(cards[i], needCache[needId]);
             break;
           }
         }
@@ -1094,6 +1180,7 @@
       var imported = document.importNode(fresh, true);
       if (existing) existing.replaceWith(imported);
       else host.appendChild(imported);
+      if (!isDone) restoreCardDraftFromCache(imported, "reader:" + key);
       syncReaderState();
       renderCardQuotes(imported);
       resetCardScroll(imported);
@@ -1120,7 +1207,16 @@
       if (matched) {
         listEl.hidden = true;
         readersHost.hidden = false;
-        sheets.forEach(function (sheet) { sheet.hidden = sheet !== matched; });
+        sheets.forEach(function (sheet) {
+          if (sheet === matched) {
+            sheet.hidden = false;
+          } else {
+            var k = sheet.getAttribute("data-reader-sheet");
+            if (k) saveCardDraftToCache(sheet, "reader:" + k);
+            unloadIframes(sheet);
+            sheet.remove();
+          }
+        });
         var ta = matched.querySelector("textarea.board-reply-input");
         if (ta) autoGrowTextarea(ta);
       } else if (openReaderKey) {
@@ -1128,7 +1224,12 @@
       } else {
         listEl.hidden = false;
         readersHost.hidden = true;
-        sheets.forEach(function (sheet) { sheet.hidden = true; });
+        sheets.forEach(function (sheet) {
+          var k = sheet.getAttribute("data-reader-sheet");
+          if (k) saveCardDraftToCache(sheet, "reader:" + k);
+          unloadIframes(sheet);
+          sheet.remove();
+        });
       }
     }
 
@@ -1148,13 +1249,23 @@
       if (matchedDone) {
         doneListEl.hidden = true;
         doneReadersHost.hidden = false;
-        doneSheets.forEach(function (sheet) { sheet.hidden = sheet !== matchedDone; });
+        doneSheets.forEach(function (sheet) {
+          if (sheet === matchedDone) {
+            sheet.hidden = false;
+          } else {
+            unloadIframes(sheet);
+            sheet.remove();
+          }
+        });
       } else if (openDoneReaderKey) {
         loadReaderSheetOnDemand(openDoneReaderKey, true);
       } else {
         doneListEl.hidden = false;
         doneReadersHost.hidden = true;
-        doneSheets.forEach(function (sheet) { sheet.hidden = true; });
+        doneSheets.forEach(function (sheet) {
+          unloadIframes(sheet);
+          sheet.remove();
+        });
       }
     }
   }
@@ -1183,11 +1294,40 @@
     activityOpen = open;
     syncActivityDrawer();
     if (open) {
+      refreshLockCountdowns();
       var closeBtn = drawer.querySelector("[data-activity-close]");
       if (closeBtn) closeBtn.focus();
     } else {
       trigger.focus();
     }
+  }
+
+  function formatRelTime(tsUnix, nowSec) {
+    if (!tsUnix || tsUnix <= 0) return "";
+    if (tsUnix > nowSec) return "just now";
+    var diff = nowSec - tsUnix;
+    if (diff < 60) return "just now";
+    if (diff < 3600) return Math.floor(diff / 60) + "m ago";
+    if (diff < 86400) return Math.floor(diff / 3600) + "h ago";
+    return null;
+  }
+
+  function refreshRelativeTimestamps() {
+    var nowSec = Math.floor(Date.now() / 1000);
+    root.querySelectorAll("time[data-ts-unix]").forEach(function (el) {
+      var ts = parseInt(el.getAttribute("data-ts-unix") || "0", 10);
+      var lbl = formatRelTime(ts, nowSec);
+      if (lbl !== null && el.textContent !== lbl) {
+        el.textContent = lbl;
+      }
+    });
+    root.querySelectorAll("[data-need-card][data-updated-unix]").forEach(function (card) {
+      var ts = parseInt(card.getAttribute("data-updated-unix") || "0", 10);
+      var lbl = formatRelTime(ts, nowSec);
+      if (lbl !== null && card.getAttribute("data-updated") !== lbl) {
+        card.setAttribute("data-updated", lbl);
+      }
+    });
   }
 
   function refreshLockCountdowns() {
@@ -1254,9 +1394,14 @@
     }
 
     var activeCard = total > 0 ? cards[currentIdx] : null;
+    var neighborCard = (total > 1 && currentIdx + 1 < total) ? cards[currentIdx + 1] : null;
     allCards.forEach(function (card) {
-      card.hidden = card !== activeCard;
+      var isActive = card === activeCard;
+      card.hidden = !isActive;
       card.classList.remove("advancing");
+      if (!isActive && card !== neighborCard) {
+        dehydrateNeedCard(card);
+      }
     });
 
     var deckWrap = root.querySelector("[data-deck-wrap]");
@@ -1386,6 +1531,7 @@
     if (!dlg) return;
     var body = dlg.querySelector("[data-lb-body]");
     if (body) {
+      unloadIframes(body);
       body.textContent = "";
       body.classList.remove("is-html", "is-image");
     }
@@ -1984,6 +2130,9 @@
           delete pendingQuotes[cardKey];
           renderCardQuotes(card);
         }
+        if (cardKey && Object.prototype.hasOwnProperty.call(draftCache, cardKey)) {
+          delete draftCache[cardKey];
+        }
         if (activeSelectionQuote && activeSelectionQuote.cardKey === cardKey) {
           hideAllQuotePrompts();
         }
@@ -2011,6 +2160,9 @@
           headline: headline,
           reply: replyText || "Sent"
         });
+        if (sessionReplies.length > SESSION_REPLIES_MAX) {
+          sessionReplies.splice(0, sessionReplies.length - SESSION_REPLIES_MAX);
+        }
 
         var remaining = visibleNeedCards().length;
         showToast(
@@ -2099,6 +2251,7 @@
       if (isDetails && attr.name === "open") continue;
       if (isDynamicHidden && attr.name === "hidden") continue;
       if (el.hasAttribute("data-feature-card") && attr.name === "aria-pressed") continue;
+      if (el.hasAttribute("data-need-card") && attr.name === "data-updated" && el.hasAttribute("data-updated-unix")) continue;
       if (el.tagName === "TEXTAREA" && (attr.name === "style" || attr.name === "required")) continue;
       map[attr.name] = attr.value;
     }
@@ -2140,6 +2293,15 @@
       if (!Object.prototype.hasOwnProperty.call(attrsB, k) || attrsA[k] !== attrsB[k]) {
         return false;
       }
+    }
+
+    // Relative <time data-ts-unix> and lock countdown spans tick every 60s on the server
+    // even when the underlying timestamp is unchanged; comparing their attributes is enough.
+    if (
+      (a.tagName === "TIME" && a.hasAttribute("data-ts-unix") && b.hasAttribute("data-ts-unix")) ||
+      (a.hasAttribute("data-lock-expires-unix") && b.hasAttribute("data-lock-expires-unix"))
+    ) {
+      return true;
     }
 
     if (a.childNodes.length !== b.childNodes.length) return false;
@@ -2509,10 +2671,19 @@
     Object.keys(answeredIds).forEach(function (id) {
       if (!incomingIds[id]) delete answeredIds[id];
     });
+    Object.keys(pendingQuotes).forEach(function (k) {
+      if (k.indexOf("need:") === 0 && !incomingIds[k.slice(5)]) delete pendingQuotes[k];
+    });
+    Object.keys(draftCache).forEach(function (k) {
+      if (k.indexOf("need:") === 0 && !incomingIds[k.slice(5)]) delete draftCache[k];
+    });
 
     Array.prototype.slice.call(curStack.children).forEach(function (child) {
       var id = child.getAttribute && child.getAttribute("data-need-id");
-      if (!id || !incomingIds[id]) curStack.removeChild(child);
+      if (!id || !incomingIds[id]) {
+        unloadIframes(child);
+        curStack.removeChild(child);
+      }
     });
 
     for (var i = 0; i < incomingCards.length; i++) {
@@ -2575,9 +2746,26 @@
       var k = sheet.getAttribute("data-reader-sheet");
       if (k) incomingKeys[k] = true;
     });
+    var validReaderKeys = {};
+    Object.keys(incomingKeys).forEach(function (k) { validReaderKeys[k] = true; });
+    if (nextList) {
+      nextList.querySelectorAll("[data-open-reader]").forEach(function (row) {
+        var rk = row.getAttribute("data-open-reader");
+        if (rk) validReaderKeys[rk] = true;
+      });
+    }
+    Object.keys(pendingQuotes).forEach(function (k) {
+      if (k.indexOf("reader:") === 0 && !validReaderKeys[k.slice(7)]) delete pendingQuotes[k];
+    });
+    Object.keys(draftCache).forEach(function (k) {
+      if (k.indexOf("reader:") === 0 && !validReaderKeys[k.slice(7)]) delete draftCache[k];
+    });
     Array.prototype.slice.call(curReaders.children).forEach(function (child) {
       var k = child.getAttribute && child.getAttribute("data-reader-sheet");
-      if (!k || !incomingKeys[k]) curReaders.removeChild(child);
+      if (!k || !incomingKeys[k]) {
+        unloadIframes(child);
+        curReaders.removeChild(child);
+      }
     });
     for (var i = 0; i < incomingSheets.length; i++) {
       var nextSheet = incomingSheets[i];
@@ -2662,10 +2850,30 @@
     }
   }
 
+  function scheduleBoardRefresh() {
+    if (!root.isConnected || document.hidden || isWindowIdle()) {
+      pendingRefresh = true;
+      return;
+    }
+    var elapsed = Date.now() - lastRefreshAt;
+    if (elapsed >= BOARD_REFRESH_COOLDOWN_MS) {
+      refreshBoardInPlace(false);
+      return;
+    }
+    pendingRefresh = true;
+    if (!refreshCooldownTimer) {
+      refreshCooldownTimer = window.setTimeout(function () {
+        refreshCooldownTimer = 0;
+        if (!root.isConnected || document.hidden || isWindowIdle()) return;
+        if (pendingRefresh) refreshBoardInPlace(false);
+      }, BOARD_REFRESH_COOLDOWN_MS - elapsed);
+    }
+  }
+
   function refreshBoardInPlace(forceEvenIfFocused) {
     if (!root.isConnected) { pendingRefresh = false; return; }
     if (!window.fetch || !window.DOMParser) return;
-    if (refreshing || document.hidden) {
+    if (refreshing || document.hidden || isWindowIdle()) {
       pendingRefresh = true;
       return;
     }
@@ -2680,11 +2888,21 @@
         pendingRefresh = true;
         return;
       }
+      var elapsed = Date.now() - lastRefreshAt;
+      if (lastRefreshAt > 0 && elapsed < BOARD_REFRESH_COOLDOWN_MS) {
+        scheduleBoardRefresh();
+        return;
+      }
     }
 
+    if (refreshCooldownTimer) {
+      window.clearTimeout(refreshCooldownTimer);
+      refreshCooldownTimer = 0;
+    }
     pendingRefresh = false;
     refreshing = true;
-    needCache = {};
+    lastRefreshAt = Date.now();
+    clearNeedCache();
     var fetchParams = {};
     if (activeCardId) fetchParams.need = activeCardId;
     var activeReader = activeTab === "running" ? openReaderKey : (activeTab === "done" ? openDoneReaderKey : null);
@@ -2725,19 +2943,39 @@
 
   document.addEventListener("focusout", function () {
     if (!root.isConnected) { pendingRefresh = false; return; }
+    if (document.hidden || isWindowIdle() || (typeof document.hasFocus === "function" && !document.hasFocus())) return;
     flushPendingRefresh();
   });
 
   document.addEventListener("visibilitychange", function () {
     if (!root.isConnected) { pendingRefresh = false; return; }
-    if (!document.hidden && pendingRefresh) {
-      refreshBoardInPlace(false);
+    if (!document.hidden && !isWindowIdle()) {
+      refreshRelativeTimestamps();
+      if (activityOpen) refreshLockCountdowns();
+      if (pendingRefresh) refreshBoardInPlace(false);
     }
   });
 
   document.addEventListener("mixtape:board-refresh", function () {
     if (!root.isConnected) { pendingRefresh = false; return; }
-    refreshBoardInPlace(false);
+    scheduleBoardRefresh();
+  });
+
+  window.addEventListener("mixtape:window-idle", function (ev) {
+    if (!root.isConnected) return;
+    var idle = !!(ev && ev.detail && ev.detail.idle === true);
+    windowIdle = idle;
+    if (idle) {
+      clearNeedCache();
+      if (refreshCooldownTimer) {
+        window.clearTimeout(refreshCooldownTimer);
+        refreshCooldownTimer = 0;
+      }
+    } else if (!document.hidden) {
+      refreshRelativeTimestamps();
+      if (activityOpen) refreshLockCountdowns();
+      refreshBoardInPlace(false);
+    }
   });
 
   if (isEmbed) {
@@ -2817,7 +3055,7 @@
     }
 
     function connectBoardES() {
-      if (!root.isConnected || document.hidden || boardES) return;
+      if (!root.isConnected || document.hidden || isWindowIdle() || boardES) return;
       try {
         boardES = new window.EventSource(boardEventsURL);
       } catch (_) {
@@ -2835,12 +3073,12 @@
         }
         if (parsed.gen !== boardLastGen) {
           boardLastGen = parsed.gen;
-          refreshBoardInPlace(false);
+          scheduleBoardRefresh();
         }
       });
       boardES.onerror = function () {
         closeBoardES();
-        if (!root.isConnected || document.hidden) return;
+        if (!root.isConnected || document.hidden || isWindowIdle()) return;
         boardRetries = Math.min(boardRetries + 1, 6);
         var delay = Math.min(30000, 1500 * Math.pow(2, boardRetries - 1));
         boardRetryTimer = window.setTimeout(function () {
@@ -2852,11 +3090,17 @@
 
     document.addEventListener("visibilitychange", function () {
       if (!root.isConnected) { closeBoardES(); return; }
-      if (document.hidden) closeBoardES();
+      if (document.hidden || isWindowIdle()) closeBoardES();
       else connectBoardES();
     });
+    window.addEventListener("mixtape:window-idle", function (ev) {
+      if (!root.isConnected) { closeBoardES(); return; }
+      var idle = !!(ev && ev.detail && ev.detail.idle === true);
+      if (idle) closeBoardES();
+      else if (!document.hidden) connectBoardES();
+    });
     window.addEventListener("pagehide", closeBoardES);
-    if (!document.hidden) connectBoardES();
+    if (!document.hidden && !isWindowIdle()) connectBoardES();
   }
 
   var ttlInterval = window.setInterval(function () {
@@ -2864,8 +3108,18 @@
       window.clearInterval(ttlInterval);
       return;
     }
+    if (document.hidden || isWindowIdle() || !activityOpen) return;
     refreshLockCountdowns();
   }, 30000);
+
+  var relTimeInterval = window.setInterval(function () {
+    if (!root.isConnected) {
+      window.clearInterval(relTimeInterval);
+      return;
+    }
+    if (document.hidden || isWindowIdle()) return;
+    refreshRelativeTimestamps();
+  }, 60000);
 
   syncUI();
 })();

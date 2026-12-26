@@ -21,6 +21,14 @@
   var updateStatus = null;
   var updateBusy = false;
   var updatePollTimer = 0;
+  var windowIdle = document.documentElement.dataset.windowIdle === "1";
+  var lastProblemsJSON = null;
+  var lastThemesJSON = null;
+  var lastAgentsJSON = null;
+
+  function isWindowIdle() {
+    return windowIdle || document.documentElement.dataset.windowIdle === "1";
+  }
 
   function $(id) { return document.getElementById(id); }
   function show(el, on) { if (el) el.hidden = !on; }
@@ -416,7 +424,14 @@
       });
     }
     show(section, apps.length > 0);
-    if (!apps.length || !list) return;
+    if (!apps.length || !list) {
+      lastThemesJSON = null;
+      return;
+    }
+
+    var themesKey = JSON.stringify({ apps: apps, mxtp_found: !!s.mxtp_found, busy: themeBusy });
+    if (themesKey === lastThemesJSON) return;
+    lastThemesJSON = themesKey;
 
     list.textContent = "";
     apps.forEach(function (app) {
@@ -713,7 +728,9 @@
     // 1. Attention
     var problems = Array.isArray(s.problems) ? s.problems : [];
     var probList = $("tm-problems");
-    if (probList) {
+    var problemsKey = JSON.stringify(problems);
+    if (probList && problemsKey !== lastProblemsJSON) {
+      lastProblemsJSON = problemsKey;
       probList.textContent = "";
       problems.forEach(function (p) {
         var li = document.createElement("li");
@@ -830,7 +847,9 @@
     // 7. Detected agents
     var agents = Array.isArray(s.agents) ? s.agents : [];
     var agentsList = $("tm-agents-list");
-    if (agentsList) {
+    var agentsKey = JSON.stringify(agents);
+    if (agentsList && agentsKey !== lastAgentsJSON) {
+      lastAgentsJSON = agentsKey;
       agentsList.textContent = "";
       agents.forEach(function (a) {
         var li = document.createElement("li");
@@ -1265,14 +1284,25 @@
     refresh();
 
     window.addEventListener("hashchange", applyHashFocus);
-    window.addEventListener("focus", refresh);
+    window.addEventListener("focus", function () {
+      if (!document.hidden && !isWindowIdle()) refresh();
+    });
     document.addEventListener("visibilitychange", function () {
-      if (document.visibilityState === "visible") refresh();
+      if (document.visibilityState === "visible" && !isWindowIdle()) refresh();
       else stopUpdateFastPoll();
+    });
+    window.addEventListener("mixtape:window-idle", function (ev) {
+      var idle = !!(ev && ev.detail && ev.detail.idle === true);
+      windowIdle = idle;
+      if (idle) {
+        stopUpdateFastPoll();
+      } else if (document.visibilityState === "visible") {
+        refresh();
+      }
     });
     window.addEventListener("pagehide", stopUpdateFastPoll);
     setInterval(function () {
-      if (document.visibilityState === "visible") refresh();
+      if (document.visibilityState === "visible" && !document.hidden && !isWindowIdle()) refresh();
     }, POLL_MS);
   }
 

@@ -97,6 +97,7 @@ func HydrateThreadContext(ctx *board.ThreadContext, now time.Time) HydratedBoard
 			RoleLabel: roleLabel,
 			RoleClass: roleClass,
 			TimeLabel: FormatBoardTimestamp(msg.CreatedAt, now),
+			TimeUnix:  ParseBoardTimestampUnix(msg.CreatedAt),
 			BodyHTML:  RenderBoardMarkdown(msg.Text),
 		})
 	}
@@ -140,6 +141,26 @@ func FormatBoardRelTime(ts uint64, now time.Time) string {
 	}
 }
 
+// ParseBoardTimestampUnix parses an RFC3339 or RFC3339Nano timestamp into
+// positive Unix seconds, returning 0 for empty or already-humanized strings.
+func ParseBoardTimestampUnix(raw string) int64 {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return 0
+	}
+	if ts, err := time.Parse(time.RFC3339, s); err == nil {
+		if u := ts.Unix(); u > 0 {
+			return u
+		}
+	}
+	if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		if u := ts.Unix(); u > 0 {
+			return u
+		}
+	}
+	return 0
+}
+
 // FormatBoardTimestamp formats an RFC3339 timestamp relative to now, returning
 // already-humanized strings unchanged.
 func FormatBoardTimestamp(raw string, now time.Time) string {
@@ -147,17 +168,8 @@ func FormatBoardTimestamp(raw string, now time.Time) string {
 	if s == "" {
 		return ""
 	}
-	if ts, err := time.Parse(time.RFC3339, s); err == nil {
-		u := ts.Unix()
-		if u > 0 {
-			return FormatBoardRelTime(uint64(u), now)
-		}
-	}
-	if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
-		u := ts.Unix()
-		if u > 0 {
-			return FormatBoardRelTime(uint64(u), now)
-		}
+	if u := ParseBoardTimestampUnix(s); u > 0 {
+		return FormatBoardRelTime(uint64(u), now)
 	}
 	return s
 }
@@ -252,12 +264,17 @@ func BuildBoardPage(in BuildBoardPageInput) BoardPage {
 			Label:    rep.MachineName,
 			Selected: strings.EqualFold(selectedMach, rep.MachineID),
 		})
+		var lastSeenUnix int64
+		if rep.CollectedAt > 0 && rep.CollectedAt <= 1<<62 {
+			lastSeenUnix = int64(rep.CollectedAt) // #nosec G115 -- bounded above
+		}
 		machineRows = append(machineRows, BoardMachineRow{
 			MachineID:            rep.MachineID,
 			MachineName:          rep.MachineName,
 			FreshnessClass:       freshClass,
 			FreshnessLabel:       freshLabel,
 			LastSeen:             FormatBoardRelTime(rep.CollectedAt, now),
+			LastSeenUnix:         lastSeenUnix,
 			ProjectsCount:        len(rep.Projects),
 			ThreadsCount:         len(rep.Threads),
 			RemoteActionsEnabled: rep.RemoteActionsEnabled,
@@ -365,6 +382,7 @@ func BuildBoardPage(in BuildBoardPageInput) BoardPage {
 			agentNotes = append(agentNotes, BoardAgentNote{
 				TopicLabel: humanizeNoteTopic(note.Kind, note.Topic),
 				TimeLabel:  FormatBoardTimestamp(note.CreatedAt, now),
+				TimeUnix:   ParseBoardTimestampUnix(note.CreatedAt),
 				Segments:   segs,
 				Redacted:   note.Redacted,
 			})
@@ -416,6 +434,7 @@ func BuildBoardPage(in BuildBoardPageInput) BoardPage {
 				threadID     string
 				subagentsLbl string
 				updatedLbl   string
+				updatedUnix  int64
 				hydrated     HydratedBoardContext
 				previews     []BoardPreviewCard
 			)
@@ -424,6 +443,7 @@ func BuildBoardPage(in BuildBoardPageInput) BoardPage {
 					threadID = th.ThreadID
 					subagentsLbl = formatBoardSubagents(th.SubagentCounts)
 					updatedLbl = FormatBoardTimestamp(th.UpdatedAt, now)
+					updatedUnix = ParseBoardTimestampUnix(th.UpdatedAt)
 					if branch == "" && th.Branch != nil {
 						branch = *th.Branch
 					}
@@ -465,6 +485,7 @@ func BuildBoardPage(in BuildBoardPageInput) BoardPage {
 				PRNumber:             prNum,
 				SubagentsLabel:       subagentsLbl,
 				UpdatedLabel:         updatedLbl,
+				UpdatedUnix:          updatedUnix,
 				ThreadID:             threadID,
 				EnvironmentID:        repEnvID,
 				LatestMessageID:      hydrated.LatestMessageID,
@@ -556,6 +577,7 @@ func BuildBoardPage(in BuildBoardPageInput) BoardPage {
 				StatusLabel:          statusLabel,
 				Branch:               branch,
 				UpdatedLabel:         FormatBoardTimestamp(th.UpdatedAt, now),
+				UpdatedUnix:          ParseBoardTimestampUnix(th.UpdatedAt),
 				PRURL:                prURL,
 				PRNumber:             prNum,
 				SubagentsLabel:       formatBoardSubagents(th.SubagentCounts),
@@ -582,8 +604,10 @@ func BuildBoardPage(in BuildBoardPageInput) BoardPage {
 				continue
 			}
 			completedAt := ""
+			var completedUnix int64
 			if d.CompletedAt != nil {
 				completedAt = FormatBoardTimestamp(*d.CompletedAt, now)
+				completedUnix = ParseBoardTimestampUnix(*d.CompletedAt)
 			}
 			prOrCommit := ""
 			if d.PROrCommit != nil {
@@ -610,19 +634,20 @@ func BuildBoardPage(in BuildBoardPageInput) BoardPage {
 			releaseLabel, verification := parseBoardDoneDetails(rawNotes)
 			doneKey := fmt.Sprintf("done:%s:%d", rep.MachineID, idx)
 			done = append(done, BoardDoneItem{
-				ReaderKey:    doneKey,
-				ProjectSlug:  pTitle,
-				ProjectTitle: pTitle,
-				FeatureSlug:  featureSlug,
-				FeatureTitle: featureTitle,
-				MachineID:    rep.MachineID,
-				MachineName:  rep.MachineName,
-				Title:        StripInlineMarkdown(d.Title),
-				ReleaseLabel: releaseLabel,
-				Verification: StripInlineMarkdown(verification),
-				PRURL:        prURL,
-				PROrCommit:   prOrCommit,
-				CompletedAt:  completedAt,
+				ReaderKey:     doneKey,
+				ProjectSlug:   pTitle,
+				ProjectTitle:  pTitle,
+				FeatureSlug:   featureSlug,
+				FeatureTitle:  featureTitle,
+				MachineID:     rep.MachineID,
+				MachineName:   rep.MachineName,
+				Title:         StripInlineMarkdown(d.Title),
+				ReleaseLabel:  releaseLabel,
+				Verification:  StripInlineMarkdown(verification),
+				PRURL:         prURL,
+				PROrCommit:    prOrCommit,
+				CompletedAt:   completedAt,
+				CompletedUnix: completedUnix,
 			})
 		}
 
@@ -713,6 +738,7 @@ func BuildBoardPage(in BuildBoardPageInput) BoardPage {
 					KindLabel:            boardBlockerKindLabel(item.Kind),
 					KindClass:            boardBlockerKindClass(item.Kind),
 					UpdatedLabel:         FormatBoardTimestamp(item.UpdatedAt, now),
+					UpdatedUnix:          ParseBoardTimestampUnix(item.UpdatedAt),
 					Headline:             StripInlineMarkdown(item.Headline),
 					ContextSnippet:       item.ContextSnippet,
 					EnvironmentID:        envID,
@@ -744,10 +770,15 @@ func BuildBoardPage(in BuildBoardPageInput) BoardPage {
 				msg = "Could not deliver reply"
 			}
 		}
+		var whenUnix int64
+		if res.FinishedAt > 0 && res.FinishedAt <= 1<<62 {
+			whenUnix = int64(res.FinishedAt) // #nosec G115 -- bounded above
+		}
 		recentResults = append(recentResults, BoardReplyResult{
-			OK:      res.OK,
-			Message: msg,
-			When:    FormatBoardRelTime(res.FinishedAt, now),
+			OK:       res.OK,
+			Message:  msg,
+			When:     FormatBoardRelTime(res.FinishedAt, now),
+			WhenUnix: whenUnix,
 		})
 	}
 
@@ -793,6 +824,7 @@ func BuildBoardPage(in BuildBoardPageInput) BoardPage {
 							RoleLabel: "Thread context",
 							RoleClass: "assistant",
 							TimeLabel: n.item.UpdatedLabel,
+							TimeUnix:  n.item.UpdatedUnix,
 							BodyHTML:  hydrated.LatestHTML,
 						})
 					}

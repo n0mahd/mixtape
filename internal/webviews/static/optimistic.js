@@ -377,6 +377,10 @@
     else if (r.saved) say("saved", "Saved");
     Promise.all([refresh(ids), sending]).then(function () {
       if (busy()) return;
+      Object.keys(queues).forEach(function (k) {
+        if (!queues[k].busy && !queues[k].items.length) delete queues[k];
+      });
+      if (!Object.keys(queues).length) version = {};
       document.documentElement.removeAttribute("data-saving");
       guard(false);
       waiters.splice(0).forEach(function (run) { run(); });

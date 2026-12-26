@@ -88,7 +88,7 @@
       <div class="board-card-wrap" data-deck-wrap{{if not .Needs}} hidden{{end}}>
         <div class="board-needs-stack" data-needs-stack>
           {{range $idx, $item := .Needs}}
-          <article class="board-card" data-need-card data-need-id="{{$item.ID}}" data-project="{{$item.ProjectSlug}}" data-feature="{{$item.FeatureSlug}}" data-machine="{{$item.MachineID}}" data-machine-name="{{$item.MachineName}}" data-kind="{{$item.KindLabel}}" data-updated="{{$item.UpdatedLabel}}" data-headline="{{$item.Headline}}"{{if $item.EnvironmentID}} data-env-id="{{$item.EnvironmentID}}"{{end}}{{if $item.ThreadID}} data-thread-id="{{$item.ThreadID}}"{{end}}{{if $item.IsThisMachine}} data-is-this-machine="1"{{end}}{{if not $item.Hydrated}} data-need-lazy="1"{{end}}{{if ne $item.ID $.ActiveNeedID}} hidden{{end}}>
+          <article class="board-card" data-need-card data-need-id="{{$item.ID}}" data-project="{{$item.ProjectSlug}}" data-feature="{{$item.FeatureSlug}}" data-machine="{{$item.MachineID}}" data-machine-name="{{$item.MachineName}}" data-kind="{{$item.KindLabel}}" data-updated="{{$item.UpdatedLabel}}"{{if $item.UpdatedUnix}} data-updated-unix="{{$item.UpdatedUnix}}"{{end}} data-headline="{{$item.Headline}}"{{if $item.EnvironmentID}} data-env-id="{{$item.EnvironmentID}}"{{end}}{{if $item.ThreadID}} data-thread-id="{{$item.ThreadID}}"{{end}}{{if $item.IsThisMachine}} data-is-this-machine="1"{{end}}{{if not $item.Hydrated}} data-need-lazy="1"{{end}}{{if ne $item.ID $.ActiveNeedID}} hidden{{end}}>
             {{if $item.Hydrated}}
             <div class="board-card-scroll">
             <header class="board-card-head">
@@ -100,7 +100,7 @@
                 {{if $item.Branch}}<span class="board-meta-branch mono">{{$item.Branch}}</span>{{end}}
                 {{if $item.PRURL}}<a class="board-meta-pr mono" href="{{$item.PRURL}}" target="_blank" rel="noopener noreferrer">{{if $item.PRNumber}}PR #{{$item.PRNumber}}{{else}}PR{{end}} ↗</a>{{end}}
                 {{if $item.SubagentsLabel}}<span class="board-meta-sub">{{$item.SubagentsLabel}}</span>{{end}}
-                {{if $item.UpdatedLabel}}<span class="board-meta-time">{{$item.UpdatedLabel}}</span>{{end}}
+                {{if $item.UpdatedLabel}}<time class="board-meta-time"{{if $item.UpdatedUnix}} data-ts-unix="{{$item.UpdatedUnix}}"{{end}}>{{$item.UpdatedLabel}}</time>{{end}}
                 {{if and $.BoardEmbed $item.IsThisMachine $item.ThreadID}}<button type="button" class="board-tactile-btn board-open-thread-btn" data-board-open-thread data-env-id="{{$item.EnvironmentID}}" data-thread-id="{{$item.ThreadID}}">Open thread ↗</button>{{end}}
               </div>
               <h2 class="board-card-title">{{$item.Headline}}</h2>
@@ -118,7 +118,7 @@
                   <div class="board-earlier-turn role-{{.RoleClass}}"{{if .MessageID}} data-message-id="{{.MessageID}}"{{end}} data-message-role="{{.RoleClass}}">
                     <div class="board-earlier-turn-head">
                       <span class="board-earlier-role role-{{.RoleClass}}">{{.RoleLabel}}</span>
-                      {{if .TimeLabel}}<span class="board-earlier-time">{{.TimeLabel}}</span>{{end}}
+                      {{if .TimeLabel}}<time class="board-earlier-time"{{if .TimeUnix}} data-ts-unix="{{.TimeUnix}}"{{end}}>{{.TimeLabel}}</time>{{end}}
                     </div>
                     <div class="board-md board-md-compact">{{.BodyHTML}}</div>
                   </div>
@@ -361,7 +361,7 @@
               <span class="board-task-right">
                 {{if .FeatureTitle}}<span class="board-feature-chip" data-row-feature-chip>{{.FeatureTitle}}</span>{{else if $.MultiProject}}<span class="board-feature-chip">{{.ProjectTitle}}</span>{{end}}
                 {{if $.MultiMachine}}<span class="meta-host">{{.MachineName}}</span>{{end}}
-                {{if .UpdatedLabel}}<span class="board-task-time">{{.UpdatedLabel}}</span>{{end}}
+                {{if .UpdatedLabel}}<time class="board-task-time"{{if .UpdatedUnix}} data-ts-unix="{{.UpdatedUnix}}"{{end}}>{{.UpdatedLabel}}</time>{{end}}
                 <span class="board-row-chev" aria-hidden="true">›</span>
               </span>
             </button>
@@ -387,7 +387,7 @@
               <span class="board-task-right">
                 {{if .FeatureTitle}}<span class="board-feature-chip" data-row-feature-chip>{{.FeatureTitle}}</span>{{else if $.MultiProject}}<span class="board-feature-chip">{{.ProjectTitle}}</span>{{end}}
                 {{if $.MultiMachine}}<span class="meta-host">{{.MachineName}}</span>{{end}}
-                {{if .UpdatedLabel}}<span class="board-task-time">{{.UpdatedLabel}}</span>{{end}}
+                {{if .UpdatedLabel}}<time class="board-task-time"{{if .UpdatedUnix}} data-ts-unix="{{.UpdatedUnix}}"{{end}}>{{.UpdatedLabel}}</time>{{end}}
                 <span class="board-row-chev" aria-hidden="true">›</span>
               </span>
             </button>
@@ -400,7 +400,7 @@
                 {{if $.MultiProject}}<span class="board-feature-chip">{{.ProjectTitle}}</span>{{end}}
                 {{if $.MultiMachine}}<span class="meta-host">{{.MachineName}}</span>{{end}}
                 <span class="board-meta-{{.StatusTone}}">{{.StatusLabel}}</span>
-                {{if .UpdatedLabel}}<span class="board-task-time">{{.UpdatedLabel}}</span>{{end}}
+                {{if .UpdatedLabel}}<time class="board-task-time"{{if .UpdatedUnix}} data-ts-unix="{{.UpdatedUnix}}"{{end}}>{{.UpdatedLabel}}</time>{{end}}
                 <span class="board-row-chev" aria-hidden="true">›</span>
               </span>
             </button>
@@ -465,7 +465,7 @@
               <span class="board-kind-pill tone-approval">{{.StatusLabel}}</span>
               {{if $.MultiMachine}}<span class="meta-host">{{.MachineName}}</span>{{end}}
               {{if .PRURL}}<a class="board-meta-pr mono" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">{{if .PRNumber}}PR #{{.PRNumber}}{{else}}View PR{{end}} ↗</a>{{end}}
-              {{if .UpdatedLabel}}<span class="board-meta-time">{{.UpdatedLabel}}</span>{{end}}
+              {{if .UpdatedLabel}}<time class="board-meta-time"{{if .UpdatedUnix}} data-ts-unix="{{.UpdatedUnix}}"{{end}}>{{.UpdatedLabel}}</time>{{end}}
               {{if and $.BoardEmbed .IsThisMachine .ThreadID}}<button type="button" class="board-tactile-btn board-open-thread-btn" data-board-open-thread data-env-id="{{.EnvironmentID}}" data-thread-id="{{.ThreadID}}">Open thread ↗</button>{{end}}
             </div>
             <h2 class="board-card-title">{{.Title}}</h2>
@@ -491,7 +491,7 @@
                 <div class="board-earlier-turn role-{{.RoleClass}}"{{if .MessageID}} data-message-id="{{.MessageID}}"{{end}} data-message-role="{{.RoleClass}}">
                   <div class="board-earlier-turn-head">
                     <span class="board-earlier-role role-{{.RoleClass}}">{{.RoleLabel}}</span>
-                    {{if .TimeLabel}}<span class="board-earlier-time">{{.TimeLabel}}</span>{{end}}
+                    {{if .TimeLabel}}<time class="board-earlier-time"{{if .TimeUnix}} data-ts-unix="{{.TimeUnix}}"{{end}}>{{.TimeLabel}}</time>{{end}}
                   </div>
                   <div class="board-md board-md-compact">{{.BodyHTML}}</div>
                 </div>
@@ -591,7 +591,7 @@
               {{if .Branch}}<span class="board-meta-branch mono">{{.Branch}}</span>{{end}}
               {{if .PRURL}}<a class="board-meta-pr mono" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">{{if .PRNumber}}PR #{{.PRNumber}}{{else}}View PR{{end}} ↗</a>{{end}}
               {{if .SubagentsLabel}}<span class="board-meta-sub">{{.SubagentsLabel}}</span>{{end}}
-              {{if .UpdatedLabel}}<span class="board-meta-time">{{.UpdatedLabel}}</span>{{end}}
+              {{if .UpdatedLabel}}<time class="board-meta-time"{{if .UpdatedUnix}} data-ts-unix="{{.UpdatedUnix}}"{{end}}>{{.UpdatedLabel}}</time>{{end}}
               {{if and $.BoardEmbed .IsThisMachine .ThreadID}}<button type="button" class="board-tactile-btn board-open-thread-btn" data-board-open-thread data-env-id="{{.EnvironmentID}}" data-thread-id="{{.ThreadID}}">Open thread ↗</button>{{end}}
             </div>
             <h2 class="board-card-title">{{.Title}}</h2>
@@ -617,7 +617,7 @@
                 <div class="board-earlier-turn role-{{.RoleClass}}"{{if .MessageID}} data-message-id="{{.MessageID}}"{{end}} data-message-role="{{.RoleClass}}">
                   <div class="board-earlier-turn-head">
                     <span class="board-earlier-role role-{{.RoleClass}}">{{.RoleLabel}}</span>
-                    {{if .TimeLabel}}<span class="board-earlier-time">{{.TimeLabel}}</span>{{end}}
+                    {{if .TimeLabel}}<time class="board-earlier-time"{{if .TimeUnix}} data-ts-unix="{{.TimeUnix}}"{{end}}>{{.TimeLabel}}</time>{{end}}
                   </div>
                   <div class="board-md board-md-compact">{{.BodyHTML}}</div>
                 </div>
@@ -741,7 +741,7 @@
               {{if .Branch}}<span class="board-meta-branch mono">{{.Branch}}</span>{{end}}
               {{if .PRURL}}<a class="board-meta-pr mono" href="{{.PRURL}}" target="_blank" rel="noopener noreferrer">{{if .PRNumber}}PR #{{.PRNumber}}{{else}}View PR{{end}} ↗</a>{{end}}
               {{if .SubagentsLabel}}<span class="board-meta-sub">{{.SubagentsLabel}}</span>{{end}}
-              {{if .UpdatedLabel}}<span class="board-meta-time">{{.UpdatedLabel}}</span>{{end}}
+              {{if .UpdatedLabel}}<time class="board-meta-time"{{if .UpdatedUnix}} data-ts-unix="{{.UpdatedUnix}}"{{end}}>{{.UpdatedLabel}}</time>{{end}}
               {{if and $.BoardEmbed .IsThisMachine .ThreadID}}<button type="button" class="board-tactile-btn board-open-thread-btn" data-board-open-thread data-env-id="{{.EnvironmentID}}" data-thread-id="{{.ThreadID}}">Open thread ↗</button>{{end}}
             </div>
             <h2 class="board-card-title">{{.Title}}</h2>
@@ -758,7 +758,7 @@
                 <div class="board-earlier-turn role-{{.RoleClass}}"{{if .MessageID}} data-message-id="{{.MessageID}}"{{end}} data-message-role="{{.RoleClass}}">
                   <div class="board-earlier-turn-head">
                     <span class="board-earlier-role role-{{.RoleClass}}">{{.RoleLabel}}</span>
-                    {{if .TimeLabel}}<span class="board-earlier-time">{{.TimeLabel}}</span>{{end}}
+                    {{if .TimeLabel}}<time class="board-earlier-time"{{if .TimeUnix}} data-ts-unix="{{.TimeUnix}}"{{end}}>{{.TimeLabel}}</time>{{end}}
                   </div>
                   <div class="board-md board-md-compact">{{.BodyHTML}}</div>
                 </div>
@@ -875,7 +875,7 @@
               <span class="board-task-title">{{.Title}}</span>
               <span class="board-task-right">
                 {{if .FeatureTitle}}<span class="board-feature-chip" data-row-feature-chip>{{.FeatureTitle}}</span>{{else if $.MultiProject}}<span class="board-feature-chip">{{.ProjectTitle}}</span>{{end}}
-                {{if .CompletedAt}}<span class="board-task-time">{{.CompletedAt}}</span>{{end}}
+                {{if .CompletedAt}}<time class="board-task-time"{{if .CompletedUnix}} data-ts-unix="{{.CompletedUnix}}"{{end}}>{{.CompletedAt}}</time>{{end}}
                 <span class="board-row-chev" aria-hidden="true">›</span>
               </span>
             </button>
@@ -898,7 +898,7 @@
             <div class="done-row">
               <span class="{{if .OK}}done-ck{{else}}board-meta-err{{end}}" aria-hidden="true">{{if .OK}}✓{{else}}!{{end}}</span>
               <span class="done-title">{{.Message}}</span>
-              <span class="board-meta-quiet">{{.When}}</span>
+              <time class="board-meta-quiet"{{if .WhenUnix}} data-ts-unix="{{.WhenUnix}}"{{end}}>{{.When}}</time>
             </div>
             {{end}}
           </div>
@@ -922,7 +922,7 @@
                 <span class="board-machine-left">
                   <span class="board-led {{.FreshnessClass}}" aria-hidden="true"></span>
                   <strong class="mono">{{.MachineName}}</strong>
-                  <span class="board-meta-quiet">{{.FreshnessLabel}} · {{.LastSeen}}</span>
+                  <span class="board-meta-quiet">{{.FreshnessLabel}} · <time{{if .LastSeenUnix}} data-ts-unix="{{.LastSeenUnix}}"{{end}}>{{.LastSeen}}</time></span>
                 </span>
                 <span class="board-machine-right">
                   {{if .RemoteActionsEnabled}}
@@ -953,7 +953,7 @@
               <button type="button" class="board-tactile-btn board-back-btn" data-close-done-reader>← Done</button>
               {{if .FeatureTitle}}<span class="board-feature-chip">{{.FeatureTitle}}</span>{{else}}<span class="board-meta-project">{{.ProjectTitle}}</span>{{end}}
               <span class="board-kind-pill tone-live">{{.ReleaseLabel}}</span>
-              {{if .CompletedAt}}<span class="board-meta-time">{{.CompletedAt}}</span>{{end}}
+              {{if .CompletedAt}}<time class="board-meta-time"{{if .CompletedUnix}} data-ts-unix="{{.CompletedUnix}}"{{end}}>{{.CompletedAt}}</time>{{end}}
             </div>
             <h2 class="board-card-title">{{.Title}}</h2>
           </header>
@@ -1020,7 +1020,7 @@
           <div class="board-note-item">
             <div class="board-note-head">
               <span class="board-note-topic">{{.TopicLabel}}</span>
-              {{if .TimeLabel}}<span class="board-note-time">{{.TimeLabel}}</span>{{end}}
+              {{if .TimeLabel}}<time class="board-note-time"{{if .TimeUnix}} data-ts-unix="{{.TimeUnix}}"{{end}}>{{.TimeLabel}}</time>{{end}}
             </div>
             <p class="board-note-body">{{range .Segments}}{{if .IsMasked}}<span class="board-note-masked-pill">Hidden token</span>{{else}}{{.Text}}{{end}}{{end}}</p>
             {{if .Redacted}}<p class="board-note-quiet-cue">A sensitive token was automatically hidden.</p>{{end}}
