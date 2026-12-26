@@ -1,0 +1,712 @@
+package web_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
+	"github.com/n0mahd/mixtape/internal/core/board"
+	"github.com/n0mahd/mixtape/internal/core/catalog"
+	"github.com/n0mahd/mixtape/internal/core/kernel"
+	coreui "github.com/n0mahd/mixtape/internal/core/ui"
+	"github.com/n0mahd/mixtape/internal/hubapi"
+	"github.com/n0mahd/mixtape/internal/store"
+	"github.com/n0mahd/mixtape/internal/webauth"
+)
+
+func (e *testHubEnv) doUIRequest(method, path, body string, withCookie, withCSRF bool) (int, http.Header, []byte) {
+	e.t.Helper()
+	var r io.Reader
+	if body != "" {
+		r = strings.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(context.Background(), method, e.ts.URL+path, r)
+	if err != nil {
+		e.t.Fatalf("NewRequest: %v", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept-Encoding", "gzip")
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if withCookie && e.cookie != "" {
+		req.Header.Set("Cookie", e.cookie)
+	}
+	if withCSRF && e.csrf != "" {
+		req.Header.Set("X-Mixtape-CSRF", e.csrf)
+		req.Header.Set("Origin", e.origin)
+	}
+	resp, err := e.client.Do(req)
+	if err != nil {
+		e.t.Fatalf("Do %s %s: %v", method, path, err)
+	}
+	raw, readErr := io.ReadAll(resp.Body)
+	closeErr := resp.Body.Close()
+	if readErr != nil {
+		e.t.Fatalf("read body %s %s: %v", method, path, readErr)
+	}
+	if closeErr != nil {
+		e.t.Fatalf("close body %s %s: %v", method, path, closeErr)
+	}
+	return resp.StatusCode, resp.Header, raw
+}
+
+func TestUIAPICSRFScreenAndAuthGates(t *testing.T) {
+	env := newTestHub(t)
+
+	// 1. Unauthenticated /api/ui/csrf -> 401 sign_in_required, no-store, no compression.
+	code, hdr, _ := env.doUIRequest(http.MethodGet, "/api/ui/csrf", "", false, false)
+	if code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 unauth /api/ui/csrf, got %d", code)
+	}
+	if ce := hdr.Get("Content-Encoding"); ce != "" {
+		t.Fatalf("expected no compression (BREACH guard), got %q", ce)
+	}
+	if cc := hdr.Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Fatalf("expected Cache-Control: no-store, got %q", cc)
+	}
+
+	// 2. Unauthenticated /api/ui/screen -> 401.
+	code2, _, _ := env.doUIRequest(http.MethodGet, "/api/ui/screen?path=/", "", false, false)
+	if code2 != http.StatusUnauthorized {
+		t.Fatalf("expected 401 unauth /api/ui/screen, got %d", code2)
+	}
+
+	// Sign in via passkey.
+	env.enrolAndSignIn()
+
+	// 3. Authenticated /api/ui/csrf -> 200 with masked CSRF & AuthState, no-store, no-compress.
+	code3, hdr3, raw3 := env.doUIRequest(http.MethodGet, "/api/ui/csrf", "", true, false)
+	if code3 != http.StatusOK {
+		t.Fatalf("expected 200 /api/ui/csrf, got %d: %s", code3, raw3)
+	}
+	if ce := hdr3.Get("Content-Encoding"); ce != "" {
+		t.Fatalf("expected no compression on /api/ui/csrf, got %q", ce)
+	}
+	if cc := hdr3.Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Fatalf("expected Cache-Control: no-store on /api/ui/csrf, got %q", cc)
+	}
+	var csrfResp struct {
+		CSRF string           `json:"csrf"`
+		Auth coreui.AuthState `json:"auth"`
+	}
+	if err := json.Unmarshal(raw3, &csrfResp); err != nil {
+		t.Fatalf("unmarshal csrf resp: %v", err)
+	}
+	if csrfResp.CSRF == "" || !csrfResp.Auth.SignedIn {
+		t.Fatalf("unexpected csrf response: %+v", csrfResp)
+	}
+	env.csrf = csrfResp.CSRF
+
+	// 4. Bad routes rejected with 400.
+	for _, bad := range []string{"//evil.com/x", "/skills/../../etc/passwd", "javascript:alert(1)"} {
+		badCode, _, _ := env.doUIRequest(http.MethodGet, "/api/ui/screen?path="+bad, "", true, false)
+		if badCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for bad path %q, got %d", bad, badCode)
+		}
+	}
+
+	// 5. Valid /api/ui/screen returns Screen JSON + X-Mixtape-CSRF header + no-compress.
+	scrCode, scrHdr, rawScr := env.doUIRequest(http.MethodGet, "/api/ui/screen?path=/skills", "", true, false)
+	if scrCode != http.StatusOK {
+		t.Fatalf("expected 200 /api/ui/screen?path=/skills, got %d: %s", scrCode, rawScr)
+	}
+	if scrHdr.Get("X-Mixtape-CSRF") == "" {
+		t.Fatalf("expected X-Mixtape-CSRF header on /api/ui/screen")
+	}
+	if ce := scrHdr.Get("Content-Encoding"); ce != "" {
+		t.Fatalf("expected no compression on /api/ui/screen, got %q", ce)
+	}
+	var screen coreui.Screen
+	if err := json.Unmarshal(rawScr, &screen); err != nil {
+		t.Fatalf("unmarshal screen: %v", err)
+	}
+	if screen.Title != "Skills" {
+		t.Fatalf("expected Skills screen, got %q", screen.Title)
+	}
+
+	// 6. DescribeAction("unlock_edit") returns plain-English summary.
+	desc := webauth.DescribeAction(webauth.ConfirmUnlockEdit, nil)
+	if !strings.Contains(desc, "Unlock editing") {
+		t.Fatalf("unexpected unlock_edit description: %q", desc)
+	}
+}
+
+func TestUIActionCSRFEditUnlockMutationsAndSecrets(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	// Fetch fresh CSRF.
+	_, _, rawCSRF := env.doUIRequest(http.MethodGet, "/api/ui/csrf", "", true, false)
+	var cResp struct {
+		CSRF string `json:"csrf"`
+	}
+	if err := json.Unmarshal(rawCSRF, &cResp); err != nil {
+		t.Fatalf("unmarshal csrf: %v", err)
+	}
+	env.csrf = cResp.CSRF
+
+	// 1. Missing CSRF -> 403.
+	noCSRFCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action", `{"action":"lock_edit"}`, true, false)
+	if noCSRFCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on missing CSRF, got %d", noCSRFCode)
+	}
+
+	// 2. lock_edit immediately locks verification.
+	lockCode, _, rawLock := env.doUIRequest(http.MethodPost, "/api/ui/action", `{"action":"lock_edit"}`, true, true)
+	if lockCode != http.StatusOK {
+		t.Fatalf("expected 200 on lock_edit, got %d: %s", lockCode, rawLock)
+	}
+	var lockRes struct {
+		OK   bool             `json:"ok"`
+		Auth coreui.AuthState `json:"auth"`
+	}
+	if err := json.Unmarshal(rawLock, &lockRes); err != nil {
+		t.Fatalf("unmarshal lockRes: %v", err)
+	}
+	if !lockRes.OK || lockRes.Auth.EditUnlocked {
+		t.Fatalf("expected locked auth state after lock_edit, got %+v", lockRes)
+	}
+
+	// 3. While edit-locked, mutating create_skill returns 403 passkey_required.
+	blockedCode, _, rawBlocked := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"create_skill","payload":{"name":"demo","home":"private","body":"---\nname: demo\n---\nHello\n"}}`,
+		true, true)
+	if blockedCode != http.StatusForbidden {
+		t.Fatalf("expected 403 passkey_required when edit-locked, got %d: %s", blockedCode, rawBlocked)
+	}
+	var errRes map[string]any
+	if err := json.Unmarshal(rawBlocked, &errRes); err != nil {
+		t.Fatalf("unmarshal errRes: %v", err)
+	}
+	if errRes["error"] != "passkey_required" || errRes["action"] != webauth.ConfirmUnlockEdit {
+		t.Fatalf("expected passkey_required/unlock_edit, got %+v", errRes)
+	}
+
+	// 4. board_reply works with signed-in session even while edit-locked.
+	if _, err := env.state.Board.UpsertReport(board.MachineReport{
+		SchemaVersion: board.SchemaVersion,
+		MachineID:     "mach-1",
+		MachineName:   "laptop",
+		CollectedAt:   1700000000,
+	}); err != nil {
+		t.Fatalf("UpsertReport: %v", err)
+	}
+	boardCode, _, rawBoard := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"board_reply","target":"thread-1","payload":{"machine_id":"mach-1","thread_id":"thread-1","message":"Looks good!"}}`,
+		true, true)
+	if boardCode != http.StatusOK {
+		t.Fatalf("expected 200 on board_reply while signed in, got %d: %s", boardCode, rawBoard)
+	}
+
+	// 5. Unlock editing (simulating completed passkey verification) and verify mutations.
+	sessKey, ok := env.state.Writer.Auth.SessionKey(http.Header{"Cookie": []string{env.cookie}})
+	if !ok {
+		t.Fatalf("expected live session key")
+	}
+	env.state.Writer.Auth.MarkVerified(sessKey)
+
+	// 5a. Secret rejection on git write (create_skill with secret token).
+	secRejCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"create_skill","payload":{"name":"leaky","home":"private","body":"token: ghp_1234567890abcdef1234567890abcdef1234\n"}}`,
+		true, true)
+	if secRejCode != http.StatusConflict {
+		t.Fatalf("expected 409 secret refusal on create_skill, got %d", secRejCode)
+	}
+
+	// 5b. create_skill -> save_skill -> delete_skill.
+	createCode, _, rawCreate := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"create_skill","payload":{"name":"demo","home":"private","body":"---\nname: demo\ndescription: Demo\n---\nHello\n"}}`,
+		true, true)
+	if createCode != http.StatusOK {
+		t.Fatalf("expected 200 on create_skill, got %d: %s", createCode, rawCreate)
+	}
+
+	saveCode, _, rawSave := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"save_skill","target":"private/demo","payload":{"body":"---\nname: demo\ndescription: Updated\n---\nUpdated\n"}}`,
+		true, true)
+	if saveCode != http.StatusOK {
+		t.Fatalf("expected 200 on save_skill, got %d: %s", saveCode, rawSave)
+	}
+
+	delCode, _, rawDel := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"delete_skill","target":"private/demo"}`,
+		true, true)
+	if delCode != http.StatusOK {
+		t.Fatalf("expected 200 on delete_skill, got %d: %s", delCode, rawDel)
+	}
+
+	// 5c. set_mcp_secret stores secret without echoing value; drop_mcp_secret removes it.
+	const secretVal = "my-top-secret-api-key-987654"
+	setSecCode, _, rawSetSec := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"set_mcp_secret","payload":{"name":"demo_key","value":"`+secretVal+`"}}`,
+		true, true)
+	if setSecCode != http.StatusOK {
+		t.Fatalf("expected 200 on set_mcp_secret, got %d: %s", setSecCode, rawSetSec)
+	}
+	if bytes.Contains(rawSetSec, []byte(secretVal)) {
+		t.Fatalf("set_mcp_secret response leaked secret value!")
+	}
+	if !env.state.Gateway.Keystore().Exists("demo_key") {
+		t.Fatalf("expected demo_key to exist in keystore")
+	}
+
+	// Verify /api/ui/screen?path=/mcp lists demo_key name without value.
+	mcpCode, _, rawMCP := env.doUIRequest(http.MethodGet, "/api/ui/screen?path=/mcp", "", true, false)
+	if mcpCode != http.StatusOK {
+		t.Fatalf("expected 200 /api/ui/screen?path=/mcp, got %d", mcpCode)
+	}
+	if !bytes.Contains(rawMCP, []byte("demo_key")) {
+		t.Fatalf("expected demo_key in /mcp screen")
+	}
+	if bytes.Contains(rawMCP, []byte(secretVal)) {
+		t.Fatalf("/mcp screen leaked secret value!")
+	}
+
+	dropSecCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"drop_mcp_secret","target":"demo_key"}`,
+		true, true)
+	if dropSecCode != http.StatusOK {
+		t.Fatalf("expected 200 on drop_mcp_secret, got %d", dropSecCode)
+	}
+	if env.state.Gateway.Keystore().Exists("demo_key") {
+		t.Fatalf("expected demo_key removed from keystore")
+	}
+
+	// 5d. save_hook + toggle_hook.
+	hookCode, _, rawHook := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"save_hook","payload":{"name":"check-fmt","description":"Check formatting","event":"pre-tool-use","script":"#!/bin/sh\necho hi\n","enabled":"true"}}`,
+		true, true)
+	if hookCode != http.StatusOK {
+		t.Fatalf("expected 200 on save_hook, got %d: %s", hookCode, rawHook)
+	}
+	toggleCode, _, rawToggle := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"toggle_hook","target":"global/check-fmt","payload":{"enabled":"false"}}`,
+		true, true)
+	if toggleCode != http.StatusOK {
+		t.Fatalf("expected 200 on toggle_hook, got %d: %s", toggleCode, rawToggle)
+	}
+}
+
+func TestUIActionREV290SecurityAndParityRegressions(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	ch, err := hubapi.OpenCookieHub(env.state.Writer.StateDir, env.origin, env.state.UIEvents)
+	if err != nil {
+		t.Fatalf("OpenCookieHub: %v", err)
+	}
+	env.state.Cookies = ch
+
+	// Fetch fresh CSRF and live session key.
+	_, _, rawCSRF := env.doUIRequest(http.MethodGet, "/api/ui/csrf", "", true, false)
+	var cResp struct {
+		CSRF string `json:"csrf"`
+	}
+	if err := json.Unmarshal(rawCSRF, &cResp); err != nil {
+		t.Fatalf("unmarshal csrf: %v", err)
+	}
+	env.csrf = cResp.CSRF
+	sessKey, ok := env.state.Writer.Auth.SessionKey(http.Header{"Cookie": []string{env.cookie}})
+	if !ok {
+		t.Fatalf("expected live session key")
+	}
+
+	// --- Blocker #2: \uXXXX secret decoding without string copies & hook manifest secret gate ---
+	env.state.Writer.Auth.MarkVerified(sessKey)
+
+	// \u0073 -> 's', \u0034 -> '4'
+	uCode, _, uRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"set_mcp_secret","payload":{"name":"unicode_key","value":"val-\u0073ecret-\u0034\u0032"}}`,
+		true, true)
+	if uCode != http.StatusOK {
+		t.Fatalf("expected 200 on unicode set_mcp_secret, got %d: %s", uCode, uRaw)
+	}
+	if bytes.Contains(uRaw, []byte("val-secret-42")) {
+		t.Fatalf("set_mcp_secret response leaked decoded secret value")
+	}
+	gotSec, found, getErr := env.state.Gateway.Keystore().Get("unicode_key")
+	if getErr != nil || !found || gotSec == nil {
+		t.Fatalf("keystore Get(unicode_key): found=%v err=%v", found, getErr)
+	}
+	defer gotSec.Zero()
+	if string(gotSec.Bytes()) != "val-secret-42" {
+		t.Fatalf("expected decoded secret %q, got %q", "val-secret-42", string(gotSec.Bytes()))
+	}
+
+	// Hook description secret must be rejected with 409 and NOT written.
+	descSecCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"save_hook","payload":{"name":"leaky-desc","description":"uses ghp_1234567890abcdef1234567890abcdef1234","event":"pre-tool-use","script":"#!/bin/sh\necho ok\n"}}`,
+		true, true)
+	if descSecCode != http.StatusConflict {
+		t.Fatalf("expected 409 for secret in hook description, got %d", descSecCode)
+	}
+	if _, statErr := os.Stat(filepath.Join(env.state.Sources.Knowledge, "hooks", "leaky-desc", "hook.toml")); !os.IsNotExist(statErr) {
+		t.Fatalf("leaky-desc hook.toml must not exist on disk")
+	}
+
+	// Hook matcher secret must be rejected with 409 and NOT written.
+	matchSecCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"save_hook","payload":{"name":"leaky-matcher","description":"safe","matcher":"ghp_1234567890abcdef1234567890abcdef1234","event":"pre-tool-use","script":"#!/bin/sh\necho ok\n"}}`,
+		true, true)
+	if matchSecCode != http.StatusConflict {
+		t.Fatalf("expected 409 for secret in hook matcher, got %d", matchSecCode)
+	}
+	if _, statErr := os.Stat(filepath.Join(env.state.Sources.Knowledge, "hooks", "leaky-matcher", "hook.toml")); !os.IsNotExist(statErr) {
+		t.Fatalf("leaky-matcher hook.toml must not exist on disk")
+	}
+
+	// --- Blocker #3: verifyTTL == 0 ("Always ask"), passkey_window_save (no self-mint), confirm actions, agent_mode ---
+	// Shorten window to 0 ("Always ask") -> allowed immediately on signed-in session.
+	ttl0Code, _, ttl0Raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"passkey_window_save","payload":{"seconds":"0"}}`,
+		true, true)
+	if ttl0Code != http.StatusOK {
+		t.Fatalf("expected 200 shortening passkey window to 0, got %d: %s", ttl0Code, ttl0Raw)
+	}
+	if got := env.state.Writer.Auth.VerifyTTLSecs(); got != 0 {
+		t.Fatalf("expected VerifyTTLSecs == 0, got %d", got)
+	}
+
+	// With verifyTTL == 0, non-freshTap action without grant returns 403 passkey_required.
+	noGrantCode, _, noGrantRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"create_skill","payload":{"name":"always-ask-skill","home":"private","body":"---\nname: always-ask-skill\n---\nHi\n"}}`,
+		true, true)
+	if noGrantCode != http.StatusForbidden {
+		t.Fatalf("expected 403 when verifyTTL == 0 without grant, got %d: %s", noGrantCode, noGrantRaw)
+	}
+
+	// With verifyTTL == 0, a real single-use unlock_edit grant succeeds ONCE, then replay fails.
+	unlockGrant := env.state.Writer.Auth.Grant(sessKey, webauth.ConfirmUnlockEdit).Expose()
+	withGrantCode, _, withGrantRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"create_skill","grant":"`+unlockGrant+`","payload":{"name":"always-ask-skill","home":"private","body":"---\nname: always-ask-skill\n---\nHi\n"}}`,
+		true, true)
+	if withGrantCode != http.StatusOK {
+		t.Fatalf("expected 200 when verifyTTL == 0 with real grant, got %d: %s", withGrantCode, withGrantRaw)
+	}
+	replayCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"save_skill","target":"private/always-ask-skill","grant":"`+unlockGrant+`","payload":{"body":"---\nname: always-ask-skill\n---\nReplay\n"}}`,
+		true, true)
+	if replayCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on replayed single-use grant, got %d", replayCode)
+	}
+
+	// Verify action-specific confirm names when locked / verifyTTL == 0.
+	confirmCases := []struct {
+		body       string
+		wantAction string
+		wantFresh  bool
+	}{
+		{`{"action":"cookies_toggle","payload":{"enabled":true}}`, "cookies_on", false},
+		{`{"action":"cookies_mode","payload":{"mode":"blocklist"}}`, "cookies_blocklist", false},
+		{`{"action":"agent_mode","target":"grok-ws","payload":{"mode":"two-way","confirm":true}}`, "agent_two_way:grok-ws", false},
+		{`{"action":"proposal_approve","target":"prop-123"}`, "approve_proposal:prop-123", false},
+		{`{"action":"dream_save","payload":{"memory":"suggest"}}`, "dream_config", false},
+		{`{"action":"apply_updates"}`, webauth.ConfirmHubUpdate, true},
+	}
+	for _, tc := range confirmCases {
+		code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action", tc.body, true, true)
+		if code != http.StatusForbidden {
+			t.Fatalf("confirm action check %s: expected 403, got %d: %s", tc.body, code, raw)
+		}
+		var errBody struct {
+			Error    string `json:"error"`
+			Action   string `json:"action"`
+			FreshTap bool   `json:"fresh_tap"`
+		}
+		if err := json.Unmarshal(raw, &errBody); err != nil {
+			t.Fatalf("unmarshal confirm error: %v", err)
+		}
+		if errBody.Error != "passkey_required" || errBody.Action != tc.wantAction || errBody.FreshTap != tc.wantFresh {
+			t.Fatalf("confirm action check %s: got %+v, want action=%q fresh=%v", tc.body, errBody, tc.wantAction, tc.wantFresh)
+		}
+	}
+
+	// Lengthening passkey window 0 -> 3600 WITHOUT grant must fail with 403 passkey_required.
+	lengthenNoGrant, _, lngRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"passkey_window_save","payload":{"seconds":"3600"}}`,
+		true, true)
+	if lengthenNoGrant != http.StatusForbidden {
+		t.Fatalf("expected 403 lengthening window without grant, got %d: %s", lengthenNoGrant, lngRaw)
+	}
+
+	// Lengthening 0 -> 3600 WITH real ConfirmPasskeyWindow grant succeeds.
+	winGrant1 := env.state.Writer.Auth.Grant(sessKey, webauth.ConfirmPasskeyWindow).Expose()
+	lengthenOK, _, lngOKRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"passkey_window_save","grant":"`+winGrant1+`","payload":{"seconds":"3600"}}`,
+		true, true)
+	if lengthenOK != http.StatusOK {
+		t.Fatalf("expected 200 lengthening window with real grant, got %d: %s", lengthenOK, lngOKRaw)
+	}
+	if got := env.state.Writer.Auth.VerifyTTLSecs(); got != 3600 {
+		t.Fatalf("expected VerifyTTLSecs == 3600, got %d", got)
+	}
+
+	// Mark verified: lengthening 3600 -> 86400 WITHOUT grant must STILL fail (never self-mint!).
+	env.state.Writer.Auth.MarkVerified(sessKey)
+	noSelfMintCode, _, noSelfMintRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"passkey_window_save","payload":{"seconds":"86400"}}`,
+		true, true)
+	if noSelfMintCode != http.StatusForbidden {
+		t.Fatalf("expected 403 lengthening window while verified without grant (no self-mint), got %d: %s", noSelfMintCode, noSelfMintRaw)
+	}
+	winGrant2 := env.state.Writer.Auth.Grant(sessKey, webauth.ConfirmPasskeyWindow).Expose()
+	lengthen2OK, _, lng2Raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"passkey_window_save","grant":"`+winGrant2+`","payload":{"seconds":"86400"}}`,
+		true, true)
+	if lengthen2OK != http.StatusOK {
+		t.Fatalf("expected 200 lengthening window 3600->86400 with real grant, got %d: %s", lengthen2OK, lng2Raw)
+	}
+
+	// Agent mode: ProviderDot two-way must be refused; non-Dot requires confirm=true.
+	repo, rErr := env.state.Writer.Repo(env.state.Sources.Knowledge)
+	if rErr != nil {
+		t.Fatalf("open knowledge repo: %v", rErr)
+	}
+	writeWorkspace := func(slug string, provider coreagents.ProviderKind) {
+		t.Helper()
+		cfg := coreagents.WorkspaceConfig{
+			Slug:        kernel.Slug(slug),
+			Provider:    provider,
+			DisplayName: slug,
+			Mode:        coreagents.SyncModeBackup,
+		}
+		tomlText, fErr := coreagents.FormatWorkspaceConfig(cfg)
+		if fErr != nil {
+			t.Fatalf("FormatWorkspaceConfig(%s): %v", slug, fErr)
+		}
+		rel := filepath.ToSlash(filepath.Join(coreagents.WorkspacesDir, slug, coreagents.WorkspaceConfigFile))
+		if wErr := store.WriteFile(env.state.Sources.Knowledge, rel, []byte(tomlText)); wErr != nil {
+			t.Fatalf("WriteFile(%s): %v", rel, wErr)
+		}
+		if _, cErr := repo.CommitPaths([]string{rel}, "Seed workspace "+slug, ""); cErr != nil {
+			t.Fatalf("CommitPaths(%s): %v", rel, cErr)
+		}
+	}
+	writeWorkspace("dot-ws", coreagents.ProviderDot)
+	writeWorkspace("grok-ws", coreagents.ProviderGrokBot)
+	env.state.Invalidate()
+
+	dotTwoWayCode, _, dotRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"agent_mode","target":"dot-ws","payload":{"mode":"two-way","confirm":true}}`,
+		true, true)
+	if dotTwoWayCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 refusing ProviderDot two-way, got %d: %s", dotTwoWayCode, dotRaw)
+	}
+
+	grokNoConfirmCode, _, grokNoConfirmRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"agent_mode","target":"grok-ws","payload":{"mode":"two-way"}}`,
+		true, true)
+	if grokNoConfirmCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 refusing two-way without confirm=true, got %d: %s", grokNoConfirmCode, grokNoConfirmRaw)
+	}
+
+	grokOKCode, _, grokOKRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"agent_mode","target":"grok-ws","payload":{"mode":"two-way","confirm":true}}`,
+		true, true)
+	if grokOKCode != http.StatusOK {
+		t.Fatalf("expected 200 upgrading grok-ws to two-way with confirm=true, got %d: %s", grokOKCode, grokOKRaw)
+	}
+
+	// --- Blocker #4: proposal_approve commits file to git ---
+	headBefore, headBeforeErr := repo.Head()
+	if headBeforeErr != nil {
+		t.Fatalf("repo.Head() before proposal_approve: %v", headBeforeErr)
+	}
+	noteBody := "# Approved Note\n\nCommitted via UI API.\n"
+	staged, _, stageErr := env.state.Writer.Proposals.SubmitAgent("workstation", catalog.NewProposal{
+		Key:   "0123456789abcdef0123456789abcdef",
+		Kind:  catalog.ProposalNote,
+		Name:  "approved-via-ui",
+		Found: "memory/approved-via-ui.md",
+		Files: []catalog.ProposalFile{{
+			Path:    "approved-via-ui.md",
+			Content: base64.StdEncoding.EncodeToString([]byte(noteBody)),
+		}},
+	}, hubapi.AgentStageMeta{}, 1700000000)
+	if stageErr != nil {
+		t.Fatalf("SubmitAgent: %v", stageErr)
+	}
+
+	appCode, _, appRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"proposal_approve","target":"`+staged.ID+`"}`,
+		true, true)
+	if appCode != http.StatusOK {
+		t.Fatalf("expected 200 on proposal_approve, got %d: %s", appCode, appRaw)
+	}
+	kRoot, openErr := os.OpenRoot(env.state.Sources.Knowledge)
+	if openErr != nil {
+		t.Fatalf("OpenRoot knowledge: %v", openErr)
+	}
+	t.Cleanup(func() {
+		if cErr := kRoot.Close(); cErr != nil {
+			t.Errorf("close knowledge root: %v", cErr)
+		}
+	})
+	diskData, readErr := kRoot.ReadFile("memory/approved-via-ui.md")
+	if readErr != nil {
+		t.Fatalf("expected approved proposal file on disk: %v", readErr)
+	}
+	if string(diskData) != noteBody {
+		t.Fatalf("unexpected committed proposal content: %q", string(diskData))
+	}
+	headAfter, headErr := repo.Head()
+	if headErr != nil || headAfter.Commit == "" || headAfter.Commit == headBefore.Commit {
+		t.Fatalf("expected new git commit after proposal_approve (before=%q after=%q err=%v)", headBefore.Commit, headAfter.Commit, headErr)
+	}
+	// #nosec G204 -- test invokes git on isolated t.TempDir() knowledge repo
+	blobData, showErr := exec.CommandContext(context.Background(), "git", "-C", env.state.Sources.Knowledge, "show", "HEAD:memory/approved-via-ui.md").Output()
+	if showErr != nil || string(blobData) != noteBody {
+		t.Fatalf("expected approved proposal committed in git HEAD (showErr=%v, data=%q)", showErr, string(blobData))
+	}
+
+	// --- Blocker #4: Slices cache invalidation via uiOK ---
+	genBefore := env.state.Slices.Generation.Load()
+	invCode, _, invRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"create_skill","payload":{"name":"cache-fresh","home":"private","body":"---\nname: cache-fresh\n---\nFresh\n"}}`,
+		true, true)
+	if invCode != http.StatusOK {
+		t.Fatalf("expected 200 creating cache-fresh skill, got %d: %s", invCode, invRaw)
+	}
+	if genAfter := env.state.Slices.Generation.Load(); genAfter <= genBefore {
+		t.Fatalf("expected Slices.Generation to advance after uiOK (before=%d, after=%d)", genBefore, genAfter)
+	}
+	snap, sErr := env.state.Snapshot()
+	if sErr != nil {
+		t.Fatalf("Snapshot after mutation: %v", sErr)
+	}
+	foundSkill := false
+	for _, sk := range snap.Catalog.Skills {
+		if sk.Name == "cache-fresh" {
+			foundSkill = true
+			break
+		}
+	}
+	if !foundSkill {
+		t.Fatalf("expected newly created skill cache-fresh in post-mutation Snapshot")
+	}
+
+	// --- Blocker #4: settings_save toggles CookieHub On/Off ---
+	idxBefore, idxErr := ch.Index()
+	if idxErr != nil {
+		t.Fatalf("CookieHub.Index before: %v", idxErr)
+	}
+	setOnCode, _, setOnRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"settings_save","payload":{"cookies":true}}`,
+		true, true)
+	if setOnCode != http.StatusOK {
+		t.Fatalf("expected 200 on settings_save cookies=true, got %d: %s", setOnCode, setOnRaw)
+	}
+	if !env.state.Writer.Settings().Cookies {
+		t.Fatalf("expected Writer.Settings().Cookies == true")
+	}
+	idxOn, idxErr := ch.Index()
+	if idxErr != nil {
+		t.Fatalf("CookieHub.Index after on: %v", idxErr)
+	}
+	if idxOn.Policy.Version <= idxBefore.Policy.Version || idxOn.Generation <= idxBefore.Generation {
+		t.Fatalf("expected CookieHub.On() to bump Policy.Version/Generation (before=%d/%d, after=%d/%d)",
+			idxBefore.Policy.Version, idxBefore.Generation, idxOn.Policy.Version, idxOn.Generation)
+	}
+	setOffCode, _, setOffRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"settings_save","payload":{"cookies":false}}`,
+		true, true)
+	if setOffCode != http.StatusOK {
+		t.Fatalf("expected 200 on settings_save cookies=false, got %d: %s", setOffCode, setOffRaw)
+	}
+	idxOff, idxErr := ch.Index()
+	if idxErr != nil {
+		t.Fatalf("CookieHub.Index after off: %v", idxErr)
+	}
+	if idxOff.Policy.Version <= idxOn.Policy.Version || idxOff.Generation <= idxOn.Generation {
+		t.Fatalf("expected CookieHub.Off() to bump Policy.Version/Generation (on=%d/%d, off=%d/%d)",
+			idxOn.Policy.Version, idxOn.Generation, idxOff.Policy.Version, idxOff.Generation)
+	}
+
+	// --- Blocker #4: uiSyncPause & uiSyncResume delegation_required + nil Delegation guard (Nit #2) ---
+	pauseCode, _, pauseRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"sync_pause"}`,
+		true, true)
+	if pauseCode != http.StatusOK {
+		t.Fatalf("expected 200 on sync_pause, got %d: %s", pauseCode, pauseRaw)
+	}
+	if !env.state.Writer.Delegation.IsPaused() {
+		t.Fatalf("expected Delegation.IsPaused() == true after sync_pause")
+	}
+	resumeCode, _, resumeRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"sync_resume"}`,
+		true, true)
+	if resumeCode != http.StatusForbidden {
+		t.Fatalf("expected 403 delegation_required on sync_resume while paused, got %d: %s", resumeCode, resumeRaw)
+	}
+	var resErr map[string]any
+	if err := json.Unmarshal(resumeRaw, &resErr); err != nil {
+		t.Fatalf("unmarshal sync_resume error: %v", err)
+	}
+	if resErr["error"] != "delegation_required" || resErr["start_url"] != "/delegation/start" {
+		t.Fatalf("unexpected sync_resume error payload: %+v", resErr)
+	}
+	if !env.state.Writer.Delegation.IsPaused() {
+		t.Fatalf("expected Delegation to remain paused until passkey delegation ceremony completes")
+	}
+
+	// --- Blocker #4: HubUpdater nil guard on check_updates & apply_updates ---
+	origUpdater := env.state.HubUpdater
+	env.state.HubUpdater = nil
+	chkNilCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action", `{"action":"check_updates"}`, true, true)
+	if chkNilCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on check_updates when HubUpdater is nil, got %d", chkNilCode)
+	}
+	updGrant := env.state.Writer.Auth.Grant(sessKey, webauth.ConfirmHubUpdate).Expose()
+	appNilCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"apply_updates","grant":"`+updGrant+`"}`, true, true)
+	if appNilCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on apply_updates when HubUpdater is nil, got %d", appNilCode)
+	}
+	env.state.HubUpdater = origUpdater
+
+	// --- Nit #1: uiSaveInstruction normalizes empty scopeKey to "global" ---
+	if wErr := store.WriteFile(env.state.Sources.Knowledge, "AGENTS.md", []byte("# Rules\n")); wErr != nil {
+		t.Fatalf("seed AGENTS.md: %v", wErr)
+	}
+	if _, cErr := repo.CommitPaths([]string{"AGENTS.md"}, "Seed AGENTS.md", ""); cErr != nil {
+		t.Fatalf("CommitPaths(AGENTS.md): %v", cErr)
+	}
+	instrCode, _, instrRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"save_instruction","payload":{"file":"AGENTS.md","body":"# Updated Rules\n"}}`,
+		true, true)
+	if instrCode != http.StatusOK {
+		t.Fatalf("expected 200 on save_instruction with empty scope, got %d: %s", instrCode, instrRaw)
+	}
+	var instrResp struct {
+		Redirect string `json:"redirect"`
+	}
+	if err := json.Unmarshal(instrRaw, &instrResp); err != nil {
+		t.Fatalf("unmarshal instrResp: %v", err)
+	}
+	if instrResp.Redirect != "/instructions/global/AGENTS.md" {
+		t.Fatalf("expected normalized redirect /instructions/global/AGENTS.md, got %q", instrResp.Redirect)
+	}
+
+	// --- Nit #2: nil Delegation guard on sync_pause / sync_resume ---
+	origDel := env.state.Writer.Delegation
+	env.state.Writer.Delegation = nil
+	nilPauseCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action", `{"action":"sync_pause"}`, true, true)
+	if nilPauseCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on sync_pause when Delegation is nil, got %d", nilPauseCode)
+	}
+	nilResumeCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action", `{"action":"sync_resume"}`, true, true)
+	if nilResumeCode != http.StatusNotFound {
+		t.Fatalf("expected 404 on sync_resume when Delegation is nil, got %d", nilResumeCode)
+	}
+	env.state.Writer.Delegation = origDel
+}

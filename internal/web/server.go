@@ -248,6 +248,9 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	// Live UI SSE & Hub self-updater endpoints
 	mux.HandleFunc("GET /ui/events", s.handleUIEvents)
 	mux.HandleFunc("HEAD /ui/events", s.handleUIEvents)
+	mux.HandleFunc("GET /api/ui/csrf", s.handleAPICSRF)
+	mux.HandleFunc("GET /api/ui/screen", s.handleAPIScreen)
+	mux.HandleFunc("POST /api/ui/action", s.handleAPIAction)
 	mux.HandleFunc("GET /updates/status", s.handleUpdatesStatus)
 	mux.HandleFunc("GET /updates/version", s.handleUpdatesVersion)
 	mux.HandleFunc("POST /updates/check", s.handleUpdatesCheck)

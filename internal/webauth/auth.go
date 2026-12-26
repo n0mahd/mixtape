@@ -66,6 +66,8 @@ const (
 	ConfirmImportAllSkills = "import_all_skills"
 	// ConfirmHubUpdate confirms applying a Mixtape Hub binary self-update.
 	ConfirmHubUpdate = "hub_update"
+	// ConfirmUnlockEdit confirms unlocking editing for the session's passkey verification window.
+	ConfirmUnlockEdit = "unlock_edit"
 )
 
 // ConfirmRemoveKey returns the confirmation action for removing passkey id.
