@@ -209,7 +209,7 @@ func TestBuildHubScreenAll13SurfacesAndSecretsRedaction(t *testing.T) {
 	if _, upErr := st.Board.UpsertReport(board.MachineReport{
 		SchemaVersion: board.SchemaVersion,
 		MachineID:     "mach-1",
-		MachineName:   "omarchy-mini",
+		MachineName:   "workstation",
 		CollectedAt:   1700000000,
 		Projects: []board.Project{{
 			ProjectID: "proj-1",
@@ -219,7 +219,7 @@ func TestBuildHubScreenAll13SurfacesAndSecretsRedaction(t *testing.T) {
 		WaitingOnYou: []board.NeedItem{{
 			ID:             "need-1",
 			MachineID:      "mach-1",
-			MachineName:    "omarchy-mini",
+			MachineName:    "workstation",
 			ProjectTitle:   "Mixtape",
 			ThreadID:       "thread-1",
 			Headline:       "Approve release?",
@@ -311,5 +311,42 @@ func TestBuildHubScreenAll13SurfacesAndSecretsRedaction(t *testing.T) {
 	}
 	if !strings.Contains(boardSc.Board.Reader.Messages[0].HTMLPreviewURL, "/board/preview/mach-1/preview1.html") {
 		t.Fatalf("unexpected HTMLPreviewURL: %q", boardSc.Board.Reader.Messages[0].HTMLPreviewURL)
+	}
+
+	// Verify agent_mode header action includes confirm=true for non-Dot workspaces
+	// and is omitted for ProviderDot workspaces.
+	snap.Catalog.Workspaces = append(snap.Catalog.Workspaces, coreagents.WorkspaceView{
+		Config: coreagents.WorkspaceConfig{
+			Slug:        kernel.Slug("dot-only"),
+			Provider:    coreagents.ProviderDot,
+			DisplayName: "Dot Only",
+			Mode:        coreagents.SyncModeBackup,
+		},
+	})
+	openBotSc, err := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: snap, NowUnix: 1700000000}, "/agents/galion", "")
+	if err != nil {
+		t.Fatalf("BuildHubScreen(/agents/galion): %v", err)
+	}
+	foundAgentMode := false
+	for _, act := range openBotSc.HeaderActions {
+		if act.ID == "agent_mode" {
+			foundAgentMode = true
+			if act.Payload["confirm"] != "true" {
+				t.Fatalf("expected confirm=true on two-way agent_mode action, got %+v", act.Payload)
+			}
+		}
+	}
+	if !foundAgentMode {
+		t.Fatalf("expected agent_mode header action on OpenBot workspace")
+	}
+
+	dotSc, err := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: snap, NowUnix: 1700000000}, "/agents/dot-only", "")
+	if err != nil {
+		t.Fatalf("BuildHubScreen(/agents/dot-only): %v", err)
+	}
+	for _, act := range dotSc.HeaderActions {
+		if act.ID == "agent_mode" {
+			t.Fatalf("ProviderDot workspace must not expose agent_mode two-way action: %+v", act)
+		}
 	}
 }

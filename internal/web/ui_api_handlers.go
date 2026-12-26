@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
@@ -151,6 +153,11 @@ func (s *Server) handleAPIAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req uiActionRequest
+	defer func() {
+		for _, v := range req.Payload {
+			clear(v)
+		}
+	}()
 	if err := json.Unmarshal(rawBody, &req); err != nil {
 		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{
 			"error": "invalid JSON payload",
@@ -168,7 +175,7 @@ func (s *Server) handleAPIAction(w http.ResponseWriter, r *http.Request) {
 	// 1. Immediate relock requires only signed-in + CSRF.
 	if req.Action == "lock_edit" {
 		wr.Auth.LockVerification()
-		s.state.UIEvents.Bump()
+		s.state.Invalidate()
 		s.writeUINoStoreJSON(w, http.StatusOK, uiActionResponse{
 			OK:      true,
 			Message: "Editing locked.",
@@ -183,8 +190,18 @@ func (s *Server) handleAPIAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 3. All other mutations require passkey edit-unlock (or fresh tap for high-impact actions).
-	confirmAction := uiConfirmActionFor(req)
+	// 3. Passkey verification window updates enforce their own atomic grant
+	// check inside Auth.UpdateVerifyTTL (shortening is allowed on a signed-in
+	// session; lengthening strictly requires a real ConfirmPasskeyWindow grant).
+	if req.Action == "passkey_window_save" {
+		s.uiPasskeyWindowSave(w, sessKey, req)
+		return
+	}
+
+	// 4. All other mutations require passkey edit-unlock (or a single-use
+	// passkey grant when verifyTTL == 0 / locked, and ALWAYS a fresh-tap grant
+	// for high-impact actions).
+	confirmAction := s.uiConfirmActionFor(req)
 	freshTap := webauth.ActionRequiresFreshTap(confirmAction)
 	if freshTap {
 		if !wr.Auth.UseGrant(req.Grant, sessKey, confirmAction) {
@@ -192,8 +209,10 @@ func (s *Server) handleAPIAction(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else if !wr.Auth.IsVerified(sessKey) {
-		s.writePasskeyRequired(w, confirmAction, false)
-		return
+		if !wr.Auth.UseGrant(req.Grant, sessKey, confirmAction) {
+			s.writePasskeyRequired(w, confirmAction, false)
+			return
+		}
 	}
 
 	s.dispatchUnlockedUIAction(w, r, sessKey, req)
@@ -219,30 +238,79 @@ func (s *Server) writePasskeyRequired(w http.ResponseWriter, confirmAction strin
 	})
 }
 
-func uiConfirmActionFor(req uiActionRequest) string {
+func (s *Server) uiConfirmActionFor(req uiActionRequest) string {
 	switch req.Action {
 	case "apply_updates":
 		return webauth.ConfirmHubUpdate
+	case "cookies_toggle":
+		enabled, ok := payloadBool(req.Payload, "enabled")
+		if !ok && s.state != nil && s.state.Writer != nil {
+			enabled = !s.state.Writer.Settings().Cookies
+		}
+		if enabled && s.state != nil && s.state.Cookies != nil {
+			return confirmCookiesOn
+		}
+		return webauth.ConfirmUnlockEdit
+	case "cookies_mode":
+		if strings.TrimSpace(payloadString(req.Payload, "mode")) == string(cookies.ModeBlocklist) && s.state != nil && s.state.Cookies != nil {
+			return confirmCookiesBlocklist
+		}
+		return webauth.ConfirmUnlockEdit
 	case "cookies_revoke_all":
-		return "cookies_revoke_all"
+		if s.state != nil && s.state.Cookies != nil {
+			return confirmCookiesRevokeAll
+		}
+		return webauth.ConfirmUnlockEdit
+	case "settings_save":
+		if enabled, ok := payloadBool(req.Payload, "cookies"); ok && enabled && s.state != nil && s.state.Cookies != nil {
+			if s.state.Writer == nil || !s.state.Writer.Settings().Cookies {
+				return confirmCookiesOn
+			}
+		}
+		return webauth.ConfirmUnlockEdit
+	case "agent_mode":
+		if slugStr, mode, err := uiAgentModeTarget(req); err == nil && mode == coreagents.SyncModeTwoWay {
+			if slug, sErr := kernel.NewSlug(slugStr); sErr == nil {
+				return hubapi.ConfirmAgentTwoWay(slug)
+			}
+		}
+		return webauth.ConfirmUnlockEdit
+	case "proposal_approve":
+		id := strings.TrimSpace(req.Target)
+		if id == "" {
+			id = strings.TrimSpace(payloadString(req.Payload, "id"))
+		}
+		if id != "" {
+			return confirmApprovePrefix + id
+		}
+		return webauth.ConfirmUnlockEdit
 	case "passkey_window_save":
 		return webauth.ConfirmPasskeyWindow
 	case "dream_save":
-		return "dream"
+		return confirmDream
 	case "set_mcp_secret":
-		return "set_key"
+		return confirmSetKey
 	case "drop_mcp_secret":
-		name := payloadString(req.Payload, "name")
+		name := strings.TrimSpace(payloadString(req.Payload, "name"))
 		if name == "" {
-			name = req.Target
+			name = strings.TrimSpace(req.Target)
 		}
 		if name != "" {
-			return "drop_key:" + name
+			return confirmDropKeyPrefix + name
 		}
 		return webauth.ConfirmUnlockEdit
 	default:
 		return webauth.ConfirmUnlockEdit
 	}
+}
+
+func uiAgentModeTarget(req uiActionRequest) (string, coreagents.SyncMode, error) {
+	slugStr := strings.TrimSpace(payloadString(req.Payload, "slug"))
+	if slugStr == "" {
+		slugStr = strings.TrimSpace(req.Target)
+	}
+	mode, err := coreagents.ParseSyncMode(strings.TrimSpace(payloadString(req.Payload, "mode")))
+	return slugStr, mode, err
 }
 
 func payloadString(m map[string]json.RawMessage, key string) string {
@@ -318,12 +386,21 @@ func decodePayloadSecretBytes(m map[string]json.RawMessage, key string) ([]byte,
 				clear(buf)
 				return nil, errors.New("invalid unicode escape in secret value")
 			}
-			v, err := strconv.ParseUint(string(inner[i+1:i+5]), 16, 32)
-			if err != nil {
+			r1, ok := parseHex4(inner[i+1 : i+5])
+			if !ok {
 				clear(buf)
 				return nil, errors.New("invalid unicode escape in secret value")
 			}
-			buf = utf8.AppendRune(buf, rune(v)) // #nosec G115 -- 4 hex digits fit in rune (0..0xFFFF)
+			if utf16.IsSurrogate(r1) && i+10 < len(inner) && inner[i+5] == '\\' && inner[i+6] == 'u' {
+				if r2, ok2 := parseHex4(inner[i+7 : i+11]); ok2 {
+					if dec := utf16.DecodeRune(r1, r2); dec != unicode.ReplacementChar {
+						buf = utf8.AppendRune(buf, dec)
+						i += 10
+						continue
+					}
+				}
+			}
+			buf = utf8.AppendRune(buf, r1)
 			i += 4
 		default:
 			clear(buf)
@@ -331,6 +408,27 @@ func decodePayloadSecretBytes(m map[string]json.RawMessage, key string) ([]byte,
 		}
 	}
 	return buf, nil
+}
+
+func parseHex4(b []byte) (rune, bool) {
+	if len(b) != 4 {
+		return 0, false
+	}
+	var v rune
+	for _, c := range b {
+		v <<= 4
+		switch {
+		case c >= '0' && c <= '9':
+			v |= rune(c - '0')
+		case c >= 'a' && c <= 'f':
+			v |= rune(c-'a') + 10
+		case c >= 'A' && c <= 'F':
+			v |= rune(c-'A') + 10
+		default:
+			return 0, false
+		}
+	}
+	return v, true
 }
 
 func (s *Server) handleUIBoardAction(w http.ResponseWriter, sessKey string, req uiActionRequest) {
@@ -395,9 +493,9 @@ func (s *Server) dispatchUnlockedUIAction(w http.ResponseWriter, r *http.Request
 	case "drop_mcp_secret":
 		s.uiDropMCPSecret(w, sessKey, req)
 	case "proposal_approve":
-		s.uiDecideProposal(w, sessKey, req, catalog.ProposalApproved)
+		s.uiDecideProposal(w, r, sessKey, req, catalog.ProposalApproved)
 	case "proposal_reject":
-		s.uiDecideProposal(w, sessKey, req, catalog.ProposalDeclined)
+		s.uiDecideProposal(w, r, sessKey, req, catalog.ProposalDeclined)
 	case "cookies_toggle":
 		s.uiCookiesToggle(w, sessKey, req)
 	case "cookies_mode":
@@ -443,7 +541,7 @@ func (s *Server) dispatchUnlockedUIAction(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) uiOK(w http.ResponseWriter, sessKey, msg, redirect string, data map[string]any) {
-	s.state.UIEvents.Bump()
+	s.state.Invalidate()
 	s.writeUINoStoreJSON(w, http.StatusOK, uiActionResponse{
 		OK:       true,
 		Message:  msg,
@@ -644,6 +742,7 @@ func (s *Server) uiSaveInstruction(w http.ResponseWriter, r *http.Request, sessK
 	}
 	var sc kernel.Scope
 	if scopeKey == "" || scopeKey == "global" {
+		scopeKey = "global"
 		sc = kernel.GlobalScope()
 	} else {
 		sl, err := kernel.NewSlug(scopeKey)
@@ -651,6 +750,7 @@ func (s *Server) uiSaveInstruction(w http.ResponseWriter, r *http.Request, sessK
 			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid scope."})
 			return
 		}
+		scopeKey = string(sl)
 		sc = kernel.ProjectScope(sl)
 	}
 	loc, ok := store.LocateEdit(s.state.Sources, catalog.EditInstructions{Scope: sc, File: fileName})
@@ -761,6 +861,10 @@ func (s *Server) uiSaveHook(w http.ResponseWriter, r *http.Request, sessKey stri
 		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
+	if secErr := hubapi.NoSecret("hook.toml", manifestText); secErr != nil {
+		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
+		return
+	}
 	folder := store.HookFolderRel(slug)
 	manifestRel := folder + "/hook.toml"
 	scriptRel := folder + "/" + store.HookScriptName
@@ -808,6 +912,10 @@ func (s *Server) uiToggleHook(w http.ResponseWriter, r *http.Request, sessKey st
 	manifestText, err := store.HookManifestText(fields)
 	if err != nil {
 		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if secErr := hubapi.NoSecret("hook.toml", manifestText); secErr != nil {
+		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
 		return
 	}
 	manifestRel := store.HookFolderRel(slug) + "/hook.toml"
@@ -960,7 +1068,7 @@ func (s *Server) uiDropMCPSecret(w http.ResponseWriter, sessKey string, req uiAc
 	s.uiOK(w, sessKey, "Secret removed.", "/mcp", map[string]any{"name": name})
 }
 
-func (s *Server) uiDecideProposal(w http.ResponseWriter, sessKey string, req uiActionRequest, state catalog.ProposalState) {
+func (s *Server) uiDecideProposal(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest, state catalog.ProposalState) {
 	if s.state.Writer.Proposals == nil {
 		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Proposals unavailable."})
 		return
@@ -969,11 +1077,40 @@ func (s *Server) uiDecideProposal(w http.ResponseWriter, sessKey string, req uiA
 	if id == "" {
 		id = strings.TrimSpace(payloadString(req.Payload, "id"))
 	}
-	if err := s.state.Writer.Proposals.MarkDecided(id, state, payloadString(req.Payload, "note"), nowUnix()); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	actor := hubapi.OwnerActor(r.Header, csrfHeader(r.Header))
+	if state == catalog.ProposalApproved {
+		var mode hubapi.HookApproveMode
+		switch strings.TrimSpace(payloadString(req.Payload, "mode")) {
+		case "", "enable":
+			mode = hubapi.ApproveModeEnable
+		case "paused":
+			mode = hubapi.ApproveModePaused
+		default:
+			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Choose Approve & Enable or Approve Paused."})
+			return
+		}
+		if _, _, err := hubapi.ApproveProposalWithMode(s.state, actor, id, mode); err != nil {
+			s.writeUIChangeError(w, err)
+			return
+		}
+		hubapi.NudgeSync(s.state)
+		s.uiOK(w, sessKey, "Proposal approved.", "/memory/proposals", nil)
 		return
 	}
-	s.uiOK(w, sessKey, "Proposal updated.", "/memory/proposals", nil)
+	if err := hubapi.DeclineProposal(s.state, actor, id, payloadString(req.Payload, "note")); err != nil {
+		s.writeUIChangeError(w, err)
+		return
+	}
+	s.uiOK(w, sessKey, "Proposal declined.", "/memory/proposals", nil)
+}
+
+func (s *Server) writeUIChangeError(w http.ResponseWriter, err error) {
+	status := http.StatusBadRequest
+	var ce *hubapi.ChangeError
+	if errors.As(err, &ce) {
+		status = ce.HTTPStatus()
+	}
+	s.writeUINoStoreJSON(w, status, map[string]string{"error": err.Error()})
 }
 
 func (s *Server) uiCookiesToggle(w http.ResponseWriter, sessKey string, req uiActionRequest) {
@@ -1061,54 +1198,38 @@ func (s *Server) uiCookiesRevokeAll(w http.ResponseWriter, sessKey string) {
 }
 
 func (s *Server) uiAgentMode(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
-	slugStr := strings.TrimSpace(payloadString(req.Payload, "slug"))
-	if slugStr == "" {
-		slugStr = strings.TrimSpace(req.Target)
-	}
+	slugStr, targetMode, modeErr := uiAgentModeTarget(req)
 	slug, err := kernel.NewSlug(slugStr)
 	if err != nil {
 		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid agent slug."})
 		return
 	}
-	mode := coreagents.SyncMode(strings.TrimSpace(payloadString(req.Payload, "mode")))
-	if mode != coreagents.SyncModeBackup && mode != coreagents.SyncModeTwoWay {
+	if modeErr != nil {
 		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid agent sync mode."})
 		return
 	}
-	snap, err := s.state.Snapshot()
-	if err != nil || snap == nil || snap.Catalog == nil {
-		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": "Could not load catalog."})
-		return
-	}
-	var target *coreagents.WorkspaceView
-	for i := range snap.Catalog.Workspaces {
-		if snap.Catalog.Workspaces[i].Config.Slug == slug {
-			target = &snap.Catalog.Workspaces[i]
-			break
+	confirm, _ := payloadBool(req.Payload, "confirm")
+	// handleAPIAction already enforced either an active passkey verification
+	// window or a single-use grant bound to agent_two_way:<slug>.
+	_, _, statusCode, setErr := s.state.SetAgentSyncMode(
+		r.Context(),
+		hubapi.OwnerActor(r.Header, csrfHeader(r.Header)),
+		slug,
+		targetMode,
+		hubapi.AgentModeUpdateOptions{
+			Confirm:         confirm,
+			PasskeyVerified: true,
+		},
+	)
+	if setErr != nil {
+		if errors.Is(setErr, hubapi.ErrAgentModeNeedsPasskey) {
+			s.writePasskeyRequired(w, hubapi.ConfirmAgentTwoWay(slug), false)
+			return
 		}
-	}
-	if target == nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Agent workspace not found."})
-		return
-	}
-	cfg := target.Config
-	cfg.Mode = mode
-	tomlText, err := coreagents.FormatWorkspaceConfig(cfg)
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	cfgRel := filepath.ToSlash(filepath.Join(coreagents.WorkspacesDir, string(slug), coreagents.WorkspaceConfigFile))
-	_, err = hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
-		Paths:   []string{cfgRel},
-		Message: fmt.Sprintf("Set agent %s mode to %s", slug, mode),
-	}}, func() error {
-		return store.WriteFile(s.state.Sources.Knowledge, cfgRel, []byte(tomlText))
-	})
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		if statusCode == 0 {
+			statusCode = http.StatusBadRequest
+		}
+		s.writeUINoStoreJSON(w, statusCode, map[string]string{"error": setErr.Error()})
 		return
 	}
 	hubapi.NudgeSync(s.state)
@@ -1143,6 +1264,10 @@ func (s *Server) uiAgentDisconnect(w http.ResponseWriter, r *http.Request, sessK
 }
 
 func (s *Server) uiSyncPause(w http.ResponseWriter, sessKey string) {
+	if s.state == nil || s.state.Writer == nil || s.state.Writer.Delegation == nil {
+		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Background sync delegation is unavailable."})
+		return
+	}
 	if err := s.state.Writer.Delegation.Pause(); err != nil {
 		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
@@ -1151,17 +1276,45 @@ func (s *Server) uiSyncPause(w http.ResponseWriter, sessKey string) {
 }
 
 func (s *Server) uiSyncResume(w http.ResponseWriter, sessKey string) {
+	if s.state == nil || s.state.Writer == nil || s.state.Writer.Delegation == nil {
+		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Background sync delegation is unavailable."})
+		return
+	}
+	del := s.state.Writer.Delegation
+	if del.IsPaused() || !del.IsActive(nowUnix()) {
+		s.writeUINoStoreJSON(w, http.StatusForbidden, map[string]any{
+			"error":      "delegation_required",
+			"message":    "Confirm with a passkey to resume automatic background sync.",
+			"start_url":  "/delegation/start",
+			"finish_url": "/delegation/finish",
+		})
+		return
+	}
 	hubapi.NudgeSync(s.state)
-	s.uiOK(w, sessKey, "Background sync resumed.", "/settings", nil)
+	s.uiOK(w, sessKey, "Background sync active.", "/settings", nil)
 }
 
 func (s *Server) uiSettingsSave(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
 	st := s.state.Writer.Settings()
+	prevCookies := st.Cookies
 	if v, ok := payloadBool(req.Payload, "push_after_save"); ok {
 		st.PushAfterSave = v
 	}
-	if v, ok := payloadBool(req.Payload, "cookies"); ok {
-		st.Cookies = v
+	cookiesVal, cookiesProvided := payloadBool(req.Payload, "cookies")
+	if cookiesProvided {
+		st.Cookies = cookiesVal
+	}
+	if cookiesProvided && st.Cookies != prevCookies && s.state.Cookies != nil {
+		var cErr error
+		if st.Cookies {
+			cErr = s.state.Cookies.On()
+		} else {
+			cErr = s.state.Cookies.Off()
+		}
+		if cErr != nil {
+			s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": cErr.Error()})
+			return
+		}
 	}
 	if err := s.state.Writer.SaveSettings(st); err != nil {
 		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -1192,11 +1345,11 @@ func (s *Server) uiPasskeyWindowSave(w http.ResponseWriter, sessKey string, req 
 		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid verification window."})
 		return
 	}
-	grant := req.Grant
-	if grant == "" && s.state.Writer.Auth.IsVerified(sessKey) {
-		grant = s.state.Writer.Auth.Grant(sessKey, webauth.ConfirmPasskeyWindow).Expose()
-	}
-	if err := s.state.Writer.Auth.UpdateVerifyTTL(secs, sessKey, grant, webauth.ConfirmPasskeyWindow); err != nil {
+	if err := s.state.Writer.Auth.UpdateVerifyTTL(secs, sessKey, req.Grant, webauth.ConfirmPasskeyWindow); err != nil {
+		if errors.Is(err, webauth.ErrWindowNeedsConfirm) {
+			s.writePasskeyRequired(w, webauth.ConfirmPasskeyWindow, false)
+			return
+		}
 		s.writeUINoStoreJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
 		return
 	}
@@ -1226,17 +1379,39 @@ func (s *Server) uiDreamSave(w http.ResponseWriter, r *http.Request, sessKey str
 }
 
 func (s *Server) uiCheckUpdates(w http.ResponseWriter, r *http.Request, sessKey string) {
+	if s.state == nil || s.state.HubUpdater == nil {
+		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Hub updater is unavailable."})
+		return
+	}
 	st := s.state.HubUpdater.CheckLatest(r.Context(), false)
 	s.uiOK(w, sessKey, "Checked for updates.", "/settings", map[string]any{"status": st})
 }
 
 func (s *Server) uiApplyUpdates(w http.ResponseWriter, r *http.Request, sessKey string) {
-	out, err := s.state.HubUpdater.ApplyUpdate(r.Context())
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	if s.state == nil || s.state.HubUpdater == nil {
+		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Hub updater is unavailable."})
 		return
 	}
-	s.uiOK(w, sessKey, "Update staged.", "/settings", map[string]any{"target_version": out.TargetVersion})
+	out, err := s.state.HubUpdater.ApplyUpdate(r.Context())
+	if err != nil {
+		status := http.StatusBadGateway
+		if errors.Is(err, webauth.ErrUpdateNeedsConfirm) {
+			status = http.StatusForbidden
+		} else if errors.Is(err, webauth.ErrUpdateBusy) {
+			status = http.StatusConflict
+		}
+		s.writeUINoStoreJSON(w, status, map[string]string{"error": err.Error()})
+		return
+	}
+	if out.Restarting && out.ExecPath != "" {
+		s.setStagedRestartExec(out.ExecPath)
+		s.state.HubUpdater.ScheduleRestart(out.ExecPath)
+	}
+	s.uiOK(w, sessKey, "Update staged.", "/settings", map[string]any{
+		"restarting":     out.Restarting,
+		"target_version": out.TargetVersion,
+		"staged_targets": out.StagedTargets,
+	})
 }
 
 func (s *Server) uiPairCodeCreate(w http.ResponseWriter, sessKey string) {

@@ -338,7 +338,7 @@ func DescribeAction(action string, keyName func(id string) (string, bool)) strin
 		return "Revoke all synced browser cookies and empty the hub vault."
 	case "cookies_on":
 		return "Turn on browser sign-in sync."
-	case "dream":
+	case "dream", "dream_config":
 		return "Change Memory Dreaming settings in Mixtape."
 	case ConfirmPasskeyWindow:
 		return "Change the sensitive-action passkey verification window."
@@ -371,6 +371,9 @@ func DescribeAction(action string, keyName func(id string) (string, bool)) strin
 		}
 		if slug, ok := strings.CutPrefix(action, "agent_two_way:"); ok && slug != "" {
 			return fmt.Sprintf("Enable two-way sync for agent workspace %q.", slug)
+		}
+		if strings.HasPrefix(action, "approve_proposal:") {
+			return "Approve a proposal from another machine in Mixtape."
 		}
 		return "Confirm this sensitive action in Mixtape."
 	}

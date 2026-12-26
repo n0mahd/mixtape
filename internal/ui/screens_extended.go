@@ -554,32 +554,37 @@ func (c *buildContext) buildAgentDetail(normPath string, ws coreagents.Workspace
 	}
 
 	if c.live {
-		nextMode := string(coreagents.SyncModeTwoWay)
-		modeLabel := "Enable two-way sync"
-		if ws.Config.Mode == coreagents.SyncModeTwoWay {
-			nextMode = string(coreagents.SyncModeBackup)
-			modeLabel = "Switch to backup only"
-		}
-		s.HeaderActions = []coreui.Action{
-			{
+		if ws.Config.Provider != coreagents.ProviderDot {
+			nextMode := string(coreagents.SyncModeTwoWay)
+			modeLabel := "Enable two-way sync"
+			modePayload := map[string]string{"slug": slug, "mode": nextMode, "confirm": "true"}
+			modeConfirm := fmt.Sprintf("Enable two-way sync for %q? Edits on this hub can be pushed to your machines.", title)
+			if ws.Config.Mode == coreagents.SyncModeTwoWay {
+				nextMode = string(coreagents.SyncModeBackup)
+				modeLabel = "Switch to backup only"
+				modePayload = map[string]string{"slug": slug, "mode": nextMode}
+				modeConfirm = ""
+			}
+			s.HeaderActions = append(s.HeaderActions, coreui.Action{
 				ID:                 "agent_mode",
 				Label:              modeLabel,
 				Kind:               coreui.ActionMutate,
 				Target:             slug,
-				Payload:            map[string]string{"slug": slug, "mode": nextMode},
+				Payload:            modePayload,
 				RequiresEditUnlock: true,
-			},
-			{
-				ID:                 "agent_disconnect",
-				Label:              "Disconnect",
-				Kind:               coreui.ActionMutate,
-				Target:             slug,
-				Payload:            map[string]string{"slug": slug},
-				Tone:               coreui.ActionToneDanger,
-				RequiresEditUnlock: true,
-				ConfirmText:        fmt.Sprintf("Disconnect agent workspace %q?", title),
-			},
+				ConfirmText:        modeConfirm,
+			})
 		}
+		s.HeaderActions = append(s.HeaderActions, coreui.Action{
+			ID:                 "agent_disconnect",
+			Label:              "Disconnect",
+			Kind:               coreui.ActionMutate,
+			Target:             slug,
+			Payload:            map[string]string{"slug": slug},
+			Tone:               coreui.ActionToneDanger,
+			RequiresEditUnlock: true,
+			ConfirmText:        fmt.Sprintf("Disconnect agent workspace %q?", title),
+		})
 	}
 
 	switch tab {
