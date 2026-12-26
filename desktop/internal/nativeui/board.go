@@ -286,73 +286,75 @@ func (wb *WorkBoardState) layoutThreadList(gtx layout.Context, th *Theme, thread
 
 	FillRoundedRect(gtx.Ops, rect.Add(image.Pt(0, gtx.Dp(unit.Dp(2)))), rad, th.Palette.Shadow)
 	FillRoundedRect(gtx.Ops, rect, rad, th.Palette.Surface)
-	cl := clip.UniformRRect(rect, rad).Push(gtx.Ops)
+	cl := clip.Rect(rect).Push(gtx.Ops)
 
-	dims := wb.threadList.Layout(gtx, len(threads), func(gtx layout.Context, i int) layout.Dimensions {
-		t := threads[i]
-		clk := wb.threadClick(t.ID)
-		if clk.Clicked(gtx) {
-			wb.SelectedID = t.ID
-			if wb.OnSelectID != nil {
-				wb.OnSelectID(t.ID)
+	dims := layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return wb.threadList.Layout(gtx, len(threads), func(gtx layout.Context, i int) layout.Dimensions {
+			t := threads[i]
+			clk := wb.threadClick(t.ID)
+			if clk.Clicked(gtx) {
+				wb.SelectedID = t.ID
+				if wb.OnSelectID != nil {
+					wb.OnSelectID(t.ID)
+				}
 			}
-		}
-		selected := t.ID == wb.SelectedID
-		return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			m := op.Record(gtx.Ops)
-			rDims := layout.Inset{
-				Top:    unit.Dp(12),
-				Bottom: unit.Dp(12),
-				Left:   unit.Dp(14),
-				Right:  unit.Dp(12),
-			}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return th.StatusLED(gtx, t.Tone, "")
-							}),
-							layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-								return th.TextAligned(gtx, FontUISemiBold(), unit.Sp(13), th.Palette.Ink, 0, 2, t.Title)
-							}),
-						)
-					}),
-					layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return th.Text(gtx, FontMono(), unit.Sp(11), th.Palette.Muted, t.Project+" · "+t.Machine)
-							}),
-							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-								return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 0)}
-							}),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return th.Text(gtx, FontMono(), unit.Sp(11), th.Palette.Muted, t.Updated)
-							}),
-						)
-					}),
-				)
+			selected := t.ID == wb.SelectedID
+			return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				m := op.Record(gtx.Ops)
+				rDims := layout.Inset{
+					Top:    unit.Dp(12),
+					Bottom: unit.Dp(12),
+					Left:   unit.Dp(14),
+					Right:  unit.Dp(12),
+				}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return th.StatusLED(gtx, t.Tone, "")
+								}),
+								layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+								layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+									return th.TextAligned(gtx, FontUISemiBold(), unit.Sp(13), th.Palette.Ink, 0, 2, t.Title)
+								}),
+							)
+						}),
+						layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return th.Text(gtx, FontMono(), unit.Sp(11), th.Palette.Muted, t.Project+" · "+t.Machine)
+								}),
+								layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+									return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 0)}
+								}),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									return th.Text(gtx, FontMono(), unit.Sp(11), th.Palette.Muted, t.Updated)
+								}),
+							)
+						}),
+					)
+				})
+				call := m.Stop()
+
+				w := gtx.Constraints.Max.X
+				h := rDims.Size.Y
+				if selected {
+					st := clip.Rect(image.Rect(0, 0, w, h)).Push(gtx.Ops)
+					paint.Fill(gtx.Ops, th.Palette.AccentSoft)
+					st.Pop()
+					bar := clip.Rect(image.Rect(0, 0, gtx.Dp(unit.Dp(3)), h)).Push(gtx.Ops)
+					paint.Fill(gtx.Ops, BrandStripes[4])
+					bar.Pop()
+				}
+				call.Add(gtx.Ops)
+				if i < len(threads)-1 {
+					div := clip.Rect(image.Rect(0, h-1, w, h)).Push(gtx.Ops)
+					paint.Fill(gtx.Ops, th.Palette.Hair)
+					div.Pop()
+				}
+				return layout.Dimensions{Size: image.Pt(w, h)}
 			})
-			call := m.Stop()
-
-			w := gtx.Constraints.Max.X
-			h := rDims.Size.Y
-			if selected {
-				st := clip.Rect(image.Rect(0, 0, w, h)).Push(gtx.Ops)
-				paint.Fill(gtx.Ops, th.Palette.AccentSoft)
-				st.Pop()
-				bar := clip.Rect(image.Rect(0, 0, gtx.Dp(unit.Dp(3)), h)).Push(gtx.Ops)
-				paint.Fill(gtx.Ops, BrandStripes[4])
-				bar.Pop()
-			}
-			call.Add(gtx.Ops)
-			if i < len(threads)-1 {
-				div := clip.Rect(image.Rect(0, h-1, w, h)).Push(gtx.Ops)
-				paint.Fill(gtx.Ops, th.Palette.Hair)
-				div.Pop()
-			}
-			return layout.Dimensions{Size: image.Pt(w, h)}
 		})
 	})
 
@@ -368,7 +370,7 @@ func (wb *WorkBoardState) layoutReaderPane(gtx layout.Context, th *Theme, active
 
 	FillRoundedRect(gtx.Ops, rect.Add(image.Pt(0, gtx.Dp(unit.Dp(2)))), rad, th.Palette.Shadow)
 	FillRoundedRect(gtx.Ops, rect, rad, th.Palette.Surface)
-	cl := clip.UniformRRect(rect, rad).Push(gtx.Ops)
+	cl := clip.Rect(rect).Push(gtx.Ops)
 
 	dims := layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		// Thread header bar.
@@ -421,9 +423,7 @@ func (wb *WorkBoardState) layoutReaderPane(gtx layout.Context, th *Theme, active
 			})
 			hCall := hm.Stop()
 			headRect := image.Rect(0, 0, gtx.Constraints.Max.X, hDims.Size.Y)
-			st := clip.Rect(headRect).Push(gtx.Ops)
-			paint.Fill(gtx.Ops, th.Palette.SurfaceHead)
-			st.Pop()
+			fillTopRoundedRect(gtx.Ops, headRect, rad, th.Palette.SurfaceHead)
 			div := clip.Rect(image.Rect(0, hDims.Size.Y-1, headRect.Max.X, hDims.Size.Y)).Push(gtx.Ops)
 			paint.Fill(gtx.Ops, th.Palette.Hair)
 			div.Pop()
@@ -624,9 +624,7 @@ func (wb *WorkBoardState) layoutReplyDock(gtx layout.Context, th *Theme) layout.
 	call := m.Stop()
 
 	rect := image.Rect(0, 0, gtx.Constraints.Max.X, dims.Size.Y)
-	st := clip.Rect(rect).Push(gtx.Ops)
-	paint.Fill(gtx.Ops, th.Palette.SurfaceHead)
-	st.Pop()
+	fillBottomRoundedRect(gtx.Ops, rect, gtx.Dp(unit.Dp(8)), th.Palette.SurfaceHead)
 	div := clip.Rect(image.Rect(0, 0, rect.Max.X, 1)).Push(gtx.Ops)
 	paint.Fill(gtx.Ops, th.Palette.Hair)
 	div.Pop()

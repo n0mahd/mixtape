@@ -350,17 +350,18 @@ func NewTheme(shaper *text.Shaper, dark bool) *Theme {
 	}
 }
 
-// buildGrainTile creates a tiny 32×32 RGBA tile containing the 4px micro-dot
-// grain pattern so drawing it across the canvas costs a single tiled texture.
+const grainTileSize = 256
+
+// buildGrainTile creates a single 256×256 RGBA tile (256 KB) containing the 4px
+// micro-dot grain pattern so tiling an entire desktop canvas takes <= 20 draws.
 func buildGrainTile(dot color.NRGBA) paint.ImageOp {
-	const tileSize = 32
-	img := image.NewRGBA(image.Rect(0, 0, tileSize, tileSize))
+	img := image.NewRGBA(image.Rect(0, 0, grainTileSize, grainTileSize))
 	r := uint8(uint16(dot.R) * uint16(dot.A) / 255)
 	g := uint8(uint16(dot.G) * uint16(dot.A) / 255)
 	b := uint8(uint16(dot.B) * uint16(dot.A) / 255)
 	prem := color.RGBA{R: r, G: g, B: b, A: dot.A}
-	for y := 0; y < tileSize; y += 4 {
-		for x := 0; x < tileSize; x += 4 {
+	for y := 0; y < grainTileSize; y += 4 {
+		for x := 0; x < grainTileSize; x += 4 {
 			img.SetRGBA(x, y, prem)
 		}
 	}
@@ -392,13 +393,12 @@ func (th *Theme) DrawGroundWithGrain(gtx layout.Context, size image.Point) {
 		wStack.Pop()
 	}
 
-	// Tile the 32×32 micro-dot grain across the canvas.
+	// Tile the 256×256 micro-dot grain across the canvas.
 	th.grainOp.Add(gtx.Ops)
-	const tile = 32
-	for y := 0; y < size.Y; y += tile {
-		for x := 0; x < size.X; x += tile {
+	for y := 0; y < size.Y; y += grainTileSize {
+		for x := 0; x < size.X; x += grainTileSize {
 			t := op.Offset(image.Pt(x, y)).Push(gtx.Ops)
-			c := clip.Rect(image.Rect(0, 0, tile, tile)).Push(gtx.Ops)
+			c := clip.Rect(image.Rect(0, 0, grainTileSize, grainTileSize)).Push(gtx.Ops)
 			paint.PaintOp{}.Add(gtx.Ops)
 			c.Pop()
 			t.Pop()
@@ -425,9 +425,38 @@ func FillRoundedRect(ops *op.Ops, rect image.Rectangle, radius int, c color.NRGB
 	if rect.Empty() || c.A == 0 {
 		return
 	}
-	st := clip.UniformRRect(rect, radius).Push(ops)
+	spec := cachedRRectPath(rect.Dx(), rect.Dy(), radius, radius, radius, radius)
+	off := op.Offset(rect.Min).Push(ops)
+	st := clip.Outline{Path: spec}.Op().Push(ops)
 	paint.Fill(ops, c)
 	st.Pop()
+	off.Pop()
+}
+
+// fillTopRoundedRect fills a rectangle with only its top corners rounded.
+func fillTopRoundedRect(ops *op.Ops, rect image.Rectangle, radius int, c color.NRGBA) {
+	if rect.Empty() || c.A == 0 {
+		return
+	}
+	spec := cachedRRectPath(rect.Dx(), rect.Dy(), radius, radius, 0, 0)
+	off := op.Offset(rect.Min).Push(ops)
+	st := clip.Outline{Path: spec}.Op().Push(ops)
+	paint.Fill(ops, c)
+	st.Pop()
+	off.Pop()
+}
+
+// fillBottomRoundedRect fills a rectangle with only its bottom corners rounded.
+func fillBottomRoundedRect(ops *op.Ops, rect image.Rectangle, radius int, c color.NRGBA) {
+	if rect.Empty() || c.A == 0 {
+		return
+	}
+	spec := cachedRRectPath(rect.Dx(), rect.Dy(), 0, 0, radius, radius)
+	off := op.Offset(rect.Min).Push(ops)
+	st := clip.Outline{Path: spec}.Op().Push(ops)
+	paint.Fill(ops, c)
+	st.Pop()
+	off.Pop()
 }
 
 // FillVerticalGradient fills a uniform rounded rectangle with a top-to-bottom linear gradient.
@@ -435,15 +464,19 @@ func FillVerticalGradient(ops *op.Ops, rect image.Rectangle, radius int, top, bo
 	if rect.Empty() {
 		return
 	}
-	st := clip.UniformRRect(rect, radius).Push(ops)
+	w, h := rect.Dx(), rect.Dy()
+	spec := cachedRRectPath(w, h, radius, radius, radius, radius)
+	off := op.Offset(rect.Min).Push(ops)
+	st := clip.Outline{Path: spec}.Op().Push(ops)
 	paint.LinearGradientOp{
-		Stop1:  f32.Pt(float32(rect.Min.X), float32(rect.Min.Y)),
+		Stop1:  f32.Pt(0, 0),
 		Color1: top,
-		Stop2:  f32.Pt(float32(rect.Min.X), float32(rect.Max.Y)),
+		Stop2:  f32.Pt(0, float32(h)),
 		Color2: bottom,
 	}.Add(ops)
 	paint.PaintOp{}.Add(ops)
 	st.Pop()
+	off.Pop()
 }
 
 // StrokeRoundedRect strokes the perimeter of a uniform rounded rectangle.
@@ -451,13 +484,15 @@ func StrokeRoundedRect(ops *op.Ops, rect image.Rectangle, radius int, width floa
 	if rect.Empty() || c.A == 0 || width <= 0 {
 		return
 	}
-	rr := clip.UniformRRect(rect, radius)
+	spec := cachedRRectPath(rect.Dx(), rect.Dy(), radius, radius, radius, radius)
+	off := op.Offset(rect.Min).Push(ops)
 	st := clip.Stroke{
-		Path:  rr.Path(ops),
+		Path:  spec,
 		Width: width,
 	}.Op().Push(ops)
 	paint.Fill(ops, c)
 	st.Pop()
+	off.Pop()
 }
 
 // DrawTopBevel paints a subtle 1px lit top rim inside a rounded rectangle.
@@ -480,15 +515,18 @@ func (th *Theme) DrawRecessedWell(ops *op.Ops, rect image.Rectangle, radius int)
 	FillRoundedRect(ops, rect, radius, th.Palette.Well)
 	// Subtle inner top shade.
 	if rect.Dy() >= 4 {
-		sh := clip.UniformRRect(rect, radius).Push(ops)
+		spec := cachedRRectPath(rect.Dx(), rect.Dy(), radius, radius, radius, radius)
+		off := op.Offset(rect.Min).Push(ops)
+		sh := clip.Outline{Path: spec}.Op().Push(ops)
 		paint.LinearGradientOp{
-			Stop1:  f32.Pt(0, float32(rect.Min.Y)),
+			Stop1:  f32.Pt(0, 0),
 			Color1: th.Palette.WellShade,
-			Stop2:  f32.Pt(0, float32(rect.Min.Y+4)),
+			Stop2:  f32.Pt(0, 4),
 			Color2: withAlpha(th.Palette.WellShade, 0),
 		}.Add(ops)
 		paint.PaintOp{}.Add(ops)
 		sh.Pop()
+		off.Pop()
 	}
 	StrokeRoundedRect(ops, rect, radius, 1, th.Palette.Hair)
 }

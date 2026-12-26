@@ -908,11 +908,13 @@ func TestDetectAgentsParityWithHarnessLayouts(t *testing.T) {
 }
 
 func TestLinuxUIEnvDefaults(t *testing.T) {
-	// 1. Empty base env receives malloc low-RAM defaults (zero WebKit env vars).
+	// 1. Empty base env receives malloc low-RAM and Wayland/GL vblank defaults (zero WebKit env vars).
 	got := linuxUIEnvDefaults(nil)
 	wantDefaults := map[string]string{
-		"MALLOC_ARENA_MAX": "2",
-		"GLIBC_TUNABLES":   "glibc.malloc.trim_threshold=4194304:glibc.malloc.mmap_threshold=2097152",
+		"MALLOC_ARENA_MAX":    "2",
+		"GLIBC_TUNABLES":      "glibc.malloc.trim_threshold=131072:glibc.malloc.mmap_threshold=131072",
+		"vblank_mode":         "0",
+		"__GL_SYNC_TO_VBLANK": "0",
 	}
 	if len(got) != len(wantDefaults) {
 		t.Fatalf("linuxUIEnvDefaults(nil) len = %d, want %d: %v", len(got), len(wantDefaults), got)
@@ -936,6 +938,8 @@ func TestLinuxUIEnvDefaults(t *testing.T) {
 		"PATH=/usr/bin",
 		"MALLOC_ARENA_MAX=4",
 		"GLIBC_TUNABLES=custom.tunable=1",
+		"vblank_mode=1",
+		"__GL_SYNC_TO_VBLANK=1",
 	}
 	baseSnap := append([]string(nil), base...)
 	preserved := linuxUIEnvDefaults(base)
@@ -952,7 +956,7 @@ func TestLinuxUIEnvDefaults(t *testing.T) {
 	}
 
 	// 3. Partial override injects only the unset defaults.
-	partial := linuxUIEnvDefaults([]string{"HOME=/tmp/test", "MALLOC_ARENA_MAX=4"})
+	partial := linuxUIEnvDefaults([]string{"HOME=/tmp/test", "MALLOC_ARENA_MAX=4", "vblank_mode=2"})
 	counts := make(map[string]int)
 	vals := make(map[string]string)
 	for _, entry := range partial {
@@ -963,8 +967,14 @@ func TestLinuxUIEnvDefaults(t *testing.T) {
 	if counts["MALLOC_ARENA_MAX"] != 1 || vals["MALLOC_ARENA_MAX"] != "4" {
 		t.Errorf("partial override MALLOC_ARENA_MAX count=%d val=%q, want count=1 val=4", counts["MALLOC_ARENA_MAX"], vals["MALLOC_ARENA_MAX"])
 	}
+	if counts["vblank_mode"] != 1 || vals["vblank_mode"] != "2" {
+		t.Errorf("partial override vblank_mode count=%d val=%q, want count=1 val=2", counts["vblank_mode"], vals["vblank_mode"])
+	}
 	if counts["GLIBC_TUNABLES"] != 1 || vals["GLIBC_TUNABLES"] != wantDefaults["GLIBC_TUNABLES"] {
 		t.Errorf("partial default GLIBC_TUNABLES count=%d val=%q", counts["GLIBC_TUNABLES"], vals["GLIBC_TUNABLES"])
+	}
+	if counts["__GL_SYNC_TO_VBLANK"] != 1 || vals["__GL_SYNC_TO_VBLANK"] != wantDefaults["__GL_SYNC_TO_VBLANK"] {
+		t.Errorf("partial default __GL_SYNC_TO_VBLANK count=%d val=%q", counts["__GL_SYNC_TO_VBLANK"], vals["__GL_SYNC_TO_VBLANK"])
 	}
 }
 

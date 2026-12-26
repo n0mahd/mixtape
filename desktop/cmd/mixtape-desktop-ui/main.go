@@ -37,8 +37,8 @@ func main() {
 
 func run() int {
 	// Keep the disposable Pure-Go Gio UI process heap tightly bounded.
-	debug.SetGCPercent(25)
-	debug.SetMemoryLimit(48 << 20)
+	debug.SetGCPercent(15)
+	debug.SetMemoryLimit(20 << 20)
 
 	fdNum := flag.Uint("bootstrap-fd", 3, "inherited pipe file descriptor carrying bootstrap JSON")
 	flag.Parse()

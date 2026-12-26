@@ -341,9 +341,7 @@ func (c SectionCard) Layout(gtx layout.Context, th *Theme, body layout.Widget) l
 			hCall := hm.Stop()
 
 			headRect := image.Rectangle{Max: image.Pt(gtx.Constraints.Max.X, hDims.Size.Y)}
-			st := clip.RRect{Rect: headRect, NW: rad, NE: rad}.Push(gtx.Ops)
-			paint.Fill(gtx.Ops, th.Palette.SurfaceHead)
-			st.Pop()
+			fillTopRoundedRect(gtx.Ops, headRect, rad, th.Palette.SurfaceHead)
 			// Bottom 1px divider under header bar.
 			div := clip.Rect(image.Rect(0, hDims.Size.Y-1, headRect.Max.X, hDims.Size.Y)).Push(gtx.Ops)
 			paint.Fill(gtx.Ops, th.Palette.Hair)
@@ -375,8 +373,9 @@ func (c SectionCard) Layout(gtx layout.Context, th *Theme, body layout.Widget) l
 	FillRoundedRect(gtx.Ops, shRect, rad, th.Palette.Shadow)
 	// Card surface.
 	FillRoundedRect(gtx.Ops, cardRect, rad, th.Palette.Surface)
-	// Clip content to rounded rect so headers never bleed past corners.
-	cl := clip.UniformRRect(cardRect, rad).Push(gtx.Ops)
+	// Clip inner content with an axis-aligned rect (avoiding nested rounded clips
+	// that allocate a second R16F FBO intersection atlas in Gio's stenciler).
+	cl := clip.Rect(cardRect).Push(gtx.Ops)
 	contentCall.Add(gtx.Ops)
 	cl.Pop()
 	// Top 1px bevel highlight + perimeter border.
@@ -900,7 +899,7 @@ func (d DiffView) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 
 	rect := image.Rectangle{Max: image.Pt(gtx.Constraints.Max.X, dims.Size.Y)}
 	FillRoundedRect(gtx.Ops, rect, rad, th.Palette.CodeBg)
-	cl := clip.UniformRRect(rect, rad).Push(gtx.Ops)
+	cl := clip.Rect(rect).Push(gtx.Ops)
 	call.Add(gtx.Ops)
 	cl.Pop()
 	StrokeRoundedRect(gtx.Ops, rect, rad, 1, th.Palette.Hair)

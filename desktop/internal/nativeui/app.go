@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"syscall"
@@ -112,6 +113,8 @@ type DesktopApp struct {
 	modalReopenBtn  widget.Clickable
 	ctx             context.Context
 	cancel          context.CancelFunc
+	freeMemMu       sync.Mutex
+	freeMemCancel   context.CancelFunc
 }
 
 type ipcAdapter struct {
@@ -216,6 +219,7 @@ func Run(cfg RunConfig) error {
 	if cfg.WindowMode == policy.ModeHub && initialRoute != policy.ThisMachinePath {
 		d.loadLocalInstant(initialRoute)
 	}
+	d.scheduleFreeOSMemory(2 * time.Second)
 
 	// Start daemon IPC control event subscriber.
 	var bgWG sync.WaitGroup
@@ -397,6 +401,7 @@ func (d *DesktopApp) navigate(route string) {
 	d.mu.Lock()
 	d.route = norm
 	d.mu.Unlock()
+	d.scheduleFreeOSMemory(2 * time.Second)
 
 	if norm == policy.ThisMachinePath {
 		d.machine.Refresh()
@@ -405,6 +410,30 @@ func (d *DesktopApp) navigate(route string) {
 	}
 	d.loadLocalInstant(norm)
 	d.fetchLiveScreen(norm)
+}
+
+func (d *DesktopApp) scheduleFreeOSMemory(delay time.Duration) {
+	if d == nil || d.ctx == nil {
+		return
+	}
+	d.freeMemMu.Lock()
+	if d.freeMemCancel != nil {
+		d.freeMemCancel()
+	}
+	timerCtx, cancel := context.WithCancel(d.ctx)
+	d.freeMemCancel = cancel
+	d.freeMemMu.Unlock()
+
+	go func() {
+		defer cancel()
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			debug.FreeOSMemory()
+		case <-timerCtx.Done():
+		}
+	}()
 }
 
 func (d *DesktopApp) loadLocalInstant(route string) {
@@ -466,6 +495,9 @@ func (d *DesktopApp) fetchLiveScreen(route string) {
 			d.hasScreen = true
 		}
 		d.mu.Unlock()
+		if d.cache != nil {
+			d.cache.Release()
+		}
 		d.invalidate()
 	}()
 }
@@ -820,7 +852,10 @@ func (d *DesktopApp) setToast(msg string, isErr bool) {
 }
 
 func (d *DesktopApp) eventLoop(w *app.Window) error {
-	var ops op.Ops
+	var (
+		ops          op.Ops
+		trimmedMetal bool
+	)
 	for {
 		switch e := w.Event().(type) {
 		case app.DestroyEvent:
@@ -830,6 +865,10 @@ func (d *DesktopApp) eventLoop(w *app.Window) error {
 			gtx := app.NewContext(&ops, e)
 			d.layoutFrame(gtx)
 			e.Frame(gtx.Ops)
+			if !trimmedMetal {
+				trimmedMetal = true
+				trimMetalDrawables()
+			}
 		}
 	}
 }
