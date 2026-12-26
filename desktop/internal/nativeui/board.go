@@ -473,7 +473,7 @@ func (wb *WorkBoardState) layoutReaderPane(gtx layout.Context, th *Theme, active
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 			if active == nil {
 				gtx.Constraints.Min = gtx.Constraints.Max
-	return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return th.Text(gtx, FontUI(), unit.Sp(13.5), th.Palette.Muted, "No threads in this queue.")
 				})
 			}

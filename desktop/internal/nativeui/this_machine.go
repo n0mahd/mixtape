@@ -100,6 +100,7 @@ type DesktopUpdateStatus struct {
 type ThisMachineView struct {
 	mu           sync.RWMutex
 	status       MachineStatusView
+	statusRev    int
 	statusLoaded bool
 	update       DesktopUpdateStatus
 	busyMsg      string
@@ -107,6 +108,8 @@ type ThisMachineView struct {
 	resultErr    bool
 	unpairedMode bool
 	showRepair   bool
+
+	cookieSyncedRev int
 
 	ipc       DaemonIPC
 	ipcURL    string
@@ -178,6 +181,7 @@ func (v *ThisMachineView) SetOnSignOut(fn func()) {
 func (v *ThisMachineView) SetDemoStatus(st MachineStatusView, upd DesktopUpdateStatus) {
 	v.mu.Lock()
 	v.status = st
+	v.statusRev++
 	v.statusLoaded = true
 	v.update = upd
 	v.mu.Unlock()
@@ -243,6 +247,7 @@ func (v *ThisMachineView) Refresh() {
 			if json.Unmarshal(raw, &st) == nil {
 				v.mu.Lock()
 				v.status = st
+				v.statusRev++
 				v.statusLoaded = true
 				v.mu.Unlock()
 			}
@@ -306,6 +311,9 @@ func (v *ThisMachineView) finishOp(msg string, isErr bool) {
 	v.busyMsg = ""
 	v.resultMsg = msg
 	v.resultErr = isErr
+	if isErr {
+		v.statusRev++
+	}
 	v.mu.Unlock()
 	v.notify()
 }
@@ -542,6 +550,7 @@ func (v *ThisMachineView) layoutPairingFormBody(gtx layout.Context, th *Theme) l
 func (v *ThisMachineView) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 	v.mu.RLock()
 	st := v.status
+	statusRev := v.statusRev
 	loaded := v.statusLoaded
 	upd := v.update
 	busy := v.busyMsg
@@ -556,9 +565,31 @@ func (v *ThisMachineView) Layout(gtx layout.Context, th *Theme) layout.Dimension
 		return v.LayoutUnpaired(gtx, th)
 	}
 
-	// Keep cookie PillSwitches in sync with daemon status when not actively toggled.
-	v.cookieSrcToggle.Value = st.Cookies.Source
-	v.cookieSinkToggle.Value = st.Cookies.Sink
+	// Keep cookie PillSwitches in sync with daemon status when status updates,
+	// without clobbering an in-flight toggle click on intermediate frames.
+	if v.cookieSyncedRev != statusRev {
+		v.cookieSrcToggle.Value = st.Cookies.Source
+		v.cookieSinkToggle.Value = st.Cookies.Sink
+		v.cookieSyncedRev = statusRev
+	}
+
+	// Process cookie PillSwitch toggles BEFORE PillSwitch.Layout drains click events.
+	if v.cookieSrcToggle.Update(gtx) {
+		if busy != "" {
+			v.cookieSrcToggle.Value = !v.cookieSrcToggle.Value
+		} else {
+			busy = "Updating browser sign-in sharing…"
+			v.runIPC(busy, "set_cookie_consent", v.ipcURL, map[string]any{"role": "source", "enabled": v.cookieSrcToggle.Value})
+		}
+	}
+	if v.cookieSinkToggle.Update(gtx) {
+		if busy != "" {
+			v.cookieSinkToggle.Value = !v.cookieSinkToggle.Value
+		} else {
+			busy = "Updating browser sign-in receiving…"
+			v.runIPC(busy, "set_cookie_consent", v.ipcURL, map[string]any{"role": "sink", "enabled": v.cookieSinkToggle.Value})
+		}
+	}
 
 	// Process button clicks.
 	if v.syncBtn.Clicked(gtx) {
@@ -946,19 +977,11 @@ func (v *ThisMachineView) Layout(gtx layout.Context, th *Theme) layout.Dimension
 											}),
 											layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
 											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-												dims := PillSwitch{Label: "Share sign-ins from this machine"}.Layout(gtx, th, &v.cookieSrcToggle)
-												if v.cookieSrcToggle.Update(gtx) {
-													v.runIPC("Updating browser sign-in sharing…", "set_cookie_consent", v.ipcURL, map[string]any{"role": "source", "enabled": v.cookieSrcToggle.Value})
-												}
-												return dims
+												return PillSwitch{Label: "Share sign-ins from this machine"}.Layout(gtx, th, &v.cookieSrcToggle)
 											}),
 											layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
 											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-												dims := PillSwitch{Label: "Receive sign-ins on this machine"}.Layout(gtx, th, &v.cookieSinkToggle)
-												if v.cookieSinkToggle.Update(gtx) {
-													v.runIPC("Updating browser sign-in receiving…", "set_cookie_consent", v.ipcURL, map[string]any{"role": "sink", "enabled": v.cookieSinkToggle.Value})
-												}
-												return dims
+												return PillSwitch{Label: "Receive sign-ins on this machine"}.Layout(gtx, th, &v.cookieSinkToggle)
 											}),
 										)
 									})
