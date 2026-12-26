@@ -97,14 +97,21 @@ function startProxy(world) {
   const server = http.createServer((req, res) => {
     const headers = { ...req.headers };
     delete headers["tailscale-user-login"];
+    delete headers.connection;
     headers["tailscale-user-login"] = OWNER;
     const up = http.request(
-      { socketPath: world.socket, path: req.url, method: req.method, headers },
+      { socketPath: world.socket, agent: false, path: req.url, method: req.method, headers },
       (r) => {
         res.writeHead(r.statusCode, r.headers);
         r.pipe(res);
       },
     );
+    // Destroy the upstream Unix-socket request when the browser aborts or navigates
+    // away (e.g. closing an open `/ui/events` SSE stream) so hub stream slots never leak.
+    res.on("close", () => {
+      if (!res.writableEnded) up.destroy();
+    });
+    req.on("error", () => up.destroy());
     up.on("error", () => {
       if (!res.headersSent) res.writeHead(502, { "content-type": "text/plain" });
       res.end("hub unreachable");
@@ -199,7 +206,6 @@ async function main() {
   const hub = spawn(BIN, ["hub"], {
     env: sandboxEnv(home, {
       MIXTAPE_HUB_CONFIG: world.config,
-      RUST_LOG: "info",
     }),
     stdio: ["ignore", logFd, logFd],
   });

@@ -23,14 +23,17 @@
 - `POST /import/keep`
 - `GET /api/proposals`
 - `POST /api/proposals`
+- `GET /api/outbox`
+- `POST /api/outbox`
 - `GET /api/admin/memory`
-- `GET /api/admin/memory/{*name}`
-- `PUT /api/admin/memory/{*name}`
-- `DELETE /api/admin/memory/{*name}`
+- `GET /api/admin/memory/{name...}`
+- `PUT /api/admin/memory/{name...}`
+- `DELETE /api/admin/memory/{name...}`
 - `GET /api/admin/proposals`
 - `POST /api/admin/proposals/{id}/approve`
 - `POST /api/admin/proposals/{id}/decline`
 - `GET /proposals`
+- `GET /from-machines`
 - `POST /proposals/{id}/approve`
 - `POST /proposals/{id}/decline`
 - `POST /send/start`
@@ -41,13 +44,13 @@
   (`mixtape/dream.toml`) with independent 3-way scopes (`Off` / `Suggest` / `On`) for
   **Memory** (default `On`), **Instructions** (default `Suggest`), and **Skills** (default
   `Suggest`). Primary controls live under **Settings → Dreaming** (`/settings#dreaming`,
-  `POST /settings/dream`, loading hub harness facts via `s.machine_facts()`, never
-  `s.snapshot()`); `/memory#dreaming` shows a compact status summary bar linking to
+  `POST /settings/dream`, loading hub harness facts via `s.state.MachineFacts()`, never
+  `s.state.Snapshot()`); `/memory#dreaming` shows a compact status summary bar linking to
   `/settings#dreaming` while keeping `POST /memory/dream` compatible. Off by default;
-  enabling or changing scopes, schedule, machine, or allowlisted agent (`DreamAgent`)
+  enabling or changing scopes, schedule, machine, or allowlisted agent (`cfg.Agent`)
   requires passkey session verification (24-hour window or confirmation grant), while
   turning it off is 1-click without re-verification. CLI & Admin API parity via
-  `GET`/`PATCH /api/admin/dream` and `mxtp dream status [--json]|configure|run|maybe`.
+  `GET`/`PATCH /api/admin/dream` (incl. `agent_workspaces`) and `mxtp dream configure|status [--json]|run|maybe`.
   Paired machines compute Antigravity's `--settings=` MCP tool allowlist dynamically from
   active scopes (skipping cleanly when all 3 scopes are `Off`), enforce `dream.lock` and
   60-minute failure backoff, report finished runs via `POST /api/dream/report` (client
@@ -58,35 +61,35 @@
   behind an expand, plus owner-only SHA-256-pinned **Dismiss** / **Restore** controls
   (`POST /flags/dismiss`, `POST /flags/restore` in `security.md`). Clean notes show nothing.
 - List with live filters (`data-live`, a plain GET without script): text (name, description), Host (All Hosts / Shared / each host
-  named in `metadata.host`), Kind tabs (all, user, feedback, project, reference, untyped);
+  named in `metadata.host`), dynamic Kind tabs (derived from kinds present in notes);
   host-scoped notes show their host; "No note matches."; collapsible **In Mixtape**
-  (initial 15-row window with **Show more** pagination) and **Outside Mixtape** sections.
+  (initial 15-row window with **Show more** pagination) and **Outside Mixtape** sections;
+  plus read-only **`?scope=agent:<slug>`** external agent workspace memory browsing (all writes refused with `405`).
 - Select mode on the global Memory list (`/memory?select=1`, **Select** in the toolbar,
   **Done** to leave): checkboxes, **Select all** (then **Clear**), a live "N selected",
   and **Delete**, which posts `/memory/bulk` and lands on `/memory/confirm` listing the
   exact notes ("Delete 2 notes?", name and file each). Its **Delete 2 notes** posts with
   `confirmed=1`: one Knowledge commit "Delete 2 memory notes in Mixtape", sent; **Cancel**
-  deletes nothing. A note git ignores is refused (its deletion couldn't be undone).
+  deletes nothing.
 - A project scope lists Claude Code's per-repo notes ("No memory for this project yet."),
   without a host picker.
 - Note page: description, kind, host, file, "Links to" (with "(no page yet)" for missing
   targets) and "Linked from"; `[[name]]` in the text becomes a link only when that note
   exists; **Duplicate note** (`POST /memory/{name}/duplicate`), **Copy raw markdown**,
   inline **Import** (`POST /import/note` with `to=detail`, or **Sign in** when signed out)
-  for local outside project notes, and inline **Delete note** confirmation for store notes
+  for local outside project notes, and single inline **Delete note** confirmation (`confirm_send_remove` with **Cancel** and focus restore; trigger hidden while open when JS is enabled) for store notes
   (signed in only): one Knowledge commit "Delete memory <name> in Mixtape", sent; the page
   is then 404.
 - Edit and Save store notes (including `memory/hosts/<host>/…` and imported project store
-  notes `memory/projects/<project>/…` via `/memory/{name}/edit?scope=<project>`): one
-  Knowledge commit `Edit memory <name> in Mixtape`, sent.
+  notes `memory/projects/<project>/…`): one Knowledge commit `Edit memory <name> in Mixtape`, sent.
 
 - **From your machines** (`#from-machines`, decision "Hub proposals storage and
   cross-machine memory return"): notes paired machines sent and the owner hasn't decided on, one expandable row
   each (file, description, machine, `proposal-scope` disambiguation badge for stray/project
-  notes; "In Mixtape" or "Replaces Mixtape's" when the store has that file): the rendered,
+  notes): the rendered,
   sanitised preview, the scanner's flags, From, Project / Scope, Found (`~/...` on that
-  machine) and Goes to (`memory/projects/<project>/<file>` or `memory/<slug>.md` for T-108d
-  stray-to-Global notes). Signed in: **Import** (or **Use this copy**) commits it to Knowledge
+  machine) and Goes to (`memory/projects/<project>/<file>` or `memory/<fileName>` for T-108d
+  stray-to-Global notes). Signed in: **Import** commits it to Knowledge
   and sends it via background sync when Live (no tap); **Decline** commits nothing. Either
   way the hub drops the note's text and the row goes; the machine reads the outcome from
   `GET /api/proposals`. Signed out: no buttons, `"Sign in to import"`; a read-only hub has
@@ -95,29 +98,21 @@
   `POST /import/notes`, `GET /api/admin/memory/outside`, `POST /api/admin/memory/import`):
   hub-local registered project notes, hub-local unregistered (`stray_memory`) Claude Code
   notes (importable directly into Global `memory/<slug>.md`), and paired remote machines'
-  outside notes (`Report::memory_outside`, zero-secret bounded metadata) all surface with
+  outside notes (`cl.Report.MemoryOutside`, zero-secret bounded metadata) all surface with
   calm machine pills, 1-click **Import**, **Import all** (local project + stray + clean
   staged non-replacing remote note proposals in one commit), machine-qualified
   **Leave it outside** (`memory:<machine>:<shown>`), collapsible CLI disclosure, and
-  **Sign in to import** when signed out. CLI supports `mxtp memory outside [--machine M]`,
+  **Sign in to import** when signed out. CLI supports `mxtp memory outside [--json]` (hub-local project & stray notes),
   `mxtp memory import [name|key|--all] [--machine M] [--dry-run] [--json]`, and
   `mxtp memory propose [name|key|--all] [--dry-run] [--json]`. Built-in MCP `bring_in`
   supports clean `stray-note:<folder>/<file>` items and refuses flagged or replacing proposals.
-- `/proposals` lists every kind a machine or agent sent (notes, skills, hooks,
-  instructions, edits). Hook proposals render full hook metadata, unified diff when editing an existing
-  hook, full script + carried files, scanner flags, and passkey-guarded **Approve & Enable**,
-  **Approve Paused**, and **Reject** actions (same partial as `/hooks#hook-proposals`). A skill
-  whose name Mixtape has, a new-hook proposal colliding with an existing hook, a stale hook
-  edit whose live hook changed meanwhile, or an edit made on an older Knowledge says why and
-  offers only Decline / Reject. Both `Kind::Hook` and `Kind::Skill` proposals require owner
-  passkey confirmation (`approve_proposal:<id>`) in the browser; `Kind::Hook` refuses
-  `Actor::Agent` and `Actor::Cli`, and `Actor::Agent` is also refused for edit,
-  replacing, flagged, secret-bearing, and scripted-skill proposals.
+- `/proposals` (and alias `/from-machines`) lists every active proposal kind a machine or agent sent (`note`, `skill`, `hook`,
+  `instruction`, `edit`; retired `subagent` proposals are rejected on `POST /api/proposals` with `400` and skipped on load in `OpenProposals`). Hook proposals render via the shared `_hook_proposal_row.html` partial with top-of-drawer `.drawer-head.proposal-actions` (**Approve & Enable**, **Approve Paused**, **Reject**), full hook metadata, unified diff when editing an existing hook, full script + carried files, and scanner flags (same partial as `/hooks#hook-proposals`). In the browser, `catalog.ProposalHook`, `catalog.ProposalSkill`, and scripted `catalog.ProposalEdit` proposals require owner passkey confirmation (`approve_proposal:<id>`). Agents (`actor.IsAgent()`) are unconditionally refused from approving or declining any proposal (`internal/hubapi/proposals.go`); commit-time `EditBase` / `HookBase` SHA-256 checks reject stale edits.
 
 ## How to get to it (user POV)
-- Rail **Memory** → `#dreaming` controls, filters, **Show more** → a row → wiki links / aside links → **Duplicate note** / **Copy raw markdown** / pencil → **Save**.
-- A note's page → **Delete note** → **Delete**. Memory → **Select** → tick notes → **Delete** → the confirm page → **Delete N notes**. A section's header folds it.
-- Terminal: `mxtp memory list|show|set|outside|import|propose|remove`, `mxtp proposals list|approve|decline`, `mxtp dream status|run|maybe`.
+- Rail **Memory** → `#dreaming` summary, filters, **Show more** → a row → wiki links / aside links → **Duplicate note** / **Copy raw markdown** / pencil → **Save**.
+- A note's page → **Delete note** → **Delete** (or **Cancel**). Memory → **Select** → tick notes → **Delete** → the confirm page → **Delete N notes**. A section's header folds it.
+- Terminal: `mxtp memory list|show|set|outside|import|propose|remove`, `mxtp proposals list|approve|decline`, `mxtp dream configure|status|run|maybe`.
 
 ## Driving it with control-mixtape
 
@@ -139,11 +134,11 @@ Preconditions:
 `e2e/journeys/catalog/instructions-memory-outside-import.spec.mjs`:
 - T-108d stray Global memory import (`POST /import/stray-note`), remote outside memory (`On other machines` + zero-secret `Report::memory_outside`), signed-out **Sign in to import**, machine-qualified **Leave it outside**, and atomic **Import all** (`POST /import/notes`)
 
-Unit tests: `proposals.rs` and `proposal_review.rs` in `mixtape-web` (auth, body limit,
+Unit tests: `internal/hubapi/proposals_test.go` (auth, body limit,
 keys refused, per-login limit, one proposal per key, approve commits and drops the text,
-decline drops it, signed out and read-only refused), `internal/client/e2e_sync_test.go`
+decline drops it, signed out and read-only refused, retired `subagent` rejected/skipped), `internal/client/e2e_sync_test.go`
 (once per content, idle run writes and sends nothing, keys, `[keep]` and links stay), and
-`internal/client/dream.go` / `internal/hubapi/dream.go` (Dreaming policy,
+`internal/client/dream_test.go` / `internal/hubapi/dream_test.go` (Dreaming policy,
 Antigravity `--settings=` allowlist, fail-closed soft-denial, Claude child-agent session counting).
 
 `e2e/journeys/catalog/dream.spec.mjs`:
@@ -161,7 +156,7 @@ Antigravity `--settings=` allowlist, fail-closed soft-denial, Claude child-agent
 - Delete note, bulk Select + confirm page, and Cancel on confirm (single consolidated test)
 
 `e2e/journeys/catalog/hooks.spec.mjs`:
-- Memory: In Mixtape folds, and filtering opens it again
+- Hooks and Memory sections fold on their own, stay folded, and filtering opens Memory
 
 ## Evidence
 Screenshots; git commit subject and path (`memory/verify-outcomes.md`,
@@ -178,7 +173,8 @@ Visual baselines for Memory with Select on and the confirm page.
   `day-in-the-life/multi-machine-day.spec.mjs`.
 
 - Notes from another machine whose legacy `mxtp` predates `Report::memory_outside` and proposals still show only as Home's "2 notes on laptop aren't in Mixtape yet"; modern `mxtp` populates `/memory#outside` (`On other machines`) and `#from-machines`.
-- Skill, hook, and instruction proposals are driven on their own section pages (`skills-outside-import`, `hooks-outside-import`, `instructions-memory-outside-import`), while the unified `/proposals` page and `Kind::Edit` proposals are covered by unit tests only.
+- Skill, hook, and instruction proposals are driven on their own section pages (`skills-outside-import`, `hooks-outside-import`, `instructions-memory-outside-import`), while the unified `/proposals` page and `catalog.ProposalEdit` proposals are covered by unit tests only.
+- Note on current Go parity: `HandleAdminProposalApprove` does not currently refuse `catalog.ProposalHook` for CLI actors (only agent actors are refused), and `proposalsSectionFor` does not pre-render `ProposalRow.Replaces` or pre-block colliding skills in the UI (commit-time `EditBase`/`HookBase` checks remain enforced).
 
 ## Gotchas
 - `memory/index.md` has no frontmatter and isn't listed as a note.
