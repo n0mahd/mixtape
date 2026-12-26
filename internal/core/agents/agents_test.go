@@ -2299,3 +2299,55 @@ func TestProviderDotValidationAndMigration(t *testing.T) {
 		t.Fatalf("expected honest MCP-push notes when targeting dot, got: %s", joinedNotes)
 	}
 }
+
+func TestRemoteSnapshotDisplayNameValidation(t *testing.T) {
+	base := agents.RemoteSnapshot{
+		Provider:          agents.ProviderOpenBot,
+		ExternalID:        "agent-11111111-2222-3333-4444-555555555555",
+		CompleteInventory: true,
+	}
+
+	// Valid empty and non-empty display names pass validation and JSON round-trip.
+	for _, good := range []string{"", "Atlas", "Beacon · Ops", strings.Repeat("a", agents.MaxDisplayNameLen)} {
+		snap := base
+		snap.DisplayName = good
+		if err := snap.Validate(); err != nil {
+			t.Fatalf("RemoteSnapshot.Validate(%q) failed: %v", good, err)
+		}
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			t.Fatalf("json.Marshal(%q): %v", good, err)
+		}
+		var decoded agents.RemoteSnapshot
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatalf("json.Unmarshal(%q): %v", good, err)
+		}
+		if decoded.DisplayName != good {
+			t.Fatalf("JSON round-trip DisplayName = %q, want %q", decoded.DisplayName, good)
+		}
+	}
+
+	// Invalid control chars, whitespace padding, over-length, invalid UTF-8, and secrets are rejected.
+	syntheticSecret := "ghp_" + strings.Repeat("A1b2C3d4E", 4)
+	for _, bad := range []string{
+		" Beacon",
+		"Beacon ",
+		"   ",
+		"Beacon\nInjected",
+		"Beacon\rBot",
+		"Beacon\tBot",
+		"Beacon\x00Bot",
+		strings.Repeat("b", agents.MaxDisplayNameLen+1),
+		string([]byte{0xff, 0xfe}),
+		syntheticSecret,
+	} {
+		snap := base
+		snap.DisplayName = bad
+		if err := snap.Validate(); err == nil {
+			t.Errorf("RemoteSnapshot.Validate(%q) succeeded, want error", bad)
+		}
+		if err := agents.ValidateDisplayName(bad); err == nil {
+			t.Errorf("ValidateDisplayName(%q) succeeded, want error", bad)
+		}
+	}
+}

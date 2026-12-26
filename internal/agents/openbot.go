@@ -1137,6 +1137,7 @@ func CollectOpenBotSnapshot(ctx context.Context, opts OpenBotCollectOptions) (co
 		dbTruncated   bool
 		dbPresent     bool
 		detectedExt   string
+		displayName   string
 		avatarColor   string
 		avatarVariant string
 		avatarPayload *coreagents.AgentAvatarPayload
@@ -1204,6 +1205,7 @@ func CollectOpenBotSnapshot(ctx context.Context, opts OpenBotCollectOptions) (co
 
 	if len(agentsRows) == 1 {
 		ag := agentsRows[0]
+		displayName = sanitizeSnapshotDisplayName(ag.displayName)
 		if ag.avatarSeed != "" || ag.avatarHue != "" || ag.avatarColor != "" {
 			avatarColor, avatarVariant = coreagents.DeriveOpenBotBloubProfile(ag.avatarSeed, ag.avatarHue, ag.avatarColor)
 		} else {
@@ -1240,6 +1242,7 @@ func CollectOpenBotSnapshot(ctx context.Context, opts OpenBotCollectOptions) (co
 		Provider:           coreagents.ProviderOpenBot,
 		ExternalID:         detectedExt,
 		ResolvedExternalID: resolvedExtID,
+		DisplayName:        displayName,
 		AvatarColor:        avatarColor,
 		AvatarVariant:      avatarVariant,
 		Avatar:             avatarPayload,
@@ -2246,6 +2249,7 @@ type openbotAgentRow struct {
 	id            string
 	slug          string
 	name          string
+	displayName   string
 	description   string
 	role          string
 	instructions  string
@@ -2419,6 +2423,52 @@ func parseOpenBotScheduleJSON(raw string) openbotScheduleJSONAllowlist {
 		intervalMS:  readNumOrStr("interval_ms", "intervalMs", "every_ms", "everyMs"),
 		event:       readStr("event", "event_name", "eventName"),
 	}
+}
+
+// sanitizeSnapshotDisplayName normalizes a provider-reported live agent display
+// name for RemoteSnapshot.DisplayName: trims and collapses whitespace/control
+// characters, caps to coreagents.MaxDisplayNameLen runes, and fails closed
+// (returning "") if the value looks like a secret or fails ValidateDisplayName.
+func sanitizeSnapshotDisplayName(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if !utf8.ValidString(raw) {
+		raw = strings.ToValidUTF8(raw, "")
+	}
+	if _, hasSecret := secret.FirstLine(raw); hasSecret {
+		return ""
+	}
+	var b strings.Builder
+	lastSpace := true
+	runes := 0
+	for _, r := range raw {
+		if r == 0 {
+			continue
+		}
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			if !lastSpace && runes < coreagents.MaxDisplayNameLen {
+				b.WriteByte(' ')
+				runes++
+				lastSpace = true
+			}
+			continue
+		}
+		if runes >= coreagents.MaxDisplayNameLen {
+			break
+		}
+		b.WriteRune(r)
+		runes++
+		lastSpace = false
+	}
+	out := strings.TrimSpace(b.String())
+	if out == "" {
+		return ""
+	}
+	if coreagents.ValidateDisplayName(out) != nil {
+		return ""
+	}
+	return out
 }
 
 func firstNonEmpty(vals ...string) string {
@@ -2638,6 +2688,7 @@ func parseOpenBotRows(rows []map[string]any, filterExtID, matchDisplayName, matc
 			id:            firstNonEmpty(mapStr(row, "agent_id"), mapStr(row, "id"), fallback.ID),
 			slug:          firstNonEmpty(mapStr(row, "slug"), fallback.Slug),
 			name:          firstNonEmpty(mapStr(row, "display_name"), mapStr(row, "name"), fallback.DisplayName, fallback.Name, mapStr(row, "slug"), fallback.Slug, mapStr(row, "agent_id"), mapStr(row, "id"), fallback.ID),
+			displayName:   firstNonEmpty(mapStr(row, "display_name"), mapStr(row, "name"), fallback.DisplayName, fallback.Name),
 			description:   firstNonEmpty(mapStr(row, "description"), fallback.Description),
 			role:          firstNonEmpty(mapStr(row, "role"), fallback.Role),
 			instructions:  firstNonEmpty(mapStr(row, "system_prompt"), mapStr(row, "instructions"), parseOpenBotAgentJSONPrompt(mapStr(row, "agent_json"))),

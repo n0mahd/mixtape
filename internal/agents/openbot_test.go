@@ -2930,3 +2930,109 @@ INSERT INTO projection_agents VALUES
 		t.Fatalf("expected zero double-wrapping of # OpenBot Instructions, got:\n%s", gotC1.Content)
 	}
 }
+
+func TestOpenBotSnapshotDisplayNameRenameAndFallback(t *testing.T) {
+	sqlite3Bin := requireSQLite3(t)
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, openbotDBFilename)
+	const agentUUID = "agent-11111111-2222-3333-4444-555555555555"
+
+	execSQLiteSeed(t, sqlite3Bin, dbPath, fmt.Sprintf(`
+CREATE TABLE projection_agents (
+  agent_id TEXT PRIMARY KEY,
+  slug TEXT,
+  name TEXT,
+  display_name TEXT,
+  agent_json TEXT,
+  updated_at TEXT
+);
+INSERT INTO projection_agents (agent_id, slug, name, display_name, agent_json, updated_at) VALUES
+  ('%s', 'atlas', 'Atlas', 'Atlas', '{"id":"%s","display_name":"Atlas"}', '2026-12-25T10:00:00Z');
+`, agentUUID, agentUUID))
+
+	// 1. Initial snapshot carries live display_name "Atlas".
+	snap1, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir:     dataDir,
+		ExternalID:  agentUUID,
+		DisplayName: "Atlas",
+		SQLite3Bin:  sqlite3Bin,
+	})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot(Atlas): %v", err)
+	}
+	if snap1.DisplayName != "Atlas" {
+		t.Fatalf("snap1.DisplayName = %q, want %q", snap1.DisplayName, "Atlas")
+	}
+
+	// 2. Agent renamed in OpenBot ("Atlas" -> "Beacon") with same agent_id:
+	// CollectOpenBotSnapshot must return "Beacon" even when opts.DisplayName still has "Atlas".
+	execSQLiteSeed(t, sqlite3Bin, dbPath, fmt.Sprintf(`
+UPDATE projection_agents
+SET name = '  Beacon  ', display_name = '  Beacon  ', agent_json = '{"id":"%s","display_name":"Beacon"}', updated_at = '2026-12-25T11:00:00Z'
+WHERE agent_id = '%s';
+`, agentUUID, agentUUID))
+	snap2, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir:     dataDir,
+		ExternalID:  agentUUID,
+		DisplayName: "Atlas",
+		SQLite3Bin:  sqlite3Bin,
+	})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot(Beacon): %v", err)
+	}
+	if snap2.DisplayName != "Beacon" {
+		t.Fatalf("snap2.DisplayName = %q, want %q", snap2.DisplayName, "Beacon")
+	}
+
+	// 3. Missing display_name/name in OpenBot MUST NOT fall back to raw agent_id UUID, slug, or old opts.DisplayName.
+	execSQLiteSeed(t, sqlite3Bin, dbPath, fmt.Sprintf(`
+UPDATE projection_agents
+SET name = '', display_name = '', agent_json = '{"id":"%s","slug":"atlas"}', updated_at = '2026-12-25T12:00:00Z'
+WHERE agent_id = '%s';
+`, agentUUID, agentUUID))
+	snap3, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir:     dataDir,
+		ExternalID:  agentUUID,
+		DisplayName: "Atlas",
+		SQLite3Bin:  sqlite3Bin,
+	})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot(empty name): %v", err)
+	}
+	if snap3.DisplayName != "" {
+		t.Fatalf("snap3.DisplayName = %q, want empty string (must not fall back to UUID/slug/opts.DisplayName)", snap3.DisplayName)
+	}
+
+	// 4. Over-length display_name is capped cleanly to MaxDisplayNameLen, and secret-like display_name fails closed.
+	longName := strings.Repeat("N", coreagents.MaxDisplayNameLen+20)
+	execSQLiteSeed(t, sqlite3Bin, dbPath, fmt.Sprintf(`
+UPDATE projection_agents SET display_name = '%s', name = '', agent_json = '{}' WHERE agent_id = '%s';
+`, longName, agentUUID))
+	snapLong, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir:    dataDir,
+		ExternalID: agentUUID,
+		SQLite3Bin: sqlite3Bin,
+	})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot(long name): %v", err)
+	}
+	if len(snapLong.DisplayName) != coreagents.MaxDisplayNameLen {
+		t.Fatalf("len(snapLong.DisplayName) = %d, want %d", len(snapLong.DisplayName), coreagents.MaxDisplayNameLen)
+	}
+
+	syntheticSecret := "ghp_" + strings.Repeat("A1b2C3d4E", 4)
+	execSQLiteSeed(t, sqlite3Bin, dbPath, fmt.Sprintf(`
+UPDATE projection_agents SET display_name = '%s', name = '', agent_json = '{}' WHERE agent_id = '%s';
+`, syntheticSecret, agentUUID))
+	snapSecret, err := CollectOpenBotSnapshot(context.Background(), OpenBotCollectOptions{
+		DataDir:    dataDir,
+		ExternalID: agentUUID,
+		SQLite3Bin: sqlite3Bin,
+	})
+	if err != nil {
+		t.Fatalf("CollectOpenBotSnapshot(secret name): %v", err)
+	}
+	if snapSecret.DisplayName != "" {
+		t.Fatalf("expected secret-like display_name dropped, got %q", snapSecret.DisplayName)
+	}
+}

@@ -680,6 +680,8 @@ type wireSnapshotFile struct {
 type wireSnapshot struct {
 	Provider          string             `json:"provider"`
 	ExternalID        string             `json:"external_id"`
+	DisplayName       string             `json:"display_name"`
+	Name              string             `json:"name"`
 	FetchedAt         int64              `json:"fetched_at"`
 	CompleteInventory *bool              `json:"complete_inventory"`
 	Files             []wireSnapshotFile `json:"files"`
@@ -767,6 +769,7 @@ func parseAndRedactRemoteSnapshot(body []byte, defaultProv coreagents.ProviderKi
 	snap := coreagents.RemoteSnapshot{
 		Provider:          prov,
 		ExternalID:        extID,
+		DisplayName:       sanitizeSnapshotDisplayName(firstNonEmpty(raw.DisplayName, raw.Name)),
 		FetchedAt:         fetchedAt,
 		CompleteInventory: complete,
 		Files:             files,
