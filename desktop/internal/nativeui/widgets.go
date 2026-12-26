@@ -87,12 +87,21 @@ func (b HardwareButton) Layout(gtx layout.Context, th *Theme, clk *widget.Clicka
 			hlCol = withAlpha(color.NRGBA{R: 255, G: 255, B: 255, A: 255}, 0xCC)
 		}
 	case ButtonDanger:
-		topCol = th.Palette.ProblemSoft
-		botCol = th.Palette.ProblemSoft
-		borderCol = withAlpha(th.Palette.Problem, 0x90)
-		fgCol = th.Palette.Problem
-		extrudeCol = withAlpha(th.Palette.Problem, 0x40)
-		hlCol = th.Palette.Bevel
+		if th.Dark {
+			topCol = hexNRGBA(0x3D1A1F, 0xFF)
+			botCol = hexNRGBA(0x2F1317, 0xFF)
+			borderCol = hexNRGBA(0xFF6B6B, 0xB8)
+			fgCol = hexNRGBA(0xFFA3A3, 0xFF)
+			extrudeCol = hexNRGBA(0x160709, 0xFF)
+			hlCol = withAlpha(hexNRGBA(0xFF9E9E, 0xFF), 0x26)
+		} else {
+			topCol = th.Palette.ProblemSoft
+			botCol = th.Palette.ProblemSoft
+			borderCol = withAlpha(th.Palette.Problem, 0x90)
+			fgCol = th.Palette.Problem
+			extrudeCol = withAlpha(th.Palette.Problem, 0x40)
+			hlCol = th.Palette.Bevel
+		}
 	case ButtonGhost:
 		topCol = color.NRGBA{}
 		botCol = color.NRGBA{}
@@ -292,10 +301,12 @@ func (th *Theme) StatusLED(gtx layout.Context, tone LEDTone, label string) layou
 // SectionCard draws a beveled Tactile Studio sheet (8px radius, 1px hair
 // border, subtle drop shadow, optional SurfaceHead bar with recessed count pill).
 type SectionCard struct {
-	Title    string
-	Count    string
-	Trailing layout.Widget
-	NoPad    bool
+	Title          string
+	Count          string
+	TitleAccessory layout.Widget
+	HeaderExtra    layout.Widget
+	Trailing       layout.Widget
+	NoPad          bool
 }
 
 // Layout renders the section card wrapping body.
@@ -305,7 +316,7 @@ func (c SectionCard) Layout(gtx layout.Context, th *Theme, body layout.Widget) l
 
 	dims := layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			if c.Title == "" && c.Trailing == nil {
+			if c.Title == "" && c.Trailing == nil && c.TitleAccessory == nil {
 				return layout.Dimensions{}
 			}
 			hm := op.Record(gtx.Ops)
@@ -326,6 +337,12 @@ func (c SectionCard) Layout(gtx layout.Context, th *Theme, body layout.Widget) l
 						return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 							return th.Badge(gtx, c.Count, BadgeNeutral)
 						})
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if c.TitleAccessory == nil {
+							return layout.Dimensions{}
+						}
+						return layout.Inset{Left: unit.Dp(7)}.Layout(gtx, c.TitleAccessory)
 					}),
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 						return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 0)}
@@ -349,6 +366,12 @@ func (c SectionCard) Layout(gtx layout.Context, th *Theme, body layout.Widget) l
 
 			hCall.Add(gtx.Ops)
 			return layout.Dimensions{Size: headRect.Max}
+		}),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			if c.HeaderExtra == nil {
+				return layout.Dimensions{}
+			}
+			return c.HeaderExtra(gtx)
 		}),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			if body == nil {
@@ -631,7 +654,7 @@ func (t CountTile) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 				}),
 				layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return th.Text(gtx, FontUIBold(), unit.Sp(28), th.Palette.Ink, t.Count)
+					return th.Text(gtx, FontMonoMedium(), unit.Sp(28), th.Palette.Ink, t.Count)
 				}),
 				layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -757,12 +780,12 @@ func (r ListRow) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 		st := clip.Rect(image.Rect(0, 0, w, h)).Push(gtx.Ops)
 		paint.Fill(gtx.Ops, th.Palette.AccentSoft)
 		st.Pop()
-	}
-	if r.Stripe.A > 0 {
-		barW := gtx.Dp(unit.Dp(3))
-		st := clip.Rect(image.Rect(0, 0, barW, h)).Push(gtx.Ops)
-		paint.Fill(gtx.Ops, r.Stripe)
-		st.Pop()
+		if r.Stripe.A > 0 {
+			barW := gtx.Dp(unit.Dp(3))
+			padY := min(gtx.Dp(unit.Dp(4)), h/4)
+			barRect := image.Rect(0, padY, barW, max(h-padY, padY+1))
+			FillRoundedRect(gtx.Ops, barRect, 2, r.Stripe)
+		}
 	}
 	call.Add(gtx.Ops)
 	if r.Divider {
@@ -823,16 +846,51 @@ type InfoPopover struct {
 	click widget.Clickable
 }
 
-// Layout draws the (i) icon trigger and optional popover card.
-func (p *InfoPopover) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
+// LayoutTrigger draws just the clickable (i) icon button (suitable beside a section title).
+func (p *InfoPopover) LayoutTrigger(gtx layout.Context, th *Theme) layout.Dimensions {
 	if p.click.Clicked(gtx) {
 		p.Open = !p.Open
 	}
+	return p.click.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		col := th.Palette.Muted
+		if p.Open {
+			col = th.Palette.Accent
+		}
+		return DrawIcon(gtx, IconInfo, unit.Dp(14), col)
+	})
+}
+
+// LayoutPopover draws the expanded explanation bar when Open is true.
+func (p *InfoPopover) LayoutPopover(gtx layout.Context, th *Theme) layout.Dimensions {
+	if !p.Open || p.Text == "" {
+		return layout.Dimensions{}
+	}
+	m := op.Record(gtx.Ops)
+	dims := layout.Inset{
+		Top:    unit.Dp(9),
+		Bottom: unit.Dp(9),
+		Left:   unit.Dp(14),
+		Right:  unit.Dp(14),
+	}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return th.Text(gtx, FontUI(), unit.Sp(12.5), th.Palette.InkSoft, p.Text)
+	})
+	call := m.Stop()
+	rect := image.Rect(0, 0, gtx.Constraints.Max.X, dims.Size.Y)
+	st := clip.Rect(rect).Push(gtx.Ops)
+	paint.Fill(gtx.Ops, th.Palette.AccentSoft)
+	st.Pop()
+	div := clip.Rect(image.Rect(0, rect.Max.Y-1, rect.Max.X, rect.Max.Y)).Push(gtx.Ops)
+	paint.Fill(gtx.Ops, th.Palette.Hair)
+	div.Pop()
+	call.Add(gtx.Ops)
+	return layout.Dimensions{Size: rect.Max}
+}
+
+// Layout draws the (i) icon trigger and optional popover card.
+func (p *InfoPopover) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return p.click.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-				return DrawIcon(gtx, IconInfo, unit.Dp(14), th.Palette.Muted)
-			})
+			return p.LayoutTrigger(gtx, th)
 		}),
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			if !p.Open || p.Text == "" {
@@ -845,6 +903,54 @@ func (p *InfoPopover) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 			})
 		}),
 	)
+}
+
+// DrawScrollbarIndicator draws a subtle vertical scrollbar thumb along the right
+// edge of a scrollable viewport whenever the list content overflows.
+func DrawScrollbarIndicator(gtx layout.Context, th *Theme, pos layout.Position) {
+	viewH := gtx.Constraints.Max.Y
+	viewW := gtx.Constraints.Max.X
+	if viewH <= 40 || viewW <= 20 {
+		return
+	}
+	if !pos.BeforeEnd && pos.First == 0 && pos.Offset <= 0 {
+		return
+	}
+	totalEst := pos.Length
+	if totalEst <= viewH {
+		totalEst = viewH + max(pos.Offset, 0) + max(pos.OffsetLast, 0)
+		if pos.BeforeEnd && totalEst <= viewH {
+			totalEst = viewH + viewH/3
+		}
+	}
+	if totalEst <= viewH {
+		return
+	}
+	barW := gtx.Dp(unit.Dp(4))
+	margin := gtx.Dp(unit.Dp(4))
+	trackH := viewH - margin*2
+	if trackH <= 20 {
+		return
+	}
+	thumbH := max((trackH*viewH)/totalEst, gtx.Dp(unit.Dp(28)))
+	if thumbH > trackH {
+		thumbH = trackH
+	}
+	scrollRange := totalEst - viewH
+	scrolled := max(pos.Offset, 0)
+	if scrolled > scrollRange {
+		scrolled = scrollRange
+	}
+	thumbY := margin
+	if scrollRange > 0 {
+		thumbY = margin + ((trackH - thumbH) * scrolled / scrollRange)
+	}
+	rect := image.Rect(viewW-margin-barW, thumbY, viewW-margin, thumbY+thumbH)
+	thumbCol := withAlpha(th.Palette.Muted, 0x55)
+	if th.Dark {
+		thumbCol = withAlpha(th.Palette.Cream, 0x38)
+	}
+	FillRoundedRect(gtx.Ops, rect, barW/2, thumbCol)
 }
 
 // DiffView renders unified diff lines on dark CodeBg in IBM Plex Mono.

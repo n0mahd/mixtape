@@ -242,8 +242,7 @@ func (wb *WorkBoardState) Layout(gtx layout.Context, th *Theme) layout.Dimension
 		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return PageMasthead{
-					Title:  "Work Board",
-					Stripe: BrandStripes[4],
+					Title: "Work Board",
 					Actions: func(gtx layout.Context) layout.Dimensions {
 						dims, changed := wb.tabs.Layout(gtx, th, []SegmentOption{
 							{Label: "Needs you", Count: posCountStr(counts[BoardNeedsYou])},
@@ -261,6 +260,9 @@ func (wb *WorkBoardState) Layout(gtx layout.Context, th *Theme) layout.Dimension
 				}.Layout(gtx, th)
 			}),
 			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+				if active == nil {
+					return wb.layoutEmptyState(gtx, th)
+				}
 				return layout.Flex{Axis: layout.Horizontal}.Layout(gtx,
 					// Left selectable thread list.
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -277,6 +279,43 @@ func (wb *WorkBoardState) Layout(gtx layout.Context, th *Theme) layout.Dimension
 				)
 			}),
 		)
+	})
+}
+
+func (wb *WorkBoardState) layoutEmptyState(gtx layout.Context, th *Theme) layout.Dimensions {
+	queueName := "Needs you"
+	queueDesc := "Threads waiting for your review, approval, or reply appear here."
+	switch wb.Tab {
+	case BoardNeedsYou:
+		queueName = "Needs you"
+		queueDesc = "Threads waiting for your review, approval, or reply appear here."
+	case BoardRunning:
+		queueName = "Running"
+		queueDesc = "Active agent sessions currently working on your paired machines appear here."
+	case BoardDone:
+		queueName = "Done"
+		queueDesc = "Completed and settled agent threads appear here."
+	}
+
+	gtx.Constraints.Min = gtx.Constraints.Max
+	return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		maxW := min(gtx.Constraints.Max.X, gtx.Dp(unit.Dp(540)))
+		gtx.Constraints.Min.X = min(maxW, gtx.Dp(unit.Dp(360)))
+		gtx.Constraints.Max.X = maxW
+		gtx.Constraints.Min.Y = 0
+		return SectionCard{
+			Title: "Nothing in " + queueName,
+		}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return th.Text(gtx, FontUI(), unit.Sp(13.5), th.Palette.InkSoft, queueDesc)
+				}),
+				layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return th.Text(gtx, FontUI(), unit.Sp(12.5), th.Palette.Muted, "Needs you: waiting for input · Running: actively executing · Done: finished threads.")
+				}),
+			)
+		})
 	})
 }
 
@@ -433,7 +472,8 @@ func (wb *WorkBoardState) layoutReaderPane(gtx layout.Context, th *Theme, active
 		// Scrollable Markdown conversation body.
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 			if active == nil {
-				return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				gtx.Constraints.Min = gtx.Constraints.Max
+	return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return th.Text(gtx, FontUI(), unit.Sp(13.5), th.Palette.Muted, "No threads in this queue.")
 				})
 			}

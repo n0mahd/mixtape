@@ -322,6 +322,7 @@ type Daemon struct {
 
 	childMu        sync.Mutex
 	activeCmd      *exec.Cmd
+	stoppingCmd    *exec.Cmd
 	activeIPC      *ipc.Server
 	activeMode     policy.WindowMode
 	activeOrigin   string
@@ -1525,8 +1526,16 @@ func (d *Daemon) launchChild(mode policy.WindowMode, hubOrigin, mainOrigin, init
 
 	go func(child *exec.Cmd, srv *ipc.Server, capBuf *cappedTailBuffer, secrets []string) {
 		if waitErr := child.Wait(); waitErr != nil {
-			rawStderr, truncated := capBuf.Snapshot()
-			d.logChildExitError(waitErr, rawStderr, truncated, secrets)
+			d.childMu.Lock()
+			intentional := d.stoppingCmd == child || d.shuttingDown.Load()
+			if d.stoppingCmd == child {
+				d.stoppingCmd = nil
+			}
+			d.childMu.Unlock()
+			if !intentional {
+				rawStderr, truncated := capBuf.Snapshot()
+				d.logChildExitError(waitErr, rawStderr, truncated, secrets)
+			}
 		}
 		closeQuiet(srv)
 		d.childMu.Lock()
@@ -1536,6 +1545,9 @@ func (d *Daemon) launchChild(mode policy.WindowMode, hubOrigin, mainOrigin, init
 			d.activeMode = ""
 			d.activeOrigin = ""
 			d.activeClientID = ""
+		}
+		if d.stoppingCmd == child {
+			d.stoppingCmd = nil
 		}
 		d.childMu.Unlock()
 		d.rescheduleTrayPoller()
@@ -1549,6 +1561,9 @@ func (d *Daemon) StopUI() {
 	d.childMu.Lock()
 	cmd := d.activeCmd
 	srv := d.activeIPC
+	if cmd != nil {
+		d.stoppingCmd = cmd
+	}
 	d.childMu.Unlock()
 
 	if srv != nil {

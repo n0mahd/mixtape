@@ -175,11 +175,11 @@ func TestHubClientAuthUnlockActionAndSSE(t *testing.T) {
 			})
 		case "/auth/app/poll":
 			signedIn.Store(true)
-			w.Header().Set("Set-Cookie", "__Host-mixtape=live-sess-abc; Path=/; HttpOnly; SameSite=Strict")
+			w.Header().Set("Set-Cookie", "mixtape=live-sess-abc; Path=/; HttpOnly; SameSite=Lax")
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]string{"next": "/skills"})
 		case "/api/ui/screen":
-			if !signedIn.Load() || !strings.Contains(r.Header.Get("Cookie"), "__Host-mixtape=live-sess-abc") {
+			if !signedIn.Load() || !strings.Contains(r.Header.Get("Cookie"), "mixtape=live-sess-abc") {
 				w.WriteHeader(http.StatusUnauthorized)
 				_ = json.NewEncoder(w).Encode(map[string]string{"error": "sign_in_required"})
 				return
@@ -608,4 +608,155 @@ func TestExecuteMutationRejectedGrantDoesNotLoopAndWipesSecret(t *testing.T) {
 		t.Fatalf("case 3 unexpected calls: action=%d confirmStart=%d", actionCalls.Load(), confirmStartCalls.Load())
 	}
 	assertAllZero(t, "sec3", sec3)
+}
+
+func TestSessionCookieNameForOriginAndNonLoopbackRefusal(t *testing.T) {
+	cases := []struct {
+		origin   string
+		wantName string
+		wantOK   bool
+	}{
+		{"https://hub.example.ts.net:7443", "__Host-mixtape", true},
+		{"https://127.0.0.1:7443", "__Host-mixtape", true},
+		{"http://127.0.0.1:7443", "mixtape", true},
+		{"http://[::1]:7443", "mixtape", true},
+		{"http://localhost:7443", "mixtape", true},
+		{"http://10.0.0.5:7443", "", false},
+		{"http://hub.example.com:7443", "", false},
+	}
+	for _, tc := range cases {
+		gotName, gotOK := sessionCookieNameForOrigin(tc.origin)
+		if gotName != tc.wantName || gotOK != tc.wantOK {
+			t.Errorf("sessionCookieNameForOrigin(%q) = (%q, %v), want (%q, %v)", tc.origin, gotName, gotOK, tc.wantName, tc.wantOK)
+		}
+	}
+
+	// SessionStore must refuse persisting cookies on non-loopback HTTP.
+	tmp := t.TempDir()
+	st, err := NewSessionStore(filepath.Join(tmp, "sess"), tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saveErr := st.Save("http://10.0.0.5:7443", []byte("tok-123456")); saveErr == nil {
+		t.Fatal("SessionStore.Save accepted non-loopback HTTP origin, want error")
+	}
+	if saveErr := st.Save("http://127.0.0.1:7443", []byte("tok-loopback")); saveErr != nil {
+		t.Fatalf("SessionStore.Save loopback HTTP failed: %v", saveErr)
+	}
+	got, err := st.Load("http://127.0.0.1:7443")
+	if err != nil || string(got) != "tok-loopback" {
+		t.Fatalf("SessionStore.Load loopback HTTP = (%q, %v), want tok-loopback", got, err)
+	}
+	clear(got)
+
+	// HubClient on HTTPS must use __Host-mixtape and ignore plain mixtape=.
+	httpsClient, err := NewHubClient("https://hub.example.ts.net:7443", "c1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer httpsClient.Close()
+	if httpsClient.cookieName != "__Host-mixtape" {
+		t.Fatalf("httpsClient.cookieName = %q, want __Host-mixtape", httpsClient.cookieName)
+	}
+	if httpsClient.http.Transport == httpsClient.sseHTTP.Transport {
+		t.Fatal("sseHTTP must use a separate cloned http.Transport from http")
+	}
+
+	// HubClient on non-loopback HTTP must refuse cookies completely.
+	badHTTPClient, err := NewHubClient("http://10.0.0.5:7443", "c1", st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer badHTTPClient.Close()
+	badHTTPClient.setCookieBytes([]byte("should-not-stick"))
+	if badHTTPClient.HasSession() {
+		t.Fatal("non-loopback HTTP HubClient must refuse storing cookies")
+	}
+}
+
+func TestScreenRendererScreenSeqUpdatesSegmentedSameSecond(t *testing.T) {
+	sr := &ScreenRenderer{}
+	ts := int64(1700000000)
+
+	makeSettings := func(val string) coreui.Screen {
+		return coreui.Screen{
+			Route:           "/settings",
+			Kind:            "settings",
+			Title:           "Settings",
+			GeneratedAtUnix: ts,
+			Sections: []coreui.Section{
+				{
+					ID:    "passkey-window",
+					Title: "Passkey verification window",
+					Form: &coreui.Form{
+						ID: "passkey-window",
+						Fields: []coreui.Field{
+							{
+								Name:  "ttl_secs",
+								Label: "Window",
+								Kind:  coreui.FieldSegmented,
+								Value: val,
+								Options: []coreui.FieldOption{
+									{Value: "0", Label: "Always ask"},
+									{Value: "3600", Label: "1 hour"},
+									{Value: "86400", Label: "24 hours"},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	// Frame-0 local cache arrives with ttl_secs=0 ("Always ask").
+	sr.ScreenSeq = 1
+	sr.ResetForScreen(makeSettings("0"))
+	if got := sr.segments["passkey-window:ttl_secs"].Selected; got != 0 {
+		t.Fatalf("initial selected = %d, want 0", got)
+	}
+
+	// Same-second live Hub screen arrives with ttl_secs=86400 ("24 hours") and bumped ScreenSeq.
+	sr.ScreenSeq = 2
+	sr.ResetForScreen(makeSettings("86400"))
+	if got := sr.segments["passkey-window:ttl_secs"].Selected; got != 2 {
+		t.Fatalf("after live same-second refresh selected = %d, want 2", got)
+	}
+}
+
+func TestShouldReloadForSSEGen(t *testing.T) {
+	var lastGen int64
+	if shouldReloadForSSEGen(&lastGen, 0) {
+		t.Fatal("gen=0 must be ignored")
+	}
+	if shouldReloadForSSEGen(&lastGen, 5) {
+		t.Fatal("initial handshake gen=5 must record lastGen without triggering reload")
+	}
+	if lastGen != 5 {
+		t.Fatalf("lastGen = %d, want 5", lastGen)
+	}
+	if shouldReloadForSSEGen(&lastGen, 5) {
+		t.Fatal("duplicate gen=5 must be ignored")
+	}
+	if shouldReloadForSSEGen(&lastGen, 4) {
+		t.Fatal("stale gen=4 must be ignored")
+	}
+	if !shouldReloadForSSEGen(&lastGen, 6) {
+		t.Fatal("newer gen=6 must trigger reload")
+	}
+	if lastGen != 6 {
+		t.Fatalf("lastGen = %d, want 6", lastGen)
+	}
+}
+
+func TestDarkPaletteNoOliveWashAndBackgroundSyncSummary(t *testing.T) {
+	if dark := DarkPalette(); dark.Wash.A != 0 {
+		t.Fatalf("DarkPalette().Wash.A = %d, want 0 (no olive-brown wash)", dark.Wash.A)
+	}
+	if lbl, attn := backgroundSyncSummary("missing", "missing"); lbl != "Background sync not installed" || !attn {
+		t.Fatalf("backgroundSyncSummary(missing, missing) = (%q, %v)", lbl, attn)
+	}
+	if lbl, attn := backgroundSyncSummary("active", "active"); lbl != "Active" || attn {
+		t.Fatalf("backgroundSyncSummary(active, active) = (%q, %v)", lbl, attn)
+	}
 }

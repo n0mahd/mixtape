@@ -176,14 +176,14 @@ func LightPalette() Palette {
 
 	return Palette{
 		Ground:      mustHexNRGBA(p.Ground),
-		Grain:       withAlpha(ink, 0x0A), // ~3.5% ink micro-dot
+		Grain:       withAlpha(ink, 0x0F), // subtle 4px micro-dot paper grain
 		Wash:        hexNRGBA(0xFFFFFF, 0x80),
 		Surface:     mustHexNRGBA(p.Surface),
 		SurfaceHead: mustHexNRGBA(p.SurfaceHead),
 		Bevel:       mustHexNRGBA(p.Bevel),
-		Shadow:      withAlpha(ink, 0x12),
-		Well:        mustHexNRGBA(p.Well),
-		WellShade:   withAlpha(ink, 0x1A),
+		Shadow:      withAlpha(ink, 0x16),
+		Well:        hexNRGBA(0xE0DDD5, 0xFF),
+		WellShade:   withAlpha(ink, 0x24),
 		WellLip:     hexNRGBA(0xFFFFFF, 0xCC),
 		TrackOn:     mustHexNRGBA(p.Surface),
 		Thumb:       mustHexNRGBA(p.Surface),
@@ -254,12 +254,12 @@ func DarkPalette() Palette {
 
 	return Palette{
 		Ground:      mustHexNRGBA(p.Ground),
-		Grain:       withAlpha(cream, 0x09), // ~3.5% cream micro-dot
-		Wash:        hexNRGBA(0xFFECC8, 0x0A),
+		Grain:       withAlpha(cream, 0x0D), // subtle 4px micro-dot anodized grain
+		Wash:        color.NRGBA{},
 		Surface:     mustHexNRGBA(p.Surface),
 		SurfaceHead: mustHexNRGBA(p.SurfaceHead),
-		Bevel:       mustHexNRGBA(p.Bevel),
-		Shadow:      hexNRGBA(0x000000, 0x7A),
+		Bevel:       withAlpha(cream, 0x18),
+		Shadow:      hexNRGBA(0x000000, 0x8C),
 		Well:        mustHexNRGBA(p.Well),
 		WellShade:   hexNRGBA(0x000000, 0xB3),
 		WellLip:     withAlpha(cream, 0x0C),
@@ -274,11 +274,11 @@ func DarkPalette() Palette {
 
 		KeyBgTop:        mustHexNRGBA(p.KeyTop),
 		KeyBgBottom:     mustHexNRGBA(p.KeyBottom),
-		KeyActiveTop:    hexNRGBA(0x16161B, 0xFF),
-		KeyActiveBottom: hexNRGBA(0x1D1D24, 0xFF),
+		KeyActiveTop:    hexNRGBA(0x24232E, 0xFF),
+		KeyActiveBottom: hexNRGBA(0x1C1B24, 0xFF),
 		KeyBorder:       mustHexNRGBA(p.KeyBorder),
-		KeyHighlight:    withAlpha(cream, 0x1A),
-		KeyExtrude:      hexNRGBA(0x09090B, 0xFF),
+		KeyHighlight:    withAlpha(cream, 0x1E),
+		KeyExtrude:      hexNRGBA(0x050507, 0xFF),
 
 		BtnInkTop:     hexNRGBA(0xFFF7E6, 0xFF),
 		BtnInkBottom:  hexNRGBA(0xEBDDC0, 0xFF),
@@ -381,7 +381,7 @@ func (th *Theme) DrawGroundWithGrain(gtx layout.Context, size image.Point) {
 	paint.Fill(gtx.Ops, th.Palette.Ground)
 
 	washH := min(size.Y, gtx.Dp(unit.Dp(420)))
-	if washH > 0 {
+	if th.Palette.Wash.A > 0 && washH > 0 {
 		wStack := clip.Rect(image.Rect(0, 0, size.X, washH)).Push(gtx.Ops)
 		paint.LinearGradientOp{
 			Stop1:  f32.Pt(0, 0),

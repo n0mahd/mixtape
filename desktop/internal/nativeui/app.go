@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"image"
 	"net/url"
 	"os"
 	"os/signal"
@@ -86,8 +87,10 @@ type DesktopApp struct {
 	mu          sync.RWMutex
 	route       string
 	screen      coreui.Screen
+	screenSeq   uint64
 	hasScreen   bool
 	offline     bool
+	lastSSEGen  int64
 	toastText   string
 	toastIsErr  bool
 	toastUntil  time.Time
@@ -107,14 +110,15 @@ type DesktopApp struct {
 	themeMode   ThemeMode
 	systemDark  bool
 
-	chrome          ChromeState
-	modalPrimaryBtn widget.Clickable
-	modalCancelBtn  widget.Clickable
-	modalReopenBtn  widget.Clickable
-	ctx             context.Context
-	cancel          context.CancelFunc
-	freeMemMu       sync.Mutex
-	freeMemCancel   context.CancelFunc
+	chrome           ChromeState
+	unpairedThemeSeg SegmentedControl
+	modalPrimaryBtn  widget.Clickable
+	modalCancelBtn   widget.Clickable
+	modalReopenBtn   widget.Clickable
+	ctx              context.Context
+	cancel           context.CancelFunc
+	freeMemMu        sync.Mutex
+	freeMemCancel    context.CancelFunc
 }
 
 type ipcAdapter struct {
@@ -214,10 +218,13 @@ func Run(cfg RunConfig) error {
 		updURL = cfg.MainOrigin + "/index.html"
 	}
 	d.machine = NewThisMachineView(ipcAdapter{client: cfg.IPC}, ipcURL, updURL, cfg.WindowMode == policy.ModeMain, d.invalidate)
+	if hubClient != nil {
+		d.machine.SetOnSignOut(d.signOut)
+	}
 
 	// Frame 1: instantaneously populate from LocalCache (<10ms, zero network wait).
 	if cfg.WindowMode == policy.ModeHub && initialRoute != policy.ThisMachinePath {
-		d.loadLocalInstant(initialRoute)
+		d.loadLocalInstant(initialRoute, true)
 	}
 	d.scheduleFreeOSMemory(2 * time.Second)
 
@@ -240,11 +247,12 @@ func Run(cfg RunConfig) error {
 		bgWG.Add(1)
 		go func() {
 			defer bgWG.Done()
-			hubClient.StreamEvents(ctx, func(_ int64) {
-				d.mu.RLock()
+			hubClient.StreamEvents(ctx, func(gen int64) {
+				d.mu.Lock()
+				reload := shouldReloadForSSEGen(&d.lastSSEGen, gen)
 				curRoute := d.route
-				d.mu.RUnlock()
-				if curRoute != policy.ThisMachinePath {
+				d.mu.Unlock()
+				if reload && curRoute != policy.ThisMachinePath {
 					d.fetchLiveScreen(curRoute)
 				}
 			})
@@ -367,7 +375,7 @@ func (d *DesktopApp) handleControlEvent(ev ipc.ControlEvent) {
 		d.mu.RUnlock()
 		if cur != policy.ThisMachinePath {
 			if off {
-				d.loadLocalInstant(cur)
+				d.loadLocalInstant(cur, false)
 			} else {
 				d.fetchLiveScreen(cur)
 			}
@@ -400,6 +408,8 @@ func (d *DesktopApp) navigate(route string) {
 	norm := normalizeDesktopRoute(route)
 	d.mu.Lock()
 	d.route = norm
+	useLocal := d.hub == nil || d.offline || !d.hasScreen
+	coldBoot := !d.hasScreen && !d.offline && d.hub != nil
 	d.mu.Unlock()
 	d.scheduleFreeOSMemory(2 * time.Second)
 
@@ -408,8 +418,27 @@ func (d *DesktopApp) navigate(route string) {
 		d.invalidate()
 		return
 	}
-	d.loadLocalInstant(norm)
+	if useLocal {
+		d.loadLocalInstant(norm, coldBoot)
+	}
 	d.fetchLiveScreen(norm)
+}
+
+// shouldReloadForSSEGen returns true only for strictly newer generations after the
+// initial SSE snapshot handshake has been observed.
+func shouldReloadForSSEGen(lastGen *int64, gen int64) bool {
+	if lastGen == nil || gen <= 0 {
+		return false
+	}
+	if *lastGen == 0 {
+		*lastGen = gen
+		return false
+	}
+	if gen <= *lastGen {
+		return false
+	}
+	*lastGen = gen
+	return true
 }
 
 func (d *DesktopApp) scheduleFreeOSMemory(delay time.Duration) {
@@ -436,23 +465,34 @@ func (d *DesktopApp) scheduleFreeOSMemory(delay time.Duration) {
 	}()
 }
 
-func (d *DesktopApp) loadLocalInstant(route string) {
+func (d *DesktopApp) loadLocalInstant(route string, coldBoot bool) {
 	if d.cache == nil {
 		return
 	}
 	d.mu.RLock()
 	mode := d.themeMode.ToCoreThemeMode()
-	prevAuth := d.screen.Shell.Auth
+	hubURL := d.screen.Shell.Auth.HubURL
 	d.mu.RUnlock()
 
-	auth := prevAuth
-	if auth.HubURL == "" {
-		auth.HubURL = d.cfg.HubOrigin
+	if hubURL == "" {
+		hubURL = d.cfg.HubOrigin
+	}
+	// Never copy EditUnlocked / EditUntilUnix / SignedIn onto a local-cache fallback.
+	auth := coreui.AuthState{
+		HubURL:    hubURL,
+		Offline:   !coldBoot,
+		SyncState: coreui.SyncOffline,
+		SyncLabel: "Offline",
+	}
+	if coldBoot {
+		auth.SyncState = coreui.SyncSyncing
+		auth.SyncLabel = "Syncing…"
 	}
 	if scr, err := d.cache.BuildScreen(route, auth, mode); err == nil {
 		d.mu.Lock()
 		if d.route == route {
 			d.screen = scr
+			d.screenSeq++
 			d.hasScreen = true
 		}
 		d.mu.Unlock()
@@ -481,8 +521,11 @@ func (d *DesktopApp) fetchLiveScreen(route string) {
 			d.mu.Lock()
 			d.offline = true
 			d.screen.Shell.Auth.Offline = true
+			d.screen.Shell.Auth.EditUnlocked = false
+			d.screen.Shell.Auth.EditUntilUnix = 0
 			d.screen.Shell.Auth.SyncState = coreui.SyncOffline
 			d.screen.Shell.Auth.SyncLabel = "Offline"
+			d.screenSeq++
 			d.mu.Unlock()
 			d.invalidate()
 			return
@@ -492,14 +535,29 @@ func (d *DesktopApp) fetchLiveScreen(route string) {
 		d.offline = false
 		if d.route == route {
 			d.screen = scr
+			d.screenSeq++
 			d.hasScreen = true
 		}
 		d.mu.Unlock()
-		if d.cache != nil {
-			d.cache.Release()
-		}
 		d.invalidate()
 	}()
+}
+
+func (d *DesktopApp) signOut() {
+	if d.hub == nil {
+		return
+	}
+	d.hub.ClearSession()
+	d.mu.Lock()
+	d.lastSSEGen = 0
+	d.screen.Shell.Auth.SignedIn = false
+	d.screen.Shell.Auth.EditUnlocked = false
+	d.screen.Shell.Auth.EditUntilUnix = 0
+	d.screenSeq++
+	cur := d.route
+	d.mu.Unlock()
+	d.setToast("Signed out.", false)
+	d.startSignInFlow(cur)
 }
 
 func (d *DesktopApp) startSignInFlow(nextRoute string) {
@@ -738,6 +796,7 @@ func (d *DesktopApp) lockEdits() {
 		}
 		d.mu.Lock()
 		d.screen.Shell.Auth = res.Auth
+		d.screenSeq++
 		d.mu.Unlock()
 		d.setToast("Editing locked.", false)
 		d.invalidate()
@@ -914,6 +973,7 @@ func (d *DesktopApp) layoutFrame(gtx layout.Context) {
 	d.mu.RLock()
 	curRoute := d.route
 	scr := d.screen
+	screenSeq := d.screenSeq
 	hasScreen := d.hasScreen
 	offline := d.offline
 	modalMode := d.modalMode
@@ -921,6 +981,12 @@ func (d *DesktopApp) layoutFrame(gtx layout.Context) {
 	toastErr := d.toastIsErr
 	toastActive := toast != "" && time.Now().Before(d.toastUntil)
 	d.mu.RUnlock()
+
+	// Dedicated rail-free Tactile Studio pairing frame for ModeMain / unpaired onboarding.
+	if d.cfg.WindowMode == policy.ModeMain {
+		d.layoutUnpairedFrame(gtx, th)
+		return
+	}
 
 	// Sync ChromeState from active Screen & Desktop updater.
 	d.chrome.ActiveSection = navSectionForRoute(curRoute)
@@ -945,6 +1011,10 @@ func (d *DesktopApp) layoutFrame(gtx layout.Context) {
 		navItems = DefaultNavItems(0, 0, 0, 0, 0, 0, 0)
 	}
 
+	var onSignOut func()
+	if d.hub != nil {
+		onSignOut = d.signOut
+	}
 	chromeCB := ChromeCallbacks{
 		OnSelectSection: func(sec NavSection) {
 			d.navigate(routeForNavSection(sec))
@@ -959,6 +1029,7 @@ func (d *DesktopApp) layoutFrame(gtx layout.Context) {
 		OnUpdate: func() {
 			d.machine.TriggerSidebarUpdate()
 		},
+		OnSignOut: onSignOut,
 		OnThemeMode: func(m ThemeMode) {
 			d.mu.Lock()
 			d.themeMode = m
@@ -966,6 +1037,8 @@ func (d *DesktopApp) layoutFrame(gtx layout.Context) {
 			d.invalidate()
 		},
 	}
+
+	d.renderer.ScreenSeq = screenSeq
 
 	layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
@@ -1059,6 +1132,69 @@ func (d *DesktopApp) layoutFrame(gtx layout.Context) {
 				return layout.Dimensions{}
 			}
 			return d.layoutAuthModal(gtx, th)
+		}),
+	)
+}
+
+func (d *DesktopApp) layoutUnpairedFrame(gtx layout.Context, th *Theme) layout.Dimensions {
+	d.mu.RLock()
+	mode := d.themeMode
+	d.mu.RUnlock()
+	d.unpairedThemeSeg.Selected = int(mode)
+
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(DrawTopBrandTrim),
+		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+			th.DrawGroundWithGrain(gtx, gtx.Constraints.Max)
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+				// Top header: Cassette emblem + MIXTAPE wordmark on left, Light|Dark|Auto on right.
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{
+						Top:    unit.Dp(18),
+						Bottom: unit.Dp(12),
+						Left:   unit.Dp(26),
+						Right:  unit.Dp(26),
+					}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return DrawCassetteMark(gtx, unit.Dp(28))
+							}),
+							layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return th.Text(gtx, FontDisplay(), unit.Sp(18), th.Palette.BrandInk, "MIXTAPE")
+							}),
+							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+								return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 0)}
+							}),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								dims, changed := d.unpairedThemeSeg.Layout(gtx, th, []SegmentOption{
+									{Label: "Light"},
+									{Label: "Dark"},
+									{Label: "Auto"},
+								}, true)
+								if changed {
+									nextMode := ThemeSystem
+									switch d.unpairedThemeSeg.Selected {
+									case 0:
+										nextMode = ThemeLight
+									case 1:
+										nextMode = ThemeDark
+									}
+									d.mu.Lock()
+									d.themeMode = nextMode
+									d.mu.Unlock()
+									d.invalidate()
+								}
+								return dims
+							}),
+						)
+					})
+				}),
+				// Centered constrained pairing sheet (~540dp wide).
+				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+					return d.machine.LayoutUnpaired(gtx, th)
+				}),
+			)
 		}),
 	)
 }
@@ -1286,7 +1422,7 @@ func syncStatusFromCore(a coreui.AuthState) SyncStatus {
 		return SyncStatus{Tone: LEDAccent, Label: lbl}
 	case coreui.SyncPaused:
 		if lbl == "" {
-			lbl = "Sync paused"
+			lbl = "Paused"
 		}
 		return SyncStatus{Tone: LEDWarn, Label: lbl}
 	case coreui.SyncOffline:

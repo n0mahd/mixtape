@@ -84,11 +84,12 @@ type AppConfirmStart struct {
 // unified JSON Screen & Action API (/api/ui/screen, /api/ui/csrf, /api/ui/action,
 // /ui/events, /auth/app/*). Zero WebView, zero LocalOrigin split.
 type HubClient struct {
-	origin    string
-	userAgent string
-	store     *SessionStore
-	http      *http.Client
-	sseHTTP   *http.Client
+	origin     string
+	cookieName string
+	userAgent  string
+	store      *SessionStore
+	http       *http.Client
+	sseHTTP    *http.Client
 
 	mu     sync.RWMutex
 	cookie []byte
@@ -101,6 +102,7 @@ func NewHubClient(hubOrigin, clientID string, store *SessionStore) (*HubClient, 
 	if !ok {
 		return nil, fmt.Errorf("nativeui: invalid hub origin %q", hubOrigin)
 	}
+	cookieName, _ := sessionCookieNameForOrigin(canon)
 	checkRedirect := func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
 			return errors.New("too many redirects")
@@ -115,10 +117,21 @@ func NewHubClient(hubOrigin, clientID string, store *SessionStore) (*HubClient, 
 	tr.MaxIdleConnsPerHost = 2
 	tr.IdleConnTimeout = 60 * time.Second
 
+	var sseTr *http.Transport
+	if baseTr, ok := http.DefaultTransport.(*http.Transport); ok {
+		sseTr = baseTr.Clone()
+	} else {
+		sseTr = &http.Transport{}
+	}
+	sseTr.MaxIdleConns = 2
+	sseTr.MaxIdleConnsPerHost = 1
+	sseTr.IdleConnTimeout = 60 * time.Second
+
 	c := &HubClient{
-		origin:    canon,
-		userAgent: policy.UserAgent(clientID),
-		store:     store,
+		origin:     canon,
+		cookieName: cookieName,
+		userAgent:  policy.UserAgent(clientID),
+		store:      store,
 		http: &http.Client{
 			Timeout:       20 * time.Second,
 			Transport:     tr,
@@ -126,11 +139,11 @@ func NewHubClient(hubOrigin, clientID string, store *SessionStore) (*HubClient, 
 		},
 		sseHTTP: &http.Client{
 			Timeout:       0, // streaming SSE controlled via ctx
-			Transport:     tr,
+			Transport:     sseTr,
 			CheckRedirect: checkRedirect,
 		},
 	}
-	if store != nil {
+	if store != nil && cookieName != "" {
 		if saved, err := store.Load(canon); err == nil && len(saved) > 0 {
 			c.cookie = saved
 		}
@@ -185,10 +198,13 @@ func (c *HubClient) Close() {
 	if c.http != nil {
 		c.http.CloseIdleConnections()
 	}
+	if c.sseHTTP != nil {
+		c.sseHTTP.CloseIdleConnections()
+	}
 }
 
 func (c *HubClient) setCookieBytes(val []byte) {
-	if !isSafeCookieBytes(val) {
+	if c.cookieName == "" || !isSafeCookieBytes(val) {
 		return
 	}
 	cp := make([]byte, len(val))
@@ -208,10 +224,10 @@ func (c *HubClient) applyHeaders(req *http.Request, includeCSRF bool) {
 	req.Header.Set("Accept", "application/json")
 
 	c.mu.RLock()
-	if len(c.cookie) > 0 {
+	if c.cookieName != "" && len(c.cookie) > 0 {
 		// Build cookie header without logging; net/http requires string header value.
-		hdr := make([]byte, 0, len(sessionCookieName)+1+len(c.cookie))
-		hdr = append(hdr, sessionCookieName...)
+		hdr := make([]byte, 0, len(c.cookieName)+1+len(c.cookie))
+		hdr = append(hdr, c.cookieName...)
 		hdr = append(hdr, '=')
 		hdr = append(hdr, c.cookie...)
 		req.Header.Set("Cookie", string(hdr))
@@ -232,18 +248,24 @@ func (c *HubClient) captureResponseHeaders(resp *http.Response) {
 		c.csrf = tok
 		c.mu.Unlock()
 	}
+	if c.cookieName == "" {
+		return
+	}
 	for _, rawSetCookie := range resp.Header.Values("Set-Cookie") {
-		if val, ok := extractSessionCookieBytes(rawSetCookie); ok {
+		if val, ok := extractSessionCookieBytes(rawSetCookie, c.cookieName); ok {
 			c.setCookieBytes(val)
 			clear(val)
 		}
 	}
 }
 
-func extractSessionCookieBytes(setCookieHeader string) ([]byte, bool) {
+func extractSessionCookieBytes(setCookieHeader, cookieName string) ([]byte, bool) {
+	if cookieName == "" {
+		return nil, false
+	}
 	raw := []byte(setCookieHeader)
 	defer clear(raw)
-	prefix := []byte(sessionCookieName + "=")
+	prefix := []byte(cookieName + "=")
 	if !bytes.HasPrefix(raw, prefix) {
 		return nil, false
 	}
