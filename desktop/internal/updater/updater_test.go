@@ -577,7 +577,11 @@ func TestDownloadVerifyAtomicSwapAndRollback(t *testing.T) {
 		t.Fatal(mkErr)
 	}
 	origMacBin := filepath.Join(bundlePath, "Contents", "MacOS", "mixtape-desktop")
+	origMacUI := filepath.Join(bundlePath, "Contents", "MacOS", "mixtape-desktop-ui")
 	if wErr := os.WriteFile(origMacBin, []byte("mac-v1"), 0o755); wErr != nil { // #nosec G306
+		t.Fatal(wErr)
+	}
+	if wErr := os.WriteFile(origMacUI, []byte("mac-ui-v1"), 0o755); wErr != nil { // #nosec G306
 		t.Fatal(wErr)
 	}
 
@@ -586,6 +590,9 @@ func TestDownloadVerifyAtomicSwapAndRollback(t *testing.T) {
 		t.Fatal(mkErr)
 	}
 	if wErr := os.WriteFile(filepath.Join(macExtract, "Mixtape.app", "Contents", "MacOS", "mixtape-desktop"), []byte("mac-v2"), 0o755); wErr != nil { // #nosec G306
+		t.Fatal(wErr)
+	}
+	if wErr := os.WriteFile(filepath.Join(macExtract, "Mixtape.app", "Contents", "MacOS", "mixtape-desktop-ui"), []byte("mac-ui-v2"), 0o755); wErr != nil { // #nosec G306
 		t.Fatal(wErr)
 	}
 
@@ -601,6 +608,282 @@ func TestDownloadVerifyAtomicSwapAndRollback(t *testing.T) {
 	restoredMac, err := os.ReadFile(origMacBin) // #nosec G304 -- test bundle binary
 	if err != nil || string(restoredMac) != "mac-v1" {
 		t.Fatalf("macOS rollback failed: got %q (err=%v), want mac-v1", string(restoredMac), err)
+	}
+	restoredMacUI, err := os.ReadFile(origMacUI) // #nosec G304 -- test bundle binary
+	if err != nil || string(restoredMacUI) != "mac-ui-v1" {
+		t.Fatalf("macOS UI rollback failed: got %q (err=%v), want mac-ui-v1", string(restoredMacUI), err)
+	}
+}
+
+func TestLegacyAndIncompleteArchiveRefusal(t *testing.T) {
+	tmp, err := os.MkdirTemp("/tmp", "mt-legacy-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if rmErr := os.RemoveAll(tmp); rmErr != nil {
+			t.Logf("cleanup %s: %v", tmp, rmErr)
+		}
+	})
+
+	// 1. ValidateAndExtractArchive rejects Linux & macOS archives missing, empty, or symlinked mixtape-desktop-ui.
+	tarCases := []struct {
+		name     string
+		platform DesktopPlatform
+		specs    []tarSpec
+		wantErr  string
+	}{
+		{
+			name:     "linux missing mixtape-desktop-ui",
+			platform: PlatformLinuxX8664,
+			specs: []tarSpec{
+				{name: "mixtape-desktop", body: []byte("legacy-v014-elf")},
+				{name: "mixtape-passkey-helper", body: []byte("helper")},
+			},
+			wantErr: "mixtape-desktop-ui",
+		},
+		{
+			name:     "linux empty mixtape-desktop-ui",
+			platform: PlatformLinuxX8664,
+			specs: []tarSpec{
+				{name: "mixtape-desktop", body: []byte("elf")},
+				{name: "mixtape-desktop-ui", body: []byte{}},
+			},
+			wantErr: "mixtape-desktop-ui",
+		},
+		{
+			name:     "linux symlinked mixtape-desktop-ui",
+			platform: PlatformLinuxX8664,
+			specs: []tarSpec{
+				{name: "mixtape-desktop", body: []byte("elf")},
+				{name: "mixtape-desktop-ui", typeflag: tar.TypeSymlink, linkname: "mixtape-desktop"},
+			},
+			wantErr: "symlink",
+		},
+		{
+			name:     "macos missing mixtape-desktop-ui",
+			platform: PlatformMacosAarch64,
+			specs: []tarSpec{
+				{name: "Mixtape.app", typeflag: tar.TypeDir},
+				{name: "Mixtape.app/Contents/MacOS/mixtape-desktop", body: []byte("legacy-v014-macho")},
+			},
+			wantErr: "Mixtape.app/Contents/MacOS/mixtape-desktop-ui",
+		},
+		{
+			name:     "macos empty mixtape-desktop-ui",
+			platform: PlatformMacosAarch64,
+			specs: []tarSpec{
+				{name: "Mixtape.app", typeflag: tar.TypeDir},
+				{name: "Mixtape.app/Contents/MacOS/mixtape-desktop", body: []byte("macho")},
+				{name: "Mixtape.app/Contents/MacOS/mixtape-desktop-ui", body: []byte{}},
+			},
+			wantErr: "Mixtape.app/Contents/MacOS/mixtape-desktop-ui",
+		},
+		{
+			name:     "macos symlinked mixtape-desktop-ui",
+			platform: PlatformMacosAarch64,
+			specs: []tarSpec{
+				{name: "Mixtape.app", typeflag: tar.TypeDir},
+				{name: "Mixtape.app/Contents/MacOS/mixtape-desktop", body: []byte("macho")},
+				{name: "Mixtape.app/Contents/MacOS/mixtape-desktop-ui", typeflag: tar.TypeSymlink, linkname: "mixtape-desktop"},
+			},
+			wantErr: "symlink",
+		},
+	}
+
+	for i, tc := range tarCases {
+		t.Run(tc.name, func(t *testing.T) {
+			archivePath := filepath.Join(tmp, fmt.Sprintf("legacy-%d.tar.gz", i))
+			if wErr := os.WriteFile(archivePath, buildTarGz(t, tc.specs), 0o600); wErr != nil {
+				t.Fatal(wErr)
+			}
+			extractDir := filepath.Join(tmp, fmt.Sprintf("legacy-extract-%d", i))
+			if mkErr := os.Mkdir(extractDir, 0o700); mkErr != nil {
+				t.Fatal(mkErr)
+			}
+			vErr := ValidateAndExtractArchive(archivePath, extractDir, tc.platform)
+			if vErr == nil {
+				t.Fatalf("expected %s to be rejected", tc.name)
+			}
+			if !strings.Contains(vErr.Error(), tc.wantErr) {
+				t.Fatalf("error %q did not contain %q", vErr.Error(), tc.wantErr)
+			}
+			entries, rdErr := os.ReadDir(extractDir)
+			if rdErr != nil {
+				t.Fatal(rdErr)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("Pass 1 should have prevented creating any files, found %d", len(entries))
+			}
+		})
+	}
+
+	// 2. End-to-end DownloadAndApplyFromRelease rejects valid-SHA256 legacy tarballs
+	// and leaves existing Linux and macOS installations byte-for-byte untouched.
+	linuxLegacyTar := buildTarGz(t, []tarSpec{
+		{name: "mixtape-desktop", body: []byte("legacy-linux-v014")},
+	})
+	macosLegacyTar := buildTarGz(t, []tarSpec{
+		{name: "Mixtape.app", typeflag: tar.TypeDir},
+		{name: "Mixtape.app/Contents/MacOS/mixtape-desktop", body: []byte("legacy-mac-v014")},
+	})
+	linuxAsset := PlatformLinuxX8664.AssetName()
+	macosAsset := PlatformMacosAarch64.AssetName()
+	sums := sha256HexBytes(linuxLegacyTar) + "  " + linuxAsset + "\n" +
+		sha256HexBytes(macosLegacyTar) + "  " + macosAsset + "\n"
+
+	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/dl/SHA256SUMS":
+			if _, wErr := w.Write([]byte(sums)); wErr != nil {
+				_ = wErr
+			}
+		case "/dl/" + linuxAsset:
+			if _, wErr := w.Write(linuxLegacyTar); wErr != nil {
+				_ = wErr
+			}
+		case "/dl/" + macosAsset:
+			if _, wErr := w.Write(macosLegacyTar); wErr != nil {
+				_ = wErr
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer tlsSrv.Close()
+
+	u, err := ValidateHTTPSURL(tlsSrv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel := ResolvedRelease{
+		Tag:          "v0.2.0",
+		DownloadBase: tlsSrv.URL + "/dl",
+		ReleaseURL:   tlsSrv.URL + "/releases/tag/v0.2.0",
+	}
+
+	// Linux existing two-process install untouched.
+	linDir := filepath.Join(tmp, "lin-bin")
+	if mkErr := os.MkdirAll(linDir, 0o755); mkErr != nil { // #nosec G301
+		t.Fatal(mkErr)
+	}
+	linExe := filepath.Join(linDir, "mixtape-desktop")
+	linUI := filepath.Join(linDir, "mixtape-desktop-ui")
+	if wErr := os.WriteFile(linExe, []byte("current-linux-desktop"), 0o755); wErr != nil { // #nosec G306
+		t.Fatal(wErr)
+	}
+	if wErr := os.WriteFile(linUI, []byte("current-linux-ui"), 0o755); wErr != nil { // #nosec G306
+		t.Fatal(wErr)
+	}
+	_, err = DownloadAndApplyFromRelease(
+		context.Background(),
+		tlsSrv.Client().Transport,
+		CanonicalHTTPSAuthority(u),
+		rel,
+		PlatformLinuxX8664,
+		InstallTarget{Kind: TargetLinuxBinary, ExePath: linExe, InstallDir: linDir, Home: tmp},
+		MaxArchiveBytes,
+		nil,
+	)
+	if err == nil || !strings.Contains(err.Error(), "mixtape-desktop-ui") {
+		t.Fatalf("expected Linux legacy archive rejection mentioning mixtape-desktop-ui, got %v", err)
+	}
+	if got, rErr := os.ReadFile(linExe); rErr != nil || string(got) != "current-linux-desktop" { // #nosec G304
+		t.Fatalf("existing Linux mixtape-desktop modified: %q (err=%v)", got, rErr)
+	}
+	if got, rErr := os.ReadFile(linUI); rErr != nil || string(got) != "current-linux-ui" { // #nosec G304
+		t.Fatalf("existing Linux mixtape-desktop-ui modified: %q (err=%v)", got, rErr)
+	}
+
+	// macOS existing two-process bundle untouched.
+	macApps := filepath.Join(tmp, "mac-apps")
+	macBundle := filepath.Join(macApps, "Mixtape.app")
+	if mkErr := os.MkdirAll(filepath.Join(macBundle, "Contents", "MacOS"), 0o755); mkErr != nil { // #nosec G301
+		t.Fatal(mkErr)
+	}
+	macExe := filepath.Join(macBundle, "Contents", "MacOS", "mixtape-desktop")
+	macUI := filepath.Join(macBundle, "Contents", "MacOS", "mixtape-desktop-ui")
+	if wErr := os.WriteFile(macExe, []byte("current-mac-desktop"), 0o755); wErr != nil { // #nosec G306
+		t.Fatal(wErr)
+	}
+	if wErr := os.WriteFile(macUI, []byte("current-mac-ui"), 0o755); wErr != nil { // #nosec G306
+		t.Fatal(wErr)
+	}
+	_, err = DownloadAndApplyFromRelease(
+		context.Background(),
+		tlsSrv.Client().Transport,
+		CanonicalHTTPSAuthority(u),
+		rel,
+		PlatformMacosAarch64,
+		InstallTarget{Kind: TargetMacosAppBundle, ExePath: macExe, BundlePath: macBundle, ParentDir: macApps, Home: tmp},
+		MaxArchiveBytes,
+		nil,
+	)
+	if err == nil || !strings.Contains(err.Error(), "Mixtape.app/Contents/MacOS/mixtape-desktop-ui") {
+		t.Fatalf("expected macOS legacy archive rejection mentioning mixtape-desktop-ui, got %v", err)
+	}
+	if got, rErr := os.ReadFile(macExe); rErr != nil || string(got) != "current-mac-desktop" { // #nosec G304
+		t.Fatalf("existing macOS mixtape-desktop modified: %q (err=%v)", got, rErr)
+	}
+	if got, rErr := os.ReadFile(macUI); rErr != nil || string(got) != "current-mac-ui" { // #nosec G304
+		t.Fatalf("existing macOS mixtape-desktop-ui modified: %q (err=%v)", got, rErr)
+	}
+
+	// 3. Direct applyLinuxExtracted / applyMacosExtracted defense-in-depth checks
+	// (missing, empty, or symlinked mixtape-desktop-ui).
+	for _, kind := range []string{"missing", "empty", "symlink"} {
+		t.Run("applyLinuxExtracted-"+kind, func(t *testing.T) {
+			ex := filepath.Join(tmp, "apply-lin-"+kind)
+			if mkErr := os.MkdirAll(ex, 0o700); mkErr != nil {
+				t.Fatal(mkErr)
+			}
+			if wErr := os.WriteFile(filepath.Join(ex, "mixtape-desktop"), []byte("new-desktop"), 0o755); wErr != nil { // #nosec G306
+				t.Fatal(wErr)
+			}
+			switch kind {
+			case "empty":
+				if wErr := os.WriteFile(filepath.Join(ex, "mixtape-desktop-ui"), nil, 0o755); wErr != nil { // #nosec G306
+					t.Fatal(wErr)
+				}
+			case "symlink":
+				if sErr := os.Symlink(filepath.Join(ex, "mixtape-desktop"), filepath.Join(ex, "mixtape-desktop-ui")); sErr != nil {
+					t.Fatal(sErr)
+				}
+			}
+			if aErr := applyLinuxExtracted(ex, linExe, linDir, tmp, os.Rename); aErr == nil || !strings.Contains(aErr.Error(), "mixtape-desktop-ui") {
+				t.Fatalf("applyLinuxExtracted(%s) = %v, want error mentioning mixtape-desktop-ui", kind, aErr)
+			}
+			if got, rErr := os.ReadFile(linExe); rErr != nil || string(got) != "current-linux-desktop" { // #nosec G304
+				t.Fatalf("applyLinuxExtracted(%s) modified existing desktop: %q (err=%v)", kind, got, rErr)
+			}
+		})
+
+		t.Run("applyMacosExtracted-"+kind, func(t *testing.T) {
+			ex := filepath.Join(tmp, "apply-mac-"+kind)
+			exMacOS := filepath.Join(ex, "Mixtape.app", "Contents", "MacOS")
+			if mkErr := os.MkdirAll(exMacOS, 0o755); mkErr != nil { // #nosec G301
+				t.Fatal(mkErr)
+			}
+			if wErr := os.WriteFile(filepath.Join(exMacOS, "mixtape-desktop"), []byte("new-mac"), 0o755); wErr != nil { // #nosec G306
+				t.Fatal(wErr)
+			}
+			switch kind {
+			case "empty":
+				if wErr := os.WriteFile(filepath.Join(exMacOS, "mixtape-desktop-ui"), nil, 0o755); wErr != nil { // #nosec G306
+					t.Fatal(wErr)
+				}
+			case "symlink":
+				if sErr := os.Symlink(filepath.Join(exMacOS, "mixtape-desktop"), filepath.Join(exMacOS, "mixtape-desktop-ui")); sErr != nil {
+					t.Fatal(sErr)
+				}
+			}
+			if aErr := applyMacosExtracted(ex, macBundle, macApps, os.Rename); aErr == nil || !strings.Contains(aErr.Error(), "mixtape-desktop-ui") {
+				t.Fatalf("applyMacosExtracted(%s) = %v, want error mentioning mixtape-desktop-ui", kind, aErr)
+			}
+			if got, rErr := os.ReadFile(macExe); rErr != nil || string(got) != "current-mac-desktop" { // #nosec G304
+				t.Fatalf("applyMacosExtracted(%s) modified existing macOS desktop: %q (err=%v)", kind, got, rErr)
+			}
+		})
 	}
 }
 
@@ -665,6 +948,9 @@ func TestRewriteDesktopEntryAndLinuxMetadataUpdate(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(extractDir, "mixtape-desktop"), []byte("new-bin"), 0o755); err != nil { // #nosec G306
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(extractDir, "mixtape-desktop-ui"), []byte("new-ui-bin"), 0o755); err != nil { // #nosec G306
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(extractDir, "mixtape.desktop"), []byte(tpl), 0o644); err != nil { // #nosec G306

@@ -47,7 +47,10 @@ make_release_with_desktop() {
     mkdir -p "$stage/mac/Mixtape.app/Contents/MacOS" "$stage/mac/Mixtape.app/Contents/Resources"
     printf '#!/usr/bin/env bash\n# prebuilt mixtape-desktop-macos-%s\n' "$a" \
       >"$stage/mac/Mixtape.app/Contents/MacOS/mixtape-desktop"
-    chmod 755 "$stage/mac/Mixtape.app/Contents/MacOS/mixtape-desktop"
+    printf '#!/usr/bin/env bash\n# prebuilt mixtape-desktop-ui-macos-%s\n' "$a" \
+      >"$stage/mac/Mixtape.app/Contents/MacOS/mixtape-desktop-ui"
+    chmod 755 "$stage/mac/Mixtape.app/Contents/MacOS/mixtape-desktop" \
+      "$stage/mac/Mixtape.app/Contents/MacOS/mixtape-desktop-ui"
     printf '<plist><dict><key>CFBundleIdentifier</key><string>dev.mxtp.desktop</string></dict></plist>\n' \
       >"$stage/mac/Mixtape.app/Contents/Info.plist"
     printf 'ICNS-STUB-%s\n' "$a" >"$stage/mac/Mixtape.app/Contents/Resources/icon.icns"
@@ -57,14 +60,16 @@ make_release_with_desktop() {
     mkdir -p "$stage/lin"
     printf '#!/usr/bin/env bash\n# prebuilt mixtape-desktop-linux-%s\n' "$a" \
       >"$stage/lin/mixtape-desktop"
+    printf '#!/usr/bin/env bash\n# prebuilt mixtape-desktop-ui-linux-%s\n' "$a" \
+      >"$stage/lin/mixtape-desktop-ui"
     printf '#!/usr/bin/env bash\n# prebuilt mixtape-passkey-helper-linux-%s\n' "$a" \
       >"$stage/lin/mixtape-passkey-helper"
-    chmod 755 "$stage/lin/mixtape-desktop" "$stage/lin/mixtape-passkey-helper"
+    chmod 755 "$stage/lin/mixtape-desktop" "$stage/lin/mixtape-desktop-ui" "$stage/lin/mixtape-passkey-helper"
     printf '[Desktop Entry]\nType=Application\nName=Mixtape\nExec=mixtape-desktop %%u\nIcon=mixtape\n' \
       >"$stage/lin/mixtape.desktop"
     printf 'PNG-STUB-%s\n' "$a" >"$stage/lin/icon-512.png"
     tar -C "$stage/lin" -czf "$dir/mixtape-desktop-linux-${a}.tar.gz" \
-      icon-512.png mixtape-desktop mixtape-passkey-helper mixtape.desktop
+      icon-512.png mixtape-desktop mixtape-desktop-ui mixtape-passkey-helper mixtape.desktop
   done
   (
     cd "$dir"
@@ -630,7 +635,9 @@ check "succeeds installing mxtp and Mixtape.app on macOS arm64" test "$status" -
 check "all curl calls enforce https/tls1.2" all_curl_https
 check "installed mxtp is macos aarch64" grep -q '# prebuilt mxtp-macos-aarch64' "$home/.local/bin/mxtp"
 check "installed Mixtape.app executable" test -x "$home/Applications/Mixtape.app/Contents/MacOS/mixtape-desktop"
+check "installed Mixtape.app UI companion executable" test -x "$home/Applications/Mixtape.app/Contents/MacOS/mixtape-desktop-ui"
 check "Mixtape.app binary matches arm64" grep -q '# prebuilt mixtape-desktop-macos-aarch64' "$home/Applications/Mixtape.app/Contents/MacOS/mixtape-desktop"
+check "Mixtape.app UI companion matches arm64" grep -q '# prebuilt mixtape-desktop-ui-macos-aarch64' "$home/Applications/Mixtape.app/Contents/MacOS/mixtape-desktop-ui"
 check "Mixtape.app Info.plist installed" grep -q 'dev.mxtp.desktop' "$home/Applications/Mixtape.app/Contents/Info.plist"
 check "Mixtape.app icon installed" test -f "$home/Applications/Mixtape.app/Contents/Resources/icon.icns"
 check "no leftover temp entries in Applications" bash -c "test -z \"\$(ls -A '$home/Applications' | grep -v '^Mixtape\.app\$')\""
@@ -798,6 +805,8 @@ check "succeeds on X11 Linux desktop" test "$status" -eq 0
 check "all curl calls enforce https/tls1.2" all_curl_https
 check "installs mxtp" grep -q '# prebuilt mxtp-linux-x86_64' "$home/.local/bin/mxtp"
 check "installs mixtape-desktop" grep -q '# prebuilt mixtape-desktop-linux-x86_64' "$home/.local/bin/mixtape-desktop"
+check "installs mixtape-desktop-ui" grep -q '# prebuilt mixtape-desktop-ui-linux-x86_64' "$home/.local/bin/mixtape-desktop-ui"
+check "mixtape-desktop-ui is executable" test -x "$home/.local/bin/mixtape-desktop-ui"
 check "installs mixtape-passkey-helper" grep -q '# prebuilt mixtape-passkey-helper-linux-x86_64' "$home/.local/bin/mixtape-passkey-helper"
 check "installs desktop entry with quoted full Exec path" grep -qF "Exec=\"$home/.local/bin/mixtape-desktop\" %u" "$home/.local/share/applications/mixtape.desktop"
 check "installs desktop icon" test -f "$home/.local/share/icons/hicolor/512x512/apps/mixtape.png"
@@ -810,6 +819,7 @@ spaced_dir="$w/my apps/a\\b \$c 100%"
 run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 DISPLAY=:0 MIXTAPE_INSTALL_DIR="$spaced_dir"
 check "succeeds with spaces and special chars in MIXTAPE_INSTALL_DIR" test "$status" -eq 0
 check "installs mixtape-desktop into spaced dir" test -x "$spaced_dir/mixtape-desktop"
+check "installs mixtape-desktop-ui into spaced dir" test -x "$spaced_dir/mixtape-desktop-ui"
 expected_exec="Exec=\"$w/my apps/a\\\\\\\\b \\\\\$c 100%%/mixtape-desktop\" %u"
 check "quotes and escapes Exec= per Freedesktop spec" grep -qF -- "$expected_exec" "$home/.local/share/applications/mixtape.desktop"
 if command -v desktop-file-validate >/dev/null 2>&1; then
@@ -837,6 +847,7 @@ make_release_with_desktop "$rel"
 run_site_install STUB_OS=Linux STUB_ARCH=aarch64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 WAYLAND_DISPLAY=wayland-1
 check "succeeds on Wayland Linux aarch64" test "$status" -eq 0
 check "installs mixtape-desktop aarch64" grep -q '# prebuilt mixtape-desktop-linux-aarch64' "$home/.local/bin/mixtape-desktop"
+check "installs mixtape-desktop-ui aarch64" grep -q '# prebuilt mixtape-desktop-ui-linux-aarch64' "$home/.local/bin/mixtape-desktop-ui"
 
 case_name=site-install-linux-desktop-cli-only
 world "$case_name" go
@@ -846,7 +857,7 @@ run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_REL
 check "succeeds on Linux desktop with MIXTAPE_CLI_ONLY=1" test "$status" -eq 0
 check "installs mxtp" test -x "$home/.local/bin/mxtp"
 check "skips Linux desktop download when MIXTAPE_CLI_ONLY=1" bash -c "! grep -q 'mixtape-desktop-linux-' '$log'"
-check "does not install mixtape-desktop" test ! -e "$home/.local/bin/mixtape-desktop"
+check "does not install mixtape-desktop" test ! -e "$home/.local/bin/mixtape-desktop" -a ! -e "$home/.local/bin/mixtape-desktop-ui"
 
 case_name=site-install-linux-desktop-bad-checksum
 world "$case_name" go
@@ -856,7 +867,93 @@ printf 'tampered\n' >>"$rel/mixtape-desktop-linux-x86_64.tar.gz"
 run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 DISPLAY=:0
 check "exits non-zero on Linux desktop checksum mismatch" failed
 check "reports checksum mismatch" says "Checksum mismatch for mixtape-desktop-linux-x86_64.tar.gz"
-check "installs nothing on Linux desktop checksum mismatch" test ! -e "$home/.local/bin/mxtp" -a ! -e "$home/.local/bin/mixtape-desktop"
+check "installs nothing on Linux desktop checksum mismatch" test ! -e "$home/.local/bin/mxtp" -a ! -e "$home/.local/bin/mixtape-desktop" -a ! -e "$home/.local/bin/mixtape-desktop-ui"
+
+case_name=site-install-linux-desktop-missing-ui-rejected
+world "$case_name" go
+rel="$w/release"
+make_release_with_desktop "$rel"
+mkdir -p "$home/.local/bin"
+printf '#!/bin/sh\necho keep-desktop\n' >"$home/.local/bin/mixtape-desktop"
+printf '#!/bin/sh\necho keep-ui\n' >"$home/.local/bin/mixtape-desktop-ui"
+chmod 755 "$home/.local/bin/mixtape-desktop" "$home/.local/bin/mixtape-desktop-ui"
+leg_stage="$w/legacy-lin"
+mkdir -p "$leg_stage"
+printf '#!/bin/sh\necho legacy-v014\n' >"$leg_stage/mixtape-desktop"
+chmod 755 "$leg_stage/mixtape-desktop"
+tar -C "$leg_stage" -czf "$rel/mixtape-desktop-linux-x86_64.tar.gz" mixtape-desktop
+(cd "$rel" && LC_ALL=C sha256sum Mixtape-macos-aarch64.app.tar.gz Mixtape-macos-x86_64.app.tar.gz mixtape-deploy.tar.gz mixtape-desktop-linux-aarch64.tar.gz mixtape-desktop-linux-x86_64.tar.gz mxtp-linux-aarch64 mxtp-linux-x86_64 mxtp-macos-aarch64 mxtp-macos-x86_64 >SHA256SUMS)
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.1.4 DISPLAY=:0
+check "rejects legacy Linux archive missing mixtape-desktop-ui" failed
+check "reports missing required UI companion binary" says "missing the required UI companion binary (mixtape-desktop-ui)"
+check "leaves existing mixtape-desktop untouched" grep -q '^echo keep-desktop$' "$home/.local/bin/mixtape-desktop"
+check "leaves existing mixtape-desktop-ui untouched" grep -q '^echo keep-ui$' "$home/.local/bin/mixtape-desktop-ui"
+check "does not install mxtp when desktop archive is rejected" test ! -e "$home/.local/bin/mxtp"
+
+case_name=site-install-linux-desktop-empty-ui-rejected
+world "$case_name" go
+rel="$w/release"
+make_release_with_desktop "$rel"
+empty_stage="$w/empty-ui-lin"
+mkdir -p "$empty_stage"
+printf '#!/bin/sh\necho desktop\n' >"$empty_stage/mixtape-desktop"
+: >"$empty_stage/mixtape-desktop-ui"
+chmod 755 "$empty_stage/mixtape-desktop" "$empty_stage/mixtape-desktop-ui"
+tar -C "$empty_stage" -czf "$rel/mixtape-desktop-linux-x86_64.tar.gz" mixtape-desktop mixtape-desktop-ui
+(cd "$rel" && LC_ALL=C sha256sum Mixtape-macos-aarch64.app.tar.gz Mixtape-macos-x86_64.app.tar.gz mixtape-deploy.tar.gz mixtape-desktop-linux-aarch64.tar.gz mixtape-desktop-linux-x86_64.tar.gz mxtp-linux-aarch64 mxtp-linux-x86_64 mxtp-macos-aarch64 mxtp-macos-x86_64 >SHA256SUMS)
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 DISPLAY=:0
+check "rejects Linux archive with empty mixtape-desktop-ui" failed
+check "reports missing required UI companion binary for empty file" says "missing the required UI companion binary (mixtape-desktop-ui)"
+check "installs nothing on empty mixtape-desktop-ui" test ! -e "$home/.local/bin/mxtp" -a ! -e "$home/.local/bin/mixtape-desktop" -a ! -e "$home/.local/bin/mixtape-desktop-ui"
+
+case_name=site-install-linux-desktop-symlink-ui-rejected
+world "$case_name" go
+rel="$w/release"
+make_release_with_desktop "$rel"
+sym_lin="$w/sym-ui-lin"
+mkdir -p "$sym_lin"
+printf '#!/bin/sh\necho desktop\n' >"$sym_lin/mixtape-desktop"
+ln -s /etc/passwd "$sym_lin/mixtape-desktop-ui"
+tar -C "$sym_lin" -czf "$rel/mixtape-desktop-linux-x86_64.tar.gz" mixtape-desktop mixtape-desktop-ui
+(cd "$rel" && LC_ALL=C sha256sum Mixtape-macos-aarch64.app.tar.gz Mixtape-macos-x86_64.app.tar.gz mixtape-deploy.tar.gz mixtape-desktop-linux-aarch64.tar.gz mixtape-desktop-linux-x86_64.tar.gz mxtp-linux-aarch64 mxtp-linux-x86_64 mxtp-macos-aarch64 mxtp-macos-x86_64 >SHA256SUMS)
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 DISPLAY=:0
+check "rejects Linux archive with symlinked mixtape-desktop-ui" failed
+check "reports unsafe archive refusal for symlinked mixtape-desktop-ui" says "Refusing to extract unsafe archive"
+check "installs nothing on symlinked mixtape-desktop-ui" test ! -e "$home/.local/bin/mxtp" -a ! -e "$home/.local/bin/mixtape-desktop" -a ! -e "$home/.local/bin/mixtape-desktop-ui"
+
+case_name=site-install-linux-desktop-traversal-ui-rejected
+world "$case_name" go
+rel="$w/release"
+make_release_with_desktop "$rel"
+trav_lin="$w/trav-ui-lin"
+mkdir -p "$trav_lin/sub"
+printf '#!/bin/sh\necho evil\n' >"$trav_lin/mixtape-desktop-ui"
+tar -P -C "$trav_lin/sub" -czf "$rel/mixtape-desktop-linux-x86_64.tar.gz" ../mixtape-desktop-ui
+(cd "$rel" && LC_ALL=C sha256sum Mixtape-macos-aarch64.app.tar.gz Mixtape-macos-x86_64.app.tar.gz mixtape-deploy.tar.gz mixtape-desktop-linux-aarch64.tar.gz mixtape-desktop-linux-x86_64.tar.gz mxtp-linux-aarch64 mxtp-linux-x86_64 mxtp-macos-aarch64 mxtp-macos-x86_64 >SHA256SUMS)
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 DISPLAY=:0
+check "rejects Linux archive with traversal mixtape-desktop-ui" failed
+check "reports unsafe archive refusal for traversal mixtape-desktop-ui" says "Refusing to extract unsafe archive"
+check "installs nothing on traversal mixtape-desktop-ui" test ! -e "$home/.local/bin/mxtp" -a ! -e "$home/.local/bin/mixtape-desktop" -a ! -e "$home/.local/bin/mixtape-desktop-ui"
+
+case_name=site-install-macos-app-missing-ui-rejected
+world "$case_name" go
+rel="$w/release"
+make_release_with_desktop "$rel"
+mkdir -p "$home/Applications/Mixtape.app/Contents/MacOS"
+printf 'keep-mac-desktop\n' >"$home/Applications/Mixtape.app/Contents/MacOS/mixtape-desktop"
+printf 'keep-mac-ui\n' >"$home/Applications/Mixtape.app/Contents/MacOS/mixtape-desktop-ui"
+leg_mac="$w/legacy-mac"
+mkdir -p "$leg_mac/Mixtape.app/Contents/MacOS"
+printf '#!/bin/sh\necho legacy-mac-v014\n' >"$leg_mac/Mixtape.app/Contents/MacOS/mixtape-desktop"
+chmod 755 "$leg_mac/Mixtape.app/Contents/MacOS/mixtape-desktop"
+tar -C "$leg_mac" -czf "$rel/Mixtape-macos-aarch64.app.tar.gz" Mixtape.app
+(cd "$rel" && LC_ALL=C sha256sum Mixtape-macos-aarch64.app.tar.gz Mixtape-macos-x86_64.app.tar.gz mixtape-deploy.tar.gz mixtape-desktop-linux-aarch64.tar.gz mixtape-desktop-linux-x86_64.tar.gz mxtp-linux-aarch64 mxtp-linux-x86_64 mxtp-macos-aarch64 mxtp-macos-x86_64 >SHA256SUMS)
+run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.1.4
+check "rejects legacy macOS archive missing mixtape-desktop-ui" failed
+check "reports missing macOS UI companion binary" says "missing the required UI companion binary (Mixtape.app/Contents/MacOS/mixtape-desktop-ui)"
+check "leaves existing Mixtape.app desktop binary untouched" grep -q '^keep-mac-desktop$' "$home/Applications/Mixtape.app/Contents/MacOS/mixtape-desktop"
+check "leaves existing Mixtape.app UI companion untouched" grep -q '^keep-mac-ui$' "$home/Applications/Mixtape.app/Contents/MacOS/mixtape-desktop-ui"
+check "does not install mxtp when macOS desktop archive is rejected" test ! -e "$home/.local/bin/mxtp"
 
 case_name=site-install-custom-dir-on-path
 world "$case_name" go
@@ -991,7 +1088,7 @@ if dash_path="$(command -v dash 2>/dev/null)"; then
   make_release_with_desktop "$rel"
   run_site_install --sh "$dash_path" STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 DISPLAY=:0
   check "site/public/install.sh Linux desktop succeeds under dash" test "$status" -eq 0
-  check "mxtp and mixtape-desktop installed under dash" test -x "$home/.local/bin/mxtp" -a -x "$home/.local/bin/mixtape-desktop"
+  check "mxtp, mixtape-desktop, and mixtape-desktop-ui installed under dash" test -x "$home/.local/bin/mxtp" -a -x "$home/.local/bin/mixtape-desktop" -a -x "$home/.local/bin/mixtape-desktop-ui"
 
   case_name=dash-site-install-macos-app
   world "$case_name" go
@@ -1000,7 +1097,7 @@ if dash_path="$(command -v dash 2>/dev/null)"; then
   make_release_with_desktop "$rel"
   run_site_install --sh "$dash_path" STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
   check "site/public/install.sh macOS Mixtape.app succeeds under dash" test "$status" -eq 0
-  check "Mixtape.app installed under dash" test -x "$home/Applications/Mixtape.app/Contents/MacOS/mixtape-desktop"
+  check "Mixtape.app installed under dash" test -x "$home/Applications/Mixtape.app/Contents/MacOS/mixtape-desktop" -a -x "$home/Applications/Mixtape.app/Contents/MacOS/mixtape-desktop-ui"
 fi
 
 if busybox_path="$(command -v busybox 2>/dev/null)"; then

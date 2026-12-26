@@ -985,11 +985,15 @@ func applyLinuxExtracted(extractDir, exePath, installDir, home string, renameFn 
 	if !isNonEmptyRegularFile(newExeSrc) {
 		return errors.New("extracted Linux archive is missing mixtape-desktop")
 	}
+	newUISrc := filepath.Join(extractDir, "mixtape-desktop-ui")
+	if !isNonEmptyRegularFile(newUISrc) {
+		return errors.New("extracted Linux archive is missing the required UI companion binary (mixtape-desktop-ui) and may be an incompatible legacy release archive; nothing was changed")
+	}
 	if err := ensureRegularOrAbsent(exePath, "mixtape-desktop"); err != nil {
 		return err
 	}
 
-	// Stage optional sibling binaries (mixtape-desktop-ui, mixtape-passkey-helper) alongside primary binary.
+	// Stage required UI companion (mixtape-desktop-ui) and optional passkey helper alongside primary binary.
 	type siblingSwap struct {
 		name   string
 		dst    string
@@ -1004,6 +1008,9 @@ func applyLinuxExtracted(extractDir, exePath, installDir, home string, renameFn 
 		}
 		dst := filepath.Join(installDir, name)
 		if err := ensureRegularOrAbsent(dst, name); err != nil {
+			for _, prev := range siblings {
+				removeQuiet(prev.staged)
+			}
 			return err
 		}
 		staged := randomTmpPath(installDir, name+".new")
@@ -1213,8 +1220,15 @@ func applyMacosExtracted(extractDir, bundlePath, parentDir string, renameFn func
 	if !isNonEmptyRegularFile(extractedExe) {
 		return errors.New("extracted Mixtape.app is missing Contents/MacOS/mixtape-desktop")
 	}
+	extractedUI := filepath.Join(extractedBundle, "Contents", "MacOS", "mixtape-desktop-ui")
+	if !isNonEmptyRegularFile(extractedUI) {
+		return errors.New("extracted Mixtape.app is missing the required UI companion binary (Contents/MacOS/mixtape-desktop-ui) and may be an incompatible legacy release archive; nothing was changed")
+	}
 	if chErr := os.Chmod(extractedExe, 0o755); chErr != nil { // #nosec G302 -- executable binary
 		return fmt.Errorf("couldn't mark Mixtape.app binary executable: %w", chErr)
+	}
+	if chErr := os.Chmod(extractedUI, 0o755); chErr != nil { // #nosec G302 -- executable binary
+		return fmt.Errorf("couldn't mark Mixtape.app UI companion binary executable: %w", chErr)
 	}
 
 	existingMeta, err := os.Lstat(bundlePath)
