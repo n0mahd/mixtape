@@ -18,7 +18,7 @@ Proof that Mixtape works is what the owner sees on real screens and what lands o
   1. **Hub web UI (`internal/web/`)** — `mxtp hub` on a Unix socket behind a localhost Tailscale-identity proxy, driven with real Chromium + CDP virtual WebAuthn passkey.
   2. **`mxtp` CLI, client sync & security (`internal/client/`, `internal/core/...`, `internal/safefs`, `internal/harness`)** — `mxtp pair`, `mxtp run`, `mxtp status`, `mxtp mcp-proxy`, `mxtp hub …` against real git repos, bare remotes, and harness config files.
   3. **MCP gateway (`internal/gateway/`)** — `/gateway/{server}`, `/gateway/mixtape`, `/gateway/all`, keystore secret isolation, and bubblewrap sandboxing.
-  4. **Mixtape Desktop (`desktop/`)** — two-process Go desktop app (`mixtape-desktop` daemon + `mixtape-desktop-ui` WebView child) hosting the paired hub in a single `"hub"` webview with the native `/_desktop/this-machine` Hub tab (App themes, Herdr/T3 overlay toggles, Linux Polkit Fingerprint/Touch ID helper, 3-mode Hub Setup Wizard: Tailscale / Cloudflare Tunnel / Local, local-Hub auto-pair/auto-heal, `1024px` Apple HIG icon), system tray (**Home** & **Reload** recovery, close-to-tray lifecycle), automatic stuck-document escape on unhide/`open /`, chromeless keyboard navigation (`Cmd/Ctrl+R`, `F5`, `Alt+ArrowLeft`/`Cmd+[`, `Alt+Home`), and single-instance Unix `control.sock`.
+  4. **Mixtape Desktop (`desktop/`)** — two-process Pure-Go Gio native desktop app (`mixtape-desktop` resident daemon + disposable `mixtape-desktop-ui` Gio UI child; zero WebKit, zero GTK3, zero `WKWebView`) rendering all 14 Mixtape surfaces natively via shared `internal/core/ui` + `internal/ui` + Hub `/api/ui/*` (instant local cache + live `/api/ui/screen` & `/api/ui/action` + `/ui/events` SSE), unified passkey sign-in & edit-unlock, native `/_desktop/this-machine` view (App themes, Herdr/T3 overlay toggles, Work Board remote actions, Linux Polkit Fingerprint/Touch ID helper, 3-mode Hub Setup Wizard, in-app self-updater), system tray with close-to-tray + reopen lifecycle, and single-instance Unix `control.sock`.
   5. **T3 Code Overlay (`internal/overlay/`, `internal/overlay/assets/t3-overlay/`)** — `mxtp t3-overlay` ML-DSA-44 signed custom-frontend proxy + three closed Shadow-DOM roots inside the real T3 Code desktop app (`t3code://app` origin): top-left `MIXTAPE` Home brand button (`⌘⇧H`/`Ctrl+⇧H`), main-pane **Home Work Board** stage (Needs You deck, phase workstreams, sandboxed `/__mixtape__/board-preview/~{grant}/{file}` embeds + lightbox), and top-right docked pill + slide-over drawer (`Alt+M`).
   6. **Herdr Desktop Overlay (`internal/overlay/herdr.go`, `internal/overlay/assets/herdr-overlay/`)** — `mxtp herdr-overlay` standalone GPUI `mods/mixtape-overlay/` mod + Mixtape Look docked `Files | Changes | Mixtape` panel sharing `overlay-session.json` and `overlay-core.js` with T3 Code Overlay.
   7. **iOS Companion & Native Hub (`ios/`)** — SwiftUI companion app with 3-tab layout in **Board → Hub → Safari Sync** order (default Board tab), chromeless native iOS Hub `WKWebView` (`MixtapeIOS/1` UA, Secure Enclave Face ID/Touch ID passkeys, `SFSafariViewController` 1Password bootstrap), `mixtape://pair`/QR/manual pairing, and MV3 Safari Web Extension cookie sync.
@@ -34,7 +34,7 @@ Proof that Mixtape works is what the owner sees on real screens and what lands o
 | Surface | Required Real-Target Proof (all mandatory before Ready / Merge) |
 |---|---|
 | **Hub Web UI** (`internal/web/`) | `control-mixtape` or Playwright desktop (`1366×900`) + phone (`390×844`) PNGs in **Light & Dark**, visually opened & inspected via `read_file`, zero console/CSP errors, `horizontalOverflow: false`, plus second-view persistence & underlying git/`mxtp` side effect. |
-| **Mixtape Desktop** (`desktop/`) | Build real `mixtape-desktop` binary (with `mixtape-desktop-ui` built alongside it), launch on a real display (local Wayland/Hyprland or macOS, or linked desktop host if headless), capture real window PNGs (`grim -g` on Hyprland/Wayland, `screencapture` on macOS) covering **every affected path** (cold launch, native `/_desktop/this-machine` Hub tab inside the single `"hub"` webview, App themes & Herdr/T3 overlay toggles, 3-mode Hub Setup Wizard, Light & Dark themes, close-to-tray + reopen / stuck-document escape + tray **Home**/**Reload** + keyboard shortcuts `Cmd/Ctrl+R`, `F5`, `Alt+ArrowLeft`/`Cmd+[`, `Alt+Home`), and visually inspect every PNG via `read_file` for zero clipped borders, wrong active tab states, or console/runtime errors. |
+| **Mixtape Desktop** (`desktop/`) | Run `.agents/skills/verify/bin/verify-desktop` (`--mode linux-headless` on headless Linux / CI, `--mode linux-live` on an active Wayland/Hyprland desktop, or `--mode macos` on macOS) to build and launch the real `mixtape-desktop` + `mixtape-desktop-ui` Pure-Go Gio binaries against an isolated `control-mixtape` Hub world, verify zero WebKit/GTK3 dynamic links, verify real `/api/ui/screen` HTTP `200` loads, capture real Light & Dark compositor/window PNGs (`grim -g` / `screencapture -l`) across all affected routes including `/_desktop/this-machine`, signed-out onboarding, and close-to-tray + reopen, and reject blank/solid PNGs. **Go unit-test offscreen renders (`render_test.go` / demo structs) NEVER satisfy merge proof.** Both author and reviewer must independently open and inspect the preserved `target/verify/<run-id>/evidence/desktop/*.png` files via `read_file`. |
 | **T3 Code Overlay** (`internal/overlay/`) | Verify inside the real T3 Code desktop app (`t3code://app` origin), confirming zero console/CORS/CSP errors, real self-hosted webfont loading (`document.fonts.check('16px "Alfa Slab One"') === true`; `Inter` and `IBM Plex Mono` are CSS fallback stacks only), sandboxed `/__mixtape__/board-preview/~{grant}/{file}` embeds (no `allow-same-origin`), and visually inspected PNG screenshots via `read_file` of the top-left `MIXTAPE` brand button, open **Home Work Board** stage (`⌘⇧H`/`Ctrl+⇧H`), docked pill, and open drawer in **Light & Dark** modes. |
 | **Herdr Desktop Overlay** (`internal/overlay/herdr.go`) | Verify inside the real Herdr Desktop app with `herdr-app check` and Light & Dark `herdr-app shot` PNGs covering the standalone `mods/mixtape-overlay/` mod and (when Mixtape Look is active) the docked `Files \| Changes \| Mixtape` panel, visually inspected via `read_file`. On hosts without Herdr Desktop or a graphical display, report **`UNVERIFIED (no Herdr Desktop / display)`** and keep the PR in draft. |
 | **iOS Companion & Hub** (`ios/`) | Run `xcodebuild test -project ios/Mixtape.xcodeproj -scheme Mixtape`, launch on iOS Simulator or physical device, capture PNGs of Pairing, **Board** (default tab), **Hub**, and **Safari Sync** screens in Light & Dark, and visually inspect via `read_file`. On Linux / hosts without macOS + Xcode, report **`UNVERIFIED (no macOS/Xcode host)`** and keep the PR in draft. |
@@ -141,148 +141,35 @@ Worker cap: use at most 4 Playwright workers (`MIXTAPE_VERIFY_WORKERS`, default 
 
 Whenever a change touches `desktop/`, `internal/overlay/`, `internal/overlay/assets/t3-overlay/`, `internal/overlay/herdr.go`, `ios/`, `site/`, or `docs/`, capture real-target PNG proof under `target/verify/<run-id>/evidence/<surface>/` and visually inspect **every** PNG with `read_file`.
 
-### 1. Build & launch Mixtape Desktop (`desktop/`) on a real display
+### 1. Run `verify-desktop` for Mixtape Desktop (`desktop/`)
 
-**Linux (Wayland / Hyprland)** — preserve `WAYLAND_DISPLAY`, `HYPRLAND_INSTANCE_SIGNATURE`, and `XDG_RUNTIME_DIR` from the active graphical session:
-
-```sh
-RUN_ID="desktop-$(date +%s)"
-OUT="target/verify/$RUN_ID/evidence/desktop"
-mkdir -p "$OUT"
-
-mkdir -p target/debug
-(cd desktop && go build -o ../target/debug/mixtape-desktop ./cmd/mixtape-desktop && go build -o ../target/debug/mixtape-desktop-ui ./cmd/mixtape-desktop-ui)
-
-# If running from a shell missing display env vars, discover them from the live session:
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
-export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-$(ls "$XDG_RUNTIME_DIR"/wayland-* 2>/dev/null | head -n1 | xargs -r basename)}"
-export HYPRLAND_INSTANCE_SIGNATURE="${HYPRLAND_INSTANCE_SIGNATURE:-$(ls "$XDG_RUNTIME_DIR/hypr" 2>/dev/null | head -n1)}"
-
-# Fail fast if no display is active (see Honesty fallback below)
-test -n "$WAYLAND_DISPLAY" && test -n "$HYPRLAND_INSTANCE_SIGNATURE"
-
-# Launch the freshly built Go desktop binary (`desktop/cmd/mixtape-desktop`, spawning sibling `mixtape-desktop-ui`) and record its PID + runtime log
-target/debug/mixtape-desktop > "$OUT/desktop.log" 2>&1 &
-echo $! > "$OUT/desktop.pid"
-```
-
-**macOS (Aqua GUI session):**
+Use `.agents/skills/verify/bin/verify-desktop` as the primary real-binary verification harness on both headless Linux / CI and macOS (never substitute Go unit-test offscreen renders or demo structs):
 
 ```sh
-RUN_ID="desktop-$(date +%s)"
-OUT="target/verify/$RUN_ID/evidence/desktop"
-mkdir -p "$OUT"
+# Headless Linux / CI (launches isolated Hyprland + isolated control-mixtape Hub + real Gio binaries):
+.agents/skills/verify/bin/verify-desktop --run-id "desktop-$(date +%s)" --mode linux-headless
 
-mkdir -p target/debug
-(cd desktop && go build -o ../target/debug/mixtape-desktop ./cmd/mixtape-desktop && go build -o ../target/debug/mixtape-desktop-ui ./cmd/mixtape-desktop-ui)
-target/debug/mixtape-desktop > "$OUT/desktop.log" 2>&1 &
-echo $! > "$OUT/desktop.pid"
+# Active Linux Wayland/Hyprland desktop (uses live display with isolated Hub, HOME, and control.sock):
+.agents/skills/verify/bin/verify-desktop --run-id "desktop-$(date +%s)" --mode linux-live
+
+# macOS Aqua session (builds CGO_ENABLED=1 binaries, captures via screencapture -l, checks otool -L & vmmap):
+.agents/skills/verify/bin/verify-desktop --run-id "desktop-$(date +%s)" --mode macos
 ```
 
-### 2. Drive navigation via `control.sock` & test close-to-tray + reopen
+Useful flags:
+- `--theme light|dark|both` (default `both`)
+- `--routes /,/board,/skills,/_desktop/this-machine` (default: all 14 routes)
+- `--skip-build` (reuse `target/debug/mxtp`, `mixtape-desktop`, `mixtape-desktop-ui`)
+- `--keep-open` (leave processes running after capture for manual debugging)
+- `--json` (print full `summary.json` manifest to stdout)
 
-`mixtape-desktop` binds its single-instance control socket at `$XDG_RUNTIME_DIR/mixtape-desktop.sock` (falling back to `${XDG_STATE_HOME:-$HOME/.local/state}/mixtape-desktop/control.sock`) and accepts `open /<safe-path>\n`, replying `ok\n`:
+`verify-desktop` automatically:
+1. Launches an isolated `control-mixtape` Hub world (`--run-id <run-id>-hub`), pairs an isolated `HOME` via real `mxtp pair` + `mxtp run`, and authenticates through the real `/auth/app/start` → virtual passkey approve → `/auth/app/poll` flow.
+2. Builds real `mixtape-desktop` and `mixtape-desktop-ui` binaries and asserts zero WebKit / GTK3 dynamic links (`ldd` / `otool -L`).
+3. Drives all routes over the isolated `control.sock`, verifies live `/api/ui/screen` HTTP `200` responses, captures real compositor/window PNGs (`grim -g` / `screencapture -l`) in Light & Dark plus signed-out onboarding, and rejects blank/solid-color PNGs.
+4. Verifies close-to-tray + reopen (window close → UI child exits cleanly while daemon stays alive → `control.sock` `open /` respawns UI → captures `reopen-<theme>.png`), records `smaps_rollup` PSS/RSS (Linux) or `vmmap --summary` `phys_footprint` (macOS), and cleans up every spawned PID while preserving `target/verify/<run-id>/evidence/desktop/*.png` and `summary.json`.
 
-```sh
-desktop_ctl() {
-  python3 - "$1" <<'PY'
-import os, socket, sys
-runtime = os.environ.get("XDG_RUNTIME_DIR", "")
-state = os.environ.get("XDG_STATE_HOME", os.path.join(os.path.expanduser("~"), ".local/state"))
-candidates = ([os.path.join(runtime, "mixtape-desktop.sock")] if os.path.isabs(runtime) else []) + [
-    os.path.join(state, "mixtape-desktop", "control.sock"),
-]
-sock_path = next((p for p in candidates if os.path.exists(p)), None)
-assert sock_path, f"control socket not found in {candidates}"
-with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-    s.settimeout(3.0)
-    s.connect(sock_path)
-    s.sendall((sys.argv[1] + "\n").encode())
-    reply = s.recv(64).decode().strip()
-print(reply)
-assert reply == "ok", f"unexpected reply: {reply!r}"
-PY
-}
-
-# Drive every affected screen/tab
-desktop_ctl "open /"
-desktop_ctl "open /_desktop/this-machine"
-desktop_ctl "open /cookies"
-desktop_ctl "open /skills"
-```
-
-**Close-to-tray + reopen check:**
-
-```sh
-# Linux (Hyprland): close the window, confirm process stays alive in tray, then reopen via control.sock
-ADDR=$(hyprctl clients -j | python3 -c 'import json,sys; cs=[c for c in json.load(sys.stdin) if "mixtape" in (c.get("class","")+c.get("title","")).lower()]; print(cs[0]["address"] if cs else "")')
-test -n "$ADDR"
-hyprctl dispatch closewindow "address:$ADDR"
-sleep 0.5
-kill -0 "$(cat "$OUT/desktop.pid")"   # must still be running in tray
-
-# Reopen Hub view and native /_desktop/this-machine Hub tab (both live inside the single "hub" webview)
-desktop_ctl "open /"
-sleep 0.5
-# -> capture $OUT/reopen-hub.png
-desktop_ctl "open /_desktop/this-machine"
-sleep 0.5
-# -> capture $OUT/reopen-this-machine.png
-```
-
-On macOS, close the window with Cmd+W or window close button, verify `kill -0 "$(cat "$OUT/desktop.pid")"` remains alive in the menu bar tray, then send `desktop_ctl "open /"` and `desktop_ctl "open /_desktop/this-machine"` and capture fresh PNGs.
-
-### 3. Capture exact window PNGs & rail/content checks
-
-**Linux (Hyprland / Wayland — `hyprctl clients -j` + `grim -g`):**
-
-```sh
-grab_desktop_window() {
-  local png="$1"
-  local geom
-  geom=$(hyprctl clients -j | python3 -c '
-import json, sys
-for c in json.load(sys.stdin):
-    ident = (c.get("class","") + " " + c.get("initialClass","") + " " + c.get("title","")).lower()
-    if "mixtape" in ident and not c.get("hidden", False):
-        x, y = c["at"]
-        w, h = c["size"]
-        print(f"{x},{y} {w}x{h}")
-        break
-')
-  test -n "$geom"
-  grim -g "$geom" "$png"
-}
-
-# Capture every affected state in both Light and Dark themes (switch via the rail theme control):
-grab_desktop_window "$OUT/cold-launch-light.png"
-desktop_ctl "open /_desktop/this-machine" && sleep 0.5
-grab_desktop_window "$OUT/this-machine-light.png"
-# Repeat after toggling Dark mode, and after close-to-tray + reopen
-```
-
-**macOS (`screencapture -l`):**
-
-```sh
-grab_desktop_window_macos() {
-  local png="$1"
-  local wid
-  wid=$(python3 - <<'PY'
-import Quartz
-for w in Quartz.CGWindowListCopyWindowInfo(Quartz.kCGWindowListOptionOnScreenOnly, Quartz.kCGNullWindowID):
-    owner = str(w.get("kCGWindowOwnerName", ""))
-    name = str(w.get("kCGWindowName", ""))
-    if "mixtape" in (owner + " " + name).lower() and w.get("kCGWindowLayer") == 0:
-        print(w["kCGWindowNumber"])
-        break
-PY
-)
-  test -n "$wid"
-  screencapture -l "$wid" -o "$png"
-}
-```
-
-**Native `/_desktop/this-machine` & icon checks:** Because `/_desktop/this-machine` now renders as a native Hub tab inside the single `"hub"` webview (the retired dual-webview docked `"main"` pane is gone), inspect the full window PNGs (`this-machine-light.png` / `this-machine-dark.png`) for flush rail alignment, clean active rail highlight, live App themes and Herdr/T3 overlay toggles, and zero clipped cards or console errors. When testing bundled desktop UI or the macOS/Linux Hub Setup Wizard, for icon changes, verify the `1024px` Apple HIG icon renders crisply in Cmd+Tab/Dock and tray.
+Both the implementer and the independent reviewer **MUST** open and inspect the preserved `target/verify/<run-id>/evidence/desktop/*.png` files via `read_file` before marking a PR Ready or merging.
 
 ### 4. Verify T3 Code Overlay (`internal/overlay/`) inside real T3 Code
 
@@ -390,6 +277,7 @@ All helper scripts ship executable inside `.agents/skills/verify/bin/`:
 
 - `.agents/skills/verify/bin/control-mixtape` — main CLI (`launch`, `doctor`, `browser`, `ardia`, `hub-cli`, `pair`, `mxtp`, `git`, `cleanup`). Run without arguments for usage.
 - `.agents/skills/verify/bin/daemon.mjs` — detached world supervisor started automatically by `control-mixtape launch` (do not invoke directly).
+- `.agents/skills/verify/bin/verify-desktop` (backed by `verify_desktop_runner.py`) — real-binary Mixtape Desktop visual verification harness for headless Linux / CI (`--mode linux-headless`), active Linux Wayland/Hyprland (`--mode linux-live`), and macOS (`--mode macos`).
 
 ## Maintain
 

@@ -41,6 +41,15 @@ Flag any of the following as **Important**:
    emails (non-noreply for `n0mahd`), personal machine hostnames, Tailscale
    URLs/secrets, or local-only workspace state (`.t3-project/`, `.env`,
    `*.pem`, `*.key`, `/hub.toml`, `/ios/Config/Local.xcconfig`).
+7. **Missing independent real-app visual proof (or mock renders used as proof):**
+   Mock or in-process unit-test offscreen renders (Go widget tests, toy demo
+   structs, static mock HTML, or `curl`-only checks) **NEVER** satisfy visual
+   proof for `internal/web/`, `internal/webviews/`, `desktop/`,
+   `internal/overlay/`, `ios/`, `site/`, or `docs/`. Reviewers **MUST**
+   independently open and inspect preserved real-app PNG screenshots via
+   `read_file` — never trusting the implementer's self-report — and **MUST**
+   block merge if PNGs are missing, blank, mock-rendered, or show clipping,
+   contrast, alignment, font, state, or overflow defects.
 
 ## Review Rules
 
@@ -60,9 +69,11 @@ Flag any of the following as **Important**:
     outside the root module; verify `desktop/` `go vet` and `go test -race`
     when `desktop/` or shared contracts change.
   - Visual proof: UI changes in `internal/web/`, `internal/webviews/`,
-    `desktop/`, `ios/`, `site/`, or `docs/` require real Light and Dark
-    screenshots from the target runtime (not mocks or `curl` alone) before
-    marking ready/merging.
+    `desktop/`, `internal/overlay/`, `ios/`, `site/`, or `docs/` require real
+    Light and Dark PNG screenshots from the target runtime (never Go unit-test
+    offscreen renders, mock HTML, or `curl` alone), independently opened and
+    inspected by the reviewer via `read_file` before marking ready or merging.
+    Lifting user *approval* gates never waives visual proof.
 - **Nits cap:** Style, naming, and minor readability comments are **Nits**.
   Report **at most 5 Nits** per review. Never block merge on Nits alone.
 - **Re-reviews and round cap:** On re-review, inspect **only the delta** since
