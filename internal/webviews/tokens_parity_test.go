@@ -1,6 +1,7 @@
 package webviews
 
 import (
+	"math"
 	"os"
 	"regexp"
 	"strconv"
@@ -99,6 +100,68 @@ func TestCSSTokenParity(t *testing.T) {
 		if !strings.EqualFold(simpleVars[cssVar], want) {
 			t.Errorf("%s = %q in mixtape.css, want %q", cssVar, simpleVars[cssVar], want)
 		}
+	}
+
+	// Alpha RGBA tokens: --bevel (light-dark), --diff-add-bg, and --diff-del-bg.
+	rgbaRe := regexp.MustCompile(`rgba\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([0-9.]+)\s*\)`)
+	parseRGBA := func(matches []string) ui.RGBA {
+		t.Helper()
+		r, err := strconv.Atoi(matches[1])
+		if err != nil {
+			t.Fatalf("parse red %q: %v", matches[1], err)
+		}
+		g, err := strconv.Atoi(matches[2])
+		if err != nil {
+			t.Fatalf("parse green %q: %v", matches[2], err)
+		}
+		b, err := strconv.Atoi(matches[3])
+		if err != nil {
+			t.Fatalf("parse blue %q: %v", matches[3], err)
+		}
+		a, err := strconv.ParseFloat(matches[4], 64)
+		if err != nil {
+			t.Fatalf("parse alpha %q: %v", matches[4], err)
+		}
+		return ui.RGBA{
+			R: uint8(r),
+			G: uint8(g),
+			B: uint8(b),
+			A: uint8(math.Round(a * 255)),
+		}
+	}
+	assertHexMatchesRGBA := func(label, wantHex string, got ui.RGBA) {
+		t.Helper()
+		want, err := ui.HexColor(wantHex)
+		if err != nil {
+			t.Fatalf("%s invalid token hex %q: %v", label, wantHex, err)
+		}
+		if got != want {
+			t.Errorf("%s in mixtape.css = %+v, want %+v (%s)", label, got, want, wantHex)
+		}
+	}
+
+	bevelMatches := rgbaRe.FindAllStringSubmatch(simpleVars["--bevel"], -1)
+	if len(bevelMatches) != 2 {
+		t.Fatalf("--bevel expected 2 rgba() stops, got %d (%q)", len(bevelMatches), simpleVars["--bevel"])
+	}
+	assertHexMatchesRGBA("--bevel light", tok.Light.Bevel, parseRGBA(bevelMatches[0]))
+	assertHexMatchesRGBA("--bevel dark", tok.Dark.Bevel, parseRGBA(bevelMatches[1]))
+
+	for _, tc := range []struct {
+		cssVar    string
+		wantLight string
+		wantDark  string
+	}{
+		{"--diff-add-bg", tok.Light.DiffAddBg, tok.Dark.DiffAddBg},
+		{"--diff-del-bg", tok.Light.DiffDelBg, tok.Dark.DiffDelBg},
+	} {
+		m := rgbaRe.FindStringSubmatch(simpleVars[tc.cssVar])
+		if len(m) == 0 {
+			t.Fatalf("%s expected rgba() declaration in mixtape.css, got %q", tc.cssVar, simpleVars[tc.cssVar])
+		}
+		got := parseRGBA(m)
+		assertHexMatchesRGBA(tc.cssVar+" light", tc.wantLight, got)
+		assertHexMatchesRGBA(tc.cssVar+" dark", tc.wantDark, got)
 	}
 
 	// Brand stripes --brand-1..5 and --stripe-cookies.

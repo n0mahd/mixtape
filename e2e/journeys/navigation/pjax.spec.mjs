@@ -830,9 +830,8 @@ test("data-base prefixed LocalMode PJAX swaps <main>, preserves BASE in pushStat
   }
 });
 
-test("LocalMode PJAX syncs View live on Hub link across navigations, absence, and invalid schemes", async ({ owner }) => {
+test("LocalMode PJAX keeps data-live-href absent across navigations", async ({ owner }) => {
   const BASE = "/fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
-  const HUB = "https://hub.example.test";
 
   await owner.goto("/skills");
   const assets = await owner.evaluate(() => ({
@@ -840,7 +839,7 @@ test("LocalMode PJAX syncs View live on Hub link across navigations, absence, an
     js: document.querySelector('script[src*="mixtape.js"]')?.getAttribute("src") || "",
   }));
 
-  const makeLocalPage = (section, title, liveHref) => `<!doctype html>
+  const makeLocalPage = (section, title, extraFootHTML = "") => `<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -865,7 +864,7 @@ test("LocalMode PJAX syncs View live on Hub link across navigations, absence, an
       </ul>
       <div class="rail-foot">
         <span class="live-pill" data-sync="synced"><span class="led live"></span><span class="label">Local · Online</span></span>
-        ${liveHref ? `<a class="foot-link" data-live-href href="${liveHref}" title="View live on Hub" aria-label="View live on Hub"><span class="label">View live on Hub</span></a>` : ""}
+        ${extraFootHTML}
         <div class="theme-switch" role="group" aria-label="Appearance"></div>
       </div>
     </div>
@@ -897,21 +896,24 @@ test("LocalMode PJAX syncs View live on Hub link across navigations, absence, an
       return;
     }
     if (stripped === "/skills") {
-      await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: makeLocalPage("/skills", "Skills", `${HUB}/skills?live=1`) });
+      await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: makeLocalPage("/skills", "Skills") });
       return;
     }
     if (stripped === "/memory") {
-      await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: makeLocalPage("/memory", "Memory", `${HUB}/memory?live=1`) });
+      await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: makeLocalPage("/memory", "Memory") });
       return;
     }
     if (stripped === "/hooks") {
-      // Simulate page without View live on Hub (e.g. HubOrigin absent).
-      await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: makeLocalPage("/hooks", "Hooks", "") });
+      await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: makeLocalPage("/hooks", "Hooks") });
       return;
     }
     if (stripped === "/mcp") {
-      // Simulate invalid non-http(s) scheme that must be rejected and never rendered.
-      await route.fulfill({ status: 200, contentType: "text/html; charset=utf-8", body: makeLocalPage("/mcp", "MCP", "javascript:alert(1)") });
+      // Even if a response footer includes a legacy data-live-href element, PJAX does not inject it.
+      await route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: makeLocalPage("/mcp", "MCP", '<a class="foot-link" data-live-href href="https://hub.example.test/mcp"><span class="label">Open</span></a>'),
+      });
       return;
     }
     await route.fulfill({ status: 404, contentType: "text/plain", body: "not found" });
@@ -921,47 +923,23 @@ test("LocalMode PJAX syncs View live on Hub link across navigations, absence, an
   try {
     await owner.goto(`${BASE}/skills`);
     await expect(owner.locator("#main h1")).toHaveText("Skills");
-    await owner.evaluate(() => { window.__liveSyncAlive = "yes"; });
+    await owner.evaluate(() => { window.__localNoLiveHrefAlive = "yes"; });
 
     const liveLink = owner.locator("#nav-rail .rail-foot a[data-live-href]");
-    await expect(liveLink).toHaveCount(1);
-    await expect(liveLink).toHaveAttribute("href", `${HUB}/skills?live=1`);
-
-    // PJAX to /memory: View live on Hub updates href without reload.
-    await clickRailLink(owner, `${BASE}/memory`);
-    await expect(owner).toHaveURL(new RegExp(`${BASE}/memory$`));
-    await expect(owner.locator("#main h1")).toHaveText("Memory");
-    await expect(liveLink).toHaveCount(1);
-    await expect(liveLink).toHaveAttribute("href", `${HUB}/memory?live=1`);
-    expect(await owner.evaluate(() => window.__liveSyncAlive)).toBe("yes");
-
-    // PJAX to /hooks (no data-live-href): link is removed cleanly.
-    await clickRailLink(owner, `${BASE}/hooks`);
-    await expect(owner).toHaveURL(new RegExp(`${BASE}/hooks$`));
-    await expect(owner.locator("#main h1")).toHaveText("Hooks");
     await expect(liveLink).toHaveCount(0);
-    expect(await owner.evaluate(() => window.__liveSyncAlive)).toBe("yes");
 
-    // PJAX back to /skills: link is reinserted before .theme-switch with updated href.
-    await clickRailLink(owner, `${BASE}/skills`);
-    await expect(owner).toHaveURL(new RegExp(`${BASE}/skills$`));
-    await expect(owner.locator("#main h1")).toHaveText("Skills");
-    await expect(liveLink).toHaveCount(1);
-    await expect(liveLink).toHaveAttribute("href", `${HUB}/skills?live=1`);
-    const beforeTheme = await owner.evaluate(() => {
-      const live = document.querySelector("#nav-rail .rail-foot a[data-live-href]");
-      const theme = document.querySelector("#nav-rail .rail-foot .theme-switch");
-      return !!(live && theme && (live.compareDocumentPosition(theme) & Node.DOCUMENT_POSITION_FOLLOWING));
-    });
-    expect(beforeTheme).toBe(true);
-    expect(await owner.evaluate(() => window.__liveSyncAlive)).toBe("yes");
-
-    // PJAX to /mcp (javascript: live href): rejected and removed cleanly.
-    await clickRailLink(owner, `${BASE}/mcp`);
-    await expect(owner).toHaveURL(new RegExp(`${BASE}/mcp$`));
-    await expect(owner.locator("#main h1")).toHaveText("MCP");
-    await expect(liveLink).toHaveCount(0);
-    expect(await owner.evaluate(() => window.__liveSyncAlive)).toBe("yes");
+    for (const [path, title] of [
+      [`${BASE}/memory`, "Memory"],
+      [`${BASE}/hooks`, "Hooks"],
+      [`${BASE}/mcp`, "MCP"],
+      [`${BASE}/skills`, "Skills"],
+    ]) {
+      await clickRailLink(owner, path);
+      await expect(owner).toHaveURL(new RegExp(`${path}$`));
+      await expect(owner.locator("#main h1")).toHaveText(title);
+      await expect(liveLink).toHaveCount(0);
+      expect(await owner.evaluate(() => window.__localNoLiveHrefAlive)).toBe("yes");
+    }
   } finally {
     await owner.unroute("**/*", routeHandler);
   }

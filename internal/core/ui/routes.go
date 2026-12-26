@@ -130,30 +130,41 @@ func stripQueryAndFragment(raw string) string {
 	return p
 }
 
+func isSafePathSnapshot(s string) bool {
+	if !hasOnlySafeRouteBytes(s) || strings.Contains(s, "\\") || strings.HasPrefix(s, "//") || strings.Contains(s, "//") {
+		return false
+	}
+	if hasUnsafeScheme(s) {
+		return false
+	}
+	for _, seg := range strings.Split(s, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
 func isSafeDecodedPath(p string) bool {
 	cur := p
 	for pass := 0; pass < 3; pass++ {
-		if !hasOnlySafeRouteBytes(cur) || strings.Contains(cur, "\\") || strings.HasPrefix(cur, "//") || strings.Contains(cur, "//") {
+		if !isSafePathSnapshot(cur) {
 			return false
-		}
-		if hasUnsafeScheme(cur) {
-			return false
-		}
-		for _, seg := range strings.Split(cur, "/") {
-			if seg == ".." {
-				return false
-			}
 		}
 		dec, ok := percentUnescape(cur)
 		if !ok {
 			return false
 		}
 		if dec == cur {
-			break
+			return true
 		}
 		cur = dec
 	}
-	return true
+	if !isSafePathSnapshot(cur) {
+		return false
+	}
+	dec, ok := percentUnescape(cur)
+	return ok && dec == cur
 }
 
 func percentUnescape(s string) (string, bool) {
