@@ -3,6 +3,8 @@
 //   - macOS: native AppKit NSStatusItem + Dock reopen delegate (zero WebKit).
 package tray
 
+import "sync"
+
 // MenuItemID identifies each of the 9 items in Mixtape Desktop's system tray menu.
 type MenuItemID string
 
@@ -62,6 +64,25 @@ type Handle interface {
 	Update(state MenuState)
 	// Close tears down the tray registration cleanly.
 	Close() error
+}
+
+// stateDedup caches the last applied MenuState so redundant Update calls skip
+// native AppKit main-thread wakeups and D-Bus signal emissions.
+type stateDedup struct {
+	mu       sync.Mutex
+	hasState bool
+	last     MenuState
+}
+
+func (d *stateDedup) shouldUpdate(next MenuState) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.hasState && d.last == next {
+		return false
+	}
+	d.last = next
+	d.hasState = true
+	return true
 }
 
 // cassetteIconARGB returns a minimal 22x22 ARGB32 (network byte order) cassette icon

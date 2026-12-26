@@ -36,18 +36,20 @@ const (
 	defaultStatusCacheTTL = 2500 * time.Millisecond
 	statusQueryTimeout    = queryTimeout
 
-	trayPollInterval      = 15 * time.Second
-	updateInitialDelay    = 10 * time.Second
-	updatePollInterval    = 6 * time.Hour
-	localHubWatchPoll     = 1500 * time.Millisecond
-	localHubWatchMax      = 30 * time.Minute
-	localHubWatchMaxTries = 3
-	postPairGrace         = 10 * time.Second
-	postPairPromptMaxWait = 120 * time.Second
-	postCeremonyDelegWait = 8 * time.Second
-	postCeremonySettle    = 1500 * time.Millisecond
-	postPairPollInterval  = 500 * time.Millisecond
-	postCeremonyPollIntvl = 250 * time.Millisecond
+	trayPollInterval          = 15 * time.Second
+	trayIdlePollInterval      = 60 * time.Second
+	nativePasskeyPromptOrigin = "http://127.0.0.1:1" // #nosec G101 -- synthetic loopback origin, not a credential
+	updateInitialDelay        = 10 * time.Second
+	updatePollInterval        = 6 * time.Hour
+	localHubWatchPoll         = 1500 * time.Millisecond
+	localHubWatchMax          = 30 * time.Minute
+	localHubWatchMaxTries     = 3
+	postPairGrace             = 10 * time.Second
+	postPairPromptMaxWait     = 120 * time.Second
+	postCeremonyDelegWait     = 8 * time.Second
+	postCeremonySettle        = 1500 * time.Millisecond
+	postPairPollInterval      = 500 * time.Millisecond
+	postCeremonyPollIntvl     = 250 * time.Millisecond
 )
 
 // StartupPlanKind enumerates startup/reopen routing outcomes.
@@ -296,16 +298,21 @@ type Daemon struct {
 	pendingPair *policy.PairInput
 	setupOrigin string
 
-	trayMu      sync.Mutex
-	trayHandle  tray.Handle
-	lastTrayKey string
-	appliedSeen bool
-	hasApplied  bool
-	lastApplied uint64
+	trayMu                 sync.Mutex
+	trayHandle             tray.Handle
+	hasLastTrayState       bool
+	lastTrayState          tray.MenuState
+	appliedSeen            bool
+	hasApplied             bool
+	lastApplied            uint64
+	trayStatusHealthy      atomic.Bool
+	trayActivePollInterval time.Duration
+	trayIdlePollInterval   time.Duration
+	trayWakeCh             chan struct{}
+	trayReschedCh          chan struct{}
 
 	uiSrvMu      sync.Mutex
 	mainUIServer *ui.Server
-	promptUISrv  *ui.Server
 
 	childMu        sync.Mutex
 	activeCmd      *exec.Cmd
@@ -336,17 +343,21 @@ func NewDaemon(cfg Config) *Daemon {
 		upd = updater.NewManager(cfg.Home)
 	}
 	d := &Daemon{
-		cfg:             cfg,
-		updater:         upd,
-		promptMgr:       passkey.NewPromptManager(),
-		passkeyStore:    cfg.PasskeyStore,
-		pendingPair:     cfg.PendingPair,
-		statusCacheTTL:  defaultStatusCacheTTL,
-		statusTimeout:   statusQueryTimeout,
-		nowFn:           time.Now,
-		queryMxtpFn:     QueryMxtpContext,
-		queryHerdrFn:    QueryHerdrOverlayContext,
-		checkServicesFn: CheckServicesContext,
+		cfg:                    cfg,
+		updater:                upd,
+		promptMgr:              passkey.NewPromptManager(),
+		passkeyStore:           cfg.PasskeyStore,
+		pendingPair:            cfg.PendingPair,
+		trayActivePollInterval: trayPollInterval,
+		trayIdlePollInterval:   trayIdlePollInterval,
+		trayWakeCh:             make(chan struct{}, 1),
+		trayReschedCh:          make(chan struct{}, 1),
+		statusCacheTTL:         defaultStatusCacheTTL,
+		statusTimeout:          statusQueryTimeout,
+		nowFn:                  time.Now,
+		queryMxtpFn:            QueryMxtpContext,
+		queryHerdrFn:           QueryHerdrOverlayContext,
+		checkServicesFn:        CheckServicesContext,
 	}
 	d.mxtpBinFn = func() string { return FindTool(d.cfg.Home, "mxtp") }
 	return d
@@ -356,7 +367,8 @@ func NewDaemon(cfg Config) *Daemon {
 func (d *Daemon) SetTray(h tray.Handle) {
 	d.trayMu.Lock()
 	d.trayHandle = h
-	d.lastTrayKey = ""
+	d.hasLastTrayState = false
+	d.lastTrayState = tray.MenuState{}
 	d.trayMu.Unlock()
 	d.RefreshTray()
 }
@@ -582,6 +594,11 @@ func (d *Daemon) runMxtp(args []string, limit time.Duration) RunOutput {
 func (d *Daemon) RefreshTray() {
 	syncing := d.syncing.Load()
 	summary := d.traySummary(syncing)
+	healthyIdle := !syncing && (summary.LED == LEDSynced || summary.LED == LEDNotPaired)
+	if prev := d.trayStatusHealthy.Swap(healthyIdle); prev != healthyIdle {
+		d.rescheduleTrayPoller()
+	}
+
 	hubOrigin := summary.HubURL
 	if hubOrigin == "" {
 		hubOrigin = d.localHubURL()
@@ -594,21 +611,67 @@ func (d *Daemon) RefreshTray() {
 
 	upd := d.updater.Status()
 	menuState := ComputeTrayMenuState(summary, hubOrigin != "", syncing, upd)
-	key := fmt.Sprintf("%s|%s|%t|%t|%t|%s|%s",
-		menuState.StatusText, menuState.Tooltip,
-		menuState.HomeEnabled, menuState.HubBrowserEnabled, menuState.SyncEnabled,
-		menuState.SyncLabel, menuState.UpdatesLabel)
 
 	d.trayMu.Lock()
 	h := d.trayHandle
-	if h == nil || d.lastTrayKey == key {
+	if h == nil || (d.hasLastTrayState && d.lastTrayState == menuState) {
 		d.trayMu.Unlock()
 		return
 	}
-	d.lastTrayKey = key
+	d.lastTrayState = menuState
+	d.hasLastTrayState = true
 	d.trayMu.Unlock()
 
 	h.Update(menuState)
+}
+
+func (d *Daemon) hasOpenUIWindow() bool {
+	d.childMu.Lock()
+	open := d.activeCmd != nil || d.activeIPC != nil
+	d.childMu.Unlock()
+	return open
+}
+
+func (d *Daemon) nextTrayPollInterval() time.Duration {
+	active := d.trayActivePollInterval
+	if active <= 0 {
+		active = trayPollInterval
+	}
+	idle := d.trayIdlePollInterval
+	if idle <= 0 {
+		idle = trayIdlePollInterval
+	}
+	if !d.hasOpenUIWindow() &&
+		d.trayStatusHealthy.Load() &&
+		!d.syncing.Load() &&
+		!d.localPairing.Load() &&
+		!d.watchActive.Load() &&
+		!d.healActive.Load() {
+		return idle
+	}
+	return active
+}
+
+// TriggerTrayRefresh wakes the background tray poller to run an immediate RefreshTray
+// and re-arm its interval (used on window open and tray actions).
+func (d *Daemon) TriggerTrayRefresh() {
+	if d == nil || d.trayWakeCh == nil {
+		return
+	}
+	select {
+	case d.trayWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+func (d *Daemon) rescheduleTrayPoller() {
+	if d == nil || d.trayReschedCh == nil {
+		return
+	}
+	select {
+	case d.trayReschedCh <- struct{}{}:
+	default:
+	}
 }
 
 func (d *Daemon) observeAppliedUpdate(cur *uint64) bool {
@@ -702,7 +765,7 @@ func (d *Daemon) ensureMainUIServer() (*ui.Server, error) {
 	if d.mainUIServer != nil {
 		return d.mainUIServer, nil
 	}
-	srv, err := ui.Start(false)
+	srv, err := ui.Start()
 	if err != nil {
 		return nil, err
 	}
@@ -710,31 +773,36 @@ func (d *Daemon) ensureMainUIServer() (*ui.Server, error) {
 	return srv, nil
 }
 
-func (d *Daemon) ensurePromptUIServer() (*ui.Server, error) {
-	d.uiSrvMu.Lock()
-	defer d.uiSrvMu.Unlock()
-	if d.promptUISrv != nil {
-		return d.promptUISrv, nil
-	}
-	srv, err := ui.Start(true)
-	if err != nil {
-		return nil, err
-	}
-	d.promptUISrv = srv
-	return srv, nil
-}
-
-// StartPollers starts the 15s file/CLI tray poller and the 6h quiet background update checker.
+// StartPollers starts the adaptive tray poller (15s while a UI window is open or status is
+// unhealthy/syncing, backing off to 60s when closed and healthy/idle) and the 6h quiet
+// background update checker.
 func (d *Daemon) StartPollers(ctx context.Context) {
 	go func() {
-		ticker := time.NewTicker(trayPollInterval)
-		defer ticker.Stop()
+		timer := time.NewTimer(d.nextTrayPollInterval())
+		stopTimer := func() {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+		}
+		defer stopTimer()
+
 		for {
 			select {
 			case <-ctx.Done():
 				return
-			case <-ticker.C:
+			case <-timer.C:
 				d.RefreshTray()
+				timer.Reset(d.nextTrayPollInterval())
+			case <-d.trayWakeCh:
+				stopTimer()
+				d.RefreshTray()
+				timer.Reset(d.nextTrayPollInterval())
+			case <-d.trayReschedCh:
+				stopTimer()
+				timer.Reset(d.nextTrayPollInterval())
 			}
 		}
 	}()
@@ -818,6 +886,7 @@ func (d *Daemon) OpenHubPathOrDefault(relPath string) {
 
 // ShowMixtape shows the paired Hub (or heals a local Hub), falling back to local onboarding.
 func (d *Daemon) ShowMixtape() {
+	d.TriggerTrayRefresh()
 	plan := d.StartupPlan()
 	switch plan.Kind {
 	case PlanPaired:
@@ -841,6 +910,7 @@ func (d *Daemon) ShowMixtape() {
 
 // ShowHubHome navigates the Hub window to `/` in-place or opens it.
 func (d *Daemon) ShowHubHome() {
+	d.TriggerTrayRefresh()
 	plan := d.StartupPlan()
 	switch plan.Kind {
 	case PlanPaired:
@@ -860,6 +930,7 @@ func (d *Daemon) ShowHubHome() {
 
 // ReloadHub reloads an already-open Hub window in-place or opens it.
 func (d *Daemon) ReloadHub() {
+	d.TriggerTrayRefresh()
 	plan := d.StartupPlan()
 	switch plan.Kind {
 	case PlanPaired:
@@ -889,6 +960,7 @@ func (d *Daemon) ReloadHub() {
 
 // ShowThisMachineSection opens /_desktop/this-machine (with optional #fragment) or main fallback.
 func (d *Daemon) ShowThisMachineSection(section string) {
+	d.TriggerTrayRefresh()
 	plan := d.StartupPlan()
 	switch plan.Kind {
 	case PlanPaired:
@@ -907,6 +979,7 @@ func (d *Daemon) ShowThisMachineSection(section string) {
 
 // OpenHubInBrowser opens the paired or local Hub origin in the OS default browser.
 func (d *Daemon) OpenHubInBrowser() {
+	d.TriggerTrayRefresh()
 	u := d.pairingSnapshot().HubURL()
 	if u == "" {
 		u = d.localHubURL()
@@ -1228,6 +1301,7 @@ func (d *Daemon) launchChild(mode policy.WindowMode, hubOrigin, mainOrigin, init
 	d.activeOrigin = hubOrigin
 	d.activeClientID = clientID
 	d.childMu.Unlock()
+	d.TriggerTrayRefresh()
 
 	go func(child *exec.Cmd, srv *ipc.Server) {
 		if waitErr := child.Wait(); waitErr != nil {
@@ -1243,6 +1317,7 @@ func (d *Daemon) launchChild(mode policy.WindowMode, hubOrigin, mainOrigin, init
 			d.activeClientID = ""
 		}
 		d.childMu.Unlock()
+		d.rescheduleTrayPoller()
 		runtime.GC()
 		debug.FreeOSMemory()
 	}(cmd, ipcSrv)
@@ -1298,15 +1373,10 @@ func (d *Daemon) Shutdown() {
 	d.StopUI()
 	d.uiSrvMu.Lock()
 	mSrv := d.mainUIServer
-	pSrv := d.promptUISrv
 	d.mainUIServer = nil
-	d.promptUISrv = nil
 	d.uiSrvMu.Unlock()
 	if mSrv != nil {
 		closeQuiet(mSrv)
-	}
-	if pSrv != nil {
-		closeQuiet(pSrv)
 	}
 }
 
@@ -1326,14 +1396,10 @@ func (d *Daemon) newPromptPinProvider() passkey.PinProvider {
 	return &passkey.UIPinProvider{
 		Manager: d.promptMgr,
 		Launcher: func(promptID uint64, _ passkey.PinPromptRequest) (func(), error) {
-			pSrv, err := d.ensurePromptUIServer()
-			if err != nil {
-				return nil, err
-			}
 			ipcSrv, token, err := ipc.NewServerWithConfig(ipc.ServerConfig{
 				SocketDir:  d.cfg.IPCDir,
 				Mode:       policy.ModePasskeyPrompt,
-				MainOrigin: pSrv.Origin(),
+				MainOrigin: nativePasskeyPromptOrigin,
 				Handler:    d.HandlePromptIPC,
 			})
 			if err != nil {
@@ -1343,8 +1409,8 @@ func (d *Daemon) newPromptPinProvider() passkey.PinProvider {
 				IPCSocket:    ipcSrv.SocketPath(),
 				Token:        token,
 				WindowMode:   policy.ModePasskeyPrompt,
-				MainOrigin:   pSrv.Origin(),
-				InitialURL:   pSrv.URL("/passkey-prompt.html"),
+				MainOrigin:   nativePasskeyPromptOrigin,
+				InitialURL:   nativePasskeyPromptOrigin + "/passkey-prompt.html",
 				Title:        "Mixtape · Passkey",
 				Width:        420,
 				Height:       380,

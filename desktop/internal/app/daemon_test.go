@@ -1008,3 +1008,176 @@ func TestLinuxUIEnvDefaults(t *testing.T) {
 		}
 	}
 }
+
+func TestDaemonStartPollersIdleBackoffAndWake(t *testing.T) {
+	t.Setenv("MIXTAPE_DISABLE_UPDATE_CHECK", "1")
+	tmp := t.TempDir()
+	d := NewDaemon(Config{Home: tmp})
+	defer d.Shutdown()
+
+	d.mxtpBinFn = func() string { return "/usr/local/bin/mxtp-fake" }
+	d.trayActivePollInterval = 40 * time.Millisecond
+	d.trayIdlePollInterval = 260 * time.Millisecond
+
+	var (
+		mu       sync.Mutex
+		healthy  = true
+		pollCnt  atomic.Int32
+		pollTick = make(chan struct{}, 32)
+	)
+	d.queryMxtpFn = func(_ context.Context, _ string) (MachineStatus, bool) {
+		pollCnt.Add(1)
+		select {
+		case pollTick <- struct{}{}:
+		default:
+		}
+		mu.Lock()
+		ok := healthy
+		mu.Unlock()
+		hub := "https://hub.example.ts.net:7443"
+		upd := uint64(10)
+		if ok {
+			return MachineStatus{
+				Paired:        true,
+				HubURL:        &hub,
+				AppliedUpdate: &upd,
+			}, true
+		}
+		return MachineStatus{
+			Paired:   true,
+			HubURL:   &hub,
+			Problems: []Problem{{Text: "hub unreachable", Fault: true}},
+		}, true
+	}
+
+	// Prime healthy/idle state while window is closed -> backoff interval must be idle.
+	d.RefreshTray()
+	if got := d.nextTrayPollInterval(); got != d.trayIdlePollInterval {
+		t.Fatalf("closed+healthy interval = %v, want idle %v", got, d.trayIdlePollInterval)
+	}
+
+	// Open UI window -> interval must switch to active (15s in prod).
+	d.childMu.Lock()
+	d.activeIPC = &ipc.Server{}
+	d.childMu.Unlock()
+	if got := d.nextTrayPollInterval(); got != d.trayActivePollInterval {
+		t.Fatalf("open+healthy interval = %v, want active %v", got, d.trayActivePollInterval)
+	}
+	d.childMu.Lock()
+	d.activeIPC = nil
+	d.childMu.Unlock()
+
+	// Unhealthy status while closed -> interval must stay active.
+	mu.Lock()
+	healthy = false
+	mu.Unlock()
+	d.RefreshTray()
+	if got := d.nextTrayPollInterval(); got != d.trayActivePollInterval {
+		t.Fatalf("closed+unhealthy interval = %v, want active %v", got, d.trayActivePollInterval)
+	}
+
+	// Syncing while closed + previously healthy -> interval must stay active.
+	mu.Lock()
+	healthy = true
+	mu.Unlock()
+	d.RefreshTray()
+	d.syncing.Store(true)
+	if got := d.nextTrayPollInterval(); got != d.trayActivePollInterval {
+		t.Fatalf("closed+syncing interval = %v, want active %v", got, d.trayActivePollInterval)
+	}
+	d.syncing.Store(false)
+
+	// Start real poller under long idle backoff and verify TriggerTrayRefresh wakes immediately.
+	d.trayIdlePollInterval = 5 * time.Second
+	d.RefreshTray()
+	for len(pollTick) > 0 {
+		<-pollTick
+	}
+	before := pollCnt.Load()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	d.StartPollers(ctx)
+
+	// No spurious immediate poll during the 5s idle sleep.
+	select {
+	case <-pollTick:
+		t.Fatal("unexpected tray poll during 5s idle backoff")
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	// TriggerTrayRefresh must wake the poller immediately without waiting 5s.
+	t0 := time.Now()
+	d.TriggerTrayRefresh()
+	select {
+	case <-pollTick:
+		if elapsed := time.Since(t0); elapsed > 500*time.Millisecond {
+			t.Fatalf("TriggerTrayRefresh took %v, want immediate wake", elapsed)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("timed out waiting for TriggerTrayRefresh immediate wake")
+	}
+	if pollCnt.Load() <= before {
+		t.Fatalf("poll count did not advance after TriggerTrayRefresh: before=%d after=%d", before, pollCnt.Load())
+	}
+
+	// While unhealthy (closed), active interval (40ms) runs multiple polls rapidly.
+	mu.Lock()
+	healthy = false
+	mu.Unlock()
+	d.RefreshTray()
+	for len(pollTick) > 0 {
+		<-pollTick
+	}
+	var activeTicks int
+	deadline := time.After(220 * time.Millisecond)
+	for activeTicks < 2 {
+		select {
+		case <-pollTick:
+			activeTicks++
+		case <-deadline:
+			t.Fatalf("expected >= 2 fast active polls while unhealthy, got %d", activeTicks)
+		}
+	}
+}
+
+func TestDaemonTrayDedupAndSyntheticPromptOrigin(t *testing.T) {
+	// Verify synthetic native passkey prompt origin satisfies ModePasskeyPrompt origin confinement.
+	for _, m := range []string{"passkey_prompt_info", "passkey_prompt_submit", "passkey_prompt_cancel"} {
+		if err := policy.VerifyMethodOriginForMode(
+			policy.ModePasskeyPrompt,
+			m,
+			nativePasskeyPromptOrigin+"/passkey-prompt.html",
+			"",
+			nativePasskeyPromptOrigin,
+		); err != nil {
+			t.Fatalf("VerifyMethodOriginForMode(%s) on synthetic origin failed: %v", m, err)
+		}
+	}
+	if err := policy.VerifyMethodOriginForMode(
+		policy.ModePasskeyPrompt,
+		"get_status",
+		nativePasskeyPromptOrigin+"/passkey-prompt.html",
+		"",
+		nativePasskeyPromptOrigin,
+	); err == nil {
+		t.Fatal("ModePasskeyPrompt must reject non-prompt method get_status")
+	}
+
+	// Verify Daemon tray dedup catches ReloadEnabled and skips no-op updates.
+	tmp := t.TempDir()
+	d := NewDaemon(Config{Home: tmp})
+	defer d.Shutdown()
+	d.mxtpBinFn = func() string { return "" }
+
+	ft := &fakeTray{}
+	d.SetTray(ft)
+	if got := len(ft.snapshot()); got != 1 {
+		t.Fatalf("initial tray updates = %d, want 1", got)
+	}
+	d.RefreshTray()
+	d.RefreshTray()
+	if got := len(ft.snapshot()); got != 1 {
+		t.Fatalf("duplicate RefreshTray produced %d updates, want 1", got)
+	}
+}

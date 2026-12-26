@@ -5429,3 +5429,55 @@ machine fault at all: a global skill whose only project has its own skill of tha
   (`26.5 MiB` measured, alongside ~73 MiB clean shared library `Pss_File` while `GtkWindow`
   remains open) and restoring warmly to the validated native URL and scroll position on
   return.
+
+## 00XX · 2026-12-25 · Zero-WebKit native passkey PIN modal and slim idle desktop daemon
+
+- **Context.** Even after the two-process desktop split and two-stage Hub hibernation,
+  unlocking a Tier B encrypted passkey vault spawned `mixtape-desktop-ui` with a full
+  `WebKitWebView` / `WKWebView` plus an embedded loopback HTTP server just to render a
+  2-field PIN modal (`ModePasskeyPrompt`). Meanwhile, the resident `mixtape-desktop`
+  daemon still ran a fixed 15-second `mxtp status --json` tray poller while closed and
+  idle, allocated autoreleased `NSString` instances on Go CGo threads in macOS
+  `mixtapeTrayUpdate` without an `@autoreleasepool` (leaking memory over long uptimes),
+  left macOS's default `NSURLCache` active in the tray daemon, and used a `24 MiB` /
+  `GOGC=30` Go GC target.
+- **Decision.**
+  - **Zero-WebKit native passkey PIN modal (`desktop/internal/webview/prompt.go`,
+    `desktop/internal/webview/prompt_linux.go`,
+    `desktop/internal/webview/prompt_darwin.go`,
+    `desktop/internal/webview/prompt_darwin.m`,
+    `desktop/internal/webview/prompt_other.go`,
+    `desktop/cmd/mixtape-desktop-ui/main.go`, `desktop/internal/app/daemon.go`):**
+    - In `policy.ModePasskeyPrompt`, `mixtape-desktop-ui` dispatches directly to
+      `webview.RunPasskeyPrompt` without instantiating `WebKitWebView`,
+      `WebKitWebContext`, `WKWebView`, or `localui`.
+    - Linux renders a pure-GTK3 dialog (`GtkWindow`, `GtkEntry` masked password fields,
+      `GtkCssProvider` Mixtape dark/light palette), overwriting and clearing
+      `GtkEntryBuffer` contents before freeing/exiting and zeroing all Go `[]byte` PIN
+      buffers and marshaled JSON IPC payloads.
+    - macOS renders a pure-AppKit `NSPanel` (`NSSecureTextField`, `NSFloatingWindowLevel`,
+      dark/light `NSAppearance`, zero-capacity `NSURLCache`), clearing `stringValue` on
+      submit/cancel/close and wrapping every CGo entry point in `@autoreleasepool`.
+    - The daemon keeps `policy.VerifyMethodOriginForMode` origin confinement intact using
+      a loopback-safe synthetic `MainOrigin` (`http://127.0.0.1:1`) over the existing
+      authenticated Unix-socket IPC (`passkey_prompt_info`, `passkey_prompt_submit`,
+      `passkey_prompt_cancel`) without spawning an unused HTTP server.
+  - **Slim idle daemon footprint (`desktop/internal/tray/tray.go`,
+    `desktop/internal/tray/tray_linux.go`, `desktop/internal/tray/tray_darwin.go`,
+    `desktop/internal/tray/tray_darwin.m`, `desktop/internal/passkey/darwin_touchid.m`,
+    `desktop/cmd/mixtape-desktop/main.go`, `desktop/internal/app/daemon.go`):**
+    - Wrap all macOS tray and Touch ID CGo entry points and dispatch blocks in
+      `@autoreleasepool` and install a zero-capacity `NSURLCache` on macOS tray start.
+    - Deduplicate no-op `tray.MenuState` updates via comparable struct equality across
+      both `Daemon.RefreshTray` and native Linux D-Bus / macOS AppKit `tray.Handle`
+      implementations (including `ReloadEnabled`) to prevent redundant main-thread wakeups.
+    - Tighten `mixtape-desktop` resident Go GC to `GOGC=25` and `GOMEMLIMIT=16 MiB`
+      (keeping `runtime.GC(); debug.FreeOSMemory()` after UI child exit).
+    - Adapt `Daemon.StartPollers` to back off the `15s` `RefreshTray` poller to `60s`
+      when no UI window is open and the last tray status was healthy/idle, while keeping
+      `15s` when a UI window is open or status is unhealthy/syncing and triggering an
+      immediate refresh on window open, sync, or tray actions.
+- **Consequences.** Tier B passkey PIN prompts spawn `0` `WebKitWebProcess` and `0`
+  `WebKitNetworkProcess` subprocesses with no unused loopback HTTP server, macOS idle
+  tray autorelease leaks are eliminated, and closed-to-tray background wakeups drop 4×
+  when healthy and idle while keeping `mixtape-desktop` strictly `CGO_ENABLED=0` on Linux.

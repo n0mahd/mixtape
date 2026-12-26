@@ -824,6 +824,8 @@ type clientState struct {
 	localBase      string
 	artifactOrigin string
 	artifactBase   string
+
+	tokenMu sync.RWMutex
 }
 
 // Client is used by mixtape-desktop-ui to issue authenticated RPC calls and receive live
@@ -929,12 +931,31 @@ func (c *Client) RegisterLocalOrigin(reg LocalOriginRegistration) error {
 	return nil
 }
 
+func (c *Client) readToken() (string, error) {
+	if c == nil {
+		return "", errors.New("nil IPC client")
+	}
+	if c.state != nil {
+		c.state.tokenMu.RLock()
+		defer c.state.tokenMu.RUnlock()
+	}
+	if len(c.token) == 0 {
+		return "", errors.New("IPC client closed")
+	}
+	return string(c.token), nil
+}
+
 // Close zeros the ephemeral bearer token held by the client.
 func (c *Client) Close() {
-	if c != nil {
-		clear(c.token)
-		c.token = nil
+	if c == nil {
+		return
 	}
+	if c.state != nil {
+		c.state.tokenMu.Lock()
+		defer c.state.tokenMu.Unlock()
+	}
+	clear(c.token)
+	c.token = nil
 }
 
 // Call enforces policy.VerifyMethodOriginWithLocal locally first (defense-in-depth), then
@@ -954,8 +975,12 @@ func (c *Client) Call(method, nativePageURL string, params json.RawMessage) (Res
 // CallRaw sends the RPC without client-side pre-filtering (used in tests to verify the
 // daemon enforces the exact same origin/path checks fail-closed).
 func (c *Client) CallRaw(method, pageURL string, params json.RawMessage) (Response, error) {
+	tok, err := c.readToken()
+	if err != nil {
+		return Response{}, err
+	}
 	req := Request{
-		Token:  string(c.token),
+		Token:  tok,
 		Method: method,
 		URL:    pageURL,
 		Params: params,
@@ -1037,8 +1062,12 @@ func (e *RPCError) IPCDOMName() string {
 // Subscribe connects to the daemon's live control event stream and invokes onEvent for
 // every ControlEvent until ctx is canceled or the daemon closes the socket.
 func (c *Client) Subscribe(ctx context.Context, onEvent func(ControlEvent)) error {
+	tok, err := c.readToken()
+	if err != nil {
+		return err
+	}
 	req := Request{
-		Token:  string(c.token),
+		Token:  tok,
 		Method: SubscribeMethod,
 	}
 	wire, err := json.Marshal(req)
@@ -1059,9 +1088,14 @@ func (c *Client) Subscribe(ctx context.Context, onEvent func(ControlEvent)) erro
 	}
 	defer closeQuiet(conn)
 
+	subDone := make(chan struct{})
+	defer close(subDone)
 	go func() {
-		<-ctx.Done()
-		closeQuiet(conn)
+		select {
+		case <-ctx.Done():
+			closeQuiet(conn)
+		case <-subDone:
+		}
 	}()
 
 	if dlErr := conn.SetWriteDeadline(time.Now().Add(defaultRPCTimeout)); dlErr != nil {

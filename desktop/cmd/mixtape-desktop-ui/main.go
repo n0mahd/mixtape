@@ -13,9 +13,12 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"net/url"
 	"os"
+	"runtime"
 	"runtime/debug"
 	"strings"
+	"sync"
 
 	"github.com/n0mahd/mixtape/desktop/internal/ipc"
 	"github.com/n0mahd/mixtape/desktop/internal/localui"
@@ -23,6 +26,12 @@ import (
 	"github.com/n0mahd/mixtape/desktop/internal/webview"
 	"github.com/n0mahd/mixtape/internal/webviews"
 )
+
+func init() {
+	// Lock the main goroutine to OS thread 0 so macOS AppKit / Cocoa run loop always
+	// executes on the primary OS thread (matching mixtape-desktop).
+	runtime.LockOSThread()
+}
 
 func main() {
 	os.Exit(run())
@@ -44,16 +53,19 @@ func run() int {
 		return 2
 	}
 
+	client := ipc.NewClient(cfg)
+	defer client.Close()
+
+	mode := cfg.EffectiveMode()
+	if mode == policy.ModePasskeyPrompt {
+		return runNativePasskeyPrompt(cfg, client)
+	}
+
 	bridgeNonce, err := ipc.GenerateToken()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "mixtape-desktop-ui: generate bridge nonce: %v\n", err)
 		return 2
 	}
-
-	client := ipc.NewClient(cfg)
-	defer client.Close()
-
-	mode := cfg.EffectiveMode()
 
 	var (
 		localSrv         *localui.Server
@@ -145,13 +157,23 @@ func run() int {
 	}
 
 	subCtx, subCancel := context.WithCancel(context.Background())
-	defer subCancel()
+	var subWG sync.WaitGroup
+	defer func() {
+		subCancel()
+		subWG.Wait()
+	}()
 
 	if reach != nil {
-		go reach.Start(subCtx)
+		subWG.Add(1)
+		go func() {
+			defer subWG.Done()
+			reach.Start(subCtx)
+		}()
 	}
 
+	subWG.Add(1)
 	go func() {
+		defer subWG.Done()
 		if subErr := client.Subscribe(subCtx, ctrl.handleControlEvent); subErr != nil {
 			_ = subErr
 		}
@@ -227,6 +249,135 @@ func run() int {
 				}
 			}
 			return decoded, nil
+		},
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "mixtape-desktop-ui: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func resolvePasskeyPromptPageURL(cfg ipc.Bootstrap) string {
+	if raw := strings.TrimSpace(cfg.InitialURL); raw != "" {
+		if u, err := url.Parse(raw); err == nil && policy.OnHub(u, cfg.MainOrigin) {
+			return raw
+		}
+	}
+	return strings.TrimRight(cfg.MainOrigin, "/") + "/passkey-prompt.html"
+}
+
+// marshalPINPayload encodes {"pin":"..."} directly from raw UTF-8 PIN bytes into a
+// zeroable byte slice sized to the exact encoded length so append never reallocates or
+// leaves an un-wiped prefix copy on the Go heap.
+func marshalPINPayload(pin []byte) []byte {
+	const (
+		hexDigits = "0123456789abcdef"
+		prefix    = `{"pin":"`
+		suffix    = `"}`
+	)
+	exactLen := len(prefix) + len(suffix)
+	for _, b := range pin {
+		switch b {
+		case '"', '\\', '\b', '\f', '\n', '\r', '\t':
+			exactLen += 2
+		default:
+			if b < 0x20 {
+				exactLen += 6
+			} else {
+				exactLen++
+			}
+		}
+	}
+	buf := make([]byte, 0, exactLen)
+	buf = append(buf, prefix...)
+	for _, b := range pin {
+		switch b {
+		case '"':
+			buf = append(buf, '\\', '"')
+		case '\\':
+			buf = append(buf, '\\', '\\')
+		case '\b':
+			buf = append(buf, '\\', 'b')
+		case '\f':
+			buf = append(buf, '\\', 'f')
+		case '\n':
+			buf = append(buf, '\\', 'n')
+		case '\r':
+			buf = append(buf, '\\', 'r')
+		case '\t':
+			buf = append(buf, '\\', 't')
+		default:
+			if b < 0x20 {
+				buf = append(buf, '\\', 'u', '0', '0', hexDigits[b>>4], hexDigits[b&0x0f])
+			} else {
+				buf = append(buf, b)
+			}
+		}
+	}
+	buf = append(buf, suffix...)
+	return buf
+}
+
+func runNativePasskeyPrompt(cfg ipc.Bootstrap, client *ipc.Client) int {
+	promptPageURL := resolvePasskeyPromptPageURL(cfg)
+
+	subCtx, subCancel := context.WithCancel(context.Background())
+	var subWG sync.WaitGroup
+	defer func() {
+		subCancel()
+		subWG.Wait()
+	}()
+	subWG.Add(1)
+	go func() {
+		defer subWG.Done()
+		if subErr := client.Subscribe(subCtx, func(ev ipc.ControlEvent) {
+			switch ev.Kind {
+			case ipc.EventFocus:
+				webview.FocusPasskeyPrompt()
+			case ipc.EventClose:
+				webview.ClosePasskeyPrompt()
+			case ipc.EventNavigate, ipc.EventReload, ipc.EventEvalUpdate, ipc.EventMainEvent, ipc.EventLocalSynced:
+				// Native passkey prompt handles only focus and close control events.
+			}
+		}); subErr != nil {
+			_ = subErr
+		}
+	}()
+
+	err := webview.RunPasskeyPrompt(webview.PasskeyPromptConfig{
+		Title:           cfg.Title,
+		Width:           cfg.Width,
+		Height:          cfg.Height,
+		MinWidth:        cfg.MinWidth,
+		MinHeight:       cfg.MinHeight,
+		NonResizable:    cfg.NonResizable,
+		AlwaysOnTop:     cfg.AlwaysOnTop,
+		DarkMode:        cfg.DarkMode,
+		AutoCloseTestMS: cfg.AutoCloseTestMS,
+		FetchInfo: func() (webview.PasskeyPromptInfo, error) {
+			resp, callErr := client.Call("passkey_prompt_info", promptPageURL, nil)
+			if callErr != nil {
+				return webview.PasskeyPromptInfo{}, callErr
+			}
+			var info webview.PasskeyPromptInfo
+			if len(resp.Result) > 0 {
+				if uErr := json.Unmarshal(resp.Result, &info); uErr != nil {
+					return webview.PasskeyPromptInfo{}, uErr
+				}
+			}
+			return info, nil
+		},
+		OnSubmit: func(pin []byte) error {
+			payload := marshalPINPayload(pin)
+			defer clear(payload)
+			_, callErr := client.Call("passkey_prompt_submit", promptPageURL, payload)
+			return callErr
+		},
+		OnCancel: func() {
+			if _, callErr := client.Call("passkey_prompt_cancel", promptPageURL, nil); callErr != nil {
+				_ = callErr
+			}
 		},
 	})
 	if err != nil {

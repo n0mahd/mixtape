@@ -186,8 +186,17 @@ Built in `desktop/` as an independent Go module (`desktop/go.mod`, `replace gith
 - Two-process architecture: `desktop/cmd/mixtape-desktop` (pure-Go daemon: system tray,
   single-instance `control.sock`, in-app self-updater, IPC origin/path policy, native
   passkey bridge — zero `localui`, `internal/store`, `internal/webviews`, or WebKit imports,
-  keeping idle RSS `<= 22 MiB`) spawns `desktop/cmd/mixtape-desktop-ui` (WebView child) only
-  while a window is open, so closed-to-tray background RSS stays minimal.
+  tuned to `GOGC=25` / `GOMEMLIMIT=16 MiB`, deduplicated D-Bus/AppKit tray updates,
+  macOS `@autoreleasepool` + zero-capacity `NSURLCache`, and adaptive `15s` → `60s` idle
+  tray poller backoff, keeping idle RSS `<= 22 MiB`) spawns `desktop/cmd/mixtape-desktop-ui`
+  only while a window is open, so closed-to-tray background RSS stays minimal.
+- Zero-WebKit native passkey PIN modal (`desktop/internal/webview/prompt.go`,
+  `desktop/internal/webview/prompt_linux.go`, `desktop/internal/webview/prompt_darwin.go`,
+  `desktop/internal/webview/prompt_darwin.m`, `desktop/internal/webview/prompt_other.go`):
+  in `policy.ModePasskeyPrompt`, `mixtape-desktop-ui` renders a native GTK3 / AppKit PIN
+  dialog directly over the authenticated Unix-socket IPC (`passkey_prompt_info`,
+  `passkey_prompt_submit`, `passkey_prompt_cancel`) with zero WebKit subprocesses and no
+  loopback HTTP server.
 - Universal low-RAM engine & two-stage background hibernation (`desktop/internal/webview/`,
   `desktop/cmd/mixtape-desktop-ui/`, `desktop/internal/localui/`): Linux WebKitGTK 4.1
   injects overridable low-RAM/cross-GPU defaults (`WEBKIT_DISABLE_DMABUF_RENDERER=1`,

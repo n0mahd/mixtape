@@ -80,11 +80,15 @@ func goMixtapeTrayReopen() { invokeCallback(func(c Callbacks) func() { return c.
 
 type darwinTray struct {
 	active bool
+	dedup  stateDedup
 }
 
 func (t *darwinTray) Active() bool { return t.active }
 
 func (t *darwinTray) Update(state MenuState) {
+	if !t.dedup.shouldUpdate(state) {
+		return
+	}
 	cStatus := C.CString(state.StatusText)
 	cTip := C.CString(state.Tooltip)
 	cSync := C.CString(state.SyncLabel)
