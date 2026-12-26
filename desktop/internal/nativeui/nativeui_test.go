@@ -129,6 +129,30 @@ func TestSessionStorePersistenceOriginBindingAndSymlinkRefusal(t *testing.T) {
 	if _, err := st.Load(origin); err == nil {
 		t.Fatal("Load accepted symlinked session.json, want error")
 	}
+
+	// Clear must refuse symlinked parent directories without unlinking target files.
+	realDir := filepath.Join(tmp, "real-dir")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(realDir, "session.json")
+	if err := os.WriteFile(victim, []byte(`{"hub_origin":"https://hub.example.ts.net:7443","cookie":"keep"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(tmp, "link-dir")
+	if err := os.Symlink(realDir, linkDir); err != nil {
+		t.Fatal(err)
+	}
+	linkStore, err := NewSessionStore(linkDir, tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := linkStore.Clear(); err == nil {
+		t.Fatal("Clear accepted symlinked session dir, want error")
+	}
+	if _, err := os.Lstat(victim); err != nil {
+		t.Fatalf("victim file should still exist after refused Clear: %v", err)
+	}
 }
 
 func TestHubClientAuthUnlockActionAndSSE(t *testing.T) {
@@ -146,7 +170,7 @@ func TestHubClientAuthUnlockActionAndSSE(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]string{
 				"poll":    "poll-signin-1",
-				"approve": srvURL + "/auth/app/approve/id1",
+				"approve": srvURL + "/auth/app/approve/approve_token_001",
 				"code":    "123 456",
 			})
 		case "/auth/app/poll":
@@ -180,7 +204,7 @@ func TestHubClientAuthUnlockActionAndSSE(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]string{
 				"poll":    "poll-confirm-1",
-				"approve": srvURL + "/auth/app/confirm/cid1",
+				"approve": srvURL + "/auth/app/confirm/confirm_token_001",
 				"code":    "999 111",
 			})
 		case "/auth/app/confirm/poll":
@@ -389,4 +413,199 @@ func TestWorkBoardPrunesStaleStateAndRefreshesOnOpenLink(t *testing.T) {
 	if len(opened) != 0 || len(opened2) != 1 || opened2[0] != "https://docs.mxtp.dev/" {
 		t.Fatalf("unexpected opened URLs: old=%v new=%v", opened, opened2)
 	}
+}
+
+func TestValidateSameOriginApproveURL(t *testing.T) {
+	const origin = "https://hub.example.ts.net:7443"
+	client, err := NewHubClient(origin, "a1b2c3d4", nil)
+	if err != nil {
+		t.Fatalf("NewHubClient: %v", err)
+	}
+	defer client.Close()
+
+	validCases := []struct {
+		raw    string
+		prefix string
+	}{
+		{origin + "/auth/app/approve/AbCdEf01_23-4567", "/auth/app/approve/"},
+		{origin + "/auth/app/confirm/confirm_tok_9876543210", "/auth/app/confirm/"},
+		{origin + "/auth/app/approve/" + strings.Repeat("a", 8), "/auth/app/approve/"},
+		{origin + "/auth/app/approve/" + strings.Repeat("z", 256), "/auth/app/approve/"},
+	}
+	for _, tc := range validCases {
+		got, err := client.validateSameOriginApproveURL(tc.raw, tc.prefix)
+		if err != nil || got != tc.raw {
+			t.Errorf("validateSameOriginApproveURL(%q, %q) = (%q, %v), want (%q, nil)", tc.raw, tc.prefix, got, err, tc.raw)
+		}
+	}
+
+	invalidCases := []struct {
+		name   string
+		raw    string
+		prefix string
+	}{
+		{"path traversal raw", origin + "/auth/app/approve/../../../a/evil", "/auth/app/approve/"},
+		{"path traversal encoded", origin + "/auth/app/approve/%2e%2e/a/evil", "/auth/app/approve/"},
+		{"encoded slash RawPath", origin + "/auth/app/approve/validtok%2f1234", "/auth/app/approve/"},
+		{"encoded alpha percent", origin + "/auth/app/approve/%41%42%43%44%45%46%47%48", "/auth/app/approve/"},
+		{"extra segment", origin + "/auth/app/approve/valid_token_1234/extra", "/auth/app/approve/"},
+		{"dot in token", origin + "/auth/app/approve/valid.token.1234", "/auth/app/approve/"},
+		{"query injection", origin + "/auth/app/approve/valid_token_1234?next=https://evil.example", "/auth/app/approve/"},
+		{"empty query", origin + "/auth/app/approve/valid_token_1234?", "/auth/app/approve/"},
+		{"fragment injection", origin + "/auth/app/approve/valid_token_1234#evil", "/auth/app/approve/"},
+		{"empty fragment", origin + "/auth/app/approve/valid_token_1234#", "/auth/app/approve/"},
+		{"too short", origin + "/auth/app/approve/short77", "/auth/app/approve/"},
+		{"too long", origin + "/auth/app/approve/" + strings.Repeat("a", 257), "/auth/app/approve/"},
+		{"untrusted artifact path", origin + "/a/evil_artifact", "/auth/app/approve/"},
+		{"wrong prefix", origin + "/auth/app/confirm/valid_token_1234", "/auth/app/approve/"},
+		{"cross origin", "https://evil.example/auth/app/approve/valid_token_1234", "/auth/app/approve/"},
+		{"backslash", origin + "/auth/app/approve/valid_tok\\1234", "/auth/app/approve/"},
+		{"control byte", origin + "/auth/app/approve/valid_tok\x001234", "/auth/app/approve/"},
+	}
+	for _, tc := range invalidCases {
+		if got, err := client.validateSameOriginApproveURL(tc.raw, tc.prefix); err == nil {
+			t.Errorf("%s: validateSameOriginApproveURL(%q, %q) = (%q, nil), want error", tc.name, tc.raw, tc.prefix, got)
+		}
+	}
+}
+
+func assertAllZero(t *testing.T, name string, b []byte) {
+	t.Helper()
+	for i, v := range b {
+		if v != 0 {
+			t.Fatalf("%s byte[%d] = %#x, want 0 (wiped)", name, i, v)
+		}
+	}
+}
+
+func waitForErrorToast(t *testing.T, d *DesktopApp) string {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		d.mu.RLock()
+		txt := d.toastText
+		isErr := d.toastIsErr
+		d.mu.RUnlock()
+		if isErr && txt != "" {
+			return txt
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for error toast")
+	return ""
+}
+
+func TestExecuteMutationRejectedGrantDoesNotLoopAndWipesSecret(t *testing.T) {
+	var actionCalls atomic.Int32
+	var confirmStartCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/ui/csrf":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"csrf": "csrf-tok-loop-test",
+				"auth": coreui.AuthState{SignedIn: true},
+			})
+		case "/auth/app/confirm/start":
+			confirmStartCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"grant": "cached-rejected-grant-01",
+			})
+		case "/api/ui/action":
+			actionCalls.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":   "passkey_required",
+				"action":  "set_key",
+				"summary": "Fresh passkey tap required.",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client, err := NewHubClient(srv.URL, "a1b2c3d4", nil)
+	if err != nil {
+		t.Fatalf("NewHubClient: %v", err)
+	}
+	defer client.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	d := &DesktopApp{
+		hub:   client,
+		ctx:   ctx,
+		route: "/mcp",
+	}
+
+	// Case 1: Initial call triggers startUnlockFlow once, receives a cached grant that the
+	// Hub rejects with 403 passkey_required; must stop after max 1 auto-retry and wipe secretBytes.
+	sec1 := []byte("sk-super-secret-value-1")
+	d.executeMutation(coreui.Action{ID: "set_mcp_secret", Target: "demo"}, "value", sec1, "")
+	msg := waitForErrorToast(t, d)
+	if msg != "Fresh passkey tap required." {
+		t.Fatalf("toast = %q, want %q", msg, "Fresh passkey tap required.")
+	}
+	// Give any hypothetical runaway goroutine a brief window to prove no second loop starts.
+	time.Sleep(60 * time.Millisecond)
+	if got := actionCalls.Load(); got != 2 {
+		t.Fatalf("actionCalls = %d, want 2 (initial + 1 bounded retry)", got)
+	}
+	if got := confirmStartCalls.Load(); got != 1 {
+		t.Fatalf("confirmStartCalls = %d, want 1", got)
+	}
+	assertAllZero(t, "sec1", sec1)
+
+	// Case 2: Direct call with an already-supplied grant must NEVER enter startUnlockFlow.
+	d.mu.Lock()
+	d.toastText = ""
+	d.toastIsErr = false
+	d.mu.Unlock()
+	actionCalls.Store(0)
+	confirmStartCalls.Store(0)
+
+	sec2 := []byte("sk-super-secret-value-2")
+	d.executeMutation(coreui.Action{ID: "set_mcp_secret", Target: "demo"}, "value", sec2, "already-supplied-grant")
+	msg = waitForErrorToast(t, d)
+	if msg != "Fresh passkey tap required." {
+		t.Fatalf("case 2 toast = %q, want %q", msg, "Fresh passkey tap required.")
+	}
+	time.Sleep(60 * time.Millisecond)
+	if got := actionCalls.Load(); got != 1 {
+		t.Fatalf("case 2 actionCalls = %d, want 1", got)
+	}
+	if got := confirmStartCalls.Load(); got != 0 {
+		t.Fatalf("case 2 confirmStartCalls = %d, want 0", got)
+	}
+	assertAllZero(t, "sec2", sec2)
+
+	// Case 3: Empty grant passed to finishUnlockWithGrant with a pending secret must NOT
+	// re-enter executeMutation/startUnlockFlow and must wipe secretBytes cleanly.
+	d.mu.Lock()
+	d.toastText = ""
+	d.toastIsErr = false
+	sec3 := []byte("sk-super-secret-value-3")
+	d.pending = &pendingMutation{
+		act:         coreui.Action{ID: "set_mcp_secret", Target: "demo"},
+		secretField: "value",
+		secretBytes: sec3,
+	}
+	d.mu.Unlock()
+	actionCalls.Store(0)
+	confirmStartCalls.Store(0)
+
+	d.finishUnlockWithGrant("   ")
+	msg = waitForErrorToast(t, d)
+	if !strings.Contains(msg, "Passkey confirmation failed") {
+		t.Fatalf("case 3 toast = %q, want passkey confirmation failed message", msg)
+	}
+	if got := actionCalls.Load(); got != 0 || confirmStartCalls.Load() != 0 {
+		t.Fatalf("case 3 unexpected calls: action=%d confirmStart=%d", actionCalls.Load(), confirmStartCalls.Load())
+	}
+	assertAllZero(t, "sec3", sec3)
 }

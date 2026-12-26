@@ -202,6 +202,11 @@ func runNativePasskeyPrompt(cfg ipc.Bootstrap, client *ipc.Client) int {
 				_ = callErr
 			}
 		},
+		OnShutdown: func() {
+			subCancel()
+			subWG.Wait()
+			client.Close()
+		},
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "mixtape-desktop-ui: %v\n", err)

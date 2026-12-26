@@ -718,15 +718,46 @@ func (c *HubClient) PollAppConfirm(ctx context.Context, poll string) (approved b
 }
 
 func (c *HubClient) validateSameOriginApproveURL(raw, requiredPrefix string) (string, error) {
-	safe, ok := ValidateExternalURL(raw)
+	rawTrimmed := strings.TrimSpace(raw)
+	safe, ok := ValidateExternalURL(rawTrimmed)
 	if !ok {
 		return "", fmt.Errorf("hub returned unsafe approve URL")
 	}
+	if strings.Contains(rawTrimmed, "%") || strings.Contains(rawTrimmed, "#") {
+		return "", fmt.Errorf("hub approve URL contains disallowed encoding or fragment")
+	}
 	u, err := url.Parse(safe)
-	if err != nil || !policy.OnHub(u, c.origin) || !strings.HasPrefix(u.Path, requiredPrefix) {
+	if err != nil || !policy.OnHub(u, c.origin) {
 		return "", fmt.Errorf("hub approve URL does not match paired hub origin")
 	}
+	if u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", fmt.Errorf("hub approve URL contains disallowed path encoding, query, or fragment")
+	}
+	if policy.IsUntrustedArtifactPath(u.Path) {
+		return "", fmt.Errorf("hub approve URL targets untrusted artifact path")
+	}
+	if !strings.HasPrefix(u.Path, requiredPrefix) {
+		return "", fmt.Errorf("hub approve URL does not match required prefix")
+	}
+	suffix := strings.TrimPrefix(u.Path, requiredPrefix)
+	if !isSafeApproveToken(suffix) {
+		return "", fmt.Errorf("hub approve URL token is invalid")
+	}
 	return safe, nil
+}
+
+func isSafeApproveToken(s string) bool {
+	if len(s) < 8 || len(s) > 256 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		isAlphaNum := (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+		if !isAlphaNum && b != '_' && b != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 // StreamEvents subscribes to GET /ui/events SSE with exponential backoff and

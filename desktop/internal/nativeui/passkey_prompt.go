@@ -45,6 +45,10 @@ type PasskeyPromptConfig struct {
 	OnSubmit func(pin []byte) error
 	// OnCancel notifies passkey_prompt_cancel when dismissed, escaped, or closed.
 	OnCancel func()
+	// OnShutdown, when non-nil, runs after window destruction and in-flight submit
+	// completion before a Gio window exits the process, so callers can close IPC
+	// clients and wipe bearer tokens even when os.Exit bypasses defers.
+	OnShutdown func()
 }
 
 type passkeyPromptView struct {

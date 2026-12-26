@@ -54,11 +54,11 @@ func syntheticAgentsScreen() coreui.Screen {
 				Rows: []coreui.ListRow{
 					{
 						ID:       "openbot-studio",
-						Title:    "Galion",
+						Title:    "Atlas",
 						Subtitle: "OpenBot · studio-hub · INSTRUCTIONS.md + 4 skills synced",
 						Meta:     "two-way",
 						Badges:   []coreui.Badge{{Label: "Two-way", Tone: coreui.ToneLive}},
-						Route:    "/agents/galion",
+						Route:    "/agents/atlas",
 					},
 					{
 						ID:       "dot-cloud",

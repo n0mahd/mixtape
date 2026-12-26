@@ -137,7 +137,14 @@ func RunPasskeyPrompt(cfg PasskeyPromptConfig) error {
 				loopErr = e.Err
 				close(doneCh)
 				st.finish()
+				if cfg.OnShutdown != nil {
+					cfg.OnShutdown()
+				}
 				errCh <- loopErr
+				if loopErr != nil {
+					fmt.Fprintf(os.Stderr, "mixtape-desktop-ui: %v\n", loopErr)
+					os.Exit(1)
+				}
 				os.Exit(0)
 			case app.FrameEvent:
 				gtx := app.NewContext(&ops, e)

@@ -283,9 +283,20 @@ func Run(cfg RunConfig) error {
 			}(cfg.AutoCloseTestMS)
 		}
 
-		errCh <- d.eventLoop(w)
+		loopErr := d.eventLoop(w)
 		cancel()
 		bgWG.Wait()
+		if hubClient != nil {
+			hubClient.Close()
+		}
+		if cfg.IPC != nil {
+			cfg.IPC.Close()
+		}
+		errCh <- loopErr
+		if loopErr != nil {
+			fmt.Fprintf(os.Stderr, "mixtape-desktop-ui: %v\n", loopErr)
+			os.Exit(1)
+		}
 		os.Exit(0)
 	}()
 
@@ -487,12 +498,13 @@ func (d *DesktopApp) startSignInFlow(nextRoute string) {
 			d.invalidate()
 			return
 		}
+		pollCtx, pollCancel := context.WithTimeout(d.ctx, 6*time.Minute)
+		defer pollCancel()
 		d.mu.Lock()
 		d.modalBusy = false
 		d.modalCode = handoff.Code
 		d.modalURL = handoff.ApproveURL
 		d.modalPoll = handoff.Poll
-		pollCtx, pollCancel := context.WithCancel(d.ctx)
 		d.pollCancel = pollCancel
 		d.mu.Unlock()
 		d.invalidate()
@@ -504,6 +516,16 @@ func (d *DesktopApp) startSignInFlow(nextRoute string) {
 		for {
 			select {
 			case <-pollCtx.Done():
+				if errors.Is(pollCtx.Err(), context.DeadlineExceeded) {
+					d.mu.Lock()
+					if d.modalMode == authModalSignIn && d.modalPoll == handoff.Poll {
+						d.modalErr = "That sign-in code expired. Try again."
+						d.modalCode = ""
+						d.modalURL = ""
+					}
+					d.mu.Unlock()
+					d.invalidate()
+				}
 				return
 			case <-ticker.C:
 				approved, next, pErr := d.hub.PollAppSignIn(pollCtx, handoff.Poll)
@@ -568,6 +590,12 @@ func (d *DesktopApp) startUnlockFlow(confirmAction, summary string, pending *pen
 		started, err := d.hub.StartAppConfirm(ctx, confirmAction)
 		cancel()
 		if err != nil {
+			d.mu.Lock()
+			if d.pending != nil {
+				d.pending.clearSecret()
+				d.pending = nil
+			}
+			d.mu.Unlock()
 			if errors.Is(err, ErrSignInRequired) {
 				d.startSignInFlow(d.currentRoute())
 				return
@@ -579,16 +607,17 @@ func (d *DesktopApp) startUnlockFlow(confirmAction, summary string, pending *pen
 			d.invalidate()
 			return
 		}
-		if started.Grant != "" {
+		if strings.TrimSpace(started.Grant) != "" {
 			d.finishUnlockWithGrant(started.Grant)
 			return
 		}
+		pollCtx, pollCancel := context.WithTimeout(d.ctx, 6*time.Minute)
+		defer pollCancel()
 		d.mu.Lock()
 		d.modalBusy = false
 		d.modalCode = started.Code
 		d.modalURL = started.ApproveURL
 		d.modalPoll = started.Poll
-		pollCtx, pollCancel := context.WithCancel(d.ctx)
 		d.pollCancel = pollCancel
 		d.mu.Unlock()
 		d.invalidate()
@@ -600,12 +629,30 @@ func (d *DesktopApp) startUnlockFlow(confirmAction, summary string, pending *pen
 		for {
 			select {
 			case <-pollCtx.Done():
+				if errors.Is(pollCtx.Err(), context.DeadlineExceeded) {
+					d.mu.Lock()
+					if d.modalMode == authModalUnlock && d.modalPoll == started.Poll {
+						if d.pending != nil {
+							d.pending.clearSecret()
+							d.pending = nil
+						}
+						d.modalErr = "Confirmation expired. Try again."
+						d.modalCode = ""
+						d.modalURL = ""
+					}
+					d.mu.Unlock()
+					d.invalidate()
+				}
 				return
 			case <-ticker.C:
 				approved, grant, pErr := d.hub.PollAppConfirm(pollCtx, started.Poll)
 				if pErr != nil {
 					if errors.Is(pErr, ErrHandoffExpired) {
 						d.mu.Lock()
+						if d.pending != nil {
+							d.pending.clearSecret()
+							d.pending = nil
+						}
 						d.modalErr = "Confirmation expired. Try again."
 						d.modalCode = ""
 						d.modalURL = ""
@@ -625,6 +672,7 @@ func (d *DesktopApp) startUnlockFlow(confirmAction, summary string, pending *pen
 }
 
 func (d *DesktopApp) finishUnlockWithGrant(grant string) {
+	grant = strings.TrimSpace(grant)
 	d.mu.Lock()
 	pend := d.pending
 	d.pending = nil
@@ -632,6 +680,11 @@ func (d *DesktopApp) finishUnlockWithGrant(grant string) {
 	d.closeAuthModal()
 
 	if pend != nil {
+		if grant == "" {
+			pend.clearSecret()
+			d.setToast("Passkey confirmation failed. Try again.", true)
+			return
+		}
 		d.executeMutation(pend.act, pend.secretField, pend.secretBytes, grant)
 		return
 	}
@@ -680,6 +733,14 @@ func (d *DesktopApp) executeMutation(act coreui.Action, secretField string, secr
 		if err != nil {
 			var pkErr *PasskeyRequiredError
 			if errors.As(err, &pkErr) {
+				// Allow at most 1 automatic passkey-unlock retry. If a grant was already
+				// supplied (including a cached grant from StartAppConfirm), refuse re-entering
+				// startUnlockFlow so a rejected or mismatched grant never loops.
+				if grant != "" {
+					clear(secretBytes)
+					d.setToast(pkErr.Error(), true)
+					return
+				}
 				d.startUnlockFlow(pkErr.Action, pkErr.Summary, &pendingMutation{
 					act:         act,
 					secretField: secretField,

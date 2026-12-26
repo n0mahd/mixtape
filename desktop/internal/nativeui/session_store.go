@@ -152,6 +152,12 @@ func (s *SessionStore) Clear() error {
 	if s == nil || s.path == "" {
 		return nil
 	}
+	if err := safefs.CheckNoSymlinksAlong(s.dir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
 	info, err := os.Lstat(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
