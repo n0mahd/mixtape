@@ -501,18 +501,29 @@ func ValidateAndExtractArchive(archivePath, extractDir string, platform DesktopP
 	}
 
 	requiredBin := "mixtape-desktop"
+	requiredUIBin := "mixtape-desktop-ui"
 	if platform.IsMacOS() {
 		requiredBin = "Mixtape.app/Contents/MacOS/mixtape-desktop"
+		requiredUIBin = "Mixtape.app/Contents/MacOS/mixtape-desktop-ui"
 	}
 	hasRequired := false
+	hasRequiredUI := false
 	for _, e := range entries {
-		if !e.isDir && e.path == requiredBin && e.size > 0 {
+		if e.isDir || e.size <= 0 {
+			continue
+		}
+		if e.path == requiredBin {
 			hasRequired = true
-			break
+		}
+		if e.path == requiredUIBin {
+			hasRequiredUI = true
 		}
 	}
 	if !hasRequired {
 		return fmt.Errorf("release archive did not contain a valid %s", requiredBin)
+	}
+	if !hasRequiredUI {
+		return fmt.Errorf("release archive is missing the required UI companion binary (%s) and may be an incompatible legacy release archive; nothing was changed", requiredUIBin)
 	}
 
 	// Pass 2: extract validated entries with O_CREATE|O_EXCL and clamped modes.
@@ -571,6 +582,9 @@ func ValidateAndExtractArchive(archivePath, extractDir string, platform DesktopP
 	}
 	if !isNonEmptyRegularFile(filepath.Join(extractDir, filepath.FromSlash(requiredBin))) {
 		return fmt.Errorf("extracted release archive is missing regular file %s", requiredBin)
+	}
+	if !isNonEmptyRegularFile(filepath.Join(extractDir, filepath.FromSlash(requiredUIBin))) {
+		return fmt.Errorf("extracted release archive is missing the required UI companion binary (%s); nothing was changed", requiredUIBin)
 	}
 	return nil
 }

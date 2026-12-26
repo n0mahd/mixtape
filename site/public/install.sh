@@ -8,8 +8,8 @@
 #   - mxtp into ${MIXTAPE_INSTALL_DIR:-$HOME/.local/bin}/mxtp
 #   - Mixtape.app on macOS into ${MIXTAPE_APP_DIR} (/Applications if writable,
 #     otherwise $HOME/Applications), unless MIXTAPE_CLI_ONLY=1
-#   - mixtape-desktop (+ passkey helper and .desktop entry) on graphical Linux
-#     sessions (DISPLAY or WAYLAND_DISPLAY set), unless MIXTAPE_CLI_ONLY=1
+#   - mixtape-desktop (+ mixtape-desktop-ui, passkey helper, and .desktop entry)
+#     on graphical Linux sessions (DISPLAY or WAYLAND_DISPLAY set), unless MIXTAPE_CLI_ONLY=1
 set -eu
 
 tmp=""
@@ -127,7 +127,7 @@ validate_tar_entries() {
           rm -f "$list_file" "$verbose_file"
           return 1
           ;;
-        mixtape-desktop|mixtape-passkey-helper|mixtape.desktop|icon-512.png) ;;
+        mixtape-desktop|mixtape-desktop-ui|mixtape-passkey-helper|mixtape.desktop|icon-512.png) ;;
         *)
           rm -f "$list_file" "$verbose_file"
           return 1
@@ -261,11 +261,21 @@ main() {
 
     if [ "$desktop_mode" = "macos-app" ]; then
       [ -d "$extract_dir/Mixtape.app" ] && [ ! -L "$extract_dir/Mixtape.app" ] &&
-        [ -f "$extract_dir/Mixtape.app/Contents/MacOS/mixtape-desktop" ] ||
+        [ -f "$extract_dir/Mixtape.app/Contents/MacOS/mixtape-desktop" ] &&
+        [ ! -L "$extract_dir/Mixtape.app/Contents/MacOS/mixtape-desktop" ] &&
+        [ -s "$extract_dir/Mixtape.app/Contents/MacOS/mixtape-desktop" ] ||
         die "Archive $desktop_asset did not contain a valid Mixtape.app bundle. Nothing was installed."
+      [ -f "$extract_dir/Mixtape.app/Contents/MacOS/mixtape-desktop-ui" ] &&
+        [ ! -L "$extract_dir/Mixtape.app/Contents/MacOS/mixtape-desktop-ui" ] &&
+        [ -s "$extract_dir/Mixtape.app/Contents/MacOS/mixtape-desktop-ui" ] ||
+        die "Archive $desktop_asset is missing the required UI companion binary (Mixtape.app/Contents/MacOS/mixtape-desktop-ui) and may be an incompatible legacy release. Nothing was installed."
     else
-      [ -f "$extract_dir/mixtape-desktop" ] && [ ! -L "$extract_dir/mixtape-desktop" ] ||
+      [ -f "$extract_dir/mixtape-desktop" ] && [ ! -L "$extract_dir/mixtape-desktop" ] &&
+        [ -s "$extract_dir/mixtape-desktop" ] ||
         die "Archive $desktop_asset did not contain mixtape-desktop. Nothing was installed."
+      [ -f "$extract_dir/mixtape-desktop-ui" ] && [ ! -L "$extract_dir/mixtape-desktop-ui" ] &&
+        [ -s "$extract_dir/mixtape-desktop-ui" ] ||
+        die "Archive $desktop_asset is missing the required UI companion binary (mixtape-desktop-ui) and may be an incompatible legacy release. Nothing was installed."
     fi
   fi
 
@@ -319,7 +329,7 @@ main() {
     mkdir -p "$app_dir"
     app_stage="$(mktemp -d "$app_dir/.Mixtape.app.tmp.XXXXXX")"
     cp -R "$extract_dir/Mixtape.app/." "$app_stage/"
-    chmod 755 "$app_stage" "$app_stage/Contents/MacOS/mixtape-desktop"
+    chmod 755 "$app_stage" "$app_stage/Contents/MacOS/mixtape-desktop" "$app_stage/Contents/MacOS/mixtape-desktop-ui"
     if [ -e "$app_dir/Mixtape.app" ]; then
       app_backup="$(mktemp -d "$app_dir/.Mixtape.app.old.XXXXXX")"
       mv "$app_dir/Mixtape.app" "$app_backup/Mixtape.app"
@@ -344,6 +354,7 @@ main() {
     fi
     desktop_installed=1
   elif [ "$want_desktop" -eq 1 ] && [ "$desktop_mode" = "linux-desktop" ]; then
+    atomic_install_file "$extract_dir/mixtape-desktop-ui" "$install_dir" "mixtape-desktop-ui" 755
     atomic_install_file "$extract_dir/mixtape-desktop" "$install_dir" "mixtape-desktop" 755
     if [ -f "$extract_dir/mixtape-passkey-helper" ]; then
       atomic_install_file "$extract_dir/mixtape-passkey-helper" "$install_dir" "mixtape-passkey-helper" 755
