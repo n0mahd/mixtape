@@ -464,7 +464,7 @@ test("initial SSE same-gen frame preserves prefetch cache; topic=board evicts on
   expect(gets["/"], "topic=board SSE event must evict /").toBeGreaterThanOrEqual(2);
 });
 
-test("idle rail warm-up makes subsequent rail click a 0-network-wait PJAX swap", async ({ owner }) => {
+test("zero eager startup warm-up; 60ms hover prefetch still gives a 0-extra-GET PJAX swap", async ({ owner }) => {
   const hooksGets = [];
   owner.on("request", (req) => {
     if (req.method() === "GET" && new URL(req.url()).pathname === "/hooks") {
@@ -475,17 +475,21 @@ test("idle rail warm-up makes subsequent rail click a 0-network-wait PJAX swap",
   await owner.goto("/skills");
   await owner.evaluate(() => { window.__pjaxAlive = "yes"; });
 
-  // Without hovering /hooks, quiet idle warm-up should warm /hooks in memory.
-  await expect.poll(() => hooksGets.length, { timeout: 6000 }).toBe(1);
-  // Wait briefly for the warmed response to finish and idle pre-parse.
-  await owner.waitForTimeout(200);
+  // Without hovering /hooks, no eager startup warm-up should fire.
+  await owner.waitForTimeout(500);
+  expect(hooksGets.length, "startup must not eagerly warm /hooks").toBe(0);
+
+  // Hovering /hooks triggers fast 60ms prefetch so the subsequent click issues 0 extra GETs.
+  await owner.locator('#nav-rail a[href="/hooks"]').first().hover();
+  await expect.poll(() => hooksGets.length, { timeout: 3000 }).toBe(1);
+  await owner.waitForTimeout(100);
 
   const countBeforeClick = hooksGets.length;
   await clickRailLink(owner, "/hooks");
   await expect(owner).toHaveURL(/\/hooks$/);
   await expect(owner.locator("#main h1")).toHaveText(/Hooks/i);
   expect(await owner.evaluate(() => window.__pjaxAlive)).toBe("yes");
-  expect(hooksGets.length, "clicking idle-warmed /hooks should issue 0 extra GETs").toBe(countBeforeClick);
+  expect(hooksGets.length, "clicking hover-prefetched /hooks should issue 0 extra GETs").toBe(countBeforeClick);
 });
 
 test("Desktop /settings navigates via PJAX and re-hydrates native passkey row without reload", async ({ owner, browser }, testInfo) => {
@@ -530,10 +534,8 @@ test("Desktop /settings navigates via PJAX and re-hydrates native passkey row wi
   );
 });
 
-test("idle rail warm-up aborts immediately on /signin redirect or error without draining remaining rail links", async ({ owner, browser }, testInfo) => {
-  const railSections = new Set(["/", "/instructions", "/memory", "/hooks", "/mcp", "/machines", "/settings", "/cookies"]);
-
-  // 1. Expired session redirecting to /signin aborts warm-up immediately.
+test("hover prefetch drops failed /signin redirect or 500 error cleanly without caching", async ({ owner, browser }, testInfo) => {
+  // 1. Expired session redirecting to /signin falls back to /signin on click without caching.
   await withContext(
     browser,
     {
@@ -542,12 +544,12 @@ test("idle rail warm-up aborts immediately on /signin redirect or error without 
       storageState: await owner.context().storageState(),
     },
     async ({ context, page }) => {
-      const redirectWarms = [];
+      const redirectGets = [];
       await page.route("**/*", async (route) => {
         const req = route.request();
         const pathname = new URL(req.url()).pathname;
-        if (req.method() === "GET" && railSections.has(pathname)) {
-          redirectWarms.push(pathname);
+        if (req.method() === "GET" && pathname === "/hooks") {
+          redirectGets.push(pathname);
           await route.fulfill({
             status: 302,
             headers: { location: "/signin?next=" + encodeURIComponent(pathname) },
@@ -559,37 +561,26 @@ test("idle rail warm-up aborts immediately on /signin redirect or error without 
 
       await page.goto("/skills");
       await expect(page.locator("#main h1")).toHaveText(/Skills/i);
-      // Expire the session cookie so following 302 -> /signin lands on the real /signin page.
       await context.clearCookies();
 
-      const eligibleRailCount = await page.evaluate(() => {
-        const skip = ["/skills", "/board", "/artifacts", "/signin", "/signout"];
-        const seen = new Set();
-        document.querySelectorAll("#nav-rail a[href]").forEach((a) => {
-          const href = a.getAttribute("href") || "";
-          if (href.startsWith("/") && !skip.some((p) => href === p || href.startsWith(p + "/"))) {
-            seen.add(href);
-          }
-        });
-        return seen.size;
-      });
-      expect(eligibleRailCount).toBeGreaterThanOrEqual(5);
+      // Zero background requests before hovering.
+      await page.waitForTimeout(400);
+      expect(redirectGets.length).toBe(0);
 
-      await expect.poll(() => redirectWarms.length, { timeout: 5000 }).toBeGreaterThanOrEqual(1);
-      await page.waitForTimeout(700);
-      expect(redirectWarms.length, `warm-up should abort on /signin redirect instead of draining rail (${redirectWarms.join(", ")})`).toBeLessThanOrEqual(2);
-      expect(redirectWarms.length).toBeLessThan(eligibleRailCount);
+      // Hovering /hooks triggers 1 prefetch which gets 302 -> /signin and drops from cache.
+      await page.locator('#nav-rail a[href="/hooks"]').first().hover();
+      await expect.poll(() => redirectGets.length, { timeout: 3000 }).toBe(1);
     },
   );
 
-  // 2. Hub 500 error aborts warm-up immediately.
+  // 2. Hub 500 error on hover prefetch drops from cache cleanly.
   allowConsole(owner, /500|Failed to load resource/i);
-  const errorWarms = [];
+  const errorGets = [];
   const errorHandler = async (route) => {
     const req = route.request();
     const pathname = new URL(req.url()).pathname;
-    if (req.method() === "GET" && railSections.has(pathname)) {
-      errorWarms.push(pathname);
+    if (req.method() === "GET" && pathname === "/hooks") {
+      errorGets.push(pathname);
       await route.fulfill({
         status: 500,
         contentType: "text/plain; charset=utf-8",
@@ -603,10 +594,10 @@ test("idle rail warm-up aborts immediately on /signin redirect or error without 
   try {
     await owner.goto("/skills");
     await expect(owner.locator("#main h1")).toHaveText(/Skills/i);
-
-    await expect.poll(() => errorWarms.length, { timeout: 5000 }).toBeGreaterThanOrEqual(1);
-    await owner.waitForTimeout(700);
-    expect(errorWarms.length, `warm-up should abort on 500 error instead of draining rail (${errorWarms.join(", ")})`).toBeLessThanOrEqual(2);
+    await owner.waitForTimeout(400);
+    expect(errorGets.length).toBe(0);
+    await owner.locator('#nav-rail a[href="/hooks"]').first().hover();
+    await expect.poll(() => errorGets.length, { timeout: 3000 }).toBe(1);
   } finally {
     await owner.unroute("**/*", errorHandler);
   }
@@ -630,10 +621,11 @@ test("stale cached PJAX hit never rewinds body[data-ui-gen], lastKnownGen, or li
   expect(Number.isFinite(genN) && genN > 0).toBe(true);
   const genNext = genN + 1;
 
-  // Wait for idle rail warm-up and initial deferred /ui/events SSE frame at gen N so the
-  // initial gen N SSE frame cannot race with our synthetic gen N+1 board event below.
-  await expect.poll(() => gets["/skills"], { timeout: 6000 }).toBe(1);
-  await expect.poll(() => gets["/memory"], { timeout: 6000 }).toBe(1);
+  // Hover /skills and /memory to warm them at gen N, and wait for initial /ui/events SSE frame.
+  await owner.locator('#nav-rail a[href="/skills"]').first().hover();
+  await expect.poll(() => gets["/skills"], { timeout: 3000 }).toBe(1);
+  await owner.locator('#nav-rail a[href="/memory"]').first().hover();
+  await expect.poll(() => gets["/memory"], { timeout: 3000 }).toBe(1);
   await expect.poll(() => uiEvents, { timeout: 5000 }).toBeGreaterThanOrEqual(1);
   await owner.waitForTimeout(200);
 

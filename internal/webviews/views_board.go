@@ -39,6 +39,7 @@ type BoardAgentNoteSegment struct {
 type BoardAgentNote struct {
 	TopicLabel string
 	TimeLabel  string
+	TimeUnix   int64
 	Segments   []BoardAgentNoteSegment
 	Redacted   bool
 }
@@ -49,6 +50,7 @@ type BoardThreadTurn struct {
 	RoleLabel string
 	RoleClass string
 	TimeLabel string
+	TimeUnix  int64
 	BodyHTML  template.HTML
 }
 
@@ -72,6 +74,7 @@ type BoardNeedItem struct {
 	KindLabel            string
 	KindClass            string
 	UpdatedLabel         string
+	UpdatedUnix          int64
 	Headline             string
 	ContextSnippet       string
 	EnvironmentID        string
@@ -121,6 +124,7 @@ type BoardWorkstreamRow struct {
 	PRNumber             *int
 	SubagentsLabel       string
 	UpdatedLabel         string
+	UpdatedUnix          int64
 	ThreadID             string
 	EnvironmentID        string
 	LatestMessageID      string
@@ -152,6 +156,7 @@ type BoardThreadItem struct {
 	StatusLabel          string
 	Branch               string
 	UpdatedLabel         string
+	UpdatedUnix          int64
 	PRURL                string
 	PRNumber             *int
 	SubagentsLabel       string
@@ -170,20 +175,21 @@ type BoardThreadItem struct {
 
 // BoardDoneItem is one shipped & live item (with compact detail reader sheet) on board.html.
 type BoardDoneItem struct {
-	ReaderKey    string
-	ProjectSlug  string
-	ProjectTitle string
-	FeatureSlug  string
-	FeatureTitle string
-	MachineID    string
-	MachineName  string
-	Title        string
-	ReleaseLabel string
-	Verification string
-	Summary      string
-	PRURL        string
-	PROrCommit   string
-	CompletedAt  string
+	ReaderKey     string
+	ProjectSlug   string
+	ProjectTitle  string
+	FeatureSlug   string
+	FeatureTitle  string
+	MachineID     string
+	MachineName   string
+	Title         string
+	ReleaseLabel  string
+	Verification  string
+	Summary       string
+	PRURL         string
+	PROrCommit    string
+	CompletedAt   string
+	CompletedUnix int64
 }
 
 // BoardMachineRow is one reporting machine row in the Done -> Machines sheet on board.html.
@@ -193,6 +199,7 @@ type BoardMachineRow struct {
 	FreshnessClass       string
 	FreshnessLabel       string
 	LastSeen             string
+	LastSeenUnix         int64
 	ProjectsCount        int
 	ThreadsCount         int
 	RemoteActionsEnabled bool
@@ -202,9 +209,10 @@ type BoardMachineRow struct {
 
 // BoardReplyResult is one recent remote-action execution result on board.html.
 type BoardReplyResult struct {
-	OK      bool
-	Message string
-	When    string
+	OK       bool
+	Message  string
+	When     string
+	WhenUnix int64
 }
 
 // BoardPage is the view model for board.html.

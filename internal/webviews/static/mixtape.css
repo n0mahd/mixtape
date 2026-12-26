@@ -2404,7 +2404,8 @@ button.link-cap { padding: 0; border: 0; background: none; cursor: pointer; }
   width: 7px; height: 7px; border-radius: 50%; display: inline-block; flex: none;
 }
 .board-led.live { background: #3DBE7A; }
-.board-led.pulse { background: var(--accent); animation: board-pulse 2s ease-in-out infinite; }
+.board-led.pulse { background: var(--accent); }
+.board-group-head .board-led.pulse { animation: board-pulse 2s ease-in-out infinite; }
 .board-led.warn { background: #FFB800; }
 .board-led.err { background: var(--problem); }
 .board-led.idle { background: var(--muted); opacity: 0.45; }
@@ -2414,7 +2415,8 @@ button.link-cap { padding: 0; border: 0; background: none; cursor: pointer; }
   box-shadow: inset 0 -2.5px 0 var(--accent);
 }
 @keyframes board-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.42; } }
-@media (prefers-reduced-motion: reduce) { .board-led.pulse { animation: none; } }
+@media (prefers-reduced-motion: reduce) { .board-group-head .board-led.pulse, .board-led.pulse { animation: none; } }
+html[data-window-idle="1"] * { animation-play-state: paused !important; }
 
 /* Overview (/) compact Needs-you banner */
 .board-overview-banner {
@@ -3999,6 +4001,8 @@ div.board-embed {
   display: flex;
   align-items: center;
   gap: 12px;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 44px;
 }
 .board-list-row[hidden] { display: none; }
 .board-list-row:last-child { border-bottom: 0; }
@@ -4073,14 +4077,16 @@ div.board-embed {
   background: rgba(13, 12, 16, 0.36);
   opacity: 0;
   visibility: hidden;
+  content-visibility: hidden;
   pointer-events: none;
-  transition: opacity 160ms ease, visibility 0s linear 160ms;
+  transition: opacity 160ms ease, visibility 0s linear 160ms, content-visibility 0s linear 160ms allow-discrete;
 }
 .board-drawer-backdrop.open {
   opacity: 1;
   visibility: visible;
+  content-visibility: visible;
   pointer-events: auto;
-  transition: opacity 160ms ease, visibility 0s;
+  transition: opacity 160ms ease, visibility 0s, content-visibility 0s allow-discrete;
 }
 .board-activity-drawer {
   position: fixed;
@@ -4097,14 +4103,16 @@ div.board-embed {
   flex-direction: column;
   transform: translateX(100%);
   visibility: hidden;
+  content-visibility: hidden;
   pointer-events: none;
-  transition: transform 200ms cubic-bezier(.2, .8, .2, 1), visibility 0s linear 200ms;
+  transition: transform 200ms cubic-bezier(.2, .8, .2, 1), visibility 0s linear 200ms, content-visibility 0s linear 200ms allow-discrete;
 }
 .board-activity-drawer.open {
   transform: translateX(0);
   visibility: visible;
+  content-visibility: visible;
   pointer-events: auto;
-  transition: transform 200ms cubic-bezier(.2, .8, .2, 1), visibility 0s;
+  transition: transform 200ms cubic-bezier(.2, .8, .2, 1), visibility 0s, content-visibility 0s allow-discrete;
 }
 html:not(.js) .board-activity-drawer {
   position: static;
@@ -4113,6 +4121,7 @@ html:not(.js) .board-activity-drawer {
   margin: 0 auto 16px;
   transform: none;
   visibility: visible;
+  content-visibility: visible;
   pointer-events: auto;
   border: 1px solid var(--hair-strong);
   border-radius: var(--rad);

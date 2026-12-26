@@ -251,11 +251,21 @@
 
   function closeSignInModal() {
     var modal = getSignInModal();
-    if (!modal) return;
-    var tokenInput = modal.querySelector("#signin-modal-token");
-    if (tokenInput) tokenInput.value = "";
+    if (modal) {
+      var tokenInput = modal.querySelector("#signin-modal-token");
+      if (tokenInput) tokenInput.value = "";
+      var body = modal.querySelector("[data-signin-body]");
+      var foot = modal.querySelector("[data-signin-foot]");
+      if (body) body.replaceChildren();
+      if (foot) foot.replaceChildren();
+      modal.hidden = true;
+    }
     signInState.open = false;
-    modal.hidden = true;
+    signInState.discovered = [];
+    signInState.selectedMap = {};
+    signInState.error = "";
+    signInState.secretKey = "";
+    signInState.endpoint = "";
   }
 
   function renderSignInModal() {
@@ -699,9 +709,21 @@
 
   function closeMigrateModal() {
     var modal = getMigrateModal();
-    if (!modal) return;
+    if (modal) {
+      var stepper = modal.querySelector("[data-migrate-stepper]");
+      var body = modal.querySelector("[data-migrate-body]");
+      var foot = modal.querySelector("[data-migrate-foot]");
+      if (stepper) stepper.replaceChildren();
+      if (body) body.replaceChildren();
+      if (foot) foot.replaceChildren();
+      modal.hidden = true;
+    }
     migState.open = false;
-    modal.hidden = true;
+    migState.source = null;
+    migState.preview = null;
+    migState.result = null;
+    migState.previewError = "";
+    migState.error = "";
   }
 
   function selectedCategoriesQuery() {
@@ -1224,9 +1246,17 @@
 
   function closePushModal() {
     var modal = getPushModal();
-    if (!modal) return;
+    if (modal) {
+      var body = modal.querySelector("[data-push-body]");
+      var foot = modal.querySelector("[data-push-foot]");
+      if (body) body.replaceChildren();
+      if (foot) foot.replaceChildren();
+      modal.hidden = true;
+    }
     pushState.open = false;
-    modal.hidden = true;
+    pushState.data = null;
+    pushState.result = null;
+    pushState.error = "";
   }
 
   function renderPushModal() {
@@ -1574,9 +1604,9 @@
   });
 
   function onAgentsPjax() {
-    signInState.open = false;
-    migState.open = false;
-    pushState.open = false;
+    closeSignInModal();
+    closeMigrateModal();
+    closePushModal();
     initDiscoveryCards();
     initConnectForm();
   }

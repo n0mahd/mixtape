@@ -2,6 +2,7 @@ package webviews
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -257,5 +258,96 @@ func TestBuildBoardPageHubProxyBaseAndRemoteCards(t *testing.T) {
 	}
 	if strings.Contains(localHTML, `data-board-remote-hub-link`) {
 		t.Errorf("local card must not render remote hub link")
+	}
+}
+
+func TestBoardBuilderEmitsTimeDataTsUnixAndSSRText(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	updatedAt := now.Add(-2 * time.Minute).Format(time.RFC3339)
+	completedAt := now.Add(-1 * time.Hour).Format(time.RFC3339)
+	noteAt := now.Add(-5 * time.Minute).Format(time.RFC3339)
+	turnAt := now.Add(-3 * time.Minute).Format(time.RFC3339)
+
+	if got := ParseBoardTimestampUnix(updatedAt); got != now.Add(-2*time.Minute).Unix() {
+		t.Fatalf("ParseBoardTimestampUnix(%q) = %d, want %d", updatedAt, got, now.Add(-2*time.Minute).Unix())
+	}
+	if got := ParseBoardTimestampUnix("2m ago"); got != 0 {
+		t.Fatalf("ParseBoardTimestampUnix humanized = %d, want 0", got)
+	}
+
+	rep := board.MachineReport{
+		MachineID:            "m-ts",
+		MachineName:          "laptop",
+		CollectedAt:          uint64(now.Add(-30 * time.Second).Unix()),
+		RemoteActionsEnabled: true,
+		Projects:             []board.Project{{ProjectID: "p1", Title: "Mixtape"}},
+		Threads: []board.Thread{{
+			ThreadID:  "t1",
+			ProjectID: "p1",
+			Title:     "Live thread",
+			Status:    board.ThreadActive,
+			UpdatedAt: updatedAt,
+		}},
+		WaitingOnYou: []board.NeedItem{{
+			ID:           "need-ts",
+			MachineID:    "m-ts",
+			MachineName:  "laptop",
+			ProjectTitle: "Mixtape",
+			ThreadID:     "t1",
+			Kind:         board.BlockerAssistantQuestion,
+			Headline:     "Need timestamp check",
+			UpdatedAt:    updatedAt,
+		}},
+		RecentDone: []board.DoneItem{{
+			ID:          "done-1",
+			ProjectID:   "p1",
+			Title:       "Shipped item",
+			CompletedAt: &completedAt,
+		}},
+		AgentNotes: []board.AgentNote{{
+			ProjectID: "p1",
+			Kind:      board.AgentNoteAnnounce,
+			Topic:     "Tests",
+			Message:   "All green",
+			CreatedAt: noteAt,
+		}},
+	}
+
+	bp := BuildBoardPage(BuildBoardPageInput{
+		Page:    Page{Title: "Work Board", Section: "/board"},
+		Reports: []board.MachineReport{rep},
+		RecentResults: []board.ActionResult{{
+			OK:         true,
+			Message:    "Replied",
+			FinishedAt: uint64(now.Add(-1 * time.Minute).Unix()),
+		}},
+		HydrateContext: func(string, *board.ThreadContextRef, string) HydratedBoardContext {
+			return HydrateThreadContext(&board.ThreadContext{
+				TotalTurns: 2,
+				Messages: []board.ThreadContextMessage{
+					{ID: "m1", Role: "user", CreatedAt: turnAt, Text: "Earlier turn"},
+					{ID: "m2", Role: "assistant", CreatedAt: updatedAt, Text: "Latest turn"},
+				},
+			}, now)
+		},
+		Now: now,
+	})
+
+	var buf bytes.Buffer
+	if err := DefaultEngine().RenderPage(&buf, "board.html", bp); err != nil {
+		t.Fatalf("RenderPage: %v", err)
+	}
+	html := buf.String()
+	for _, want := range []string{
+		`data-updated-unix="` + fmt.Sprintf("%d", now.Add(-2*time.Minute).Unix()) + `"`,
+		`<time class="board-meta-time" data-ts-unix="` + fmt.Sprintf("%d", now.Add(-2*time.Minute).Unix()) + `">2m ago</time>`,
+		`<time class="board-earlier-time" data-ts-unix="` + fmt.Sprintf("%d", now.Add(-3*time.Minute).Unix()) + `">3m ago</time>`,
+		`<time class="board-task-time" data-ts-unix="` + fmt.Sprintf("%d", now.Add(-2*time.Minute).Unix()) + `">2m ago</time>`,
+		`<time class="board-task-time" data-ts-unix="` + fmt.Sprintf("%d", now.Add(-1*time.Hour).Unix()) + `">1h ago</time>`,
+		`<time class="board-note-time" data-ts-unix="` + fmt.Sprintf("%d", now.Add(-5*time.Minute).Unix()) + `">5m ago</time>`,
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("board.html missing %q", want)
+		}
 	}
 }

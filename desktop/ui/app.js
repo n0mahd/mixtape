@@ -19,6 +19,36 @@
   var hubWizardBusy = false;
   var updateStatus = null;
   var updateBusy = false;
+  var windowIdle = document.documentElement.dataset.windowIdle === "1";
+
+  function isWindowIdle() {
+    return windowIdle || document.documentElement.dataset.windowIdle === "1";
+  }
+
+  if (typeof window.__MIXTAPE_HAS_UNSAVED_STATE__ !== "function") {
+    window.__MIXTAPE_HAS_UNSAVED_STATE__ = function () {
+      if (document.documentElement.hasAttribute("data-saving")) return true;
+      if (document.querySelector("dialog[open]")) return true;
+      var fields = document.querySelectorAll('textarea, input, [contenteditable="true"]');
+      for (var i = 0; i < fields.length; i++) {
+        var el = fields[i];
+        if (el.isContentEditable) {
+          if (el.hasAttribute("data-dirty") || document.activeElement === el) return true;
+          continue;
+        }
+        if (el.tagName === "TEXTAREA") {
+          if (el.value !== el.defaultValue) return true;
+          continue;
+        }
+        if (el.tagName === "INPUT") {
+          var t = (el.type || "text").toLowerCase();
+          if (t === "hidden" || t === "submit" || t === "button" || t === "reset" || t === "image" || t === "checkbox" || t === "radio") continue;
+          if (el.value !== el.defaultValue) return true;
+        }
+      }
+      return false;
+    };
+  }
 
   function $(id) { return document.getElementById(id); }
   function show(el, on) { if (el) el.hidden = !on; }
@@ -1186,16 +1216,33 @@
     });
     listen("focus-app-updates", focusAppUpdates);
 
-    setInterval(function () { if (document.visibilityState === "visible") refresh(); }, POLL_MS);
+    setInterval(function () {
+      if (document.visibilityState === "visible" && !document.hidden && !isWindowIdle()) refresh();
+    }, POLL_MS);
     document.addEventListener("visibilitychange", function () {
-      if (document.visibilityState === "visible") {
+      if (document.visibilityState === "visible" && !isWindowIdle()) {
         refresh();
         refreshAppUpdates();
       }
     });
+    window.addEventListener("mixtape:window-idle", function (ev) {
+      var idle = !!(ev && ev.detail && ev.detail.idle === true);
+      windowIdle = idle;
+      if (idle) {
+        document.documentElement.dataset.windowIdle = "1";
+      } else {
+        delete document.documentElement.dataset.windowIdle;
+        if (document.visibilityState === "visible") {
+          refresh();
+          refreshAppUpdates();
+        }
+      }
+    });
     window.addEventListener("focus", function () {
-      refresh();
-      refreshAppUpdates();
+      if (!document.hidden && !isWindowIdle()) {
+        refresh();
+        refreshAppUpdates();
+      }
     });
 
     refreshAppUpdates();

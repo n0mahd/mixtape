@@ -19,6 +19,76 @@
     return null;
   }
 
+  var windowIdle = document.documentElement.dataset.windowIdle === "1";
+  function isWindowIdle() {
+    return windowIdle || document.documentElement.dataset.windowIdle === "1";
+  }
+  window.addEventListener("mixtape:window-idle", function (ev) {
+    var idle = !!(ev && ev.detail && ev.detail.idle === true);
+    windowIdle = idle;
+    if (idle) document.documentElement.dataset.windowIdle = "1";
+    else delete document.documentElement.dataset.windowIdle;
+  });
+
+  // Single shared observer for <html data-saving> across SSE and PJAX modules.
+  var savingChangeHandlers = [];
+  function onSavingChange(fn) {
+    if (typeof fn === "function") savingChangeHandlers.push(fn);
+  }
+  if (window.MutationObserver) {
+    new MutationObserver(function () {
+      for (var i = 0; i < savingChangeHandlers.length; i++) {
+        try { savingChangeHandlers[i](); } catch (_) {}
+      }
+    }).observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-saving"]
+    });
+  }
+
+  // Shared native Deep Hibernation unsaved-state contract (queried by T-171 before hibernating).
+  window.__MIXTAPE_HAS_UNSAVED_STATE__ = function () {
+    if (document.documentElement.hasAttribute("data-saving")) return true;
+    if (typeof window.__MIXTAPE_BOARD_HAS_UNSAVED__ === "function") {
+      try { if (window.__MIXTAPE_BOARD_HAS_UNSAVED__()) return true; } catch (_) {}
+    }
+    if (document.querySelector('dialog[open], [data-signin-modal]:not([hidden]), [data-migrate-modal]:not([hidden]), [data-push-modal]:not([hidden]), [data-update-pop]:not([hidden])')) {
+      return true;
+    }
+    var fields = document.querySelectorAll('textarea, input, select, [contenteditable="true"]');
+    for (var i = 0; i < fields.length; i++) {
+      var el = fields[i];
+      if (el.closest && (el.closest("form[data-live]") || el.closest("form[data-optimistic]"))) continue;
+      if (el.isContentEditable) {
+        if (el.hasAttribute("data-dirty") || document.activeElement === el) return true;
+        continue;
+      }
+      if (el.tagName === "TEXTAREA") {
+        if (el.value !== el.defaultValue) return true;
+        continue;
+      }
+      if (el.tagName === "SELECT") {
+        if (el.matches && el.matches("select[data-autosubmit]")) continue;
+        for (var j = 0; j < el.options.length; j++) {
+          if (el.options[j].selected !== el.options[j].defaultSelected) return true;
+        }
+        continue;
+      }
+      if (el.tagName === "INPUT") {
+        var t = (el.type || "text").toLowerCase();
+        if (t === "hidden" || t === "submit" || t === "button" || t === "reset" || t === "image") {
+          continue;
+        }
+        if (t === "checkbox" || t === "radio") {
+          if (el.checked !== el.defaultChecked) return true;
+          continue;
+        }
+        if (el.value !== el.defaultValue) return true;
+      }
+    }
+    return false;
+  };
+
 (function () {
   var root = document.documentElement;
   var THEME_KEY = "mixtape.theme";
@@ -752,16 +822,34 @@
       if (done) done(false);
     });
   }
+  var pollIntervalId = 0;
   function pollAll() {
-    if (document.hidden) return;
+    if (document.hidden || isWindowIdle()) return;
     document.querySelectorAll("[data-poll]").forEach(function (el) { poll(el, false); });
   }
-  window.setInterval(pollAll, 10000);
+  function syncPollTimer() {
+    var shouldRun = !document.hidden && !isWindowIdle() && !!document.querySelector("[data-poll]");
+    if (shouldRun && !pollIntervalId) {
+      pollIntervalId = window.setInterval(pollAll, 10000);
+    } else if (!shouldRun && pollIntervalId) {
+      window.clearInterval(pollIntervalId);
+      pollIntervalId = 0;
+    }
+  }
   document.addEventListener("mixtape:poll", pollAll);
   document.addEventListener("visibilitychange", function () {
-    if (document.hidden) return;
+    syncPollTimer();
+    if (document.hidden || isWindowIdle()) return;
     pollAll();
     autoRefreshAll();
+  });
+  window.addEventListener("mixtape:window-idle", function (ev) {
+    var idle = !!(ev && ev.detail && ev.detail.idle === true);
+    syncPollTimer();
+    if (!idle && !document.hidden) {
+      pollAll();
+      autoRefreshAll();
+    }
   });
 
   // Optional per-page Auto-refresh toggle (e.g. /mcp/activity): off by default, polls
@@ -794,7 +882,7 @@
     }
   }
   function runAutoRefresh(btn) {
-    if (document.hidden || btn.getAttribute("aria-checked") !== "true") return;
+    if (document.hidden || isWindowIdle() || btn.getAttribute("aria-checked") !== "true") return;
     var sel = btn.getAttribute("data-auto-refresh");
     if (!sel || sel.charAt(0) !== "#") return;
     var key = "auto-refresh:" + sel;
@@ -834,6 +922,8 @@
     var prev = autoTimers ? autoTimers.get(btn) : null;
     if (prev) {
       window.clearInterval(prev);
+      var prevIdx = autoTimerIds.indexOf(prev);
+      if (prevIdx !== -1) autoTimerIds.splice(prevIdx, 1);
       if (autoTimers) autoTimers.delete(btn);
     }
     var sel = btn.getAttribute("data-auto-refresh");
@@ -885,6 +975,7 @@
     var main = document.getElementById("main") || document;
     settle(main);
     rememberAutosave(main);
+    syncPollTimer();
   });
 
   document.addEventListener("DOMContentLoaded", function () {
@@ -894,6 +985,7 @@
     }
     settle(document);
     syncNavInert();
+    syncPollTimer();
   });
   window.addEventListener("pageshow", function () {
     if (navIsOpen()) setNavOpen(false, false);
@@ -1464,7 +1556,7 @@
     }
 
     function doReload() {
-      if (reloading || navigating || document.hidden || isBlocked()) {
+      if (reloading || navigating || document.hidden || isWindowIdle() || isBlocked()) {
         pendingRefresh = true;
         return;
       }
@@ -1479,7 +1571,7 @@
           cache: "no-store",
           redirect: "manual"
         }).then(function (res) {
-          if (res.ok && !navigating && !document.hidden && !isBlocked()) {
+          if (res.ok && !navigating && !document.hidden && !isWindowIdle() && !isBlocked()) {
             closeStream();
             window.location.reload();
           } else {
@@ -1487,6 +1579,8 @@
             if (res.status === 404 || res.status === 410) {
               currentGen = pendingGen;
               pendingRefresh = false;
+            } else if (res.ok && (document.hidden || isWindowIdle() || isBlocked())) {
+              pendingRefresh = true;
             }
           }
         }, function () {
@@ -1501,7 +1595,7 @@
 
     function scheduleRefresh() {
       if (reloading || navigating || document.hidden) return;
-      if (isBlocked()) {
+      if (isWindowIdle() || isBlocked()) {
         pendingRefresh = true;
         return;
       }
@@ -1513,7 +1607,54 @@
       }, 250);
     }
 
-    function onState(gen, fromResume) {
+    function refreshOverviewBoardInPlace() {
+      if (!window.fetch || !window.DOMParser || document.hidden || isWindowIdle() || navigating) return;
+      fetch(window.location.href, {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: { "Accept": "text/html" }
+      }).then(function (res) {
+        return res.ok ? res.text() : null;
+      }).then(function (html) {
+        if (!html || navigating || document.hidden || isWindowIdle()) return;
+        var curPath = stripBasePath(window.location.pathname || "/");
+        if (curPath !== "/" && curPath !== "") return;
+        var doc = new DOMParser().parseFromString(html, "text/html");
+        doc.querySelectorAll("script").forEach(function (s) { s.remove(); });
+        var curMain = document.getElementById("main");
+        if (curMain) {
+          var curBanner = curMain.querySelector("[data-board-overview-banner]");
+          var nextBanner = doc.querySelector("[data-board-overview-banner]");
+          if (curBanner && nextBanner) {
+            curBanner.replaceWith(document.importNode(nextBanner, true));
+          } else if (!curBanner && nextBanner) {
+            curMain.insertBefore(document.importNode(nextBanner, true), curMain.firstElementChild);
+          } else if (curBanner && !nextBanner) {
+            curBanner.remove();
+          }
+        }
+        var boardHref = BASE + "/board";
+        var curNavBoard = document.querySelector('#nav-rail a[href="' + boardHref + '"]');
+        var nextNavBoard = doc.querySelector('#nav-rail a[href="' + boardHref + '"]');
+        if (curNavBoard && nextNavBoard) {
+          var curBadge = curNavBoard.querySelector(".nav-badge");
+          var nextBadge = nextNavBoard.querySelector(".nav-badge");
+          if (nextBadge) {
+            if (curBadge) {
+              curBadge.textContent = nextBadge.textContent;
+              curBadge.className = nextBadge.className;
+            } else {
+              curNavBoard.appendChild(document.importNode(nextBadge, true));
+            }
+          } else if (curBadge) {
+            curBadge.remove();
+          }
+        }
+      }, function () {});
+    }
+
+    function onState(gen, fromResume, topic) {
       if (typeof gen !== "number" || !Number.isFinite(gen)) return;
       if (gen === currentGen) return;
       // Hub restarted and reset its monotonic counter: adopt the new baseline without reloading.
@@ -1535,8 +1676,20 @@
         currentGen = gen;
         pendingRefresh = false;
         cancelReload();
-        if (!document.hidden && !navigating) {
+        if (!document.hidden && !isWindowIdle() && !navigating) {
           document.dispatchEvent(new CustomEvent("mixtape:board-refresh"));
+        }
+        return;
+      }
+      // Board ticks must NEVER trigger a full page reload on non-Board pages.
+      // Only refresh the Overview (/) Work Board banner in place; ignore on all other routes.
+      if (topic === "board") {
+        currentGen = gen;
+        pendingRefresh = false;
+        cancelReload();
+        var curPath = stripBasePath(window.location.pathname || "/");
+        if (curPath === "/" || curPath === "") {
+          refreshOverviewBoardInPlace();
         }
         return;
       }
@@ -1545,7 +1698,7 @@
         currentGen = gen;
         pendingRefresh = false;
         cancelReload();
-        if (!document.hidden && !navigating) {
+        if (!document.hidden && !isWindowIdle() && !navigating) {
           document.dispatchEvent(new CustomEvent("mixtape:poll"));
         }
         return;
@@ -1584,12 +1737,12 @@
     }
 
     function scheduleReconnect() {
-      if (authFailed || navigating || document.hidden || es || retryTimer) return;
+      if (authFailed || navigating || document.hidden || isWindowIdle() || es || retryTimer) return;
       var delay = Math.min(30000, 2000 * Math.pow(2, Math.min(retries, 4)));
       retries += 1;
       retryTimer = window.setTimeout(function () {
         retryTimer = 0;
-        if (authFailed || navigating || document.hidden || es) return;
+        if (authFailed || navigating || document.hidden || isWindowIdle() || es) return;
         if (needsAuthProbe && window.fetch) {
           fetch(eventsURL, {
             method: "HEAD",
@@ -1627,7 +1780,7 @@
     }
 
     function connect(fromResume) {
-      if (authFailed || navigating || document.hidden || es) return;
+      if (authFailed || navigating || document.hidden || isWindowIdle() || es) return;
       if (connectTimer) {
         window.clearTimeout(connectTimer);
         connectTimer = 0;
@@ -1666,7 +1819,7 @@
               }
             }));
           } catch (_) {}
-          onState(data.gen, resumed);
+          onState(data.gen, resumed, topic);
         }
       });
       stream.onerror = function () { handleError(stream); };
@@ -1715,11 +1868,7 @@
         closeStream();
       }
     });
-    if (window.MutationObserver) {
-      new MutationObserver(function () {
-        markOptimistic();
-      }).observe(document.documentElement, { attributes: true, attributeFilter: ["data-saving"] });
-    }
+    onSavingChange(markOptimistic);
 
     // If a refresh waited only because focus was in an unmodified control, run once focus leaves.
     document.addEventListener("focusout", function () {
@@ -1756,6 +1905,7 @@
         cancelReload();
         return;
       }
+      if (isWindowIdle()) return;
       var fromResume = wasHiddenOrBlurred;
       wasHiddenOrBlurred = false;
       retries = 0;
@@ -1764,7 +1914,7 @@
     });
 
     window.addEventListener("focus", function () {
-      if (document.hidden || authFailed || navigating) return;
+      if (document.hidden || isWindowIdle() || authFailed || navigating) return;
       var fromResume = wasHiddenOrBlurred;
       wasHiddenOrBlurred = false;
       if (!es && fromResume) {
@@ -1786,10 +1936,25 @@
     });
     window.addEventListener("pageshow", function (event) {
       navigating = false;
-      if (event.persisted && !document.hidden) {
+      if (event.persisted && !document.hidden && !isWindowIdle()) {
         retries = 0;
         connect(true);
       }
+    });
+
+    window.addEventListener("mixtape:window-idle", function (event) {
+      var idle = !!(event && event.detail && event.detail.idle === true);
+      if (idle) {
+        wasHiddenOrBlurred = true;
+        closeStream();
+        cancelReload();
+        return;
+      }
+      if (document.hidden || authFailed || navigating) return;
+      wasHiddenOrBlurred = false;
+      retries = 0;
+      connect(true);
+      if (pendingRefresh && !isBlocked()) scheduleRefresh();
     });
 
     // Keep the SSE stream alive across PJAX <main> swaps while updating per-page live
@@ -1805,7 +1970,7 @@
         currentGen = detail.uiGen;
       }
       pageAllowsLiveRefresh = !!(detail.hasUIGen && isLiveRefreshPath(stripBasePath(window.location.pathname || "/")));
-      if (pageAllowsLiveRefresh && !es && !connectTimer && !retryTimer && !document.hidden && !authFailed && !navigating) {
+      if (pageAllowsLiveRefresh && !es && !connectTimer && !retryTimer && !document.hidden && !isWindowIdle() && !authFailed && !navigating) {
         connect(false);
       }
     });
@@ -1813,7 +1978,7 @@
     // Defer initial SSE connection briefly (1s) so rapid navigations and immediate
     // post-load restarts don't churn streams; visibilitychange and focus resume still
     // connect immediately.
-    if (pageAllowsLiveRefresh && document.visibilityState === "visible") {
+    if (pageAllowsLiveRefresh && document.visibilityState === "visible" && !isWindowIdle()) {
       connectTimer = window.setTimeout(function () {
         connectTimer = 0;
         connect(false);
@@ -2608,7 +2773,7 @@
     btn.setAttribute("aria-busy", view.busy ? "true" : "false");
     btn.setAttribute("aria-haspopup", view.directRestart ? "false" : "dialog");
     if (labelEl) labelEl.textContent = view.label;
-    renderPopover();
+    if (popoverOpen) renderPopover();
   }
 
   function renderSettingsHubUpdates() {
@@ -2744,7 +2909,7 @@
           return;
         }
         setPopoverOpen(!popoverOpen, false);
-        renderPopover();
+        if (popoverOpen) renderPopover();
         return;
       }
 
@@ -2793,8 +2958,15 @@
     });
 
     document.addEventListener("mixtape:ui-event", function (event) {
-      var gen = event && event.detail && typeof event.detail.gen === "number" ? event.detail.gen : -1;
-      if (gen !== -1 && gen === lastUiGen) return;
+      var detail = (event && event.detail) || {};
+      var gen = typeof detail.gen === "number" ? detail.gen : -1;
+      var topic = typeof detail.topic === "string" ? detail.topic : "";
+      var resumed = detail.resumed === true;
+      if (topic !== "update_status" && !resumed) {
+        if (gen !== -1) lastUiGen = gen;
+        return;
+      }
+      if (gen !== -1 && gen === lastUiGen && !resumed) return;
       lastUiGen = gen;
       fetchHubStatus(false);
     });
@@ -2810,19 +2982,18 @@
     window.addEventListener("update-status-changed", onRawDesktopEvent);
     document.addEventListener("update-status-changed", onRawDesktopEvent);
 
-    var bridge = desktopBridge();
-    if (bridge && typeof bridge.onUpdateStatusChanged === "function") {
-      try {
-        bridge.onUpdateStatusChanged(function (st) {
-          if (st) applyDesktopStatus(st);
-        });
-      } catch (_) {}
-    }
-
     document.addEventListener("visibilitychange", function () {
-      if (document.hidden) {
+      if (document.hidden || isWindowIdle()) {
         stopDesktopPoll();
       } else {
+        fetchDesktopStatus();
+      }
+    });
+    window.addEventListener("mixtape:window-idle", function (event) {
+      var idle = !!(event && event.detail && event.detail.idle === true);
+      if (idle) {
+        stopDesktopPoll();
+      } else if (!document.hidden) {
         fetchDesktopStatus();
       }
     });
@@ -2949,24 +3120,21 @@
   });
 })();
 
-// Zero-reload <main> navigation (PJAX) with in-memory hover/pointerdown prefetch,
-// quiet idle rail warm-up, and off-click pre-parsing.
+// Zero-reload <main> navigation (PJAX) with in-memory hover/pointerdown prefetch
+// and on-demand parsing.
 // Keeps the persistent left rail, /ui/events SSE stream, and #rail-update widget alive
-// across clicks. Strictly in-memory (Map max 12, 45s TTL; never persisted to storage,
-// preserving Cache-Control: no-store and Sec-Fetch-Site: same-origin). Falls back cleanly
-// to full browser navigation for any ineligible route, unloaded/page-bound script,
-// redirect to /signin, non-200/non-HTML answer, or error.
+// across clicks. Strictly in-memory (Map max 4 raw HTML strings, 45s active TTL; never
+// persisted to storage, preserving Cache-Control: no-store and Sec-Fetch-Site: same-origin).
+// Falls back cleanly to full browser navigation for any ineligible route, unloaded/page-bound
+// script, redirect to /signin, non-200/non-HTML answer, or error.
 (function () {
   if (!window.fetch || !window.DOMParser || !window.history || typeof window.history.pushState !== "function" || typeof window.Map !== "function") {
     return;
   }
 
-  var PREFETCH_MAX = 12;
+  var PREFETCH_MAX = 4;
   var PREFETCH_TTL_MS = 45000;
   var HOVER_DEBOUNCE_MS = 60;
-  var WARM_CONCURRENCY = 2;
-  var WARM_STAGGER_MS = 120;
-  var WARM_SETTLE_MS = 300;
 
   // Routes that must always use a full browser navigation (auth, ceremonies, untrusted
   // preview/share frames, native desktop bridge, setup/install, APIs, static assets,
@@ -3009,30 +3177,6 @@
   var currentPathSearch = window.location.pathname + window.location.search;
   var lastKnownGen = null;
   var restorePendingActive = null;
-
-  var warmSettleTimer = 0;
-  var warmIdleId = 0;
-  var warmStaggerTimer = 0;
-  var warmActive = false;
-  var warmQueue = [];
-  var warmInFlight = new Map();
-  var warmSeq = 0;
-
-  function scheduleIdle(fn) {
-    if (typeof window.requestIdleCallback === "function") {
-      return { kind: "ric", id: window.requestIdleCallback(fn, { timeout: 1000 }) };
-    }
-    return { kind: "to", id: window.setTimeout(fn, 16) };
-  }
-
-  function cancelIdle(handle) {
-    if (!handle) return;
-    if (handle.kind === "ric" && typeof window.cancelIdleCallback === "function") {
-      window.cancelIdleCallback(handle.id);
-    } else if (handle.kind === "to") {
-      window.clearTimeout(handle.id);
-    }
-  }
 
   function readDocUIGen(doc) {
     if (!doc || !doc.body || !doc.body.hasAttribute("data-ui-gen")) return null;
@@ -3188,54 +3332,29 @@
     return u;
   }
 
-  function canWarm() {
-    if (!hasShell()) return false;
-    if (document.visibilityState !== "visible") return false;
-    if (navigator.connection && navigator.connection.saveData) return false;
-    if (document.documentElement.hasAttribute("data-saving")) return false;
-    return true;
-  }
-
-  function abortWarmup(keepKey) {
-    warmSeq++;
-    warmActive = false;
-    warmQueue.length = 0;
-    if (warmSettleTimer) { window.clearTimeout(warmSettleTimer); warmSettleTimer = 0; }
-    if (warmIdleId) { cancelIdle(warmIdleId); warmIdleId = null; }
-    if (warmStaggerTimer) { window.clearTimeout(warmStaggerTimer); warmStaggerTimer = 0; }
-    warmInFlight.forEach(function (entry, key) {
-      if (keepKey && key === keepKey) return;
-      if (entry.parseIdleId) { cancelIdle(entry.parseIdleId); entry.parseIdleId = null; }
-      if (entry.controller) {
-        try { entry.controller.abort(); } catch (_) {}
-      }
-      if (cache.get(key) === entry) cache.delete(key);
-    });
-    if (keepKey && warmInFlight.has(keepKey)) {
-      var kept = warmInFlight.get(keepKey);
-      warmInFlight.clear();
-      if (kept) kept.isWarm = false;
-    } else {
-      warmInFlight.clear();
-    }
-  }
-
   function deleteCacheEntry(key) {
     var entry = cache.get(key);
     if (!entry) return;
-    if (entry.parseIdleId) {
-      cancelIdle(entry.parseIdleId);
-      entry.parseIdleId = null;
+    if (entry.expiryTimer) {
+      window.clearTimeout(entry.expiryTimer);
+      entry.expiryTimer = 0;
     }
     cache.delete(key);
   }
 
   function clearCache() {
-    abortWarmup(null);
+    if (hoverTimer) {
+      window.clearTimeout(hoverTimer);
+      hoverTimer = 0;
+    }
     cache.forEach(function (entry) {
-      if (entry && entry.parseIdleId) {
-        cancelIdle(entry.parseIdleId);
-        entry.parseIdleId = null;
+      if (!entry) return;
+      if (entry.expiryTimer) {
+        window.clearTimeout(entry.expiryTimer);
+        entry.expiryTimer = 0;
+      }
+      if (entry.controller && entry.controller !== navController) {
+        try { entry.controller.abort(); } catch (_) {}
       }
     });
     cache.clear();
@@ -3376,39 +3495,31 @@
     return { compatible: true, missingScripts: missingScripts };
   }
 
-  function parseFetchedResult(result) {
-    if (!result || result.fallback) return result;
-    if (result.parsed) return result;
-    var freshDoc = new DOMParser().parseFromString(result.html || "", "text/html");
+  function parseFetchedHTML(html) {
+    var freshDoc = new DOMParser().parseFromString(html || "", "text/html");
     var freshSignedIn = freshDoc.body && freshDoc.body.hasAttribute("data-signed-in")
       ? freshDoc.body.getAttribute("data-signed-in") === "1"
       : !!freshDoc.querySelector('meta[name="mixtape-csrf"]');
     var compat = checkDocumentCompatibility(freshDoc);
     if (!compat.compatible) {
-      result.parsed = { compatible: false, doc: null, signedIn: freshSignedIn, missingScripts: [] };
-      result.html = null;
-      return result;
+      return { compatible: false, doc: null, signedIn: freshSignedIn, missingScripts: [] };
     }
     var freshMain = freshDoc.getElementById("main");
     if (!freshMain) {
-      result.parsed = { compatible: false, doc: null, signedIn: freshSignedIn, missingScripts: [] };
-      result.html = null;
-      return result;
+      return { compatible: false, doc: null, signedIn: freshSignedIn, missingScripts: [] };
     }
     freshMain.querySelectorAll("script").forEach(function (s) { s.remove(); });
     var freshNav = freshDoc.querySelector("#nav-rail ul.nav");
     if (freshNav) freshNav.querySelectorAll("script").forEach(function (s) { s.remove(); });
-    result.parsed = {
+    return {
       compatible: true,
       doc: freshDoc,
       signedIn: freshSignedIn,
       missingScripts: compat.missingScripts
     };
-    result.html = null;
-    return result;
   }
 
-  function fetchPage(u, useCache, opts) {
+  function fetchPage(u, useCache) {
     var key = cacheKey(u);
     var now = Date.now();
     if (useCache && cache.has(key)) {
@@ -3426,12 +3537,14 @@
     var controller = typeof window.AbortController === "function" ? new window.AbortController() : null;
     var entry = {
       ts: now,
+      url: reqUrl,
+      html: null,
+      finalUrl: null,
       promise: null,
       controller: controller,
       settled: false,
       result: null,
-      parseIdleId: null,
-      isWarm: !!(opts && opts.warm)
+      expiryTimer: 0
     };
     var dropEntry = function () {
       if (cache.get(key) === entry) deleteCacheEntry(key);
@@ -3459,20 +3572,17 @@
         return { fallback: res.url || u.href };
       }
       return res.text().then(function (html) {
+        var finalUrl = finalU.pathname + finalU.search + (u.hash || finalU.hash || "");
         var result = {
           html: html,
-          finalUrl: finalU.pathname + finalU.search + (u.hash || finalU.hash || ""),
-          parsed: null
+          url: reqUrl,
+          finalUrl: finalUrl,
+          ts: Date.now()
         };
+        entry.html = html;
+        entry.finalUrl = finalUrl;
         entry.settled = true;
         entry.result = result;
-        if (useCache && cache.get(key) === entry) {
-          entry.parseIdleId = scheduleIdle(function () {
-            entry.parseIdleId = null;
-            if (cache.get(key) !== entry) return;
-            parseFetchedResult(result);
-          });
-        }
         return result;
       });
     }).catch(function () {
@@ -3481,6 +3591,7 @@
     });
     entry.promise = promise;
     if (useCache) {
+      entry.expiryTimer = window.setTimeout(dropEntry, PREFETCH_TTL_MS);
       cache.set(key, entry);
     }
     return entry;
@@ -3757,7 +3868,6 @@
   function navigate(u, isPopstate, clickedLink) {
     var seq = ++navSeq;
     var key = cacheKey(u);
-    abortWarmup(key);
     if (restorePendingActive) {
       restorePendingActive();
       restorePendingActive = null;
@@ -3784,6 +3894,7 @@
 
     entry.promise.then(function (result) {
       if (navController === controller) navController = null;
+      if (cache.get(key) === entry) deleteCacheEntry(key);
       if (seq !== navSeq) {
         if (restoreActive) restoreActive();
         return;
@@ -3792,12 +3903,7 @@
         fallback(result && result.fallback ? result.fallback : u.href);
         return;
       }
-      if (entry.parseIdleId) {
-        cancelIdle(entry.parseIdleId);
-        entry.parseIdleId = null;
-      }
-      parseFetchedResult(result);
-      var parsed = result.parsed;
+      var parsed = parseFetchedHTML(result.html || "");
       var curSignedIn = isSignedIn();
       if (!parsed || !parsed.compatible || !parsed.doc || parsed.signedIn !== curSignedIn) {
         fallback(result.finalUrl || u.href);
@@ -3865,107 +3971,11 @@
     });
   }
 
-  function pumpWarmup(seq) {
-    if (!warmActive || seq !== warmSeq || !canWarm()) {
-      if (seq === warmSeq) abortWarmup(null);
-      return;
-    }
-    if (warmInFlight.size >= WARM_CONCURRENCY || warmQueue.length === 0) {
-      if (warmInFlight.size === 0 && warmQueue.length === 0) warmActive = false;
-      return;
-    }
-    var u = warmQueue.shift();
-    if (!u || !isEligiblePath(u.pathname) || isSignedOutWarmBlocked(u.pathname)) {
-      pumpWarmup(seq);
-      return;
-    }
-    var key = cacheKey(u);
-    if (key === currentPathSearch || (cache.has(key) && Date.now() - cache.get(key).ts <= PREFETCH_TTL_MS)) {
-      pumpWarmup(seq);
-      return;
-    }
-    var entry = fetchPage(u, true, { warm: true });
-    warmInFlight.set(key, entry);
-    entry.promise.then(function (result) {
-      if (warmInFlight.get(key) === entry) warmInFlight.delete(key);
-      if (seq !== warmSeq || !warmActive) return;
-      var curSignedIn = isSignedIn();
-      var authMismatch = false;
-      if (result && result.parsed) {
-        authMismatch = result.parsed.signedIn !== curSignedIn;
-      } else if (result && typeof result.html === "string") {
-        var headEnd = result.html.indexOf("</head>");
-        var headSlice = headEnd !== -1 ? result.html.slice(0, headEnd) : result.html.slice(0, 4096);
-        authMismatch = (headSlice.indexOf('<meta name="mixtape-csrf"') !== -1) !== curSignedIn;
-      }
-      if (!result || result.fallback || authMismatch) {
-        if (cache.get(key) === entry) deleteCacheEntry(key);
-        abortWarmup(null);
-        return;
-      }
-      if (warmQueue.length > 0 && !warmStaggerTimer) {
-        warmStaggerTimer = window.setTimeout(function () {
-          warmStaggerTimer = 0;
-          pumpWarmup(seq);
-        }, WARM_STAGGER_MS);
-      } else if (warmInFlight.size === 0 && warmQueue.length === 0) {
-        warmActive = false;
-      }
-    });
-    if (warmInFlight.size < WARM_CONCURRENCY && warmQueue.length > 0 && !warmStaggerTimer) {
-      warmStaggerTimer = window.setTimeout(function () {
-        warmStaggerTimer = 0;
-        pumpWarmup(seq);
-      }, WARM_STAGGER_MS);
-    }
-  }
-
-  function startIdleWarmup() {
-    if (!canWarm()) return;
-    var seen = Object.create(null);
-    seen[currentPathSearch] = true;
-    var urls = [];
-    document.querySelectorAll("#nav-rail a[href]").forEach(function (a) {
-      var u = eligibleLink(a);
-      if (!u) return;
-      if (isSignedOutWarmBlocked(u.pathname)) return;
-      var key = cacheKey(u);
-      if (seen[key]) return;
-      seen[key] = true;
-      if (cache.has(key) && Date.now() - cache.get(key).ts <= PREFETCH_TTL_MS) return;
-      urls.push(u);
-    });
-    if (urls.length === 0) return;
-    warmSeq++;
-    var seq = warmSeq;
-    warmActive = true;
-    warmQueue = urls;
-    pumpWarmup(seq);
-  }
-
-  function scheduleIdleWarmup() {
-    if (!canWarm()) return;
-    var seqAtSchedule = navSeq;
-    if (warmSettleTimer) window.clearTimeout(warmSettleTimer);
-    warmSettleTimer = window.setTimeout(function () {
-      warmSettleTimer = 0;
-      if (navSeq !== seqAtSchedule || !canWarm()) return;
-      warmIdleId = scheduleIdle(function () {
-        warmIdleId = null;
-        if (navSeq !== seqAtSchedule || !canWarm()) return;
-        startIdleWarmup();
-      });
-    }, WARM_SETTLE_MS);
-  }
-
-  if (document.readyState === "complete") scheduleIdleWarmup();
-  else window.addEventListener("load", scheduleIdleWarmup, { once: true });
-
   // Hover prefetch (debounced ~60ms) on same-origin eligible Hub links.
   document.addEventListener("pointerover", function (event) {
     if (event.pointerType === "touch") return;
     if (navigator.connection && navigator.connection.saveData) return;
-    if (!hasShell() || document.documentElement.hasAttribute("data-saving")) return;
+    if (!hasShell() || isWindowIdle() || document.documentElement.hasAttribute("data-saving")) return;
     var a = event.target && event.target.closest ? event.target.closest("a[href]") : null;
     if (!a || a === hoveredLink) return;
     if (hoverTimer) {
@@ -3977,7 +3987,7 @@
     if (!u || isSignedOutWarmBlocked(u.pathname) || cacheKey(u) === currentPathSearch) return;
     hoverTimer = window.setTimeout(function () {
       hoverTimer = 0;
-      if (hoveredLink === a && !document.documentElement.hasAttribute("data-saving")) {
+      if (hoveredLink === a && !isWindowIdle() && !document.documentElement.hasAttribute("data-saving")) {
         fetchPage(u, true);
       }
     }, HOVER_DEBOUNCE_MS);
@@ -4080,17 +4090,15 @@
       clearCache();
     }
   }, true);
-  if (window.MutationObserver) {
-    new MutationObserver(clearCache).observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["data-saving"]
-    });
-  }
+  onSavingChange(clearCache);
   document.addEventListener("visibilitychange", function () {
-    if (document.visibilityState !== "visible") abortWarmup(null);
+    if (document.hidden || document.visibilityState !== "visible") clearCache();
   });
-  window.addEventListener("pagehide", function () { abortWarmup(null); });
-  window.addEventListener("beforeunload", function () { abortWarmup(null); });
+  window.addEventListener("mixtape:window-idle", function (event) {
+    if (event && event.detail && event.detail.idle === true) clearCache();
+  });
+  window.addEventListener("pagehide", clearCache);
+  window.addEventListener("beforeunload", clearCache);
   document.addEventListener("mixtape:ui-event", function (event) {
     var detail = (event && event.detail) || {};
     var gen = typeof detail.gen === "number" && Number.isFinite(detail.gen) ? detail.gen : null;
