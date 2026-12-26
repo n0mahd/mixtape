@@ -1266,7 +1266,7 @@ func planProjectCheckouts(home string, present []harness.Layout, checkouts []Che
 			continue
 		}
 
-		ownSkills := skillsInWithManagedRoots(filepath.Join(co.Dir, filepath.FromSlash(projectOwnSkillsDir)), co.Dir, skillRoots, &plan.Conflicts, &plan.Typed)
+		ownSkills := skillsInWithManagedRoots(filepath.Join(co.Dir, filepath.FromSlash(projectOwnSkillsDir)), co.Dir, skillRoots, co.Covers, &plan.Conflicts, &plan.Typed)
 		dirDesired := make(map[string]map[string]string)
 		addWanted := func(relDir, name, src string) {
 			if _, ok := dirDesired[relDir]; !ok {

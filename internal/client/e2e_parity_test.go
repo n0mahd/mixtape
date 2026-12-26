@@ -12,6 +12,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/crypto"
+	"github.com/n0mahd/mixtape/internal/harness"
 )
 
 func TestHookMissingHereWordingAndSaidOnce(t *testing.T) {
@@ -512,7 +513,15 @@ func TestPlanProjectCheckoutsRejectsAdversarialSymlinksInAgentsSkills(t *testing
 		}
 	}
 
-	plan := PlanMachine(home, Desired{}, []string{paths.Sources, paths.BuiltinSkills}, []Checkout{{Name: "acme", Dir: acme}}, filepath.Dir(paths.State))
+	plan := PlanMachine(home, Desired{}, []string{paths.Sources, paths.BuiltinSkills}, []Checkout{{
+		Name: "acme",
+		Dir:  acme,
+		Tracked: []string{
+			".agents/skills/foreign-sk",
+			".agents/skills/mismatched-sk",
+			".agents/skills/traversal-sk",
+		},
+	}}, filepath.Dir(paths.State))
 	for _, tc := range cases {
 		wantSubstr := "skill " + tc.name + " skipped: external symlink"
 		foundConflict := false
@@ -535,5 +544,145 @@ func TestPlanProjectCheckoutsRejectsAdversarialSymlinksInAgentsSkills(t *testing
 		if !foundTyped {
 			t.Errorf("expected typed ProblemSkillSkipped(%q) with external symlink, got %+v", tc.name, plan.Typed)
 		}
+	}
+}
+
+func TestPlanProjectCheckoutsIgnoresUntrackedExternalSymlinksAndPreservesThem(t *testing.T) {
+	home := t.TempDir()
+	paths := NewPaths(home)
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	siblingTarget := filepath.Join(t.TempDir(), "sibling-repo", ".agents", "skills", "ext-skill")
+	if err := os.MkdirAll(siblingTarget, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(siblingTarget, "SKILL.md"), []byte("---\nname: ext-skill\ndescription: External\n---\n# ext\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	acme := filepath.Join(home, "Projects", "acme")
+	if err := os.MkdirAll(filepath.Join(acme, ".git", "info"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{".agents/skills", ".claude/skills"} {
+		dir := filepath.Join(acme, filepath.FromSlash(rel))
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(siblingTarget, filepath.Join(dir, "ext-skill")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Untracked external symlinks in both .agents/skills/ and .claude/skills/ produce
+	// 0 conflicts / 0 ProblemSkillSkipped and stay untouched on disk.
+	plan := PlanMachine(
+		home,
+		Desired{},
+		[]string{paths.Sources, paths.BuiltinSkills},
+		[]Checkout{{Name: "acme", Dir: acme, Tracked: []string{"README.md"}}},
+		filepath.Dir(paths.State),
+	)
+	if len(plan.Conflicts) != 0 || len(plan.Typed) != 0 {
+		t.Fatalf("expected 0 conflicts/typed for untracked external symlinks, got conflicts=%v typed=%+v", plan.Conflicts, plan.Typed)
+	}
+	res := ApplyPlan(plan, NewKeeper(paths.Replaced, home, 1700000020))
+	if res.Failed {
+		t.Fatalf("ApplyPlan failed: %v", res.Problems)
+	}
+	for _, rel := range []string{".agents/skills/ext-skill", ".claude/skills/ext-skill"} {
+		got, err := os.Readlink(filepath.Join(acme, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("expected external symlink %s preserved: %v", rel, err)
+		}
+		if got != siblingTarget {
+			t.Fatalf("%s -> %q, want %q", rel, got, siblingTarget)
+		}
+	}
+}
+
+func TestPlanProjectCheckoutsCleansDanglingManagedOnlyProjectsSymlinksOnDelete(t *testing.T) {
+	home := t.TempDir()
+	paths := NewPaths(home)
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	skillSrc := filepath.Join(paths.Sources, "knowledge", "skills", "retired-skill")
+	if err := os.MkdirAll(skillSrc, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillSrc, "SKILL.md"), []byte("---\nname: retired-skill\ndescription: Scoped\n---\n# retired\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	acme := filepath.Join(home, "Projects", "acme")
+	if err := os.MkdirAll(filepath.Join(acme, ".git", "info"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	managedRoots := []string{paths.Sources, paths.BuiltinSkills, paths.BuiltinT3Themes}
+	stateDir := filepath.Dir(paths.State)
+	checkouts := []Checkout{{Name: "acme", Dir: acme}}
+	onlyAcme := []kernel.Slug{"acme"}
+	desired := Desired{
+		Skills: []DesiredSkill{{
+			Name:      "retired-skill",
+			SourceDir: skillSrc,
+			Placement: catalog.Placement{OnlyProjects: &onlyAcme},
+		}},
+	}
+
+	// Pass 1: place managed only_projects symlinks and .git/info/exclude entries.
+	plan1 := PlanMachine(home, desired, managedRoots, checkouts, stateDir)
+	if len(plan1.Conflicts) != 0 || len(plan1.Typed) != 0 {
+		t.Fatalf("pass 1 unexpected conflicts=%v typed=%+v", plan1.Conflicts, plan1.Typed)
+	}
+	if res1 := ApplyPlan(plan1, NewKeeper(paths.Replaced, home, 1700000030)); res1.Failed {
+		t.Fatalf("pass 1 ApplyPlan failed: %v", res1.Problems)
+	}
+
+	// Delete the source skill directory so both project symlinks become dangling.
+	if err := os.RemoveAll(skillSrc); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{".agents/skills/retired-skill", ".claude/skills/retired-skill"} {
+		full := filepath.Join(acme, filepath.FromSlash(rel))
+		if _, err := os.Lstat(full); err != nil {
+			t.Fatalf("expected dangling symlink %s before cleanup: %v", rel, err)
+		}
+		if _, err := os.Stat(full); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be dangling, stat err=%v", rel, err)
+		}
+	}
+
+	// Pass 2: skill is gone from Desired — cleanly unlinks both dangling symlinks
+	// and removes the managed .git/info/exclude block with 0 conflicts / 0 typed problems.
+	plan2 := PlanMachine(home, Desired{}, managedRoots, checkouts, stateDir)
+	if len(plan2.Conflicts) != 0 || len(plan2.Typed) != 0 {
+		t.Fatalf("pass 2 unexpected conflicts=%v typed=%+v", plan2.Conflicts, plan2.Typed)
+	}
+	if res2 := ApplyPlan(plan2, NewKeeper(paths.Replaced, home, 1700000031)); res2.Failed {
+		t.Fatalf("pass 2 ApplyPlan failed: %v", res2.Problems)
+	}
+	for _, rel := range []string{".agents/skills/retired-skill", ".claude/skills/retired-skill"} {
+		if _, err := os.Lstat(filepath.Join(acme, filepath.FromSlash(rel))); !os.IsNotExist(err) {
+			t.Fatalf("expected dangling symlink %s removed, lstat err=%v", rel, err)
+		}
+	}
+	excludeRaw, err := os.ReadFile(filepath.Join(acme, ".git", "info", "exclude")) //nolint:gosec // test temp path
+	if err != nil {
+		t.Fatalf("read exclude: %v", err)
+	}
+	if strings.Contains(string(excludeRaw), "retired-skill") || strings.Contains(string(excludeRaw), harness.ExcludeBegin) {
+		t.Fatalf("expected exclude cleaned of retired-skill and empty managed block, got:\n%q", string(excludeRaw))
 	}
 }
