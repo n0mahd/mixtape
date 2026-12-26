@@ -97,6 +97,13 @@ type Desired struct {
 // skillsIn scans dir (inside repo) for skill folders, validating each with
 // store.InstallableFolder and reporting skipped skills with ProblemSkillSkipped.
 func skillsIn(dir, repo string, problems *[]string, typed *[]catalog.ReportedProblem) map[string]string {
+	return skillsInWithManagedRoots(dir, repo, nil, problems, typed)
+}
+
+// skillsInWithManagedRoots is skillsIn, additionally skipping symlinks that point
+// directly to a Mixtape-managed global skill source folder (<managedRoot>/<name>)
+// without loading them as project-owned skills or emitting external-symlink errors.
+func skillsInWithManagedRoots(dir, repo string, managedSkillRoots []string, problems *[]string, typed *[]catalog.ReportedProblem) map[string]string {
 	skip := func(name, text string) {
 		*problems = append(*problems, text)
 		*typed = append(*typed, catalog.ReportedProblem{
@@ -120,6 +127,9 @@ func skillsIn(dir, repo string, problems *[]string, typed *[]catalog.ReportedPro
 			continue
 		}
 		isLink := meta.Mode()&os.ModeSymlink != 0
+		if isLink && len(managedSkillRoots) > 0 && store.IsManagedSkillSymlink(dir, name, managedSkillRoots) {
+			continue
+		}
 		_, mdErr := os.Lstat(filepath.Join(path, "SKILL.md"))
 		hasEntry := mdErr == nil
 		if !isLink && (!meta.IsDir() || !hasEntry) {

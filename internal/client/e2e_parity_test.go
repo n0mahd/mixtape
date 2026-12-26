@@ -376,3 +376,164 @@ func TestPlanProjectCheckoutsRemovesEmptyExcludeBlockOnLastSkillRemoval(t *testi
 		t.Fatalf("expected empty managed block to be removed, got:\n%q", string(afterRemove))
 	}
 }
+
+func TestPlanProjectCheckoutsOnlyProjectsManagedSymlinksThreePass(t *testing.T) {
+	home := t.TempDir()
+	paths := NewPaths(home)
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	skillSrc := filepath.Join(paths.Sources, "knowledge", "skills", "scoped-skill")
+	if err := os.MkdirAll(skillSrc, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillSrc, "SKILL.md"), []byte("---\nname: scoped-skill\ndescription: Scoped\n---\n# scoped\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	acme := filepath.Join(home, "Projects", "acme")
+	if err := os.MkdirAll(filepath.Join(acme, ".git", "info"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	managedRoots := []string{paths.Sources, paths.BuiltinSkills, paths.BuiltinT3Themes}
+	stateDir := filepath.Dir(paths.State)
+	checkouts := []Checkout{{Name: "acme", Dir: acme}}
+	onlyAcme := []kernel.Slug{"acme"}
+	desired := Desired{
+		Skills: []DesiredSkill{{
+			Name:      "scoped-skill",
+			SourceDir: skillSrc,
+			Placement: catalog.Placement{OnlyProjects: &onlyAcme},
+		}},
+	}
+
+	// Pass 1: places .agents/skills/scoped-skill and .claude/skills/scoped-skill.
+	plan1 := PlanMachine(home, desired, managedRoots, checkouts, stateDir)
+	if len(plan1.Conflicts) != 0 || len(plan1.Typed) != 0 {
+		t.Fatalf("pass 1 unexpected conflicts=%v typed=%+v", plan1.Conflicts, plan1.Typed)
+	}
+	res1 := ApplyPlan(plan1, NewKeeper(paths.Replaced, home, 1700000010))
+	if res1.Failed {
+		t.Fatalf("pass 1 ApplyPlan failed: %v", res1.Problems)
+	}
+	for _, rel := range []string{".agents/skills/scoped-skill", ".claude/skills/scoped-skill"} {
+		got, err := os.Readlink(filepath.Join(acme, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("pass 1 expected symlink %s: %v", rel, err)
+		}
+		if got != skillSrc {
+			t.Fatalf("pass 1 %s -> %q, want %q", rel, got, skillSrc)
+		}
+	}
+
+	// Pass 2: idempotent — zero Conflicts / Typed (no external symlink) and both links stay.
+	plan2 := PlanMachine(home, desired, managedRoots, checkouts, stateDir)
+	if len(plan2.Conflicts) != 0 || len(plan2.Typed) != 0 {
+		t.Fatalf("pass 2 unexpected conflicts=%v typed=%+v", plan2.Conflicts, plan2.Typed)
+	}
+	res2 := ApplyPlan(plan2, NewKeeper(paths.Replaced, home, 1700000011))
+	if res2.Failed {
+		t.Fatalf("pass 2 ApplyPlan failed: %v", res2.Problems)
+	}
+	for _, rel := range []string{".agents/skills/scoped-skill", ".claude/skills/scoped-skill"} {
+		got, err := os.Readlink(filepath.Join(acme, filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatalf("pass 2 expected symlink %s preserved: %v", rel, err)
+		}
+		if got != skillSrc {
+			t.Fatalf("pass 2 %s -> %q, want %q", rel, got, skillSrc)
+		}
+	}
+
+	// Pass 3: remove project from only-projects — cleanly unlinks both without conflicts.
+	emptyOnly := []kernel.Slug{}
+	desired.Skills[0].Placement.OnlyProjects = &emptyOnly
+	plan3 := PlanMachine(home, desired, managedRoots, checkouts, stateDir)
+	if len(plan3.Conflicts) != 0 || len(plan3.Typed) != 0 {
+		t.Fatalf("pass 3 unexpected conflicts=%v typed=%+v", plan3.Conflicts, plan3.Typed)
+	}
+	res3 := ApplyPlan(plan3, NewKeeper(paths.Replaced, home, 1700000012))
+	if res3.Failed {
+		t.Fatalf("pass 3 ApplyPlan failed: %v", res3.Problems)
+	}
+	for _, rel := range []string{".agents/skills/scoped-skill", ".claude/skills/scoped-skill"} {
+		if _, err := os.Lstat(filepath.Join(acme, filepath.FromSlash(rel))); !os.IsNotExist(err) {
+			t.Fatalf("pass 3 expected %s unlinked, err=%v", rel, err)
+		}
+	}
+}
+
+func TestPlanProjectCheckoutsRejectsAdversarialSymlinksInAgentsSkills(t *testing.T) {
+	home := t.TempDir()
+	paths := NewPaths(home)
+	if err := os.MkdirAll(filepath.Join(home, ".claude"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed real target dirs so any symlink follow would otherwise look valid.
+	foreignTarget := filepath.Join(t.TempDir(), "foreign-sk")
+	otherSkill := filepath.Join(paths.Sources, "knowledge", "skills", "other-sk")
+	evilTarget := filepath.Join(paths.Sources, "knowledge", "evil")
+	for _, d := range []string{foreignTarget, otherSkill, evilTarget} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(d, "SKILL.md"), []byte("---\nname: test\ndescription: Test\n---\n# test\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	acme := filepath.Join(home, "Projects", "acme")
+	skillsDir := filepath.Join(acme, ".agents", "skills")
+	if err := os.MkdirAll(skillsDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(acme, ".git", "info"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name   string
+		target string
+	}{
+		{"foreign-sk", foreignTarget},
+		{"mismatched-sk", otherSkill},
+		{"traversal-sk", filepath.Join(paths.Sources, "knowledge", "skills") + "/../evil"},
+	}
+	for _, tc := range cases {
+		if err := os.Symlink(tc.target, filepath.Join(skillsDir, tc.name)); err != nil {
+			t.Fatalf("symlink %s: %v", tc.name, err)
+		}
+	}
+
+	plan := PlanMachine(home, Desired{}, []string{paths.Sources, paths.BuiltinSkills}, []Checkout{{Name: "acme", Dir: acme}}, filepath.Dir(paths.State))
+	for _, tc := range cases {
+		wantSubstr := "skill " + tc.name + " skipped: external symlink"
+		foundConflict := false
+		for _, c := range plan.Conflicts {
+			if strings.Contains(c, wantSubstr) {
+				foundConflict = true
+				break
+			}
+		}
+		if !foundConflict {
+			t.Errorf("expected conflict containing %q, got conflicts=%v", wantSubstr, plan.Conflicts)
+		}
+		foundTyped := false
+		for _, tp := range plan.Typed {
+			if sk, ok := tp.Kind.(catalog.ProblemSkillSkipped); ok && sk.Name == tc.name && strings.Contains(tp.Text, "external symlink") {
+				foundTyped = true
+				break
+			}
+		}
+		if !foundTyped {
+			t.Errorf("expected typed ProblemSkillSkipped(%q) with external symlink, got %+v", tc.name, plan.Typed)
+		}
+	}
+}

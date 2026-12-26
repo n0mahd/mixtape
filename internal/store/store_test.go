@@ -470,3 +470,397 @@ items = [
 		}
 	}
 }
+
+func TestLoadCatalogProjectManagedSymlinksAllowedAndAdversarialRejected(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	knowledge := filepath.Join(home, "Knowledge")
+	pub := filepath.Join(home, "Skills")
+	proj := filepath.Join(home, "Projects", "acme")
+	mxtpSources := filepath.Join(home, ".local", "share", "mixtape", "sources")
+
+	privSkill := filepath.Join(mxtpSources, "knowledge", "skills", "priv-only")
+	pubSkill := filepath.Join(mxtpSources, "public-skills", "pub-only")
+	otherSkill := filepath.Join(mxtpSources, "knowledge", "skills", "other-sk")
+	evilSkill := filepath.Join(mxtpSources, "knowledge", "evil")
+	foreignSkill := filepath.Join(tmp, "foreign-sk")
+	for _, dir := range []string{privSkill, pubSkill, otherSkill, evilSkill, foreignSkill} {
+		mustWriteTestFile(t, filepath.Join(dir, "SKILL.md"), "---\nname: sample\ndescription: Sample\n---\n# sample\n")
+	}
+
+	mustWriteTestFile(t, filepath.Join(knowledge, "AGENTS.md"), "# Global\n")
+	if err := os.MkdirAll(pub, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteTestFile(t, filepath.Join(proj, ".agents", "skills", "own-skill", "SKILL.md"),
+		"---\nname: own-skill\ndescription: Own skill\n---\n# own\n")
+
+	// Positive: Mixtape-managed symlinks in project .agents/skills/ to both
+	// sources/knowledge/skills/<name> and sources/public-skills/<name>.
+	if err := os.Symlink(privSkill, filepath.Join(proj, ".agents", "skills", "priv-only")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(pubSkill, filepath.Join(proj, ".agents", "skills", "pub-only")); err != nil {
+		t.Fatal(err)
+	}
+
+	srcs := Sources{
+		Home:         home,
+		Knowledge:    knowledge,
+		PublicSkills: pub,
+		Projects:     []Project{{Name: "acme", Root: proj}},
+	}
+	cat := LoadCatalog(srcs)
+	if len(cat.Problems) != 0 {
+		t.Fatalf("expected 0 problems for Mixtape-managed project symlinks, got %+v", cat.Problems)
+	}
+	var projSkillNames []string
+	for _, sk := range cat.Skills {
+		if sk.Home.Kind == catalog.SkillHomeProject {
+			projSkillNames = append(projSkillNames, sk.Name.String())
+		}
+	}
+	if !slices.Equal(projSkillNames, []string{"own-skill"}) {
+		t.Fatalf("project skills = %v, want [own-skill] (managed symlinks must not be loaded as project skills)", projSkillNames)
+	}
+
+	// Negative: symlinks in Knowledge store and foreign/mismatched/traversal symlinks in project .agents/skills/
+	// must all still emit "is a symlink; Mixtape doesn't follow links in the store".
+	if err := os.MkdirAll(filepath.Join(knowledge, "skills"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	negLinks := []struct {
+		link   string
+		target string
+		label  string
+	}{
+		{filepath.Join(knowledge, "skills", "kn-link"), privSkill, "Knowledge store symlink"},
+		{filepath.Join(proj, ".agents", "skills", "foreign-sk"), foreignSkill, "foreign project symlink"},
+		{filepath.Join(proj, ".agents", "skills", "mismatched-sk"), otherSkill, "mismatched-slug project symlink"},
+		{filepath.Join(proj, ".agents", "skills", "traversal-sk"), filepath.Join(mxtpSources, "knowledge", "skills") + "/../evil", "traversal project symlink"},
+	}
+	for _, tc := range negLinks {
+		if err := os.Symlink(tc.target, tc.link); err != nil {
+			t.Fatalf("symlink %s: %v", tc.label, err)
+		}
+	}
+
+	catNeg := LoadCatalog(srcs)
+	const wantMsg = "is a symlink; Mixtape doesn't follow links in the store"
+	for _, tc := range negLinks {
+		wantPath := srcs.Display(tc.link)
+		found := false
+		for _, p := range catNeg.Problems {
+			if p.Path == wantPath && p.Message == wantMsg {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("%s: expected problem (%q, %q), got %+v", tc.label, wantPath, wantMsg, catNeg.Problems)
+		}
+	}
+	for _, sk := range catNeg.Skills {
+		switch sk.Name.String() {
+		case "priv-only", "pub-only", "kn-link", "foreign-sk", "mismatched-sk", "traversal-sk":
+			t.Errorf("symlink %q must never be loaded into catalog.Skills", sk.Name)
+		}
+	}
+}
+
+func TestIsCleanSkillSymlinkTarget(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{name: "valid absolute", raw: "/tmp/home/.local/share/mixtape/sources/knowledge/skills/demo-skill", want: true},
+		{name: "valid relative", raw: "../../../.local/share/mixtape/sources/knowledge/skills/demo-skill", want: true},
+		{name: "empty", raw: "", want: false},
+		{name: "trailing slash", raw: "/tmp/skills/demo-skill/", want: false},
+		{name: "double slash", raw: "/tmp/skills//demo-skill", want: false},
+		{name: "backslash", raw: `/tmp/skills\demo-skill`, want: false},
+		{name: "newline control byte", raw: "/tmp/skills/demo\nskill", want: false},
+		{name: "tab control byte", raw: "/tmp/skills/demo\tskill", want: false},
+		{name: "unit separator 0x1f", raw: "/tmp/skills/demo\x1fskill", want: false},
+		{name: "delete 0x7f", raw: "/tmp/skills/demo\x7fskill", want: false},
+		{name: "nul byte 0x00", raw: "/tmp/skills/demo\x00skill", want: false},
+		{name: "abs mid-path dotdot", raw: "/tmp/skills/other/../demo-skill", want: false},
+		{name: "rel mid-path dotdot", raw: "../../../sources/other/../knowledge/skills/demo-skill", want: false},
+		{name: "abs dot segment", raw: "/tmp/skills/./demo-skill", want: false},
+		{name: "rel dot segment", raw: ".././skills/demo-skill", want: false},
+		{name: "only parent traversals", raw: "../../..", want: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isCleanSkillSymlinkTarget(tc.raw); got != tc.want {
+				t.Errorf("isCleanSkillSymlinkTarget(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsManagedSkillSymlink(t *testing.T) {
+	tmp := t.TempDir()
+	realBase := filepath.Join(tmp, "private", "var")
+	aliasBase := filepath.Join(tmp, "var")
+	if err := os.MkdirAll(realBase, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(realBase, aliasBase); err != nil {
+		t.Fatal(err)
+	}
+
+	realHome := filepath.Join(realBase, "home")
+	aliasHome := filepath.Join(aliasBase, "home")
+	realSources := filepath.Join(realHome, ".local", "share", "mixtape", "sources")
+	realPrivRoot := filepath.Join(realSources, "knowledge", "skills")
+	realPubRoot := filepath.Join(realSources, "public-skills")
+	aliasPrivRoot := filepath.Join(aliasHome, ".local", "share", "mixtape", "sources", "knowledge", "skills")
+
+	realScanDir := filepath.Join(realHome, "Projects", "acme", ".agents", "skills")
+	aliasScanDir := filepath.Join(aliasHome, "Projects", "acme", ".agents", "skills")
+	if err := os.MkdirAll(realScanDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create live skill targets and a foreign directory + indirection symlink.
+	for _, dir := range []string{
+		filepath.Join(realPrivRoot, "live-abs"),
+		filepath.Join(realPubRoot, "live-pub"),
+		filepath.Join(realPrivRoot, "live-rel"),
+		filepath.Join(realPrivRoot, "other-slug"),
+		filepath.Join(realPrivRoot, "deep-sk", "sub"),
+		filepath.Join(realBase, "foreign", "foreign-sk"),
+	} {
+		mustWriteTestFile(t, filepath.Join(dir, "SKILL.md"), "---\nname: sample\ndescription: Sample\n---\n")
+	}
+
+	// Indirection symlink outside skillRoots that points to a real managed skill.
+	// IsManagedSkillSymlink must never call EvalSymlinks on the target.
+	indirectDir := filepath.Join(realBase, "indirect")
+	if err := os.MkdirAll(indirectDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	indirectLink := filepath.Join(indirectDir, "live-abs")
+	if err := os.Symlink(filepath.Join(realPrivRoot, "live-abs"), indirectLink); err != nil {
+		t.Fatal(err)
+	}
+
+	// Create a second home whose entire sources/ tree will be removed to simulate
+	// broken/retired managed symlinks with a missing root directory on disk.
+	retiredRealHome := filepath.Join(realBase, "retired-home")
+	retiredAliasHome := filepath.Join(aliasBase, "retired-home")
+	retiredRealRoot := filepath.Join(retiredRealHome, ".local", "share", "mixtape", "sources", "knowledge", "skills")
+	retiredAliasRoot := filepath.Join(retiredAliasHome, ".local", "share", "mixtape", "sources", "knowledge", "skills")
+	retiredRealScan := filepath.Join(retiredRealHome, "Projects", "acme", ".agents", "skills")
+	retiredAliasScan := filepath.Join(retiredAliasHome, "Projects", "acme", ".agents", "skills")
+	if err := os.MkdirAll(retiredRealScan, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	roots := []string{realPrivRoot, realPubRoot}
+	aliasRoots := []string{aliasPrivRoot}
+	retiredRealRoots := []string{retiredRealRoot}
+	retiredAliasRoots := []string{retiredAliasRoot}
+
+	tests := []struct {
+		name      string
+		scanDir   string
+		entryName string
+		target    string
+		roots     []string
+		want      bool
+	}{
+		{
+			name:      "live absolute private managed symlink",
+			scanDir:   realScanDir,
+			entryName: "live-abs",
+			target:    filepath.Join(realPrivRoot, "live-abs"),
+			roots:     roots,
+			want:      true,
+		},
+		{
+			name:      "live absolute public managed symlink",
+			scanDir:   realScanDir,
+			entryName: "live-pub",
+			target:    filepath.Join(realPubRoot, "live-pub"),
+			roots:     roots,
+			want:      true,
+		},
+		{
+			name:      "relative managed symlink",
+			scanDir:   realScanDir,
+			entryName: "live-rel",
+			target:    "../../../../.local/share/mixtape/sources/knowledge/skills/live-rel",
+			roots:     roots,
+			want:      true,
+		},
+		{
+			name:      "broken retired managed symlink with existing root",
+			scanDir:   realScanDir,
+			entryName: "retired-sk",
+			target:    filepath.Join(realPrivRoot, "retired-sk"),
+			roots:     roots,
+			want:      true,
+		},
+		{
+			name:      "broken retired managed symlink with removed sources root",
+			scanDir:   retiredRealScan,
+			entryName: "gone-sk",
+			target:    filepath.Join(retiredRealRoot, "gone-sk"),
+			roots:     retiredRealRoots,
+			want:      true,
+		},
+		{
+			name:      "symmetric alias scanDir with relative target and real root",
+			scanDir:   aliasScanDir,
+			entryName: "alias-rel",
+			target:    "../../../../.local/share/mixtape/sources/knowledge/skills/alias-rel",
+			roots:     roots,
+			want:      true,
+		},
+		{
+			name:      "symmetric alias root with real absolute target",
+			scanDir:   realScanDir,
+			entryName: "alias-abs",
+			target:    filepath.Join(realPrivRoot, "alias-abs"),
+			roots:     aliasRoots,
+			want:      true,
+		},
+		{
+			name:      "symmetric retired relative link via alias scanDir with missing sources root",
+			scanDir:   retiredAliasScan,
+			entryName: "retired-alias-rel",
+			target:    "../../../../.local/share/mixtape/sources/knowledge/skills/retired-alias-rel",
+			roots:     retiredRealRoots,
+			want:      true,
+		},
+		{
+			name:      "symmetric retired absolute link with alias root and missing sources root",
+			scanDir:   retiredRealScan,
+			entryName: "retired-alias-abs",
+			target:    filepath.Join(retiredRealRoot, "retired-alias-abs"),
+			roots:     retiredAliasRoots,
+			want:      true,
+		},
+		{
+			name:      "malformed trailing slash",
+			scanDir:   realScanDir,
+			entryName: "bad-trailing",
+			target:    filepath.Join(realPrivRoot, "bad-trailing") + "/",
+			roots:     roots,
+			want:      false,
+		},
+		{
+			name:      "malformed double slash",
+			scanDir:   realScanDir,
+			entryName: "bad-double",
+			target:    realPrivRoot + "//bad-double",
+			roots:     roots,
+			want:      false,
+		},
+		{
+			name:      "malformed backslash",
+			scanDir:   realScanDir,
+			entryName: "bad-backslash",
+			target:    realPrivRoot + `\bad-backslash`,
+			roots:     roots,
+			want:      false,
+		},
+		{
+			name:      "malformed newline control byte",
+			scanDir:   realScanDir,
+			entryName: "bad-nl",
+			target:    filepath.Join(realPrivRoot, "bad\nnl"),
+			roots:     roots,
+			want:      false,
+		},
+		{
+			name:      "malformed tab control byte",
+			scanDir:   realScanDir,
+			entryName: "bad-tab",
+			target:    filepath.Join(realPrivRoot, "bad\ttab"),
+			roots:     roots,
+			want:      false,
+		},
+		{
+			name:      "malformed 0x1f control byte",
+			scanDir:   realScanDir,
+			entryName: "bad-ctl",
+			target:    filepath.Join(realPrivRoot, "bad\x1fctl"),
+			roots:     roots,
+			want:      false,
+		},
+		{
+			name:      "malformed abs mid-path dotdot",
+			scanDir:   realScanDir,
+			entryName: "bad-abs-dotdot",
+			target:    realPrivRoot + "/../skills/bad-abs-dotdot",
+			roots:     roots,
+			want:      false,
+		},
+		{
+			name:      "malformed rel mid-path dotdot",
+			scanDir:   realScanDir,
+			entryName: "bad-rel-dotdot",
+			target:    "../../../../.local/share/mixtape/sources/knowledge/other/../skills/bad-rel-dotdot",
+			roots:     roots,
+			want:      false,
+		},
+		{
+			name:      "mismatched slug",
+			scanDir:   realScanDir,
+			entryName: "wrong-slug",
+			target:    filepath.Join(realPrivRoot, "other-slug"),
+			roots:     roots,
+			want:      false,
+		},
+		{
+			name:      "deeper subpath",
+			scanDir:   realScanDir,
+			entryName: "deep-sk",
+			target:    filepath.Join(realPrivRoot, "deep-sk", "sub"),
+			roots:     roots,
+			want:      false,
+		},
+		{
+			name:      "foreign symlink",
+			scanDir:   realScanDir,
+			entryName: "foreign-sk",
+			target:    filepath.Join(realBase, "foreign", "foreign-sk"),
+			roots:     roots,
+			want:      false,
+		},
+		{
+			name:      "indirection symlink pointing to managed skill rejected",
+			scanDir:   realScanDir,
+			entryName: "live-abs",
+			target:    indirectLink,
+			roots:     roots,
+			want:      false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			linkPath := filepath.Join(tc.scanDir, tc.entryName)
+			if err := os.Remove(linkPath); err != nil && !os.IsNotExist(err) {
+				t.Fatalf("remove stale link %s: %v", linkPath, err)
+			}
+			if err := os.Symlink(tc.target, linkPath); err != nil {
+				t.Fatalf("symlink %s -> %q: %v", linkPath, tc.target, err)
+			}
+			t.Cleanup(func() {
+				if err := os.Remove(linkPath); err != nil && !os.IsNotExist(err) {
+					t.Errorf("cleanup link %s: %v", linkPath, err)
+				}
+			})
+
+			if got := IsManagedSkillSymlink(tc.scanDir, tc.entryName, tc.roots); got != tc.want {
+				t.Errorf("IsManagedSkillSymlink(%q, %q, %v) = %v, want %v (target=%q)",
+					tc.scanDir, tc.entryName, tc.roots, got, tc.want, tc.target)
+			}
+		})
+	}
+}
