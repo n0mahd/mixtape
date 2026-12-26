@@ -248,10 +248,14 @@ func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
 			Muted:    sk.Skipped != nil && *sk.Skipped != "",
 		})
 	}
+	skillsCount := 0
+	if c.query != "" || len(c.outside.Skills) > 0 {
+		skillsCount = len(rows)
+	}
 	s.Sections = append(s.Sections, coreui.Section{
 		ID:        "skills-list",
 		Title:     "Skills",
-		Count:     len(rows),
+		Count:     skillsCount,
 		Stripe:    "skills",
 		Rows:      rows,
 		EmptyText: "No skills match.",
@@ -421,6 +425,9 @@ func (c *buildContext) buildInstructionsRoute(normPath string, segs []string) (c
 	if len(segs) == 1 {
 		return c.buildInstructionsList(normPath), nil
 	}
+	if len(segs) == 2 && segs[1] == "new" {
+		return c.buildInstructionNewForm(normPath), nil
+	}
 	if len(segs) >= 3 {
 		scopeKey, fileName := segs[1], segs[2]
 		inst, found := c.findInstruction(scopeKey, fileName)
@@ -453,9 +460,37 @@ func (c *buildContext) findInstruction(scopeKey, fileName string) (catalog.Instr
 	return catalog.InstructionFile{}, false
 }
 
+func instructionSubtitle(inst catalog.InstructionFile, scKey string) string {
+	if p := strings.TrimSpace(inst.Path); p != "" && p != inst.FileName && p != scKey {
+		return p
+	}
+	for _, line := range strings.Split(string(inst.Body.Raw()), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || trimmed == "---" {
+			continue
+		}
+		trimmed = strings.TrimLeft(trimmed, "# ")
+		trimmed = strings.TrimSpace(trimmed)
+		if trimmed == "" || trimmed == scKey || trimmed == inst.FileName {
+			continue
+		}
+		runes := []rune(trimmed)
+		if len(runes) > 96 {
+			return string(runes[:95]) + "…"
+		}
+		return trimmed
+	}
+	return ""
+}
+
 func (c *buildContext) buildInstructionsList(normPath string) coreui.Screen {
 	s := c.baseScreen(normPath, "list", "Instructions", "instructions")
 	s.CountLabel = countLabel(len(c.cat.Instructions), "file", "files")
+	if c.live {
+		s.HeaderActions = []coreui.Action{
+			{ID: "new-instruction", Label: "New instruction", Kind: coreui.ActionNavigate, Route: "/instructions/new", Tone: coreui.ActionTonePrimary},
+		}
+	}
 
 	var rows []coreui.ListRow
 	for _, inst := range c.cat.Instructions {
@@ -471,16 +506,20 @@ func (c *buildContext) buildInstructionsList(normPath string) coreui.Screen {
 		rows = append(rows, coreui.ListRow{
 			ID:       scKey + "/" + inst.FileName,
 			Title:    inst.FileName,
-			Subtitle: scKey,
+			Subtitle: instructionSubtitle(inst, scKey),
 			Stripe:   "instructions",
 			Badges:   badges,
 			Route:    route,
 		})
 	}
+	instCount := 0
+	if c.query != "" || len(c.outside.Instructions) > 0 {
+		instCount = len(rows)
+	}
 	s.Sections = append(s.Sections, coreui.Section{
 		ID:        "instructions-list",
 		Title:     "Instructions",
-		Count:     len(rows),
+		Count:     instCount,
 		Stripe:    "instructions",
 		Rows:      rows,
 		EmptyText: "No instruction files match.",
@@ -520,6 +559,42 @@ func (c *buildContext) buildInstructionsList(normPath string) coreui.Screen {
 			})
 		}
 	}
+	return s
+}
+
+func (c *buildContext) buildInstructionNewForm(normPath string) coreui.Screen {
+	s := c.baseScreen(normPath, "form", "New instruction", "instructions")
+	s.BackRoute = "/instructions"
+	scopeOpts := []coreui.FieldOption{{Value: "global", Label: "Global"}}
+	for _, p := range c.projects {
+		if slug := string(p.Project); slug != "" {
+			scopeOpts = append(scopeOpts, coreui.FieldOption{Value: slug, Label: slug})
+		}
+	}
+	s.Sections = append(s.Sections, coreui.Section{
+		ID:     "instruction-new-form",
+		Title:  "Create instruction",
+		Stripe: "instructions",
+		Form: &coreui.Form{
+			ID:                 "create-instruction",
+			Title:              "New instruction",
+			SubmitLabel:        "Create instruction",
+			RequiresEditUnlock: true,
+			Action: coreui.Action{
+				ID:                 "create_instruction",
+				Label:              "Create instruction",
+				Kind:               coreui.ActionMutate,
+				Target:             "global",
+				Tone:               coreui.ActionTonePrimary,
+				RequiresEditUnlock: true,
+			},
+			Fields: []coreui.Field{
+				{Name: "scope", Label: "Scope", Kind: coreui.FieldSelect, Value: "global", Options: scopeOpts},
+				{Name: "file", Label: "File name", Kind: coreui.FieldText, Value: "AGENTS.md", Placeholder: "AGENTS.md", Help: "Use AGENTS.md (global or project) or CLAUDE.md (project).", Required: true},
+				{Name: "body", Label: "Content", Kind: coreui.FieldCode, Placeholder: "# Instructions\n\n", Required: true},
+			},
+		},
+	})
 	return s
 }
 
@@ -581,6 +656,9 @@ func (c *buildContext) buildMemoryRoute(normPath string, segs []string) (coreui.
 	if len(segs) == 1 {
 		return c.buildMemoryList(normPath), nil
 	}
+	if len(segs) == 2 && segs[1] == "new" {
+		return c.buildMemoryNewForm(normPath), nil
+	}
 	if len(segs) == 2 && segs[1] == "proposals" {
 		return c.buildMemoryProposals(normPath), nil
 	}
@@ -612,9 +690,14 @@ func (c *buildContext) findMemory(name string) (catalog.MemoryPage, bool) {
 func (c *buildContext) buildMemoryList(normPath string) coreui.Screen {
 	s := c.baseScreen(normPath, "list", "Memory", "memory")
 	s.CountLabel = countLabel(len(c.cat.Memory), "note", "notes")
+	if c.live {
+		s.HeaderActions = []coreui.Action{
+			{ID: "new-memory", Label: "New note", Kind: coreui.ActionNavigate, Route: "/memory/new", Tone: coreui.ActionTonePrimary},
+		}
+	}
 	propCnt := c.waitingProposalCount()
 	s.Tabs = []coreui.Tab{
-		{ID: "notes", Label: "Notes", Route: "/memory", Count: len(c.cat.Memory), Active: true},
+		{ID: "notes", Label: "Notes", Route: "/memory", Active: true},
 		{ID: "proposals", Label: "Proposals", Route: "/memory/proposals", Count: propCnt},
 	}
 
@@ -640,10 +723,14 @@ func (c *buildContext) buildMemoryList(normPath string) coreui.Screen {
 			Route:    route,
 		})
 	}
+	memCount := 0
+	if c.query != "" || len(c.outside.ProjectNotes)+len(c.outside.StrayNotes) > 0 {
+		memCount = len(rows)
+	}
 	s.Sections = append(s.Sections, coreui.Section{
 		ID:        "memory-list",
 		Title:     "Memory notes",
-		Count:     len(rows),
+		Count:     memCount,
 		Stripe:    "memory",
 		Rows:      rows,
 		EmptyText: "No memory notes match.",
@@ -732,6 +819,34 @@ func (c *buildContext) buildMemoryProposals(normPath string) coreui.Screen {
 		Stripe:    "memory",
 		Rows:      rows,
 		EmptyText: "No proposals waiting.",
+	})
+	return s
+}
+
+func (c *buildContext) buildMemoryNewForm(normPath string) coreui.Screen {
+	s := c.baseScreen(normPath, "form", "New note", "memory")
+	s.BackRoute = "/memory"
+	s.Sections = append(s.Sections, coreui.Section{
+		ID:     "memory-new-form",
+		Title:  "Create memory note",
+		Stripe: "memory",
+		Form: &coreui.Form{
+			ID:                 "create-memory",
+			Title:              "New note",
+			SubmitLabel:        "Create note",
+			RequiresEditUnlock: true,
+			Action: coreui.Action{
+				ID:                 "create_memory",
+				Label:              "Create note",
+				Kind:               coreui.ActionMutate,
+				Tone:               coreui.ActionTonePrimary,
+				RequiresEditUnlock: true,
+			},
+			Fields: []coreui.Field{
+				{Name: "name", Label: "Name", Kind: coreui.FieldText, Placeholder: "my-note", Help: "Lowercase slug (letters, digits, hyphens).", Required: true},
+				{Name: "body", Label: "Content", Kind: coreui.FieldCode, Placeholder: "# Note title\n\n", Required: true},
+			},
+		},
 	})
 	return s
 }
@@ -838,7 +953,7 @@ func (c *buildContext) buildHooksList(normPath string) coreui.Screen {
 		nextVal := "true"
 		if hk.Manifest.Enabled {
 			stateLabel = "On"
-			stateTone = coreui.ToneLive
+			stateTone = coreui.ToneNeutral
 			toggleLabel = "Disable"
 			nextVal = "false"
 		}
@@ -866,10 +981,14 @@ func (c *buildContext) buildHooksList(normPath string) coreui.Screen {
 			Muted:      !hk.Manifest.Enabled,
 		})
 	}
+	hooksCount := 0
+	if c.query != "" || len(c.outside.Hooks) > 0 {
+		hooksCount = len(rows)
+	}
 	s.Sections = append(s.Sections, coreui.Section{
 		ID:        "hooks-list",
 		Title:     "Hooks",
-		Count:     len(rows),
+		Count:     hooksCount,
 		Stripe:    "hooks",
 		Rows:      rows,
 		EmptyText: "No hooks match.",

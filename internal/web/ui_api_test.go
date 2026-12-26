@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/board"
@@ -709,4 +710,96 @@ func TestUIActionREV290SecurityAndParityRegressions(t *testing.T) {
 		t.Fatalf("expected 404 on sync_resume when Delegation is nil, got %d", nilResumeCode)
 	}
 	env.state.Writer.Delegation = origDel
+}
+
+func TestUIActionCreateInstructionMemoryAndArtifactsEnable(t *testing.T) {
+	if webauth.UIEventsKeepalive != 15*time.Second {
+		t.Fatalf("UIEventsKeepalive = %v, want 15s", webauth.UIEventsKeepalive)
+	}
+
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	_, _, rawCSRF := env.doUIRequest(http.MethodGet, "/api/ui/csrf", "", true, false)
+	var cResp struct {
+		CSRF string `json:"csrf"`
+	}
+	if err := json.Unmarshal(rawCSRF, &cResp); err != nil {
+		t.Fatalf("unmarshal csrf: %v", err)
+	}
+	env.csrf = cResp.CSRF
+
+	// Lock editing first to verify passkey-unlock gate on create_instruction & create_memory.
+	env.doUIRequest(http.MethodPost, "/api/ui/action", `{"action":"lock_edit"}`, true, true)
+
+	for _, body := range []string{
+		`{"action":"create_instruction","payload":{"scope":"global","file":"AGENTS.md","body":"# Hi\n"}}`,
+		`{"action":"create_memory","payload":{"name":"demo-note","body":"# Demo\n"}}`,
+	} {
+		code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action", body, true, true)
+		if code != http.StatusForbidden || !strings.Contains(string(raw), "passkey_required") {
+			t.Fatalf("expected 403 passkey_required when locked, got %d: %s", code, raw)
+		}
+	}
+
+	// Unlock editing.
+	sessKey, ok := env.state.Writer.Auth.SessionKey(http.Header{"Cookie": []string{env.cookie}})
+	if !ok {
+		t.Fatalf("expected live session key")
+	}
+	env.state.Writer.Auth.MarkVerified(sessKey)
+
+	// create_instruction: secret rejected (409), invalid file rejected (400), valid AGENTS.md succeeds (200).
+	secCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"create_instruction","payload":{"scope":"global","file":"AGENTS.md","body":"token: ghp_1234567890abcdef1234567890abcdef1234\n"}}`,
+		true, true)
+	if secCode != http.StatusConflict {
+		t.Fatalf("expected 409 secret refusal on create_instruction, got %d", secCode)
+	}
+	badFileCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"create_instruction","payload":{"scope":"global","file":"../evil.md","body":"# Bad\n"}}`,
+		true, true)
+	if badFileCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid instruction file, got %d", badFileCode)
+	}
+	okInstCode, _, okInstRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"create_instruction","payload":{"scope":"global","file":"AGENTS.md","body":"# Global Rules\n"}}`,
+		true, true)
+	if okInstCode != http.StatusOK || !strings.Contains(string(okInstRaw), `"/instructions/global/AGENTS.md"`) {
+		t.Fatalf("expected 200 on create_instruction, got %d: %s", okInstCode, okInstRaw)
+	}
+
+	// create_memory: traversal rejected (400), secret rejected (409), valid note created (200) and updated via save_memory (200).
+	badMemCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"create_memory","payload":{"name":"../escape","body":"# Bad\n"}}`,
+		true, true)
+	if badMemCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on traversal memory name, got %d", badMemCode)
+	}
+	secMemCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"create_memory","payload":{"name":"leaky-note","body":"token: ghp_1234567890abcdef1234567890abcdef1234\n"}}`,
+		true, true)
+	if secMemCode != http.StatusConflict {
+		t.Fatalf("expected 409 secret refusal on create_memory, got %d", secMemCode)
+	}
+	okMemCode, _, okMemRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"create_memory","payload":{"name":"demo-note","body":"# Demo Note\n\nInitial.\n"}}`,
+		true, true)
+	if okMemCode != http.StatusOK || !strings.Contains(string(okMemRaw), `"/memory/demo-note"`) {
+		t.Fatalf("expected 200 on create_memory, got %d: %s", okMemCode, okMemRaw)
+	}
+	saveMemCode, _, saveMemRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"save_memory","target":"demo-note","payload":{"body":"# Demo Note\n\nUpdated.\n"}}`,
+		true, true)
+	if saveMemCode != http.StatusOK {
+		t.Fatalf("expected 200 on save_memory, got %d: %s", saveMemCode, saveMemRaw)
+	}
+
+	// settings_save with target="/artifacts" enables artifacts and redirects to /artifacts.
+	artCode, _, artRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"settings_save","target":"/artifacts","payload":{"artifacts":"true"}}`,
+		true, true)
+	if artCode != http.StatusOK || !strings.Contains(string(artRaw), `"/artifacts"`) {
+		t.Fatalf("expected 200 + redirect /artifacts on settings_save, got %d: %s", artCode, artRaw)
+	}
 }
