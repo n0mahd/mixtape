@@ -47,9 +47,7 @@
   }
 
   // Shared native Deep Hibernation unsaved-state contract (queried by T-171 before hibernating).
-  var pageDirty = false;
   window.__MIXTAPE_HAS_UNSAVED_STATE__ = function () {
-    if (pageDirty) return true;
     if (document.documentElement.hasAttribute("data-saving")) return true;
     if (typeof window.__MIXTAPE_BOARD_HAS_UNSAVED__ === "function") {
       try { if (window.__MIXTAPE_BOARD_HAS_UNSAVED__()) return true; } catch (_) {}
@@ -57,10 +55,10 @@
     if (document.querySelector('dialog[open], [data-signin-modal]:not([hidden]), [data-migrate-modal]:not([hidden]), [data-push-modal]:not([hidden]), [data-update-pop]:not([hidden])')) {
       return true;
     }
-    var fields = document.querySelectorAll('textarea, input, [contenteditable="true"]');
+    var fields = document.querySelectorAll('textarea, input, select, [contenteditable="true"]');
     for (var i = 0; i < fields.length; i++) {
       var el = fields[i];
-      if (el.closest && el.closest("form[data-live]")) continue;
+      if (el.closest && (el.closest("form[data-live]") || el.closest("form[data-optimistic]"))) continue;
       if (el.isContentEditable) {
         if (el.hasAttribute("data-dirty") || document.activeElement === el) return true;
         continue;
@@ -69,9 +67,20 @@
         if (el.value !== el.defaultValue) return true;
         continue;
       }
+      if (el.tagName === "SELECT") {
+        if (el.matches && el.matches("select[data-autosubmit]")) continue;
+        for (var j = 0; j < el.options.length; j++) {
+          if (el.options[j].selected !== el.options[j].defaultSelected) return true;
+        }
+        continue;
+      }
       if (el.tagName === "INPUT") {
         var t = (el.type || "text").toLowerCase();
-        if (t === "hidden" || t === "submit" || t === "button" || t === "reset" || t === "image" || t === "checkbox" || t === "radio") {
+        if (t === "hidden" || t === "submit" || t === "button" || t === "reset" || t === "image") {
+          continue;
+        }
+        if (t === "checkbox" || t === "radio") {
+          if (el.checked !== el.defaultChecked) return true;
           continue;
         }
         if (el.value !== el.defaultValue) return true;
@@ -1547,7 +1556,7 @@
     }
 
     function doReload() {
-      if (reloading || navigating || document.hidden || isBlocked()) {
+      if (reloading || navigating || document.hidden || isWindowIdle() || isBlocked()) {
         pendingRefresh = true;
         return;
       }
@@ -1562,7 +1571,7 @@
           cache: "no-store",
           redirect: "manual"
         }).then(function (res) {
-          if (res.ok && !navigating && !document.hidden && !isBlocked()) {
+          if (res.ok && !navigating && !document.hidden && !isWindowIdle() && !isBlocked()) {
             closeStream();
             window.location.reload();
           } else {
@@ -1570,6 +1579,8 @@
             if (res.status === 404 || res.status === 410) {
               currentGen = pendingGen;
               pendingRefresh = false;
+            } else if (res.ok && (document.hidden || isWindowIdle() || isBlocked())) {
+              pendingRefresh = true;
             }
           }
         }, function () {
@@ -1584,7 +1595,7 @@
 
     function scheduleRefresh() {
       if (reloading || navigating || document.hidden) return;
-      if (isBlocked()) {
+      if (isWindowIdle() || isBlocked()) {
         pendingRefresh = true;
         return;
       }
@@ -1606,7 +1617,9 @@
       }).then(function (res) {
         return res.ok ? res.text() : null;
       }).then(function (html) {
-        if (!html || navigating) return;
+        if (!html || navigating || document.hidden || isWindowIdle()) return;
+        var curPath = stripBasePath(window.location.pathname || "/");
+        if (curPath !== "/" && curPath !== "") return;
         var doc = new DOMParser().parseFromString(html, "text/html");
         doc.querySelectorAll("script").forEach(function (s) { s.remove(); });
         var curMain = document.getElementById("main");
@@ -1621,8 +1634,9 @@
             curBanner.remove();
           }
         }
-        var curNavBoard = document.querySelector('#nav-rail a[href="/board"]');
-        var nextNavBoard = doc.querySelector('#nav-rail a[href="/board"]');
+        var boardHref = BASE + "/board";
+        var curNavBoard = document.querySelector('#nav-rail a[href="' + boardHref + '"]');
+        var nextNavBoard = doc.querySelector('#nav-rail a[href="' + boardHref + '"]');
         if (curNavBoard && nextNavBoard) {
           var curBadge = curNavBoard.querySelector(".nav-badge");
           var nextBadge = nextNavBoard.querySelector(".nav-badge");
@@ -1823,7 +1837,6 @@
       if (el.closest && el.closest("form[data-live]")) return;
       if (el.matches && el.matches("select[data-autosubmit]")) return;
       dirty = true;
-      pageDirty = true;
       cancelReload();
     }
     document.addEventListener("input", onUserEdit, true);
@@ -1892,6 +1905,7 @@
         cancelReload();
         return;
       }
+      if (isWindowIdle()) return;
       var fromResume = wasHiddenOrBlurred;
       wasHiddenOrBlurred = false;
       retries = 0;
@@ -1900,7 +1914,7 @@
     });
 
     window.addEventListener("focus", function () {
-      if (document.hidden || authFailed || navigating) return;
+      if (document.hidden || isWindowIdle() || authFailed || navigating) return;
       var fromResume = wasHiddenOrBlurred;
       wasHiddenOrBlurred = false;
       if (!es && fromResume) {
@@ -1922,7 +1936,7 @@
     });
     window.addEventListener("pageshow", function (event) {
       navigating = false;
-      if (event.persisted && !document.hidden) {
+      if (event.persisted && !document.hidden && !isWindowIdle()) {
         retries = 0;
         connect(true);
       }
@@ -1948,7 +1962,6 @@
     document.addEventListener("mixtape:pjax", function (event) {
       var detail = (event && event.detail) || {};
       dirty = false;
-      pageDirty = false;
       pendingRefresh = false;
       cancelReload();
       loadedAt = Date.now();
@@ -2896,7 +2909,7 @@
           return;
         }
         setPopoverOpen(!popoverOpen, false);
-        renderPopover();
+        if (popoverOpen) renderPopover();
         return;
       }
 

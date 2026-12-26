@@ -8,7 +8,7 @@ import { test, expect } from "../../lib/owner.mjs";
 import { pairCode } from "../../lib/distribute.mjs";
 import { machine } from "../../lib/world.mjs";
 
-const PROOF_DIR = "/tmp/t-169-proof";
+const PROOF_DIR = process.env.MIXTAPE_PROOF_DIR || "";
 
 const PREVIEW_HTML = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><style>
@@ -191,7 +191,12 @@ test("topic=board SSE never reloads non-Board pages and refreshes Overview in pl
 });
 
 test("Work Board iframe dehydration, unsaved-state contract, <time data-ts-unix>, and visual proof", async ({ owner, world }) => {
-  fs.mkdirSync(PROOF_DIR, { recursive: true });
+  if (PROOF_DIR) fs.mkdirSync(PROOF_DIR, { recursive: true });
+  const snap = async (name) => {
+    if (PROOF_DIR) {
+      await owner.screenshot({ path: path.join(PROOF_DIR, name) });
+    }
+  };
 
   const paired = await pairMachine(owner, world, "t169-board-box");
   const nowSec = Math.floor(Date.now() / 1000);
@@ -359,8 +364,14 @@ test("Work Board iframe dehydration, unsaved-state contract, <time data-ts-unix>
   await owner.evaluate(() => document.documentElement.removeAttribute("data-saving"));
   expect(await owner.evaluate(() => window.__MIXTAPE_HAS_UNSAVED_STATE__())).toBe(false);
 
-  // Type a draft on Card 1 -> unsaved state becomes true.
+  // Type a draft on Card 1 -> unsaved state becomes true; clearing it returns false (non-sticky).
   const card1Ta = owner.locator('[data-need-card][data-need-id="need-1"] textarea.board-reply-input');
+  await card1Ta.fill("Temporary unsaved draft");
+  expect(await owner.evaluate(() => window.__MIXTAPE_HAS_UNSAVED_STATE__())).toBe(true);
+  await card1Ta.fill("");
+  expect(await owner.evaluate(() => window.__MIXTAPE_HAS_UNSAVED_STATE__())).toBe(false);
+
+  // Type a draft on Card 1 -> unsaved state becomes true across dehydration.
   await card1Ta.fill("Keep this draft safe across dehydration");
   expect(await owner.evaluate(() => window.__MIXTAPE_HAS_UNSAVED_STATE__())).toBe(true);
 
@@ -390,10 +401,10 @@ test("Work Board iframe dehydration, unsaved-state contract, <time data-ts-unix>
   // Clear draft for clean screenshots.
   await owner.locator('[data-need-card][data-need-id="need-1"] textarea.board-reply-input').fill("");
 
-  // 4. Visual proof screenshots (Dark + Light Work Board, Activity open/closed, Home, Agents).
+  // 4. Visual proof screenshots (opt-in via MIXTAPE_PROOF_DIR) + Activity drawer checks.
   await owner.evaluate(() => { document.documentElement.setAttribute("data-theme", "dark"); });
   await owner.waitForTimeout(150);
-  await owner.screenshot({ path: path.join(PROOF_DIR, "board-dark.png") });
+  await snap("board-dark.png");
 
   // Closed Activity drawer check: content-visibility: hidden.
   const closedCV = await owner.evaluate(() => {
@@ -401,29 +412,29 @@ test("Work Board iframe dehydration, unsaved-state contract, <time data-ts-unix>
     return d ? window.getComputedStyle(d).contentVisibility : "";
   });
   expect(closedCV).toBe("hidden");
-  await owner.screenshot({ path: path.join(PROOF_DIR, "board-activity-closed.png") });
+  await snap("board-activity-closed.png");
 
   // Open Activity drawer -> visible + screenshot.
   await owner.locator("[data-activity-trigger]").click();
   await expect(owner.locator("[data-activity-drawer]")).toHaveClass(/open/);
   await owner.waitForTimeout(250);
-  await owner.screenshot({ path: path.join(PROOF_DIR, "board-activity-open.png") });
+  await snap("board-activity-open.png");
   await owner.locator("[data-activity-close]").click();
   await expect(owner.locator("[data-activity-drawer]")).not.toHaveClass(/open/);
 
   // Light theme Work Board.
   await owner.evaluate(() => { document.documentElement.setAttribute("data-theme", "light"); });
   await owner.waitForTimeout(150);
-  await owner.screenshot({ path: path.join(PROOF_DIR, "board-light.png") });
+  await snap("board-light.png");
 
   // Home & Agents screenshots.
   await owner.goto("/");
   await owner.evaluate(() => { document.documentElement.setAttribute("data-theme", "dark"); });
   await owner.waitForTimeout(150);
-  await owner.screenshot({ path: path.join(PROOF_DIR, "home.png") });
+  await snap("home.png");
 
   await owner.goto("/agents");
   await owner.evaluate(() => { document.documentElement.setAttribute("data-theme", "dark"); });
   await owner.waitForTimeout(150);
-  await owner.screenshot({ path: path.join(PROOF_DIR, "agents.png") });
+  await snap("agents.png");
 });

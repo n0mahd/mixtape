@@ -4079,14 +4079,14 @@ div.board-embed {
   visibility: hidden;
   content-visibility: hidden;
   pointer-events: none;
-  transition: opacity 160ms ease, visibility 0s linear 160ms;
+  transition: opacity 160ms ease, visibility 0s linear 160ms, content-visibility 0s linear 160ms allow-discrete;
 }
 .board-drawer-backdrop.open {
   opacity: 1;
   visibility: visible;
   content-visibility: visible;
   pointer-events: auto;
-  transition: opacity 160ms ease, visibility 0s;
+  transition: opacity 160ms ease, visibility 0s, content-visibility 0s allow-discrete;
 }
 .board-activity-drawer {
   position: fixed;
@@ -4105,14 +4105,14 @@ div.board-embed {
   visibility: hidden;
   content-visibility: hidden;
   pointer-events: none;
-  transition: transform 200ms cubic-bezier(.2, .8, .2, 1), visibility 0s linear 200ms;
+  transition: transform 200ms cubic-bezier(.2, .8, .2, 1), visibility 0s linear 200ms, content-visibility 0s linear 200ms allow-discrete;
 }
 .board-activity-drawer.open {
   transform: translateX(0);
   visibility: visible;
   content-visibility: visible;
   pointer-events: auto;
-  transition: transform 200ms cubic-bezier(.2, .8, .2, 1), visibility 0s;
+  transition: transform 200ms cubic-bezier(.2, .8, .2, 1), visibility 0s, content-visibility 0s allow-discrete;
 }
 html:not(.js) .board-activity-drawer {
   position: static;
