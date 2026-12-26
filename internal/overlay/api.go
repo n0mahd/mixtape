@@ -16,7 +16,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -1554,15 +1556,120 @@ func tryFocusDesktopSocket(ctx context.Context, candidates []string, socketPath 
 	return false
 }
 
-func tryOpenDesktop(ctx context.Context, cfg DesktopOpenConfig, socketPath string, hasSocketPath, preferBrowserIfCold bool) string {
+var (
+	overlayWaylandDisplayRe    = regexp.MustCompile(`\A[A-Za-z0-9._-]{1,64}\z`)
+	overlayX11DisplayRe        = regexp.MustCompile(`\A:[0-9]{1,4}(\.[0-9]{1,3})?\z`)
+	overlayXDGCurrentDesktopRe = regexp.MustCompile(`\A[A-Za-z0-9:._-]{1,64}\z`)
+	overlayHyprlandSignatureRe = regexp.MustCompile(`\A[A-Za-z0-9._-]{1,128}\z`)
+
+	errNoGraphicalDisplay = errors.New("cannot launch Mixtape Desktop without a graphical display (WAYLAND_DISPLAY/DISPLAY unavailable); open Mixtape in your browser or start a desktop session")
+)
+
+func isValidOverlayDisplayEnvPair(key, val string) bool {
+	switch key {
+	case "WAYLAND_DISPLAY":
+		return val != "." && !strings.Contains(val, "..") && overlayWaylandDisplayRe.MatchString(val)
+	case "DISPLAY":
+		return overlayX11DisplayRe.MatchString(val)
+	case "XDG_SESSION_TYPE":
+		return val == "wayland" || val == "x11"
+	case "XDG_CURRENT_DESKTOP":
+		return overlayXDGCurrentDesktopRe.MatchString(val)
+	case "HYPRLAND_INSTANCE_SIGNATURE":
+		return val != "." && !strings.Contains(val, "..") && overlayHyprlandSignatureRe.MatchString(val)
+	default:
+		return false
+	}
+}
+
+func parseSystemdDisplayEnv(out string) map[string]string {
+	var parsed map[string]string
+	for line := range strings.SplitSeq(out, "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		k, v, ok := strings.Cut(line, "=")
+		if !ok || !isValidOverlayDisplayEnvPair(k, v) {
+			continue
+		}
+		if parsed == nil {
+			parsed = make(map[string]string, 5)
+		}
+		parsed[k] = v
+	}
+	return parsed
+}
+
+func querySystemdDisplayEnv(ctx context.Context) (string, error) {
+	qctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	//nolint:gosec // G204: fixed systemctl binary with static arguments, zero shell.
+	cmd := exec.CommandContext(qctx, "systemctl", "--user", "show-environment")
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+func envHasGraphicalDisplay(env []string) bool {
+	for _, entry := range env {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok || v == "" {
+			continue
+		}
+		if k == "WAYLAND_DISPLAY" || k == "DISPLAY" {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeOverlayDisplayEnv(baseEnv []string, extra map[string]string) []string {
+	if len(extra) == 0 {
+		return baseEnv
+	}
+	keys := make([]string, 0, len(extra))
+	for k := range extra {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	out := make([]string, len(baseEnv), len(baseEnv)+len(keys))
+	copy(out, baseEnv)
+	for _, k := range keys {
+		val := extra[k]
+		if !isValidOverlayDisplayEnvPair(k, val) {
+			continue
+		}
+		prefix := k + "="
+		replaced := false
+		hasNonEmpty := false
+		for i, entry := range out {
+			if !strings.HasPrefix(entry, prefix) {
+				continue
+			}
+			if entry[len(prefix):] != "" {
+				hasNonEmpty = true
+				break
+			}
+			out[i] = prefix + val
+			replaced = true
+		}
+		if !hasNonEmpty && !replaced {
+			out = append(out, prefix+val)
+		}
+	}
+	return out
+}
+
+func tryOpenDesktop(ctx context.Context, cfg DesktopOpenConfig, socketPath string, hasSocketPath, preferBrowserIfCold bool) (string, error) {
 	euid := os.Geteuid()
 	if hasSocketPath && euid >= 0 && euid <= int(^uint32(0)>>1) {
 		if tryFocusDesktopSocket(ctx, cfg.SocketCandidates, socketPath, uint32(euid)) {
-			return "focus"
+			return "focus", nil
 		}
 	}
 	if preferBrowserIfCold {
-		return ""
+		return "", nil
 	}
 	if runtime.GOOS == "darwin" {
 		for _, app := range cfg.BinaryCandidates {
@@ -1570,11 +1677,11 @@ func tryOpenDesktop(ctx context.Context, cfg DesktopOpenConfig, socketPath strin
 				//nolint:gosec // G204: launching validated Mixtape.app bundle path via /usr/bin/open.
 				cmd := exec.CommandContext(context.Background(), "/usr/bin/open", "-a", app)
 				if startAndReap(cmd) {
-					return "launch"
+					return "launch", nil
 				}
 			}
 		}
-		return ""
+		return "", nil
 	}
 	bin := ""
 	for _, cand := range cfg.BinaryCandidates {
@@ -1590,11 +1697,34 @@ func tryOpenDesktop(ctx context.Context, cfg DesktopOpenConfig, socketPath strin
 	}
 	if bin != "" {
 		//nolint:gosec // G204: launching verified mixtape-desktop binary.
-		if startAndReap(exec.CommandContext(context.Background(), bin)) {
-			return "launch"
+		cmd := exec.CommandContext(context.Background(), bin)
+		if runtime.GOOS == "linux" {
+			envFn := cfg.environFn
+			if envFn == nil {
+				envFn = os.Environ
+			}
+			launchEnv := envFn()
+			if !envHasGraphicalDisplay(launchEnv) {
+				showEnvFn := cfg.systemdShowEnvFn
+				if showEnvFn == nil {
+					showEnvFn = querySystemdDisplayEnv
+				}
+				if out, err := showEnvFn(ctx); err == nil {
+					if extra := parseSystemdDisplayEnv(out); len(extra) > 0 {
+						launchEnv = mergeOverlayDisplayEnv(launchEnv, extra)
+					}
+				}
+			}
+			if !envHasGraphicalDisplay(launchEnv) {
+				return "", errNoGraphicalDisplay
+			}
+			cmd.Env = launchEnv
+		}
+		if startAndReap(cmd) {
+			return "launch", nil
 		}
 	}
-	return ""
+	return "", nil
 }
 
 func startAndReap(cmd *exec.Cmd) bool {
@@ -1643,7 +1773,8 @@ func (s *State) handleOpenHub(w http.ResponseWriter, r *http.Request) {
 	if s.DesktopOpenOverride != nil {
 		cfg = *s.DesktopOpenOverride
 	}
-	if method := tryOpenDesktop(r.Context(), cfg, sockPath, hasSockPath, body.PreferBrowserIfCold); method != "" {
+	method, desktopErr := tryOpenDesktop(r.Context(), cfg, sockPath, hasSockPath, body.PreferBrowserIfCold)
+	if method != "" {
 		out := map[string]any{"opened": "desktop", "method": method}
 		if webURL != "" {
 			out["url"] = webURL
@@ -1652,13 +1783,21 @@ func (s *State) handleOpenHub(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if webURL == "" {
+		if desktopErr != nil {
+			writeJSONError(w, http.StatusServiceUnavailable, desktopErr.Error())
+			return
+		}
 		writeJSONError(w, http.StatusServiceUnavailable, "Mixtape hub URL is not configured on this machine.")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	out := map[string]any{
 		"opened": "web",
 		"url":    webURL,
-	})
+	}
+	if desktopErr != nil {
+		out["desktop_error"] = desktopErr.Error()
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 // ---------------------------------------------------------------- /board, /board/action, /board/preview*

@@ -11,13 +11,17 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"runtime"
 	"runtime/debug"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/n0mahd/mixtape/desktop/internal/control"
 	"github.com/n0mahd/mixtape/desktop/internal/ipc"
@@ -50,7 +54,11 @@ const (
 	postCeremonySettle        = 1500 * time.Millisecond
 	postPairPollInterval      = 500 * time.Millisecond
 	postCeremonyPollIntvl     = 250 * time.Millisecond
+	systemctlShowEnvTimeout   = 1 * time.Second
+	maxUIShutdownStderrBytes  = 4096
 )
+
+var waylandSocketNameRe = regexp.MustCompile(`\Awayland-[0-9A-Za-z._-]{1,56}\z`)
 
 // StartupPlanKind enumerates startup/reopen routing outcomes.
 type StartupPlanKind int
@@ -267,6 +275,7 @@ type Config struct {
 	UIBin             string
 	IPCDir            string
 	SocketPath        string
+	RuntimeDir        string
 	CookieDir         string
 	DarkMode          bool
 	AutoCloseTestMS   int
@@ -318,6 +327,13 @@ type Daemon struct {
 	activeOrigin   string
 	activeClientID string
 
+	displayEnvMu       sync.Mutex
+	displayEnv         map[string]string
+	systemctlShowEnvFn func(ctx context.Context) (string, error)
+	baseEnvFn          func() []string
+	stderrLogMu        sync.Mutex
+	stderrLog          io.Writer
+
 	statusMu           sync.Mutex
 	statusCache        Status
 	statusCacheAt      time.Time
@@ -355,6 +371,9 @@ func NewDaemon(cfg Config) *Daemon {
 		queryMxtpFn:            QueryMxtpContext,
 		queryHerdrFn:           QueryHerdrOverlayContext,
 		checkServicesFn:        CheckServicesContext,
+		systemctlShowEnvFn:     querySystemctlShowEnvironment,
+		baseEnvFn:              os.Environ,
+		stderrLog:              os.Stderr,
 	}
 	d.mxtpBinFn = func() string { return FindTool(d.cfg.Home, "mxtp") }
 	return d
@@ -820,6 +839,7 @@ func (d *Daemon) StartPollers(ctx context.Context) {
 
 // HandleControlCommand routes a startup argv or single-instance Unix socket command.
 func (d *Daemon) HandleControlCommand(cmd control.Command) {
+	d.mergeDisplayEnv(cmd.DisplayEnv)
 	switch cmd.Kind {
 	case control.KindOpen:
 		d.OpenHubPathOrDefault(cmd.Path)
@@ -1178,6 +1198,236 @@ func linuxUIEnvDefaults(baseEnv []string) []string {
 	return out
 }
 
+func (d *Daemon) mergeDisplayEnv(in map[string]string) {
+	valid := control.ValidateDisplayEnv(in)
+	if len(valid) == 0 {
+		return
+	}
+	d.displayEnvMu.Lock()
+	if d.displayEnv == nil {
+		d.displayEnv = make(map[string]string, len(valid))
+	}
+	for k, v := range valid {
+		d.displayEnv[k] = v
+	}
+	d.displayEnvMu.Unlock()
+}
+
+func (d *Daemon) displayEnvSnapshot() map[string]string {
+	d.displayEnvMu.Lock()
+	defer d.displayEnvMu.Unlock()
+	return control.ValidateDisplayEnv(d.displayEnv)
+}
+
+func querySystemctlShowEnvironment(ctx context.Context) (string, error) {
+	cmd := exec.CommandContext(ctx, "systemctl", "--user", "show-environment") // #nosec G204 -- fixed systemctl command, zero shell
+	out, err := cmd.Output()
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+func parseSystemctlDisplayEnv(out string) map[string]string {
+	if strings.TrimSpace(out) == "" {
+		return nil
+	}
+	return control.SanitizeDisplayEnv(strings.Split(out, "\n"))
+}
+
+func hasDisplayVar(env []string) bool {
+	for _, entry := range env {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok || v == "" {
+			continue
+		}
+		if k == "WAYLAND_DISPLAY" || k == "DISPLAY" {
+			return true
+		}
+	}
+	return false
+}
+
+func applyDisplayEnvEntries(env []string, entries map[string]string, onlyIfMissing bool) []string {
+	valid := control.ValidateDisplayEnv(entries)
+	if len(valid) == 0 {
+		return env
+	}
+	keys := make([]string, 0, len(valid))
+	for k := range valid {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	out := make([]string, len(env), len(env)+len(keys))
+	copy(out, env)
+
+	for _, k := range keys {
+		val := valid[k]
+		prefix := k + "="
+		replaced := false
+		hasNonEmpty := false
+		for i, entry := range out {
+			if !strings.HasPrefix(entry, prefix) {
+				continue
+			}
+			cur := entry[len(prefix):]
+			if onlyIfMissing && cur != "" {
+				hasNonEmpty = true
+				break
+			}
+			if !replaced {
+				out[i] = prefix + val
+				replaced = true
+			} else {
+				out[i] = ""
+			}
+		}
+		if hasNonEmpty {
+			continue
+		}
+		if !replaced {
+			out = append(out, prefix+val)
+		}
+	}
+	filtered := out[:0]
+	for _, entry := range out {
+		if entry != "" {
+			filtered = append(filtered, entry)
+		}
+	}
+	return filtered
+}
+
+func findWaylandSocket(runtimeDir string) string {
+	if runtimeDir == "" || !filepath.IsAbs(runtimeDir) {
+		return ""
+	}
+	entries, err := os.ReadDir(runtimeDir)
+	if err != nil {
+		return ""
+	}
+	myUID := uint32(os.Geteuid()) // #nosec G115
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.Contains(name, "..") || !waylandSocketNameRe.MatchString(name) {
+			continue
+		}
+		info, lstatErr := os.Lstat(filepath.Join(runtimeDir, name))
+		if lstatErr != nil || info.Mode()&os.ModeSymlink != 0 || info.Mode()&os.ModeSocket == 0 {
+			continue
+		}
+		st, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || st == nil || st.Uid != myUID {
+			continue
+		}
+		return name
+	}
+	return ""
+}
+
+func (d *Daemon) linuxChildEnv(baseEnv []string) []string {
+	env := linuxUIEnvDefaults(baseEnv)
+	if forwarded := d.displayEnvSnapshot(); len(forwarded) > 0 {
+		env = applyDisplayEnvEntries(env, forwarded, false)
+	}
+	if !hasDisplayVar(env) && d.systemctlShowEnvFn != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), systemctlShowEnvTimeout)
+		out, err := d.systemctlShowEnvFn(ctx)
+		cancel()
+		if err == nil {
+			if fromSystemd := parseSystemctlDisplayEnv(out); len(fromSystemd) > 0 {
+				env = applyDisplayEnvEntries(env, fromSystemd, true)
+			}
+		}
+	}
+	if !hasDisplayVar(env) {
+		runtimeDir := d.cfg.RuntimeDir
+		if runtimeDir == "" {
+			runtimeDir = os.Getenv("XDG_RUNTIME_DIR")
+		}
+		if sock := findWaylandSocket(runtimeDir); sock != "" {
+			env = applyDisplayEnvEntries(env, map[string]string{"WAYLAND_DISPLAY": sock}, true)
+		}
+	}
+	return env
+}
+
+type cappedTailBuffer struct {
+	mu        sync.Mutex
+	max       int
+	buf       []byte
+	truncated bool
+}
+
+func (b *cappedTailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.max <= 0 {
+		return len(p), nil
+	}
+	if len(p) >= b.max {
+		b.buf = append(b.buf[:0], p[len(p)-b.max:]...)
+		b.truncated = true
+		return len(p), nil
+	}
+	if len(b.buf)+len(p) > b.max {
+		drop := len(b.buf) + len(p) - b.max
+		copy(b.buf, b.buf[drop:])
+		b.buf = b.buf[:len(b.buf)-drop]
+		b.truncated = true
+	}
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+func (b *cappedTailBuffer) Snapshot() (string, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf), b.truncated
+}
+
+func sanitizeChildStderr(raw string, secrets []string) string {
+	cleaned := Clean(raw, secrets)
+	if cleaned == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(cleaned))
+	for _, r := range cleaned {
+		switch {
+		case r == '\n' || r == '\t':
+			b.WriteRune(r)
+		case r == '\r':
+			continue
+		case unicode.IsControl(r):
+			b.WriteByte(' ')
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func (d *Daemon) logChildExitError(waitErr error, rawStderr string, truncated bool, secrets []string) {
+	tail := sanitizeChildStderr(rawStderr, secrets)
+	d.stderrLogMu.Lock()
+	w := d.stderrLog
+	if w == nil {
+		w = os.Stderr
+	}
+	if tail != "" {
+		prefix := ""
+		if truncated {
+			prefix = "(truncated) "
+		}
+		_, _ = fmt.Fprintf(w, "mixtape-desktop: UI child exited with error (%v); stderr %s:\n%s\n", waitErr, prefix, tail)
+	} else {
+		_, _ = fmt.Fprintf(w, "mixtape-desktop: UI child exited with error (%v)\n", waitErr)
+	}
+	d.stderrLogMu.Unlock()
+}
+
 func (d *Daemon) launchChild(mode policy.WindowMode, hubOrigin, mainOrigin, initialURL, clientID, home string) {
 	if d.shuttingDown.Load() {
 		return
@@ -1244,11 +1494,18 @@ func (d *Daemon) launchChild(mode policy.WindowMode, hubOrigin, mainOrigin, init
 
 	cmd := exec.CommandContext(context.Background(), d.cfg.UIBin, "--bootstrap-fd", "3") // #nosec G204 -- configured mixtape-desktop-ui path
 	if runtime.GOOS == "linux" {
-		cmd.Env = linuxUIEnvDefaults(os.Environ())
+		baseEnv := os.Environ()
+		if d.baseEnvFn != nil {
+			baseEnv = d.baseEnvFn()
+		}
+		cmd.Env = d.linuxChildEnv(baseEnv)
 	}
+	cmd.Stdin = nil
 	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	stderrCap := &cappedTailBuffer{max: maxUIShutdownStderrBytes}
+	cmd.Stderr = stderrCap
 	cmd.ExtraFiles = []*os.File{rPipe}
+	childSecrets := []string{token, d.pairingSnapshot().TokenValue()}
 	if err := cmd.Start(); err != nil {
 		closeQuiet(rPipe)
 		closeQuiet(ipcSrv)
@@ -1266,9 +1523,10 @@ func (d *Daemon) launchChild(mode policy.WindowMode, hubOrigin, mainOrigin, init
 	d.childMu.Unlock()
 	d.TriggerTrayRefresh()
 
-	go func(child *exec.Cmd, srv *ipc.Server) {
+	go func(child *exec.Cmd, srv *ipc.Server, capBuf *cappedTailBuffer, secrets []string) {
 		if waitErr := child.Wait(); waitErr != nil {
-			_ = waitErr
+			rawStderr, truncated := capBuf.Snapshot()
+			d.logChildExitError(waitErr, rawStderr, truncated, secrets)
 		}
 		closeQuiet(srv)
 		d.childMu.Lock()
@@ -1283,7 +1541,7 @@ func (d *Daemon) launchChild(mode policy.WindowMode, hubOrigin, mainOrigin, init
 		d.rescheduleTrayPoller()
 		runtime.GC()
 		debug.FreeOSMemory()
-	}(cmd, ipcSrv)
+	}(cmd, ipcSrv, stderrCap, childSecrets)
 }
 
 // StopUI terminates any open UI child cleanly and waits for reaping.

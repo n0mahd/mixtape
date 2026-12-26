@@ -196,3 +196,152 @@ func TestControlServerRoundTripPermissionsAndSymlinkRefusal(t *testing.T) {
 		t.Error("Listen replaced regular file, want refusal")
 	}
 }
+
+func TestSanitizeAndValidateDisplayEnv(t *testing.T) {
+	rawEnv := []string{
+		"WAYLAND_DISPLAY=wayland-1",
+		"DISPLAY=:0.0",
+		"XDG_SESSION_TYPE=wayland",
+		"XDG_CURRENT_DESKTOP=Hyprland",
+		"HYPRLAND_INSTANCE_SIGNATURE=abc123_def.456-789",
+		// Forbidden / dangerous keys must never pass.
+		"LD_PRELOAD=/tmp/evil.so",
+		"LD_LIBRARY_PATH=/tmp/evil",
+		"PATH=/tmp/evil:/usr/bin",
+		"HOME=/tmp/evil",
+		"XDG_RUNTIME_DIR=/tmp/evil",
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/evil",
+		"XAUTHORITY=/tmp/evil",
+		"MALFORMED_ENTRY_WITHOUT_EQUALS",
+	}
+	got := SanitizeDisplayEnv(rawEnv)
+	want := map[string]string{
+		"WAYLAND_DISPLAY":             "wayland-1",
+		"DISPLAY":                     ":0.0",
+		"XDG_SESSION_TYPE":            "wayland",
+		"XDG_CURRENT_DESKTOP":         "Hyprland",
+		"HYPRLAND_INSTANCE_SIGNATURE": "abc123_def.456-789",
+	}
+	if len(got) != len(want) {
+		t.Fatalf("SanitizeDisplayEnv len = %d, want %d: %+v", len(got), len(want), got)
+	}
+	for k, wantV := range want {
+		if got[k] != wantV {
+			t.Errorf("SanitizeDisplayEnv[%s] = %q, want %q", k, got[k], wantV)
+		}
+	}
+
+	// X11 session type and multi-colon desktop names are valid.
+	x11 := ValidateDisplayEnv(map[string]string{
+		"DISPLAY":             ":10",
+		"XDG_SESSION_TYPE":    "x11",
+		"XDG_CURRENT_DESKTOP": "ubuntu:GNOME",
+	})
+	if x11["DISPLAY"] != ":10" || x11["XDG_SESSION_TYPE"] != "x11" || x11["XDG_CURRENT_DESKTOP"] != "ubuntu:GNOME" {
+		t.Fatalf("unexpected valid x11 env: %+v", x11)
+	}
+
+	// Invalid values and dangerous keys must all be rejected.
+	bad := ValidateDisplayEnv(map[string]string{
+		"LD_PRELOAD":                  "/lib/evil.so",
+		"PATH":                        "/tmp",
+		"XDG_RUNTIME_DIR":             "/run/user/0",
+		"WAYLAND_DISPLAY":             "../wayland-1",
+		"DISPLAY":                     "host:0",
+		"XDG_SESSION_TYPE":            "tty",
+		"XDG_CURRENT_DESKTOP":         "Hyprland;rm -rf /",
+		"HYPRLAND_INSTANCE_SIGNATURE": "bad..sig",
+	})
+	if len(bad) != 0 {
+		t.Errorf("ValidateDisplayEnv accepted bad entries: %+v", bad)
+	}
+
+	// Edge-case rejections per key.
+	badCases := [][2]string{
+		{"WAYLAND_DISPLAY", "."},
+		{"WAYLAND_DISPLAY", ".."},
+		{"WAYLAND_DISPLAY", "a..b"},
+		{"WAYLAND_DISPLAY", "sub/wayland-0"},
+		{"WAYLAND_DISPLAY", "wayland-0\nEVIL=1"},
+		{"WAYLAND_DISPLAY", "wayland-0\x00"},
+		{"WAYLAND_DISPLAY", strings.Repeat("a", 65)},
+		{"DISPLAY", "evil:0;rm"},
+		{"DISPLAY", ":0;rm"},
+		{"DISPLAY", ":12345"},
+		{"DISPLAY", ":0.1234"},
+		{"DISPLAY", ""},
+		{"XDG_SESSION_TYPE", "WAYLAND"},
+		{"XDG_CURRENT_DESKTOP", strings.Repeat("a", 65)},
+		{"XDG_CURRENT_DESKTOP", "a/b"},
+		{"HYPRLAND_INSTANCE_SIGNATURE", "."},
+		{"HYPRLAND_INSTANCE_SIGNATURE", ".."},
+		{"HYPRLAND_INSTANCE_SIGNATURE", "a/b"},
+		{"HYPRLAND_INSTANCE_SIGNATURE", strings.Repeat("a", 129)},
+	}
+	for _, tc := range badCases {
+		if out := ValidateDisplayEnv(map[string]string{tc[0]: tc[1]}); len(out) != 0 {
+			t.Errorf("ValidateDisplayEnv(%s=%q) = %+v, want empty", tc[0], tc[1], out)
+		}
+	}
+}
+
+func TestControlServerDisplayEnvRoundTripAndWireValidation(t *testing.T) {
+	tmp := shortTempDir(t)
+	sockPath := filepath.Join(tmp, "rt", "mixtape-desktop.sock")
+
+	received := make(chan Command, 4)
+	srv, err := Listen(sockPath, func(cmd Command) {
+		received <- cmd
+	})
+	if err != nil {
+		t.Fatalf("Listen failed: %v", err)
+	}
+	defer closeQuiet(srv)
+
+	if !TryActivate(sockPath, Command{
+		Kind: KindOpen,
+		Path: "/_desktop/this-machine",
+		DisplayEnv: map[string]string{
+			"WAYLAND_DISPLAY":  "wayland-2",
+			"XDG_SESSION_TYPE": "wayland",
+			"LD_PRELOAD":       "/tmp/evil.so",
+		},
+	}) {
+		t.Fatal("TryActivate(open with display_env) returned false")
+	}
+	select {
+	case got := <-received:
+		if got.Kind != KindOpen || got.Path != "/_desktop/this-machine" {
+			t.Fatalf("unexpected cmd: %+v", got)
+		}
+		if got.DisplayEnv["WAYLAND_DISPLAY"] != "wayland-2" || got.DisplayEnv["XDG_SESSION_TYPE"] != "wayland" {
+			t.Fatalf("unexpected display env: %+v", got.DisplayEnv)
+		}
+		if _, leaked := got.DisplayEnv["LD_PRELOAD"]; leaked {
+			t.Fatalf("LD_PRELOAD leaked through wire: %+v", got.DisplayEnv)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timeout waiting for display_env open command")
+	}
+
+	// Raw JSON wire with untrusted display_env must strip disallowed keys/values.
+	cmd, err := ParseCommand(`{"kind":"open","path":"/","display_env":{"WAYLAND_DISPLAY":"wayland-1","LD_PRELOAD":"/evil.so","DISPLAY":"host:0"}}` + "\n")
+	if err != nil {
+		t.Fatalf("ParseCommand(json) failed: %v", err)
+	}
+	if len(cmd.DisplayEnv) != 1 || cmd.DisplayEnv["WAYLAND_DISPLAY"] != "wayland-1" {
+		t.Fatalf("ParseCommand(json) DisplayEnv = %+v, want only WAYLAND_DISPLAY=wayland-1", cmd.DisplayEnv)
+	}
+
+	// Unknown JSON fields and trailing data must be rejected.
+	for _, badJSON := range []string{
+		`{"kind":"open","path":"/","unknown":1}` + "\n",
+		`{"kind":"open","path":"/"} {"extra":1}` + "\n",
+		`{"kind":"exec","path":"/"}` + "\n",
+		`{"kind":"open","path":"/../etc/passwd"}` + "\n",
+	} {
+		if _, err := ParseCommand(badJSON); err == nil {
+			t.Errorf("ParseCommand(%q) succeeded, want error", badJSON)
+		}
+	}
+}

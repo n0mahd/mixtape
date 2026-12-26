@@ -3,17 +3,22 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/n0mahd/mixtape/desktop/internal/control"
 	"github.com/n0mahd/mixtape/desktop/internal/ipc"
 	"github.com/n0mahd/mixtape/desktop/internal/passkey"
 	"github.com/n0mahd/mixtape/desktop/internal/policy"
@@ -1150,3 +1155,216 @@ func TestDaemonTrayDedupAndSyntheticPromptOrigin(t *testing.T) {
 		t.Fatalf("duplicate RefreshTray produced %d updates, want 1", got)
 	}
 }
+
+func envSliceToMap(env []string) map[string]string {
+	out := make(map[string]string, len(env))
+	for _, entry := range env {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func TestDaemonDisplayEnvForwardingAndStaleOverride(t *testing.T) {
+	d := NewDaemon(Config{Home: t.TempDir()})
+	d.systemctlShowEnvFn = func(context.Context) (string, error) {
+		return "", errors.New("systemctl disabled in test")
+	}
+	defer d.Shutdown()
+
+	// 1. Headless daemon receives forwarded display_env (with malicious keys that must be stripped).
+	d.mergeDisplayEnv(map[string]string{
+		"WAYLAND_DISPLAY":  "wayland-1",
+		"XDG_SESSION_TYPE": "wayland",
+		"LD_PRELOAD":       "/tmp/evil.so",
+		"PATH":             "/tmp/evil",
+	})
+	headlessEnv := []string{"HOME=/home/test", "PATH=/usr/bin"}
+	got := envSliceToMap(d.linuxChildEnv(headlessEnv))
+	if got["WAYLAND_DISPLAY"] != "wayland-1" {
+		t.Fatalf("WAYLAND_DISPLAY = %q, want wayland-1", got["WAYLAND_DISPLAY"])
+	}
+	if got["XDG_SESSION_TYPE"] != "wayland" {
+		t.Fatalf("XDG_SESSION_TYPE = %q, want wayland", got["XDG_SESSION_TYPE"])
+	}
+	if got["PATH"] != "/usr/bin" {
+		t.Fatalf("PATH was overwritten: %q", got["PATH"])
+	}
+	if _, ok := got["LD_PRELOAD"]; ok {
+		t.Fatalf("LD_PRELOAD leaked into child env")
+	}
+
+	// 2. Wayland compositor restart updates stale WAYLAND_DISPLAY=wayland-1 -> wayland-2.
+	d.mergeDisplayEnv(map[string]string{
+		"WAYLAND_DISPLAY":             "wayland-2",
+		"HYPRLAND_INSTANCE_SIGNATURE": "new_sig_2",
+	})
+	staleEnv := []string{
+		"HOME=/home/test",
+		"WAYLAND_DISPLAY=wayland-1",
+		"HYPRLAND_INSTANCE_SIGNATURE=old_sig_1",
+	}
+	updated := envSliceToMap(d.linuxChildEnv(staleEnv))
+	if updated["WAYLAND_DISPLAY"] != "wayland-2" {
+		t.Fatalf("stale WAYLAND_DISPLAY = %q, want wayland-2", updated["WAYLAND_DISPLAY"])
+	}
+	if updated["HYPRLAND_INSTANCE_SIGNATURE"] != "new_sig_2" {
+		t.Fatalf("stale HYPRLAND_INSTANCE_SIGNATURE = %q, want new_sig_2", updated["HYPRLAND_INSTANCE_SIGNATURE"])
+	}
+}
+
+func TestDaemonSystemctlAndWaylandSocketFallback(t *testing.T) {
+	// 1. systemctl parser allows only strict display vars.
+	parsed := parseSystemctlDisplayEnv(strings.Join([]string{
+		"WAYLAND_DISPLAY=wayland-1",
+		"DISPLAY=:0",
+		"XDG_SESSION_TYPE=wayland",
+		"XDG_CURRENT_DESKTOP=Hyprland",
+		"HYPRLAND_INSTANCE_SIGNATURE=sig123",
+		"LD_PRELOAD=/tmp/evil.so",
+		"PATH=/tmp/evil",
+		"XDG_RUNTIME_DIR=/tmp/evil",
+	}, "\n"))
+	if len(parsed) != 5 || parsed["WAYLAND_DISPLAY"] != "wayland-1" || parsed["DISPLAY"] != ":0" {
+		t.Fatalf("parseSystemctlDisplayEnv = %+v", parsed)
+	}
+	if _, ok := parsed["LD_PRELOAD"]; ok {
+		t.Fatalf("LD_PRELOAD leaked from systemctl parser")
+	}
+
+	// 2. Headless daemon recovers display vars from systemctl fallback.
+	dSys := NewDaemon(Config{Home: t.TempDir()})
+	dSys.systemctlShowEnvFn = func(context.Context) (string, error) {
+		return "WAYLAND_DISPLAY=wayland-7\nXDG_SESSION_TYPE=wayland\nLD_PRELOAD=/bad.so\n", nil
+	}
+	defer dSys.Shutdown()
+	gotSys := envSliceToMap(dSys.linuxChildEnv([]string{"HOME=/home/test"}))
+	if gotSys["WAYLAND_DISPLAY"] != "wayland-7" || gotSys["XDG_SESSION_TYPE"] != "wayland" {
+		t.Fatalf("systemctl fallback env = %+v", gotSys)
+	}
+	if _, ok := gotSys["LD_PRELOAD"]; ok {
+		t.Fatalf("LD_PRELOAD leaked via systemctl fallback")
+	}
+
+	// 3. Live wayland-0 Unix socket fallback in RuntimeDir (ignores symlinks & regular files).
+	rtDir, err := os.MkdirTemp("/tmp", "mt-rt-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(rtDir) })
+
+	// Create a regular file named wayland-00 (sorts before wayland-0) -> must be ignored.
+	if err := os.WriteFile(filepath.Join(rtDir, "wayland-00"), []byte("not a socket"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Create a real Unix socket at wayland-1 and a symlink wayland-0 -> wayland-1;
+	// symlink must be skipped and real socket wayland-1 must be picked.
+	realSock := filepath.Join(rtDir, "wayland-1")
+	ln, err := net.Listen("unix", realSock)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer func() { _ = ln.Close() }()
+	if err := os.Symlink(realSock, filepath.Join(rtDir, "wayland-0")); err != nil {
+		t.Fatal(err)
+	}
+
+	dSock := NewDaemon(Config{Home: t.TempDir(), RuntimeDir: rtDir})
+	dSock.systemctlShowEnvFn = func(context.Context) (string, error) {
+		return "", errors.New("unavailable")
+	}
+	defer dSock.Shutdown()
+
+	gotSock := envSliceToMap(dSock.linuxChildEnv([]string{"HOME=/home/test"}))
+	if gotSock["WAYLAND_DISPLAY"] != "wayland-1" {
+		t.Fatalf("socket fallback WAYLAND_DISPLAY = %q, want wayland-1", gotSock["WAYLAND_DISPLAY"])
+	}
+}
+
+func TestDaemonUIChildNonZeroExitLogsBoundedSanitizedStderr(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shell script test")
+	}
+	tmp, err := os.MkdirTemp("/tmp", "mt-ui-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(tmp) })
+
+	// Fake UI script prints > 6 KiB to stderr including a secret token and ANSI codes, then exits 42.
+	fakeSecret := "super-secret-pairing-token-9876543210"
+	fakeUI := filepath.Join(tmp, "fake-ui.sh")
+	script := "#!/bin/sh\n" +
+		"python3 -c 'import sys; sys.stderr.write(\"A\"*6000 + \"\\x1b[31mboom token=" + fakeSecret + "\\x1b[0m\\n\")' 2>&2 || " +
+		"{ printf '%6000s' '' | tr ' ' A >&2; printf '\\033[31mboom token=" + fakeSecret + "\\033[0m\\n' >&2; }\n" +
+		"exit 42\n"
+	if err := os.WriteFile(fakeUI, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// Write a pairing config containing fakeSecret so daemon's secret redaction includes it.
+	cfgDir := filepath.Join(tmp, ".config", "mixtape")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "client.toml"), []byte("hub = \"https://hub.example.ts.net:7443\"\nmachine = \"test-box\"\ntoken = \""+fakeSecret+"\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ipcDir := filepath.Join(tmp, "ipc")
+	if err := os.MkdirAll(ipcDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	var logMu sync.Mutex
+	var logBuf bytes.Buffer
+	d := NewDaemon(Config{
+		Home:   tmp,
+		UIBin:  fakeUI,
+		IPCDir: ipcDir,
+	})
+	d.baseEnvFn = func() []string { return []string{"PATH=" + os.Getenv("PATH"), "WAYLAND_DISPLAY=wayland-1"} }
+	d.stderrLog = writerFunc(func(p []byte) (int, error) {
+		logMu.Lock()
+		defer logMu.Unlock()
+		return logBuf.Write(p)
+	})
+	defer d.Shutdown()
+
+	d.HandleControlCommand(control.Command{Kind: control.KindOpen, Path: "/"})
+
+	deadline := time.Now().Add(5 * time.Second)
+	var logged string
+	for time.Now().Before(deadline) {
+		logMu.Lock()
+		logged = logBuf.String()
+		logMu.Unlock()
+		if strings.Contains(logged, "UI child exited with error") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !strings.Contains(logged, "UI child exited with error") {
+		t.Fatalf("expected non-zero UI child exit to be logged, got %q", logged)
+	}
+	if !strings.Contains(logged, "exit status 42") {
+		t.Errorf("expected exit status 42 in log, got %q", logged)
+	}
+	if !strings.Contains(logged, "(truncated)") {
+		t.Errorf("expected bounded truncation marker in log, got len=%d", len(logged))
+	}
+	if !strings.Contains(logged, "boom token=<redacted>") {
+		t.Errorf("expected sanitized stderr tail with redacted token, got %q", logged)
+	}
+	if strings.Contains(logged, fakeSecret) {
+		t.Errorf("secret leaked into daemon stderr log!")
+	}
+	if len(logged) > maxUIShutdownStderrBytes+512 {
+		t.Errorf("logged stderr exceeded 4 KiB bound: len=%d", len(logged))
+	}
+}
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
