@@ -1,0 +1,852 @@
+package nativeui
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/n0mahd/mixtape/desktop/internal/policy"
+	coreui "github.com/n0mahd/mixtape/internal/core/ui"
+)
+
+const (
+	maxHubJSONBytes = 4 * 1024 * 1024
+	maxSSELineBytes = 64 * 1024
+)
+
+// ErrSignInRequired indicates the Hub returned 401 sign_in_required.
+var ErrSignInRequired = errors.New("sign in with passkey required")
+
+// ErrHandoffExpired indicates a browser sign-in or confirmation hand-off expired (HTTP 410).
+var ErrHandoffExpired = errors.New("passkey hand-off expired")
+
+// PasskeyRequiredError indicates POST /api/ui/action returned 403 passkey_required.
+type PasskeyRequiredError struct {
+	Action   string `json:"action"`
+	Summary  string `json:"summary"`
+	FreshTap bool   `json:"fresh_tap"`
+}
+
+// Error implements error.
+func (e *PasskeyRequiredError) Error() string {
+	if e.Summary != "" {
+		return e.Summary
+	}
+	return "Passkey confirmation required."
+}
+
+// ActionRequest is sent to POST /api/ui/action.
+type ActionRequest struct {
+	Action  string            `json:"action"`
+	Target  string            `json:"target,omitempty"`
+	Grant   string            `json:"grant,omitempty"`
+	Payload map[string]string `json:"payload,omitempty"`
+	// SecretField, when non-empty, encodes SecretField: SecretBytes into payload
+	// directly in a wiped []byte buffer so secrets are never copied into Go strings.
+	SecretField string `json:"-"`
+	SecretBytes []byte `json:"-"`
+}
+
+// ActionResult is returned by POST /api/ui/action.
+type ActionResult struct {
+	OK       bool             `json:"ok"`
+	Message  string           `json:"message,omitempty"`
+	Redirect string           `json:"redirect,omitempty"`
+	Auth     coreui.AuthState `json:"auth"`
+	Data     map[string]any   `json:"data,omitempty"`
+}
+
+// AppHandoff holds the response from POST /auth/app/start.
+type AppHandoff struct {
+	Poll       string
+	ApproveURL string
+	Code       string
+}
+
+// AppConfirmStart holds the response from POST /auth/app/confirm/start.
+type AppConfirmStart struct {
+	Grant      string
+	Poll       string
+	ApproveURL string
+	Code       string
+}
+
+// HubClient talks directly to the paired Mixtape Hub over HTTPS using the
+// unified JSON Screen & Action API (/api/ui/screen, /api/ui/csrf, /api/ui/action,
+// /ui/events, /auth/app/*). Zero WebView, zero LocalOrigin split.
+type HubClient struct {
+	origin    string
+	userAgent string
+	store     *SessionStore
+	http      *http.Client
+	sseHTTP   *http.Client
+
+	mu     sync.RWMutex
+	cookie []byte
+	csrf   string
+}
+
+// NewHubClient creates a HubClient strictly bound to hubOrigin.
+func NewHubClient(hubOrigin, clientID string, store *SessionStore) (*HubClient, error) {
+	canon, ok := policy.ParseOriginString(hubOrigin)
+	if !ok {
+		return nil, fmt.Errorf("nativeui: invalid hub origin %q", hubOrigin)
+	}
+	checkRedirect := func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return errors.New("too many redirects")
+		}
+		if !policy.OnHub(req.URL, canon) {
+			return errors.New("refusing cross-origin redirect")
+		}
+		return nil
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConns = 4
+	tr.MaxIdleConnsPerHost = 2
+	tr.IdleConnTimeout = 60 * time.Second
+
+	c := &HubClient{
+		origin:    canon,
+		userAgent: policy.UserAgent(clientID),
+		store:     store,
+		http: &http.Client{
+			Timeout:       20 * time.Second,
+			Transport:     tr,
+			CheckRedirect: checkRedirect,
+		},
+		sseHTTP: &http.Client{
+			Timeout:       0, // streaming SSE controlled via ctx
+			Transport:     tr,
+			CheckRedirect: checkRedirect,
+		},
+	}
+	if store != nil {
+		if saved, err := store.Load(canon); err == nil && len(saved) > 0 {
+			c.cookie = saved
+		}
+	}
+	return c, nil
+}
+
+// Origin returns the canonical paired Hub origin.
+func (c *HubClient) Origin() string {
+	if c == nil {
+		return ""
+	}
+	return c.origin
+}
+
+// HasSession reports whether a session cookie is currently loaded.
+func (c *HubClient) HasSession() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.RLock()
+	has := len(c.cookie) > 0
+	c.mu.RUnlock()
+	return has
+}
+
+// ClearSession wipes the in-memory cookie and CSRF token and removes the persisted session.
+func (c *HubClient) ClearSession() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.cookie)
+	c.cookie = nil
+	c.csrf = ""
+	c.mu.Unlock()
+	if c.store != nil {
+		_ = c.store.Clear()
+	}
+}
+
+// Close wipes in-memory session bytes and closes idle HTTP connections.
+func (c *HubClient) Close() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	clear(c.cookie)
+	c.cookie = nil
+	c.csrf = ""
+	c.mu.Unlock()
+	if c.http != nil {
+		c.http.CloseIdleConnections()
+	}
+}
+
+func (c *HubClient) setCookieBytes(val []byte) {
+	if !isSafeCookieBytes(val) {
+		return
+	}
+	cp := make([]byte, len(val))
+	copy(cp, val)
+	c.mu.Lock()
+	clear(c.cookie)
+	c.cookie = cp
+	c.mu.Unlock()
+	if c.store != nil {
+		_ = c.store.Save(c.origin, cp)
+	}
+}
+
+func (c *HubClient) applyHeaders(req *http.Request, includeCSRF bool) {
+	req.Header.Set("User-Agent", c.userAgent)
+	req.Header.Set("Origin", c.origin)
+	req.Header.Set("Accept", "application/json")
+
+	c.mu.RLock()
+	if len(c.cookie) > 0 {
+		// Build cookie header without logging; net/http requires string header value.
+		hdr := make([]byte, 0, len(sessionCookieName)+1+len(c.cookie))
+		hdr = append(hdr, sessionCookieName...)
+		hdr = append(hdr, '=')
+		hdr = append(hdr, c.cookie...)
+		req.Header.Set("Cookie", string(hdr))
+		clear(hdr)
+	}
+	if includeCSRF && c.csrf != "" {
+		req.Header.Set("X-Mixtape-CSRF", c.csrf)
+	}
+	c.mu.RUnlock()
+}
+
+func (c *HubClient) captureResponseHeaders(resp *http.Response) {
+	if resp == nil {
+		return
+	}
+	if tok := strings.TrimSpace(resp.Header.Get("X-Mixtape-CSRF")); tok != "" {
+		c.mu.Lock()
+		c.csrf = tok
+		c.mu.Unlock()
+	}
+	for _, rawSetCookie := range resp.Header.Values("Set-Cookie") {
+		if val, ok := extractSessionCookieBytes(rawSetCookie); ok {
+			c.setCookieBytes(val)
+			clear(val)
+		}
+	}
+}
+
+func extractSessionCookieBytes(setCookieHeader string) ([]byte, bool) {
+	raw := []byte(setCookieHeader)
+	defer clear(raw)
+	prefix := []byte(sessionCookieName + "=")
+	if !bytes.HasPrefix(raw, prefix) {
+		return nil, false
+	}
+	rest := raw[len(prefix):]
+	if semi := bytes.IndexByte(rest, ';'); semi >= 0 {
+		rest = rest[:semi]
+	}
+	rest = bytes.TrimSpace(rest)
+	if len(rest) == 0 || !isSafeCookieBytes(rest) {
+		return nil, false
+	}
+	out := make([]byte, len(rest))
+	copy(out, rest)
+	return out, true
+}
+
+// FetchScreen fetches a live declarative coreui.Screen from GET /api/ui/screen.
+func (c *HubClient) FetchScreen(ctx context.Context, route string) (coreui.Screen, error) {
+	norm, ok := coreui.NormalizeRoute(route)
+	if !ok {
+		norm = "/"
+	}
+	pathPart := norm
+	extraQ := url.Values{}
+	if idx := strings.IndexByte(norm, '?'); idx >= 0 {
+		pathPart = norm[:idx]
+		rawQ := norm[idx+1:]
+		if hIdx := strings.IndexByte(rawQ, '#'); hIdx >= 0 {
+			rawQ = rawQ[:hIdx]
+		}
+		if parsed, err := url.ParseQuery(rawQ); err == nil {
+			extraQ = parsed
+		}
+	} else if hIdx := strings.IndexByte(pathPart, '#'); hIdx >= 0 {
+		pathPart = pathPart[:hIdx]
+	}
+
+	q := url.Values{}
+	q.Set("path", pathPart)
+	for _, k := range []string{"q", "tab", "thread"} {
+		if v := strings.TrimSpace(extraQ.Get(k)); v != "" {
+			q.Set(k, v)
+		}
+	}
+
+	endpoint := c.origin + "/api/ui/screen?" + q.Encode()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return coreui.Screen{}, err
+	}
+	c.applyHeaders(req, false)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return coreui.Screen{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	c.captureResponseHeaders(resp)
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHubJSONBytes))
+	if err != nil {
+		return coreui.Screen{}, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return coreui.Screen{}, ErrSignInRequired
+	}
+	if resp.StatusCode != http.StatusOK {
+		return coreui.Screen{}, parseHubError(resp.StatusCode, body)
+	}
+	var scr coreui.Screen
+	if err := json.Unmarshal(body, &scr); err != nil {
+		return coreui.Screen{}, fmt.Errorf("parse screen JSON: %w", err)
+	}
+	return scr, nil
+}
+
+// FetchCSRF retrieves a fresh masked CSRF token and AuthState from GET /api/ui/csrf.
+func (c *HubClient) FetchCSRF(ctx context.Context) (string, coreui.AuthState, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.origin+"/api/ui/csrf", nil)
+	if err != nil {
+		return "", coreui.AuthState{}, err
+	}
+	c.applyHeaders(req, false)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return "", coreui.AuthState{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	c.captureResponseHeaders(resp)
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxHubJSONBytes))
+	if err != nil {
+		return "", coreui.AuthState{}, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return "", coreui.AuthState{}, ErrSignInRequired
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", coreui.AuthState{}, parseHubError(resp.StatusCode, body)
+	}
+	var out struct {
+		CSRF string           `json:"csrf"`
+		Auth coreui.AuthState `json:"auth"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return "", coreui.AuthState{}, err
+	}
+	if out.CSRF != "" {
+		c.mu.Lock()
+		c.csrf = out.CSRF
+		c.mu.Unlock()
+	}
+	return out.CSRF, out.Auth, nil
+}
+
+func (c *HubClient) ensureCSRF(ctx context.Context) error {
+	c.mu.RLock()
+	has := c.csrf != ""
+	c.mu.RUnlock()
+	if has {
+		return nil
+	}
+	_, _, err := c.FetchCSRF(ctx)
+	return err
+}
+
+// PostAction executes a UI mutation against POST /api/ui/action with CSRF protection.
+// Returns *PasskeyRequiredError on 403 passkey_required and ErrSignInRequired on 401.
+func (c *HubClient) PostAction(ctx context.Context, act ActionRequest) (ActionResult, error) {
+	if err := c.ensureCSRF(ctx); err != nil {
+		return ActionResult{}, err
+	}
+	res, retryCSRF, err := c.postActionOnce(ctx, act)
+	if retryCSRF {
+		if _, _, csrfErr := c.FetchCSRF(ctx); csrfErr != nil {
+			return ActionResult{}, csrfErr
+		}
+		res, _, err = c.postActionOnce(ctx, act)
+	}
+	return res, err
+}
+
+func (c *HubClient) postActionOnce(ctx context.Context, act ActionRequest) (ActionResult, bool, error) {
+	bodyBytes, err := marshalActionRequestBytes(act)
+	if err != nil {
+		return ActionResult{}, false, err
+	}
+	defer clear(bodyBytes)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.origin+"/api/ui/action", bytes.NewReader(bodyBytes))
+	if err != nil {
+		return ActionResult{}, false, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	c.applyHeaders(req, true)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return ActionResult{}, false, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	c.captureResponseHeaders(resp)
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxHubJSONBytes))
+	if err != nil {
+		return ActionResult{}, false, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return ActionResult{}, false, ErrSignInRequired
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		var errBody struct {
+			Error    string `json:"error"`
+			Action   string `json:"action"`
+			Summary  string `json:"summary"`
+			FreshTap bool   `json:"fresh_tap"`
+		}
+		if json.Unmarshal(raw, &errBody) == nil {
+			switch errBody.Error {
+			case "invalid_csrf":
+				return ActionResult{}, true, errors.New("invalid_csrf")
+			case "passkey_required":
+				return ActionResult{}, false, &PasskeyRequiredError{
+					Action:   errBody.Action,
+					Summary:  errBody.Summary,
+					FreshTap: errBody.FreshTap,
+				}
+			}
+		}
+		return ActionResult{}, false, parseHubError(resp.StatusCode, raw)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return ActionResult{}, false, parseHubError(resp.StatusCode, raw)
+	}
+	var out ActionResult
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return ActionResult{}, false, fmt.Errorf("parse action response: %w", err)
+	}
+	return out, false, nil
+}
+
+// marshalActionRequestBytes encodes ActionRequest into a zeroable []byte buffer,
+// splicing SecretField: SecretBytes directly without converting SecretBytes into a Go string.
+func marshalActionRequestBytes(act ActionRequest) ([]byte, error) {
+	if act.SecretField == "" || len(act.SecretBytes) == 0 {
+		return json.Marshal(act)
+	}
+	payloadMap := make(map[string]json.RawMessage, len(act.Payload)+1)
+	for k, v := range act.Payload {
+		enc, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		payloadMap[k] = enc
+	}
+	secJSON := marshalJSONStringBytes(act.SecretBytes)
+	defer clear(secJSON)
+	payloadMap[act.SecretField] = json.RawMessage(secJSON)
+
+	wire := struct {
+		Action  string                     `json:"action"`
+		Target  string                     `json:"target,omitempty"`
+		Grant   string                     `json:"grant,omitempty"`
+		Payload map[string]json.RawMessage `json:"payload,omitempty"`
+	}{
+		Action:  act.Action,
+		Target:  act.Target,
+		Grant:   act.Grant,
+		Payload: payloadMap,
+	}
+	return json.Marshal(wire)
+}
+
+func marshalJSONStringBytes(b []byte) []byte {
+	const hexDigits = "0123456789abcdef"
+	out := make([]byte, 0, len(b)+8)
+	out = append(out, '"')
+	for _, c := range b {
+		switch c {
+		case '"':
+			out = append(out, '\\', '"')
+		case '\\':
+			out = append(out, '\\', '\\')
+		case '\b':
+			out = append(out, '\\', 'b')
+		case '\f':
+			out = append(out, '\\', 'f')
+		case '\n':
+			out = append(out, '\\', 'n')
+		case '\r':
+			out = append(out, '\\', 'r')
+		case '\t':
+			out = append(out, '\\', 't')
+		default:
+			if c < 0x20 {
+				out = append(out, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&0x0f])
+			} else {
+				out = append(out, c)
+			}
+		}
+	}
+	out = append(out, '"')
+	return out
+}
+
+// StartAppSignIn begins a browser passkey sign-in hand-off via POST /auth/app/start.
+// Strictly validates that the returned approve URL is on the paired Hub origin.
+func (c *HubClient) StartAppSignIn(ctx context.Context, nextPath string) (AppHandoff, error) {
+	if !coreui.IsSafeRoute(nextPath) {
+		nextPath = "/"
+	}
+	body, err := json.Marshal(map[string]string{"next": nextPath})
+	if err != nil {
+		return AppHandoff{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.origin+"/auth/app/start", bytes.NewReader(body))
+	if err != nil {
+		return AppHandoff{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	c.applyHeaders(req, false)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return AppHandoff{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxHubJSONBytes))
+	if err != nil {
+		return AppHandoff{}, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return AppHandoff{}, parseHubError(resp.StatusCode, raw)
+	}
+	var parsed struct {
+		Poll    string `json:"poll"`
+		Approve string `json:"approve"`
+		Code    string `json:"code"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return AppHandoff{}, err
+	}
+	approveURL, err := c.validateSameOriginApproveURL(parsed.Approve, "/auth/app/approve/")
+	if err != nil {
+		return AppHandoff{}, err
+	}
+	return AppHandoff{
+		Poll:       parsed.Poll,
+		ApproveURL: approveURL,
+		Code:       parsed.Code,
+	}, nil
+}
+
+// PollAppSignIn polls POST /auth/app/poll. Returns (approved=true, next, nil) when
+// approved (and persists the newly set __Host-mixtape cookie), (false, "", nil) while
+// waiting, or ErrHandoffExpired on HTTP 410.
+func (c *HubClient) PollAppSignIn(ctx context.Context, poll string) (approved bool, next string, err error) {
+	body, err := json.Marshal(map[string]string{"poll": poll})
+	if err != nil {
+		return false, "", err
+	}
+	defer clear(body)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.origin+"/auth/app/poll", bytes.NewReader(body))
+	if err != nil {
+		return false, "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	c.applyHeaders(req, false)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return false, "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	c.captureResponseHeaders(resp)
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxHubJSONBytes))
+	if err != nil {
+		return false, "", err
+	}
+	if resp.StatusCode == http.StatusGone {
+		return false, "", ErrHandoffExpired
+	}
+	if resp.StatusCode != http.StatusOK {
+		return false, "", parseHubError(resp.StatusCode, raw)
+	}
+	var parsed struct {
+		Waiting bool   `json:"waiting"`
+		Next    string `json:"next"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return false, "", err
+	}
+	if parsed.Waiting {
+		return false, "", nil
+	}
+	return true, parsed.Next, nil
+}
+
+// StartAppConfirm starts a passkey confirmation / edit-unlock hand-off via
+// POST /auth/app/confirm/start. If the session is already within its verified
+// window (and action doesn't require fresh tap), Grant is returned immediately.
+func (c *HubClient) StartAppConfirm(ctx context.Context, action string) (AppConfirmStart, error) {
+	if err := c.ensureCSRF(ctx); err != nil {
+		return AppConfirmStart{}, err
+	}
+	if strings.TrimSpace(action) == "" {
+		action = "unlock_edit"
+	}
+	body, err := json.Marshal(map[string]string{"action": action})
+	if err != nil {
+		return AppConfirmStart{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.origin+"/auth/app/confirm/start", bytes.NewReader(body))
+	if err != nil {
+		return AppConfirmStart{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	c.applyHeaders(req, true)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return AppConfirmStart{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	c.captureResponseHeaders(resp)
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxHubJSONBytes))
+	if err != nil {
+		return AppConfirmStart{}, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return AppConfirmStart{}, ErrSignInRequired
+	}
+	if resp.StatusCode != http.StatusOK {
+		return AppConfirmStart{}, parseHubError(resp.StatusCode, raw)
+	}
+	var parsed struct {
+		Grant   string `json:"grant"`
+		Poll    string `json:"poll"`
+		Approve string `json:"approve"`
+		Code    string `json:"code"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return AppConfirmStart{}, err
+	}
+	if parsed.Grant != "" {
+		return AppConfirmStart{Grant: parsed.Grant}, nil
+	}
+	approveURL, err := c.validateSameOriginApproveURL(parsed.Approve, "/auth/app/confirm/")
+	if err != nil {
+		return AppConfirmStart{}, err
+	}
+	return AppConfirmStart{
+		Poll:       parsed.Poll,
+		ApproveURL: approveURL,
+		Code:       parsed.Code,
+	}, nil
+}
+
+// PollAppConfirm polls POST /auth/app/confirm/poll for a passkey grant.
+func (c *HubClient) PollAppConfirm(ctx context.Context, poll string) (approved bool, grant string, err error) {
+	if err := c.ensureCSRF(ctx); err != nil {
+		return false, "", err
+	}
+	body, err := json.Marshal(map[string]string{"poll": poll})
+	if err != nil {
+		return false, "", err
+	}
+	defer clear(body)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.origin+"/auth/app/confirm/poll", bytes.NewReader(body))
+	if err != nil {
+		return false, "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	c.applyHeaders(req, true)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return false, "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	c.captureResponseHeaders(resp)
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxHubJSONBytes))
+	if err != nil {
+		return false, "", err
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return false, "", ErrSignInRequired
+	}
+	if resp.StatusCode == http.StatusGone {
+		return false, "", ErrHandoffExpired
+	}
+	if resp.StatusCode != http.StatusOK {
+		return false, "", parseHubError(resp.StatusCode, raw)
+	}
+	var parsed struct {
+		Waiting bool   `json:"waiting"`
+		Grant   string `json:"grant"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return false, "", err
+	}
+	if parsed.Waiting {
+		return false, "", nil
+	}
+	return true, parsed.Grant, nil
+}
+
+func (c *HubClient) validateSameOriginApproveURL(raw, requiredPrefix string) (string, error) {
+	rawTrimmed := strings.TrimSpace(raw)
+	safe, ok := ValidateExternalURL(rawTrimmed)
+	if !ok {
+		return "", fmt.Errorf("hub returned unsafe approve URL")
+	}
+	if strings.Contains(rawTrimmed, "%") || strings.Contains(rawTrimmed, "#") {
+		return "", fmt.Errorf("hub approve URL contains disallowed encoding or fragment")
+	}
+	u, err := url.Parse(safe)
+	if err != nil || !policy.OnHub(u, c.origin) {
+		return "", fmt.Errorf("hub approve URL does not match paired hub origin")
+	}
+	if u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return "", fmt.Errorf("hub approve URL contains disallowed path encoding, query, or fragment")
+	}
+	if policy.IsUntrustedArtifactPath(u.Path) {
+		return "", fmt.Errorf("hub approve URL targets untrusted artifact path")
+	}
+	if !strings.HasPrefix(u.Path, requiredPrefix) {
+		return "", fmt.Errorf("hub approve URL does not match required prefix")
+	}
+	suffix := strings.TrimPrefix(u.Path, requiredPrefix)
+	if !isSafeApproveToken(suffix) {
+		return "", fmt.Errorf("hub approve URL token is invalid")
+	}
+	return safe, nil
+}
+
+func isSafeApproveToken(s string) bool {
+	if len(s) < 8 || len(s) > 256 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		isAlphaNum := (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+		if !isAlphaNum && b != '_' && b != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// StreamEvents subscribes to GET /ui/events SSE with exponential backoff and
+// invokes onEvent(gen) whenever the Hub bumps its state generation.
+func (c *HubClient) StreamEvents(ctx context.Context, onEvent func(gen int64)) {
+	backoff := time.Second
+	const maxBackoff = 30 * time.Second
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		healthy := c.streamEventsOnce(ctx, onEvent)
+		if ctx.Err() != nil {
+			return
+		}
+		if healthy {
+			backoff = time.Second
+		}
+		timer := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		backoff = min(backoff*2, maxBackoff)
+	}
+}
+
+func (c *HubClient) streamEventsOnce(ctx context.Context, onEvent func(gen int64)) bool {
+	if !c.HasSession() {
+		return false
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.origin+"/ui/events", nil)
+	if err != nil {
+		return false
+	}
+	c.applyHeaders(req, false)
+	req.Header.Set("Accept", "text/event-stream")
+
+	resp, err := c.sseHTTP.Do(req)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+
+	healthy := false
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 4096), maxSSELineBytes)
+	var eventName string
+	for sc.Scan() {
+		line := sc.Text()
+		if line == "" {
+			eventName = ""
+			continue
+		}
+		if rest, ok := strings.CutPrefix(line, "event:"); ok {
+			eventName = strings.TrimSpace(rest)
+			continue
+		}
+		if rest, ok := strings.CutPrefix(line, "data:"); ok {
+			healthy = true
+			if eventName == "" || eventName == "state" {
+				var payload struct {
+					Gen int64 `json:"gen"`
+				}
+				if json.Unmarshal([]byte(strings.TrimSpace(rest)), &payload) == nil && onEvent != nil {
+					onEvent(payload.Gen)
+				}
+			}
+		}
+	}
+	return healthy
+}
+
+func parseHubError(status int, body []byte) error {
+	var parsed struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(body, &parsed) == nil && strings.TrimSpace(parsed.Error) != "" {
+		return errors.New(strings.TrimSpace(parsed.Error))
+	}
+	txt := strings.TrimSpace(string(body))
+	if txt != "" && len(txt) < 240 {
+		return errors.New(txt)
+	}
+	return fmt.Errorf("hub returned HTTP %d", status)
+}

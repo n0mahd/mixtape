@@ -25,7 +25,6 @@ import (
 	"github.com/n0mahd/mixtape/desktop/internal/policy"
 	"github.com/n0mahd/mixtape/desktop/internal/tray"
 	"github.com/n0mahd/mixtape/desktop/internal/updater"
-	"github.com/n0mahd/mixtape/desktop/ui"
 )
 
 const (
@@ -39,6 +38,7 @@ const (
 	trayPollInterval          = 15 * time.Second
 	trayIdlePollInterval      = 60 * time.Second
 	nativePasskeyPromptOrigin = "http://127.0.0.1:1" // #nosec G101 -- synthetic loopback origin, not a credential
+	nativeMainOrigin          = "http://127.0.0.1:2" // #nosec G101 -- synthetic loopback origin, not a credential
 	updateInitialDelay        = 10 * time.Second
 	updatePollInterval        = 6 * time.Hour
 	localHubWatchPoll         = 1500 * time.Millisecond
@@ -310,9 +310,6 @@ type Daemon struct {
 	trayIdlePollInterval   time.Duration
 	trayWakeCh             chan struct{}
 	trayReschedCh          chan struct{}
-
-	uiSrvMu      sync.Mutex
-	mainUIServer *ui.Server
 
 	childMu        sync.Mutex
 	activeCmd      *exec.Cmd
@@ -759,20 +756,6 @@ func (d *Daemon) emitStep(eventName, step, state string) {
 	d.emitMainEvent(eventName, map[string]string{"step": step, "state": state})
 }
 
-func (d *Daemon) ensureMainUIServer() (*ui.Server, error) {
-	d.uiSrvMu.Lock()
-	defer d.uiSrvMu.Unlock()
-	if d.mainUIServer != nil {
-		return d.mainUIServer, nil
-	}
-	srv, err := ui.Start()
-	if err != nil {
-		return nil, err
-	}
-	d.mainUIServer = srv
-	return srv, nil
-}
-
 // StartPollers starts the adaptive tray poller (15s while a UI window is open or status is
 // unhealthy/syncing, backing off to 60s when closed and healthy/idle) and the 6h quiet
 // background update checker.
@@ -1034,15 +1017,10 @@ func mainWindowURL(indexURL, section string) string {
 	}
 }
 
-// ShowMain reveals the embedded local onboarding / offline fallback UI.
+// ShowMain reveals the native Gio unpaired onboarding / This Machine window.
 func (d *Daemon) ShowMain(section string) {
-	uiSrv, err := d.ensureMainUIServer()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "mixtape-desktop: start local UI server failed: %v\n", err)
-		return
-	}
-	mainOrigin := uiSrv.Origin()
-	initialURL := mainWindowURL(uiSrv.URL("/index.html"), section)
+	mainOrigin := nativeMainOrigin
+	initialURL := mainWindowURL(mainOrigin+"/index.html", section)
 
 	d.childMu.Lock()
 	alreadyMain := d.activeCmd != nil && d.activeIPC != nil && d.activeMode == policy.ModeMain
@@ -1063,7 +1041,7 @@ func (d *Daemon) ShowMain(section string) {
 	}
 
 	d.StopUI()
-	d.launchChild(policy.ModeMain, "", mainOrigin, initialURL, "", "", "")
+	d.launchChild(policy.ModeMain, "", mainOrigin, initialURL, "", d.cfg.Home)
 }
 
 func (d *Daemon) focusExistingHub(origin, clientID string) bool {
@@ -1152,26 +1130,13 @@ func (d *Daemon) showHubPath(origin, clientID, relPath, section string) {
 		}
 	}
 
-	var homeForChild, initialLocalPath string
+	homeForChild := ""
 	if d.pairingSnapshot().Paired() {
 		homeForChild = d.cfg.Home
-		relTarget := u.EscapedPath()
-		if relTarget == "" {
-			relTarget = "/"
-		}
-		if u.RawQuery != "" {
-			relTarget += "?" + u.RawQuery
-		}
-		if u.Fragment != "" {
-			relTarget += "#" + u.Fragment
-		}
-		if policy.IsLocalFirstPath(relTarget) {
-			initialLocalPath = relTarget
-		}
 	}
 
 	d.StopUI()
-	d.launchChild(policy.ModeHub, origin, "", targetURL, clientID, homeForChild, initialLocalPath)
+	d.launchChild(policy.ModeHub, origin, "", targetURL, clientID, homeForChild)
 }
 
 func isValidFragment(frag string) bool {
@@ -1185,14 +1150,10 @@ func isValidFragment(frag string) bool {
 	return true
 }
 
-// linuxUIEnvDefaults appends low-RAM and cross-GPU stability defaults for the
-// Linux WebKitGTK UI child process, strictly preserving any key already present
-// in baseEnv (including explicit empty overrides).
+// linuxUIEnvDefaults appends low-RAM malloc tunables for the Linux native Gio
+// UI child process, strictly preserving any key already present in baseEnv.
 func linuxUIEnvDefaults(baseEnv []string) []string {
 	defaults := [][2]string{
-		{"WEBKIT_DISABLE_DMABUF_RENDERER", "1"},
-		{"JSC_useDFGJIT", "0"},
-		{"JSC_useFTLJIT", "0"},
 		{"MALLOC_ARENA_MAX", "2"},
 		{"GLIBC_TUNABLES", "glibc.malloc.trim_threshold=4194304:glibc.malloc.mmap_threshold=2097152"},
 	}
@@ -1214,7 +1175,7 @@ func linuxUIEnvDefaults(baseEnv []string) []string {
 	return out
 }
 
-func (d *Daemon) launchChild(mode policy.WindowMode, hubOrigin, mainOrigin, initialURL, clientID, home, initialLocalPath string) {
+func (d *Daemon) launchChild(mode policy.WindowMode, hubOrigin, mainOrigin, initialURL, clientID, home string) {
 	if d.shuttingDown.Load() {
 		return
 	}
@@ -1262,7 +1223,6 @@ func (d *Daemon) launchChild(mode policy.WindowMode, hubOrigin, mainOrigin, init
 		HubOrigin:         hubOrigin,
 		MainOrigin:        mainOrigin,
 		InitialURL:        initialURL,
-		InitialLocalPath:  initialLocalPath,
 		Home:              home,
 		ClientID:          clientID,
 		BackendName:       backendName,
@@ -1366,18 +1326,11 @@ func (d *Daemon) StopUI() {
 	}
 }
 
-// Shutdown stops open UI children and embedded local UI servers cleanly.
+// Shutdown stops open UI children cleanly.
 func (d *Daemon) Shutdown() {
 	d.shuttingDown.Store(true)
 	d.promptMgr.CancelActive("Mixtape Desktop is shutting down.")
 	d.StopUI()
-	d.uiSrvMu.Lock()
-	mSrv := d.mainUIServer
-	d.mainUIServer = nil
-	d.uiSrvMu.Unlock()
-	if mSrv != nil {
-		closeQuiet(mSrv)
-	}
 }
 
 func closeQuiet(c io.Closer) {
@@ -2359,5 +2312,3 @@ func combineBoardToggleAndSync(toggle, syncOut RunOutput) RunOutput {
 	}
 	return toggle
 }
-
-var _ io.Closer = (*ui.Server)(nil)

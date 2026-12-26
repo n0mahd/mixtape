@@ -234,27 +234,16 @@ func TestNewServerRejectsPermissiveSocketDir(t *testing.T) {
 	}
 }
 
-func TestRegisterLocalOriginWriteOnceAndDualOriginEnforcement(t *testing.T) {
-	const (
-		hub            = "https://hub.example.ts.net:7443"
-		localOrigin    = "http://127.0.0.1:41234"
-		artifactOrigin = "http://127.0.0.1:45678"
-	)
-	localBase := "/" + strings.Repeat("0123456789abcdef", 4)
-	artifactBase := "/" + strings.Repeat("fedcba9876543210", 4)
+func TestEventLocalSyncedAndBootstrapHome(t *testing.T) {
+	const hub = "https://hub.example.ts.net:7443"
 
 	tmp := shortTempDir(t)
 	ipcDir := filepath.Join(tmp, "ipc")
 
-	var callbackReg *LocalOriginRegistration
 	srv, token, err := NewServerWithConfig(ServerConfig{
 		SocketDir: ipcDir,
 		Mode:      policy.ModeHub,
 		HubOrigin: hub,
-		OnRegisterLocalOrigin: func(reg LocalOriginRegistration) {
-			cp := reg
-			callbackReg = &cp
-		},
 		Handler: func(method, _ string, _ json.RawMessage) (any, error) {
 			return map[string]string{"method": method}, nil
 		},
@@ -264,21 +253,19 @@ func TestRegisterLocalOriginWriteOnceAndDualOriginEnforcement(t *testing.T) {
 	}
 	defer closeQuiet(srv)
 
-	// Bootstrap carries InitialLocalPath and Home without leaking Home or Token in String/GoString.
 	rPipe, err := NewBootstrapPipe(Bootstrap{
-		IPCSocket:        srv.SocketPath(),
-		Token:            token,
-		HubOrigin:        hub,
-		InitialURL:       hub + "/",
-		InitialLocalPath: "/skills",
-		Home:             "/secret/user/home",
+		IPCSocket:  srv.SocketPath(),
+		Token:      token,
+		HubOrigin:  hub,
+		InitialURL: hub + "/skills",
+		Home:       "/secret/user/home",
 	})
 	if err != nil {
 		t.Fatalf("NewBootstrapPipe: %v", err)
 	}
 	cfg := readBootstrapFromPipe(t, rPipe)
-	if cfg.InitialLocalPath != "/skills" || cfg.Home != "/secret/user/home" {
-		t.Fatalf("Bootstrap fields lost: InitialLocalPath=%q Home=%q", cfg.InitialLocalPath, cfg.Home)
+	if cfg.Home != "/secret/user/home" {
+		t.Fatalf("Bootstrap.Home lost: %q", cfg.Home)
 	}
 	if strings.Contains(fmt.Sprintf("%#v", cfg), "/secret/user/home") {
 		t.Error("Bootstrap GoString leaked Home path")
@@ -287,126 +274,6 @@ func TestRegisterLocalOriginWriteOnceAndDualOriginEnforcement(t *testing.T) {
 	client := NewClient(cfg)
 	defer client.Close()
 
-	// Invalid registrations are rejected fail-closed by daemon before registration locks.
-	invalidRegs := []LocalOriginRegistration{
-		{LocalOrigin: "https://127.0.0.1:41234", LocalBase: localBase},
-		{LocalOrigin: "http://localhost:41234", LocalBase: localBase},
-		{LocalOrigin: "http://127.0.0.1:0", LocalBase: localBase},
-		{LocalOrigin: "http://127.0.0.1:41234/path", LocalBase: localBase},
-		{LocalOrigin: localOrigin, LocalBase: "/short"},
-		{LocalOrigin: localOrigin, LocalBase: "/" + strings.Repeat("A", 64)},
-		{LocalOrigin: localOrigin, LocalBase: localBase, ArtifactOrigin: artifactOrigin},
-		{LocalOrigin: localOrigin, LocalBase: localBase, ArtifactOrigin: localOrigin, ArtifactBase: artifactBase},
-	}
-	for _, bad := range invalidRegs {
-		raw, mErr := json.Marshal(bad)
-		if mErr != nil {
-			t.Fatalf("json.Marshal(bad): %v", mErr)
-		}
-		if resp, rErr := client.CallRaw(RegisterLocalOriginMethod, "", raw); rErr == nil || resp.OK || resp.Code != "security_error" {
-			t.Errorf("invalid register_local_origin(%+v) = (%+v, %v), want security_error", bad, resp, rErr)
-		}
-	}
-
-	// Before valid registration, server reports unregistered and local URLs are refused.
-	if _, _, ok := srv.LocalOrigin(); ok {
-		t.Fatal("srv.LocalOrigin() = ok before valid registration")
-	}
-	if resp, rErr := client.CallRaw("get_update_status", localOrigin+localBase+"/skills", nil); rErr == nil || resp.OK {
-		t.Fatalf("local RPC accepted before registration: (%+v, %v)", resp, rErr)
-	}
-
-	// First valid registration succeeds.
-	if err := client.RegisterLocalOrigin(LocalOriginRegistration{
-		LocalOrigin:    localOrigin,
-		LocalBase:      localBase,
-		ArtifactOrigin: artifactOrigin,
-		ArtifactBase:   artifactBase,
-	}); err != nil {
-		t.Fatalf("RegisterLocalOrigin failed: %v", err)
-	}
-	gotLO, gotLB, ok := srv.LocalOrigin()
-	if !ok || gotLO != localOrigin || gotLB != localBase {
-		t.Fatalf("srv.LocalOrigin() = (%q, %q, %v), want (%q, %q, true)", gotLO, gotLB, ok, localOrigin, localBase)
-	}
-	gotAO, gotAB, aOK := srv.ArtifactOrigin()
-	if !aOK || gotAO != artifactOrigin || gotAB != artifactBase {
-		t.Fatalf("srv.ArtifactOrigin() = (%q, %q, %v), want (%q, %q, true)", gotAO, gotAB, aOK, artifactOrigin, artifactBase)
-	}
-	if callbackReg == nil || callbackReg.LocalOrigin != localOrigin || callbackReg.ArtifactOrigin != artifactOrigin {
-		t.Fatalf("OnRegisterLocalOrigin callback got %+v", callbackReg)
-	}
-
-	// Duplicate / re-registration attempt MUST fail closed and preserve original values.
-	otherBase := "/" + strings.Repeat("1111222233334444", 4)
-	dupRaw, mErr := json.Marshal(LocalOriginRegistration{
-		LocalOrigin: "http://127.0.0.1:49999",
-		LocalBase:   otherBase,
-	})
-	if mErr != nil {
-		t.Fatalf("json.Marshal(dup): %v", mErr)
-	}
-	if resp, rErr := client.CallRaw(RegisterLocalOriginMethod, "", dupRaw); rErr == nil || resp.OK || resp.Code != "security_error" {
-		t.Fatalf("duplicate register_local_origin accepted: (%+v, %v)", resp, rErr)
-	}
-	if err := client.RegisterLocalOrigin(LocalOriginRegistration{
-		LocalOrigin: localOrigin,
-		LocalBase:   localBase,
-	}); err == nil {
-		t.Fatal("second RegisterLocalOrigin succeeded, want error")
-	}
-	gotLO2, gotLB2, _ := srv.LocalOrigin()
-	if gotLO2 != localOrigin || gotLB2 != localBase {
-		t.Fatalf("duplicate registration mutated stored origin: (%q, %q)", gotLO2, gotLB2)
-	}
-
-	// Post-registration allowed dual-origin RPCs succeed.
-	allowedCalls := []struct {
-		method string
-		url    string
-	}{
-		{"get_status", localOrigin + localBase + policy.ThisMachinePath},
-		{"install_linux_passkey_helper", localOrigin + localBase + policy.ThisMachinePath},
-		{"get_update_status", localOrigin + localBase + "/skills"},
-		{"open_hub", localOrigin + localBase + "/skills"},
-		{"local_reachability", localOrigin + localBase + "/skills"},
-		{"open_local", hub + "/skills"},
-		{"passkey_status", hub + "/signin"},
-	}
-	for _, tc := range allowedCalls {
-		resp, callErr := client.Call(tc.method, tc.url, nil)
-		if callErr != nil || !resp.OK {
-			t.Errorf("client.Call(%q, %q) = (%+v, %v), want OK", tc.method, tc.url, resp, callErr)
-		}
-	}
-
-	// Post-registration denied RPCs fail closed on BOTH client and daemon.
-	deniedCalls := []struct {
-		method string
-		url    string
-	}{
-		{"passkey_status", localOrigin + localBase + "/"},
-		{"passkey_create", localOrigin + localBase + "/"},
-		{"passkey_get", localOrigin + localBase + "/"},
-		{"get_status", localOrigin + localBase + "/skills"},
-		{"install_linux_passkey_helper", localOrigin + localBase + "/settings"},
-		{"pair_machine", localOrigin + localBase + "/"},
-		{"setup_local_hub", localOrigin + localBase + "/"},
-		{"get_update_status", artifactOrigin + artifactBase + "/index.html"},
-		{"get_status", artifactOrigin + artifactBase + policy.ThisMachinePath},
-		{"open_hub", artifactOrigin + artifactBase + "/"},
-		{"passkey_get", artifactOrigin + artifactBase + "/"},
-	}
-	for _, tc := range deniedCalls {
-		if r, e := client.Call(tc.method, tc.url, nil); e == nil || r.OK {
-			t.Errorf("client.Call(%q, %q) succeeded, want refusal", tc.method, tc.url)
-		}
-		if r, e := client.CallRaw(tc.method, tc.url, nil); e == nil || r.OK || r.Code != "security_error" {
-			t.Errorf("daemon CallRaw(%q, %q) = (%+v, %v), want security_error", tc.method, tc.url, r, e)
-		}
-	}
-
-	// EventLocalSynced ("local_synced") delivers cleanly over Subscribe.
 	if EventLocalSynced != "local_synced" {
 		t.Fatalf("EventLocalSynced = %q, want local_synced", EventLocalSynced)
 	}
@@ -434,42 +301,6 @@ func TestRegisterLocalOriginWriteOnceAndDualOriginEnforcement(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timeout waiting for EventLocalSynced")
-	}
-}
-
-func TestRegisterLocalOriginForbiddenInModeMain(t *testing.T) {
-	tmp := shortTempDir(t)
-	ipcDir := filepath.Join(tmp, "ipc")
-	srv, token, err := NewServerWithConfig(ServerConfig{
-		SocketDir:  ipcDir,
-		Mode:       policy.ModeMain,
-		MainOrigin: "http://127.0.0.1:41111",
-		Handler: func(_, _ string, _ json.RawMessage) (any, error) {
-			return map[string]bool{"ok": true}, nil
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewServerWithConfig(ModeMain): %v", err)
-	}
-	defer closeQuiet(srv)
-
-	client := NewClient(Bootstrap{
-		IPCSocket:  srv.SocketPath(),
-		Token:      token,
-		WindowMode: policy.ModeMain,
-		MainOrigin: "http://127.0.0.1:41111",
-	})
-	defer client.Close()
-
-	raw, mErr := json.Marshal(LocalOriginRegistration{
-		LocalOrigin: "http://127.0.0.1:41234",
-		LocalBase:   "/" + strings.Repeat("a", 64),
-	})
-	if mErr != nil {
-		t.Fatalf("json.Marshal: %v", mErr)
-	}
-	if resp, rErr := client.CallRaw(RegisterLocalOriginMethod, "", raw); rErr == nil || resp.OK || resp.Code != "security_error" {
-		t.Fatalf("register_local_origin in ModeMain = (%+v, %v), want security_error", resp, rErr)
 	}
 }
 

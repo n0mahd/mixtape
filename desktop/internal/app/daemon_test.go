@@ -544,7 +544,7 @@ func TestDaemonStatusParallelCacheAndInvalidation(t *testing.T) {
 	wg.Wait()
 }
 
-func TestDaemonLocalSyncedEventsAndDualOriginIPCEnforcement(t *testing.T) {
+func TestDaemonLocalSyncedEventsAndOriginIPCEnforcement(t *testing.T) {
 	tmp, err := os.MkdirTemp("/tmp", "mt-app-local-*")
 	if err != nil {
 		t.Fatal(err)
@@ -564,13 +564,7 @@ func TestDaemonLocalSyncedEventsAndDualOriginIPCEnforcement(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const (
-		hubOrigin   = "https://hub.example.ts.net:7443"
-		localOrigin = "http://127.0.0.1:49201"
-		localBase   = "/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-		artOrigin   = "http://127.0.0.1:49202"
-		artBase     = "/fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
-	)
+	const hubOrigin = "https://hub.example.ts.net:7443"
 
 	d := NewDaemon(Config{
 		Home:              tmp,
@@ -613,45 +607,18 @@ func TestDaemonLocalSyncedEventsAndDualOriginIPCEnforcement(t *testing.T) {
 	})
 	defer client.Close()
 
-	// 1. Write-once register_local_origin + security boundary parity.
-	if err := client.RegisterLocalOrigin(ipc.LocalOriginRegistration{
-		LocalOrigin:    localOrigin,
-		LocalBase:      localBase,
-		ArtifactOrigin: artOrigin,
-		ArtifactBase:   artBase,
-	}); err != nil {
-		t.Fatalf("RegisterLocalOrigin failed: %v", err)
-	}
-	// Second registration must fail closed (write-once).
-	if err := client.RegisterLocalOrigin(ipc.LocalOriginRegistration{
-		LocalOrigin: "http://127.0.0.1:49203",
-		LocalBase:   localBase,
-	}); err == nil {
-		t.Fatal("second RegisterLocalOrigin should be rejected (write-once)")
-	}
-
-	// passkey_* hard-denied from LocalOrigin & ArtifactOrigin, allowed on HubOrigin.
-	if _, err := client.CallRaw("passkey_status", localOrigin+localBase+"/settings", nil); err == nil {
-		t.Fatal("passkey_status MUST be hard-denied from LocalOrigin")
-	}
-	if _, err := client.CallRaw("passkey_status", artOrigin+artBase+"/a/demo/v/1/", nil); err == nil {
-		t.Fatal("passkey_status MUST be hard-denied from ArtifactOrigin")
-	}
+	// Origin & path confinement parity on HubOrigin.
 	if resp, err := client.CallRaw("passkey_status", hubOrigin+"/settings", nil); err != nil || !resp.OK {
 		t.Fatalf("passkey_status on HubOrigin failed: %v", err)
 	}
-
-	// this-machine IPC allowed on LocalOrigin/<base>/_desktop/this-machine, denied on /skills and ArtifactOrigin.
-	if resp, err := client.CallRaw("get_status", localOrigin+localBase+policy.ThisMachinePath, nil); err != nil || !resp.OK {
-		t.Fatalf("get_status on LocalOrigin/_desktop/this-machine failed: %v", err)
+	if resp, err := client.CallRaw("get_status", hubOrigin+policy.ThisMachinePath, nil); err != nil || !resp.OK {
+		t.Fatalf("get_status on HubOrigin/_desktop/this-machine failed: %v", err)
 	}
-	if _, err := client.CallRaw("get_status", localOrigin+localBase+"/skills", nil); err == nil {
-		t.Fatal("get_status on LocalOrigin/skills MUST be denied")
+	if _, err := client.CallRaw("get_status", hubOrigin+"/skills", nil); err == nil {
+		t.Fatal("get_status on HubOrigin/skills MUST be denied")
 	}
-	for _, m := range []string{"get_status", "get_update_status", "passkey_status", "open_hub", "open_local", "local_reachability"} {
-		if _, err := client.CallRaw(m, artOrigin+artBase+"/a/demo/v/1/", nil); err == nil {
-			t.Errorf("%s on ArtifactOrigin MUST be hard-denied", m)
-		}
+	if _, err := client.CallRaw("passkey_status", hubOrigin+"/a/demo/v/1/", nil); err == nil {
+		t.Fatal("passkey_status on untrusted artifact path MUST be hard-denied")
 	}
 
 	// 2. Subscribe for daemon -> UI live events.
@@ -941,14 +908,11 @@ func TestDetectAgentsParityWithHarnessLayouts(t *testing.T) {
 }
 
 func TestLinuxUIEnvDefaults(t *testing.T) {
-	// 1. Empty base env receives all 5 low-RAM / stability defaults.
+	// 1. Empty base env receives malloc low-RAM defaults (zero WebKit env vars).
 	got := linuxUIEnvDefaults(nil)
 	wantDefaults := map[string]string{
-		"WEBKIT_DISABLE_DMABUF_RENDERER": "1",
-		"JSC_useDFGJIT":                  "0",
-		"JSC_useFTLJIT":                  "0",
-		"MALLOC_ARENA_MAX":               "2",
-		"GLIBC_TUNABLES":                 "glibc.malloc.trim_threshold=4194304:glibc.malloc.mmap_threshold=2097152",
+		"MALLOC_ARENA_MAX": "2",
+		"GLIBC_TUNABLES":   "glibc.malloc.trim_threshold=4194304:glibc.malloc.mmap_threshold=2097152",
 	}
 	if len(got) != len(wantDefaults) {
 		t.Fatalf("linuxUIEnvDefaults(nil) len = %d, want %d: %v", len(got), len(wantDefaults), got)
@@ -967,12 +931,9 @@ func TestLinuxUIEnvDefaults(t *testing.T) {
 		}
 	}
 
-	// 2. Explicit user overrides (including empty overrides) are strictly preserved and never duplicated.
+	// 2. Explicit user overrides are strictly preserved and never duplicated.
 	base := []string{
 		"PATH=/usr/bin",
-		"WEBKIT_DISABLE_DMABUF_RENDERER=0",
-		"JSC_useDFGJIT=1",
-		"JSC_useFTLJIT=",
 		"MALLOC_ARENA_MAX=4",
 		"GLIBC_TUNABLES=custom.tunable=1",
 	}
@@ -991,7 +952,7 @@ func TestLinuxUIEnvDefaults(t *testing.T) {
 	}
 
 	// 3. Partial override injects only the unset defaults.
-	partial := linuxUIEnvDefaults([]string{"HOME=/tmp/test", "JSC_useDFGJIT=1"})
+	partial := linuxUIEnvDefaults([]string{"HOME=/tmp/test", "MALLOC_ARENA_MAX=4"})
 	counts := make(map[string]int)
 	vals := make(map[string]string)
 	for _, entry := range partial {
@@ -999,13 +960,11 @@ func TestLinuxUIEnvDefaults(t *testing.T) {
 		counts[k]++
 		vals[k] = v
 	}
-	if counts["JSC_useDFGJIT"] != 1 || vals["JSC_useDFGJIT"] != "1" {
-		t.Errorf("partial override JSC_useDFGJIT count=%d val=%q, want count=1 val=1", counts["JSC_useDFGJIT"], vals["JSC_useDFGJIT"])
+	if counts["MALLOC_ARENA_MAX"] != 1 || vals["MALLOC_ARENA_MAX"] != "4" {
+		t.Errorf("partial override MALLOC_ARENA_MAX count=%d val=%q, want count=1 val=4", counts["MALLOC_ARENA_MAX"], vals["MALLOC_ARENA_MAX"])
 	}
-	for _, key := range []string{"WEBKIT_DISABLE_DMABUF_RENDERER", "JSC_useFTLJIT", "MALLOC_ARENA_MAX", "GLIBC_TUNABLES"} {
-		if counts[key] != 1 || vals[key] != wantDefaults[key] {
-			t.Errorf("partial default %s count=%d val=%q, want count=1 val=%q", key, counts[key], vals[key], wantDefaults[key])
-		}
+	if counts["GLIBC_TUNABLES"] != 1 || vals["GLIBC_TUNABLES"] != wantDefaults["GLIBC_TUNABLES"] {
+		t.Errorf("partial default GLIBC_TUNABLES count=%d val=%q", counts["GLIBC_TUNABLES"], vals["GLIBC_TUNABLES"])
 	}
 }
 

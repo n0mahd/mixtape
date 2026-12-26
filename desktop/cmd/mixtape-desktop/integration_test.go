@@ -400,17 +400,15 @@ func TestDaemonLocalFirstOfflineSingleWindowAndSecurity(t *testing.T) {
 	}
 
 	var rep struct {
-		OK                      bool     `json:"ok"`
-		Error                   string   `json:"error"`
-		ChildPID                int      `json:"childPid"`
-		BootstrapHome           string   `json:"bootstrapHome"`
-		InitialLocalPath        string   `json:"initialLocalPath"`
-		NavURLs                 []string `json:"navUrls"`
-		GotLocalSynced          bool     `json:"gotLocalSynced"`
-		LocalThisMachineOK      bool     `json:"localThisMachineOk"`
-		LocalSkillsStatusDenied bool     `json:"localSkillsStatusDenied"`
-		LocalPasskeyDenied      bool     `json:"localPasskeyDenied"`
-		ArtifactAllDenied       bool     `json:"artifactAllDenied"`
+		OK                    bool     `json:"ok"`
+		Error                 string   `json:"error"`
+		ChildPID              int      `json:"childPid"`
+		BootstrapHome         string   `json:"bootstrapHome"`
+		NavURLs               []string `json:"navUrls"`
+		GotLocalSynced        bool     `json:"gotLocalSynced"`
+		HubThisMachineOK      bool     `json:"hubThisMachineOk"`
+		HubSkillsStatusDenied bool     `json:"hubSkillsStatusDenied"`
+		ArtifactAllDenied     bool     `json:"artifactAllDenied"`
 	}
 	if uErr := json.Unmarshal(reportBytes, &rep); uErr != nil {
 		t.Fatalf("parse child report: %v (%s)", uErr, reportBytes)
@@ -421,16 +419,13 @@ func TestDaemonLocalFirstOfflineSingleWindowAndSecurity(t *testing.T) {
 	if rep.BootstrapHome != tmp {
 		t.Errorf("Bootstrap.Home = %q, want %q", rep.BootstrapHome, tmp)
 	}
-	if rep.InitialLocalPath != "/" {
-		t.Errorf("Bootstrap.InitialLocalPath = %q, want %q", rep.InitialLocalPath, "/")
-	}
 	if len(rep.NavURLs) != 4 {
 		t.Errorf("expected 4 EventNavigate deliveries in same window, got %d: %v", len(rep.NavURLs), rep.NavURLs)
 	}
 	if !rep.GotLocalSynced {
 		t.Error("expected EventLocalSynced after sync_now")
 	}
-	if !rep.LocalThisMachineOK || !rep.LocalSkillsStatusDenied || !rep.LocalPasskeyDenied || !rep.ArtifactAllDenied {
+	if !rep.HubThisMachineOK || !rep.HubSkillsStatusDenied || !rep.ArtifactAllDenied {
 		t.Errorf("security boundary checks failed: %+v", rep)
 	}
 
@@ -441,7 +436,7 @@ func TestDaemonLocalFirstOfflineSingleWindowAndSecurity(t *testing.T) {
 	}
 	pids := strings.Fields(strings.TrimSpace(string(spawnsRaw)))
 	if len(pids) != 1 {
-		t.Fatalf("expected exactly 1 UI child spawn across Local<->Hub switches, got %d (%v)", len(pids), pids)
+		t.Fatalf("expected exactly 1 UI child spawn across route switches, got %d (%v)", len(pids), pids)
 	}
 }
 
@@ -467,23 +462,6 @@ func runFakeLocalFirstUIChild(t *testing.T) {
 
 	client := ipc.NewClient(cfg)
 	defer client.Close()
-
-	const (
-		localOrigin = "http://127.0.0.1:49301"
-		localBase   = "/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-		artOrigin   = "http://127.0.0.1:49302"
-		artBase     = "/fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
-	)
-
-	if regErr := client.RegisterLocalOrigin(ipc.LocalOriginRegistration{
-		LocalOrigin:    localOrigin,
-		LocalBase:      localBase,
-		ArtifactOrigin: artOrigin,
-		ArtifactBase:   artBase,
-	}); regErr != nil {
-		writeReport(map[string]any{"ok": false, "error": "RegisterLocalOrigin: " + regErr.Error()})
-		return
-	}
 
 	evCh := make(chan ipc.ControlEvent, 32)
 	subCtx, subCancel := context.WithCancel(context.Background())
@@ -518,18 +496,16 @@ func runFakeLocalFirstUIChild(t *testing.T) {
 	}
 
 	// Security parity checks against the live CGO_ENABLED=0 daemon.
-	stResp, stErr := client.Call("get_status", localOrigin+localBase+policy.ThisMachinePath, nil)
-	localThisMachineOK := stErr == nil && stResp.OK
+	stResp, stErr := client.Call("get_status", cfg.HubOrigin+policy.ThisMachinePath, nil)
+	hubThisMachineOK := stErr == nil && stResp.OK
 
-	_, skillsStErr := client.CallRaw("get_status", localOrigin+localBase+"/skills", nil)
-	_, localPkErr := client.CallRaw("passkey_status", localOrigin+localBase+"/settings", nil)
+	_, skillsStErr := client.CallRaw("get_status", cfg.HubOrigin+"/skills", nil)
+	_, artStatusErr := client.CallRaw("get_status", cfg.HubOrigin+"/a/demo/v/1/", nil)
+	_, artUpdErr := client.CallRaw("get_update_status", cfg.HubOrigin+"/a/demo/v/1/", nil)
+	_, artPkErr := client.CallRaw("passkey_status", cfg.HubOrigin+"/a/demo/v/1/", nil)
 
-	_, artStatusErr := client.CallRaw("get_status", artOrigin+artBase+"/a/demo/v/1/", nil)
-	_, artUpdErr := client.CallRaw("get_update_status", artOrigin+artBase+"/a/demo/v/1/", nil)
-	_, artPkErr := client.CallRaw("passkey_status", artOrigin+artBase+"/a/demo/v/1/", nil)
-
-	// Trigger sync_now from LocalOrigin/_desktop/this-machine and verify EventLocalSynced arrives!
-	if _, syncErr := client.Call("sync_now", localOrigin+localBase+policy.ThisMachinePath, nil); syncErr != nil {
+	// Trigger sync_now from HubOrigin/_desktop/this-machine and verify EventLocalSynced arrives!
+	if _, syncErr := client.Call("sync_now", cfg.HubOrigin+policy.ThisMachinePath, nil); syncErr != nil {
 		writeReport(map[string]any{"ok": false, "error": "sync_now: " + syncErr.Error()})
 		return
 	}
@@ -549,16 +525,14 @@ syncWait:
 	}
 
 	writeReport(map[string]any{
-		"ok":                      true,
-		"childPid":                os.Getpid(),
-		"bootstrapHome":           cfg.Home,
-		"initialLocalPath":        cfg.InitialLocalPath,
-		"navUrls":                 navURLs,
-		"gotLocalSynced":          gotLocalSynced,
-		"localThisMachineOk":      localThisMachineOK,
-		"localSkillsStatusDenied": skillsStErr != nil,
-		"localPasskeyDenied":      localPkErr != nil,
-		"artifactAllDenied":       artStatusErr != nil && artUpdErr != nil && artPkErr != nil,
+		"ok":                    true,
+		"childPid":              os.Getpid(),
+		"bootstrapHome":         cfg.Home,
+		"navUrls":               navURLs,
+		"gotLocalSynced":        gotLocalSynced,
+		"hubThisMachineOk":      hubThisMachineOK,
+		"hubSkillsStatusDenied": skillsStErr != nil,
+		"artifactAllDenied":     artStatusErr != nil && artUpdErr != nil && artPkErr != nil,
 	})
 }
 

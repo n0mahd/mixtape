@@ -25,19 +25,19 @@ type DemoApp struct {
 	Nav    []NavItem
 	Board  WorkBoardState
 
-	homeScroll       widget.List
-	skillScroll      widget.List
-	search           SearchInput
-	skillEditor      CodeEditor
-	cliDisclosure    CollapsibleDisclosure
-	infoPop          InfoPopover
-	autoSyncSwitch   widget.Bool
-	reviewClicks     [2]widget.Clickable
-	modalPrimaryBtn  widget.Clickable
-	modalCancelBtn   widget.Clickable
-	skillExportBtn   widget.Clickable
-	skillDeleteBtn   widget.Clickable
-	tileClicks       [6]widget.Clickable
+	homeScroll      widget.List
+	skillScroll     widget.List
+	search          SearchInput
+	skillEditor     CodeEditor
+	cliDisclosure   CollapsibleDisclosure
+	infoPop         InfoPopover
+	autoSyncSwitch  widget.Bool
+	reviewClicks    [2]widget.Clickable
+	modalPrimaryBtn widget.Clickable
+	modalCancelBtn  widget.Clickable
+	skillExportBtn  widget.Clickable
+	skillDeleteBtn  widget.Clickable
+	tileClicks      [6]widget.Clickable
 }
 
 // NewDemoApp constructs a populated Tactile Studio showcase state.

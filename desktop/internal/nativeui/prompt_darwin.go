@@ -1,6 +1,6 @@
 //go:build darwin && cgo
 
-package webview
+package nativeui
 
 /*
 #cgo CFLAGS: -x objective-c -fobjc-arc

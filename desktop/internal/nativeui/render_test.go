@@ -16,6 +16,8 @@ import (
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/unit"
+
+	coreui "github.com/n0mahd/mixtape/internal/core/ui"
 )
 
 func TestFontsLoadAndShape(t *testing.T) {
@@ -35,12 +37,154 @@ func TestFontsLoadAndShape(t *testing.T) {
 	}
 }
 
+func syntheticAgentsScreen() coreui.Screen {
+	return coreui.Screen{
+		Route:      "/agents",
+		Kind:       "list",
+		Title:      "Agents",
+		CountLabel: "3 workspaces",
+		HeaderActions: []coreui.Action{
+			{ID: "connect-agent", Label: "Connect agent", Kind: coreui.ActionNavigate, Route: "/agents/connect", Tone: coreui.ActionTonePrimary},
+		},
+		Sections: []coreui.Section{
+			{
+				ID:    "agents-list",
+				Title: "Connected agent workspaces",
+				Count: 3,
+				Rows: []coreui.ListRow{
+					{
+						ID:       "openbot-studio",
+						Title:    "Atlas",
+						Subtitle: "OpenBot · studio-hub · INSTRUCTIONS.md + 4 skills synced",
+						Meta:     "two-way",
+						Badges:   []coreui.Badge{{Label: "Two-way", Tone: coreui.ToneLive}},
+						Route:    "/agents/atlas",
+					},
+					{
+						ID:       "dot-cloud",
+						Title:    "Dot Workspace",
+						Subtitle: "OpenAI Dot · MCP backup · 12 notes captured",
+						Meta:     "backup",
+						Badges:   []coreui.Badge{{Label: "Backup", Tone: coreui.ToneNeutral}},
+						Route:    "/agents/dot-workspace",
+					},
+					{
+						ID:       "muse-dev",
+						Title:    "Muse Dev",
+						Subtitle: "Muse · studio-laptop · 6 skills active",
+						Meta:     "backup",
+						Badges:   []coreui.Badge{{Label: "Backup", Tone: coreui.ToneNeutral}},
+						Route:    "/agents/muse-dev",
+					},
+				},
+				AdvancedCLI: "mxtp agents list --json\nmxtp agents sync",
+			},
+		},
+	}
+}
+
+func syntheticSettingsScreen() coreui.Screen {
+	return coreui.Screen{
+		Route: "/settings",
+		Kind:  "settings",
+		Title: "Settings",
+		Sections: []coreui.Section{
+			{
+				ID:    "settings-general",
+				Title: "Hub & Sync",
+				Form: &coreui.Form{
+					ID:          "settings-save",
+					SubmitLabel: "Save settings",
+					Action:      coreui.Action{ID: "settings_save", Label: "Save settings", Kind: coreui.ActionMutate, Tone: coreui.ActionTonePrimary},
+					Fields: []coreui.Field{
+						{Name: "cookies", Label: "Browser sign-ins (Cookies)", Kind: coreui.FieldToggle, Value: "true", Help: "Sync allowlisted browser cookies across paired machines."},
+						{Name: "push_projects", Label: "Push project repos automatically", Kind: coreui.FieldToggle, Value: "true"},
+					},
+				},
+			},
+			{
+				ID:    "settings-passkey-window",
+				Title: "Passkey edit window",
+				Form: &coreui.Form{
+					ID:          "passkey-window",
+					SubmitLabel: "Update window",
+					Action:      coreui.Action{ID: "passkey_window_save", Label: "Update window", Kind: coreui.ActionMutate, Tone: coreui.ActionTonePrimary},
+					Fields: []coreui.Field{
+						{
+							Name:  "ttl_secs",
+							Label: "Keep editing unlocked after passkey tap",
+							Kind:  coreui.FieldSegmented,
+							Value: "86400",
+							Options: []coreui.FieldOption{
+								{Value: "0", Label: "Ask every time"},
+								{Value: "3600", Label: "1 hour"},
+								{Value: "86400", Label: "24 hours"},
+								{Value: "604800", Label: "7 days"},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func syntheticThisMachineView() *ThisMachineView {
+	tm := NewThisMachineView(nil, "", "", false, nil)
+	updNum := int64(362)
+	latest := "0.2.0"
+	st := MachineStatusView{
+		Paired:             true,
+		LED:                "synced",
+		Headline:           "Synced · Update 362",
+		HubURL:             "https://hub.example.ts.net:7443",
+		HubHost:            "hub.example.ts.net",
+		MachineName:        "studio-laptop",
+		AppliedUpdate:      &updNum,
+		MxtpVersion:        "v0.2.0",
+		MxtpFound:          true,
+		BoardRemoteActions: true,
+	}
+	st.Services.Timer = "active"
+	st.Services.Wake = "active"
+	st.Cookies.Source = true
+	st.T3Overlay = &struct {
+		T3Detected        bool   `json:"t3_detected"`
+		Enabled           bool   `json:"enabled"`
+		Listening         bool   `json:"listening"`
+		DesktopConfigured bool   `json:"desktop_configured"`
+		URL               string `json:"url"`
+	}{T3Detected: true, Enabled: true, Listening: true, DesktopConfigured: true}
+	st.Agents = []struct {
+		Name   string `json:"name"`
+		Folder string `json:"folder"`
+	}{
+		{Name: "Claude Code"},
+		{Name: "Codex"},
+		{Name: "Antigravity"},
+		{Name: "T3 Code"},
+	}
+	st.LinuxPasskeyHelper = &struct {
+		Installed  bool `json:"installed"`
+		CanInstall bool `json:"can_install"`
+	}{Installed: true, CanInstall: true}
+	tm.SetDemoStatus(st, DesktopUpdateStatus{
+		State:          "available",
+		CurrentVersion: "0.1.9",
+		LatestVersion:  &latest,
+	})
+	return tm
+}
+
 func TestRenderTactileStudioProofs(t *testing.T) {
 	const (
 		width  = 1280
 		height = 800
 	)
-	outDir := "/tmp/t-177-proof"
+	outDir := os.Getenv("MIXTAPE_NATIVEUI_PROOF_DIR")
+	if strings.TrimSpace(outDir) == "" {
+		outDir = t.TempDir()
+	}
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		t.Fatalf("mkdir %s: %v", outDir, err)
 	}
@@ -56,17 +200,117 @@ func TestRenderTactileStudioProofs(t *testing.T) {
 	}
 	defer win.Release()
 
-	cases := []struct {
+	type proofCase struct {
 		file   string
-		screen DemoScreen
 		dark   bool
-	}{
-		{file: "home-dark.png", screen: ScreenHome, dark: true},
-		{file: "home-light.png", screen: ScreenHome, dark: false},
-		{file: "board-dark.png", screen: ScreenBoard, dark: true},
-		{file: "board-light.png", screen: ScreenBoard, dark: false},
-		{file: "skills-editor-dark.png", screen: ScreenSkillsEditor, dark: true},
-		{file: "signin-dark.png", screen: ScreenSignIn, dark: true},
+		render func(gtx layout.Context, th *Theme) layout.Dimensions
+	}
+
+	nav := DefaultNavItems(2, 18, 4, 27, 6, 9, 3)
+	wrapChrome := func(sec NavSection, dark bool, content func(layout.Context, *Theme) layout.Dimensions) func(layout.Context, *Theme) layout.Dimensions {
+		mode := ThemeLight
+		if dark {
+			mode = ThemeDark
+		}
+		chrome := &ChromeState{
+			ActiveSection:   sec,
+			Sync:            SyncStatus{Tone: LEDLive, Label: "Synced"},
+			EditUnlocked:    true,
+			EditUnlockLabel: "Edits unlocked · 23h",
+			UpdateAvailable: "Update v0.2.0",
+			ThemeMode:       mode,
+		}
+		return func(gtx layout.Context, th *Theme) layout.Dimensions {
+			return LayoutAppChrome(gtx, th, chrome, nav, ChromeCallbacks{}, func(gtx layout.Context) layout.Dimensions {
+				return content(gtx, th)
+			})
+		}
+	}
+
+	demoCase := func(file string, screen DemoScreen, dark bool) proofCase {
+		app := NewDemoApp(dark)
+		app.Screen = screen
+		return proofCase{
+			file:   file,
+			dark:   dark,
+			render: func(gtx layout.Context, th *Theme) layout.Dimensions { return app.Layout(gtx, th) },
+		}
+	}
+
+	agentsRendererDark := &ScreenRenderer{}
+	agentsRendererLight := &ScreenRenderer{}
+	agentsScr := syntheticAgentsScreen()
+
+	settingsRendererDark := &ScreenRenderer{}
+	settingsRendererLight := &ScreenRenderer{}
+	settingsScr := syntheticSettingsScreen()
+
+	tmDark := syntheticThisMachineView()
+	tmLight := syntheticThisMachineView()
+
+	pinPrompt := NewPasskeyPromptWidget(buildPasskeyPromptView("Mixtape · Passkey", PasskeyPromptInfo{
+		Kind:            "create-first-pin",
+		Origin:          "https://hub.example.ts.net:7443",
+		RPID:            "hub.example.ts.net",
+		LinuxHelperHint: true,
+	}, nil))
+
+	cases := []proofCase{
+		demoCase("home-dark.png", ScreenHome, true),
+		demoCase("home-light.png", ScreenHome, false),
+		demoCase("board-dark.png", ScreenBoard, true),
+		demoCase("board-light.png", ScreenBoard, false),
+		demoCase("skills-editor-dark.png", ScreenSkillsEditor, true),
+		demoCase("signin-dark.png", ScreenSignIn, true),
+		{
+			file: "agents-dark.png",
+			dark: true,
+			render: wrapChrome(NavAgents, true, func(gtx layout.Context, th *Theme) layout.Dimensions {
+				return agentsRendererDark.Layout(gtx, th, agentsScr, ScreenCallbacks{})
+			}),
+		},
+		{
+			file: "agents-light.png",
+			dark: false,
+			render: wrapChrome(NavAgents, false, func(gtx layout.Context, th *Theme) layout.Dimensions {
+				return agentsRendererLight.Layout(gtx, th, agentsScr, ScreenCallbacks{})
+			}),
+		},
+		{
+			file: "settings-dark.png",
+			dark: true,
+			render: wrapChrome(NavSettings, true, func(gtx layout.Context, th *Theme) layout.Dimensions {
+				return settingsRendererDark.Layout(gtx, th, settingsScr, ScreenCallbacks{})
+			}),
+		},
+		{
+			file: "settings-light.png",
+			dark: false,
+			render: wrapChrome(NavSettings, false, func(gtx layout.Context, th *Theme) layout.Dimensions {
+				return settingsRendererLight.Layout(gtx, th, settingsScr, ScreenCallbacks{})
+			}),
+		},
+		{
+			file: "this-machine-dark.png",
+			dark: true,
+			render: wrapChrome(NavThisMachine, true, func(gtx layout.Context, th *Theme) layout.Dimensions {
+				return tmDark.Layout(gtx, th)
+			}),
+		},
+		{
+			file: "this-machine-light.png",
+			dark: false,
+			render: wrapChrome(NavThisMachine, false, func(gtx layout.Context, th *Theme) layout.Dimensions {
+				return tmLight.Layout(gtx, th)
+			}),
+		},
+		{
+			file: "passkey-pin-dark.png",
+			dark: true,
+			render: func(gtx layout.Context, th *Theme) layout.Dimensions {
+				return pinPrompt.Layout(gtx, th)
+			},
+		},
 	}
 
 	var ops op.Ops
@@ -74,10 +318,6 @@ func TestRenderTactileStudioProofs(t *testing.T) {
 
 	for _, tc := range cases {
 		th := NewTheme(shaper, tc.dark)
-		app := NewDemoApp(tc.dark)
-		app.Screen = tc.screen
-
-		// Run two frames so editors/lists settle their layout state cleanly.
 		for frame := 0; frame < 2; frame++ {
 			ops.Reset()
 			gtx := layout.Context{
@@ -89,7 +329,7 @@ func TestRenderTactileStudioProofs(t *testing.T) {
 				},
 				Constraints: layout.Exact(image.Pt(width, height)),
 			}
-			app.Layout(gtx, th)
+			tc.render(gtx, th)
 			if err := win.Frame(&ops); err != nil {
 				t.Fatalf("win.Frame(%s): %v", tc.file, err)
 			}
@@ -159,7 +399,6 @@ func TestHeadlessMemoryFootprint(t *testing.T) {
 		}
 	}
 
-	// Warm up caches & GPU pipelines.
 	for i := 0; i < 20; i++ {
 		renderOnce(i)
 	}

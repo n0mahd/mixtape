@@ -1,0 +1,1283 @@
+//go:build unix
+
+package nativeui
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"gioui.org/app"
+	"gioui.org/io/event"
+	"gioui.org/io/key"
+	"gioui.org/io/system"
+	"gioui.org/layout"
+	"gioui.org/op"
+	"gioui.org/unit"
+	"gioui.org/widget"
+
+	"github.com/n0mahd/mixtape/desktop/internal/ipc"
+	"github.com/n0mahd/mixtape/desktop/internal/policy"
+	coreui "github.com/n0mahd/mixtape/internal/core/ui"
+)
+
+// RunConfig configures the native Pure-Go Gio Mixtape Desktop window.
+type RunConfig struct {
+	Title           string
+	WindowMode      policy.WindowMode
+	HubOrigin       string
+	MainOrigin      string
+	InitialRoute    string
+	Home            string
+	ClientID        string
+	CookieDir       string
+	Width           int
+	Height          int
+	MinWidth        int
+	MinHeight       int
+	DarkMode        bool
+	AutoCloseTestMS int
+	IPC             *ipc.Client
+}
+
+type authModalMode uint8
+
+const (
+	authModalNone authModalMode = iota
+	authModalSignIn
+	authModalUnlock
+	authModalConfirmAction
+)
+
+type pendingMutation struct {
+	act         coreui.Action
+	secretField string
+	secretBytes []byte
+}
+
+func (p *pendingMutation) clearSecret() {
+	if p != nil && len(p.secretBytes) > 0 {
+		clear(p.secretBytes)
+		p.secretBytes = nil
+	}
+}
+
+// DesktopApp owns the unified native Gio window state across all 14 Mixtape surfaces.
+type DesktopApp struct {
+	cfg      RunConfig
+	win      *app.Window
+	shaper   *Theme
+	lightTh  *Theme
+	darkTh   *Theme
+	cache    *LocalCache
+	hub      *HubClient
+	renderer *ScreenRenderer
+	machine  *ThisMachineView
+
+	mu          sync.RWMutex
+	route       string
+	screen      coreui.Screen
+	hasScreen   bool
+	offline     bool
+	toastText   string
+	toastIsErr  bool
+	toastUntil  time.Time
+	modalMode   authModalMode
+	modalTitle  string
+	modalBody   string
+	modalCode   string
+	modalURL    string
+	modalPoll   string
+	modalBusy   bool
+	modalErr    string
+	pending     *pendingMutation
+	confirmAct  *coreui.Action
+	confirmSecF string
+	confirmSecB []byte
+	pollCancel  context.CancelFunc
+	themeMode   ThemeMode
+	systemDark  bool
+
+	chrome          ChromeState
+	modalPrimaryBtn widget.Clickable
+	modalCancelBtn  widget.Clickable
+	modalReopenBtn  widget.Clickable
+	ctx             context.Context
+	cancel          context.CancelFunc
+}
+
+type ipcAdapter struct {
+	client *ipc.Client
+}
+
+func (a ipcAdapter) Call(method, pageURL string, params json.RawMessage) (json.RawMessage, error) {
+	if a.client == nil {
+		return nil, errors.New("desktop IPC unavailable")
+	}
+	resp, err := a.client.Call(method, pageURL, params)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Result, nil
+}
+
+// Run launches the native Pure-Go Gio window (unified for ModeHub and ModeMain)
+// and blocks until the window is closed or signaled to exit.
+func Run(cfg RunConfig) error {
+	if strings.TrimSpace(cfg.Title) == "" {
+		cfg.Title = "Mixtape"
+	}
+	if cfg.Width <= 0 {
+		cfg.Width = policy.DefaultWindowWidth
+	}
+	if cfg.Height <= 0 {
+		cfg.Height = policy.DefaultWindowHeight
+	}
+	if cfg.MinWidth <= 0 {
+		cfg.MinWidth = policy.MinWindowWidth
+	}
+	if cfg.MinHeight <= 0 {
+		cfg.MinHeight = policy.MinWindowHeight
+	}
+
+	shaper, err := NewShaper()
+	if err != nil {
+		return fmt.Errorf("load nativeui fonts: %w", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var store *SessionStore
+	if cfg.CookieDir != "" || cfg.Home != "" {
+		if st, sErr := NewSessionStore(cfg.CookieDir, cfg.Home); sErr == nil {
+			store = st
+		}
+	}
+
+	var hubClient *HubClient
+	if cfg.WindowMode == policy.ModeHub && strings.TrimSpace(cfg.HubOrigin) != "" {
+		if hc, hErr := NewHubClient(cfg.HubOrigin, cfg.ClientID, store); hErr == nil {
+			hubClient = hc
+			defer hubClient.Close()
+		}
+	}
+
+	var cache *LocalCache
+	if strings.TrimSpace(cfg.Home) != "" {
+		cache = NewLocalCache(cfg.Home)
+	}
+
+	initialRoute := normalizeDesktopRoute(cfg.InitialRoute)
+	if cfg.WindowMode == policy.ModeMain {
+		initialRoute = policy.ThisMachinePath
+	}
+
+	mode := ThemeLight
+	if cfg.DarkMode {
+		mode = ThemeDark
+	}
+
+	d := &DesktopApp{
+		cfg:        cfg,
+		lightTh:    NewTheme(shaper, false),
+		darkTh:     NewTheme(shaper, true),
+		cache:      cache,
+		hub:        hubClient,
+		renderer:   &ScreenRenderer{},
+		route:      initialRoute,
+		themeMode:  mode,
+		systemDark: cfg.DarkMode,
+		ctx:        ctx,
+		cancel:     cancel,
+		chrome: ChromeState{
+			ThemeMode: mode,
+			Sync:      SyncStatus{Tone: LEDLive, Label: "Synced"},
+		},
+	}
+
+	ipcURL := cfg.HubOrigin + policy.ThisMachinePath
+	updURL := cfg.HubOrigin + "/"
+	if cfg.WindowMode == policy.ModeMain {
+		ipcURL = cfg.MainOrigin + "/index.html"
+		updURL = cfg.MainOrigin + "/index.html"
+	}
+	d.machine = NewThisMachineView(ipcAdapter{client: cfg.IPC}, ipcURL, updURL, cfg.WindowMode == policy.ModeMain, d.invalidate)
+
+	// Frame 1: instantaneously populate from LocalCache (<10ms, zero network wait).
+	if cfg.WindowMode == policy.ModeHub && initialRoute != policy.ThisMachinePath {
+		d.loadLocalInstant(initialRoute)
+	}
+
+	// Start daemon IPC control event subscriber.
+	var bgWG sync.WaitGroup
+	if cfg.IPC != nil {
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			_ = cfg.IPC.Subscribe(ctx, d.handleControlEvent)
+		}()
+	}
+
+	// Kick off live Hub screen load + SSE stream + initial This Machine status.
+	d.machine.Refresh()
+	if hubClient != nil {
+		if initialRoute != policy.ThisMachinePath {
+			d.fetchLiveScreen(initialRoute)
+		}
+		bgWG.Add(1)
+		go func() {
+			defer bgWG.Done()
+			hubClient.StreamEvents(ctx, func(_ int64) {
+				d.mu.RLock()
+				curRoute := d.route
+				d.mu.RUnlock()
+				if curRoute != policy.ThisMachinePath {
+					d.fetchLiveScreen(curRoute)
+				}
+			})
+		}()
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		w := new(app.Window)
+		w.Option(
+			app.Title(cfg.Title),
+			app.Size(unit.Dp(cfg.Width), unit.Dp(cfg.Height)),
+			app.MinSize(unit.Dp(cfg.MinWidth), unit.Dp(cfg.MinHeight)),
+		)
+		d.mu.Lock()
+		d.win = w
+		d.mu.Unlock()
+
+		// Handle SIGINT / SIGTERM cleanly.
+		sigCh := make(chan os.Signal, 2)
+		signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
+		go func() {
+			select {
+			case <-sigCh:
+				w.Perform(system.ActionClose)
+			case <-ctx.Done():
+			}
+			signal.Stop(sigCh)
+		}()
+
+		if cfg.AutoCloseTestMS > 0 {
+			go func(ms int) {
+				timer := time.NewTimer(time.Duration(ms) * time.Millisecond)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+					w.Perform(system.ActionClose)
+				case <-ctx.Done():
+				}
+			}(cfg.AutoCloseTestMS)
+		}
+
+		loopErr := d.eventLoop(w)
+		cancel()
+		bgWG.Wait()
+		if hubClient != nil {
+			hubClient.Close()
+		}
+		if cfg.IPC != nil {
+			cfg.IPC.Close()
+		}
+		errCh <- loopErr
+		if loopErr != nil {
+			fmt.Fprintf(os.Stderr, "mixtape-desktop-ui: %v\n", loopErr)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}()
+
+	app.Main()
+	return <-errCh
+}
+
+func (d *DesktopApp) invalidate() {
+	d.mu.RLock()
+	w := d.win
+	d.mu.RUnlock()
+	if w != nil {
+		w.Invalidate()
+	}
+}
+
+func (d *DesktopApp) activeTheme() *Theme {
+	d.mu.RLock()
+	mode := d.themeMode
+	sysDark := d.systemDark
+	d.mu.RUnlock()
+	if mode == ThemeDark || (mode == ThemeSystem && sysDark) {
+		return d.darkTh
+	}
+	return d.lightTh
+}
+
+func (d *DesktopApp) handleControlEvent(ev ipc.ControlEvent) {
+	switch ev.Kind {
+	case ipc.EventNavigate:
+		if rel := extractRouteFromURL(ev.URL); rel != "" {
+			d.navigate(rel)
+		}
+		d.mu.RLock()
+		w := d.win
+		d.mu.RUnlock()
+		if w != nil {
+			w.Perform(system.ActionRaise)
+		}
+	case ipc.EventFocus:
+		d.mu.RLock()
+		w := d.win
+		d.mu.RUnlock()
+		if w != nil {
+			w.Perform(system.ActionRaise)
+		}
+	case ipc.EventReload:
+		d.mu.RLock()
+		cur := d.route
+		d.mu.RUnlock()
+		if cur == policy.ThisMachinePath {
+			d.machine.Refresh()
+		} else {
+			d.fetchLiveScreen(cur)
+		}
+	case ipc.EventLocalSynced:
+		if d.cache != nil {
+			d.cache.Invalidate()
+		}
+		d.machine.Refresh()
+		d.mu.RLock()
+		cur := d.route
+		off := d.offline
+		d.mu.RUnlock()
+		if cur != policy.ThisMachinePath {
+			if off {
+				d.loadLocalInstant(cur)
+			} else {
+				d.fetchLiveScreen(cur)
+			}
+		}
+	case ipc.EventEvalUpdate:
+		var st DesktopUpdateStatus
+		if len(ev.Payload) > 0 && json.Unmarshal(ev.Payload, &st) == nil {
+			d.machine.SetUpdateStatus(st)
+		}
+	case ipc.EventMainEvent:
+		if ev.Event == "prefill-pair" && len(ev.Payload) > 0 {
+			var p policy.PairInput
+			if json.Unmarshal(ev.Payload, &p) == nil {
+				d.machine.PrefillPair(p.Hub, p.Code)
+			}
+		} else if ev.Event == "status-changed" {
+			d.machine.Refresh()
+		}
+	case ipc.EventClose:
+		d.mu.RLock()
+		w := d.win
+		d.mu.RUnlock()
+		if w != nil {
+			w.Perform(system.ActionClose)
+		}
+	}
+}
+
+func (d *DesktopApp) navigate(route string) {
+	norm := normalizeDesktopRoute(route)
+	d.mu.Lock()
+	d.route = norm
+	d.mu.Unlock()
+
+	if norm == policy.ThisMachinePath {
+		d.machine.Refresh()
+		d.invalidate()
+		return
+	}
+	d.loadLocalInstant(norm)
+	d.fetchLiveScreen(norm)
+}
+
+func (d *DesktopApp) loadLocalInstant(route string) {
+	if d.cache == nil {
+		return
+	}
+	d.mu.RLock()
+	mode := d.themeMode.ToCoreThemeMode()
+	prevAuth := d.screen.Shell.Auth
+	d.mu.RUnlock()
+
+	auth := prevAuth
+	if auth.HubURL == "" {
+		auth.HubURL = d.cfg.HubOrigin
+	}
+	if scr, err := d.cache.BuildScreen(route, auth, mode); err == nil {
+		d.mu.Lock()
+		if d.route == route {
+			d.screen = scr
+			d.hasScreen = true
+		}
+		d.mu.Unlock()
+		d.invalidate()
+	}
+}
+
+func (d *DesktopApp) fetchLiveScreen(route string) {
+	if d.hub == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
+		defer cancel()
+
+		scr, err := d.hub.FetchScreen(ctx, route)
+		if err != nil {
+			if errors.Is(err, ErrSignInRequired) {
+				d.mu.Lock()
+				d.offline = false
+				d.mu.Unlock()
+				d.startSignInFlow(route)
+				return
+			}
+			// Network unreachable: stay smoothly on local cache with quiet Offline pill.
+			d.mu.Lock()
+			d.offline = true
+			d.screen.Shell.Auth.Offline = true
+			d.screen.Shell.Auth.SyncState = coreui.SyncOffline
+			d.screen.Shell.Auth.SyncLabel = "Offline"
+			d.mu.Unlock()
+			d.invalidate()
+			return
+		}
+
+		d.mu.Lock()
+		d.offline = false
+		if d.route == route {
+			d.screen = scr
+			d.hasScreen = true
+		}
+		d.mu.Unlock()
+		d.invalidate()
+	}()
+}
+
+func (d *DesktopApp) startSignInFlow(nextRoute string) {
+	if d.hub == nil {
+		return
+	}
+	d.cancelPoll()
+	d.mu.Lock()
+	d.modalMode = authModalSignIn
+	d.modalTitle = "SIGN IN WITH PASSKEY"
+	d.modalBody = "Approve this sign-in in your browser using your Mixtape passkey."
+	d.modalCode = ""
+	d.modalURL = ""
+	d.modalErr = ""
+	d.modalBusy = true
+	d.mu.Unlock()
+	d.invalidate()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
+		handoff, err := d.hub.StartAppSignIn(ctx, nextRoute)
+		cancel()
+		if err != nil {
+			d.mu.Lock()
+			d.modalBusy = false
+			d.modalErr = err.Error()
+			d.mu.Unlock()
+			d.invalidate()
+			return
+		}
+		pollCtx, pollCancel := context.WithTimeout(d.ctx, 6*time.Minute)
+		defer pollCancel()
+		d.mu.Lock()
+		d.modalBusy = false
+		d.modalCode = handoff.Code
+		d.modalURL = handoff.ApproveURL
+		d.modalPoll = handoff.Poll
+		d.pollCancel = pollCancel
+		d.mu.Unlock()
+		d.invalidate()
+
+		_ = OpenExternalURL(handoff.ApproveURL)
+
+		ticker := time.NewTicker(1200 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-pollCtx.Done():
+				if errors.Is(pollCtx.Err(), context.DeadlineExceeded) {
+					d.mu.Lock()
+					if d.modalMode == authModalSignIn && d.modalPoll == handoff.Poll {
+						d.modalErr = "That sign-in code expired. Try again."
+						d.modalCode = ""
+						d.modalURL = ""
+					}
+					d.mu.Unlock()
+					d.invalidate()
+				}
+				return
+			case <-ticker.C:
+				approved, next, pErr := d.hub.PollAppSignIn(pollCtx, handoff.Poll)
+				if pErr != nil {
+					if errors.Is(pErr, ErrHandoffExpired) {
+						d.mu.Lock()
+						d.modalErr = "That sign-in code expired. Try again."
+						d.modalCode = ""
+						d.modalURL = ""
+						d.mu.Unlock()
+						d.invalidate()
+						return
+					}
+					continue
+				}
+				if approved {
+					d.closeAuthModal()
+					target := nextRoute
+					if coreui.IsSafeRoute(next) {
+						target = next
+					}
+					d.navigate(target)
+					return
+				}
+			}
+		}
+	}()
+}
+
+func (d *DesktopApp) startUnlockFlow(confirmAction, summary string, pending *pendingMutation) {
+	if d.hub == nil {
+		if pending != nil {
+			pending.clearSecret()
+		}
+		return
+	}
+	d.cancelPoll()
+	if confirmAction == "" {
+		confirmAction = "unlock_edit"
+	}
+	if summary == "" {
+		summary = "Confirm with your passkey to unlock editing on this machine."
+	}
+
+	d.mu.Lock()
+	if d.pending != nil {
+		d.pending.clearSecret()
+	}
+	d.pending = pending
+	d.modalMode = authModalUnlock
+	d.modalTitle = "UNLOCK MIXTAPE"
+	d.modalBody = summary
+	d.modalCode = ""
+	d.modalURL = ""
+	d.modalErr = ""
+	d.modalBusy = true
+	d.mu.Unlock()
+	d.invalidate()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
+		started, err := d.hub.StartAppConfirm(ctx, confirmAction)
+		cancel()
+		if err != nil {
+			d.mu.Lock()
+			if d.pending != nil {
+				d.pending.clearSecret()
+				d.pending = nil
+			}
+			d.mu.Unlock()
+			if errors.Is(err, ErrSignInRequired) {
+				d.startSignInFlow(d.currentRoute())
+				return
+			}
+			d.mu.Lock()
+			d.modalBusy = false
+			d.modalErr = err.Error()
+			d.mu.Unlock()
+			d.invalidate()
+			return
+		}
+		if strings.TrimSpace(started.Grant) != "" {
+			d.finishUnlockWithGrant(started.Grant)
+			return
+		}
+		pollCtx, pollCancel := context.WithTimeout(d.ctx, 6*time.Minute)
+		defer pollCancel()
+		d.mu.Lock()
+		d.modalBusy = false
+		d.modalCode = started.Code
+		d.modalURL = started.ApproveURL
+		d.modalPoll = started.Poll
+		d.pollCancel = pollCancel
+		d.mu.Unlock()
+		d.invalidate()
+
+		_ = OpenExternalURL(started.ApproveURL)
+
+		ticker := time.NewTicker(1200 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-pollCtx.Done():
+				if errors.Is(pollCtx.Err(), context.DeadlineExceeded) {
+					d.mu.Lock()
+					if d.modalMode == authModalUnlock && d.modalPoll == started.Poll {
+						if d.pending != nil {
+							d.pending.clearSecret()
+							d.pending = nil
+						}
+						d.modalErr = "Confirmation expired. Try again."
+						d.modalCode = ""
+						d.modalURL = ""
+					}
+					d.mu.Unlock()
+					d.invalidate()
+				}
+				return
+			case <-ticker.C:
+				approved, grant, pErr := d.hub.PollAppConfirm(pollCtx, started.Poll)
+				if pErr != nil {
+					if errors.Is(pErr, ErrHandoffExpired) {
+						d.mu.Lock()
+						if d.pending != nil {
+							d.pending.clearSecret()
+							d.pending = nil
+						}
+						d.modalErr = "Confirmation expired. Try again."
+						d.modalCode = ""
+						d.modalURL = ""
+						d.mu.Unlock()
+						d.invalidate()
+						return
+					}
+					continue
+				}
+				if approved {
+					d.finishUnlockWithGrant(grant)
+					return
+				}
+			}
+		}
+	}()
+}
+
+func (d *DesktopApp) finishUnlockWithGrant(grant string) {
+	grant = strings.TrimSpace(grant)
+	d.mu.Lock()
+	pend := d.pending
+	d.pending = nil
+	d.mu.Unlock()
+	d.closeAuthModal()
+
+	if pend != nil {
+		if grant == "" {
+			pend.clearSecret()
+			d.setToast("Passkey confirmation failed. Try again.", true)
+			return
+		}
+		d.executeMutation(pend.act, pend.secretField, pend.secretBytes, grant)
+		return
+	}
+	d.setToast("Editing unlocked.", false)
+	d.fetchLiveScreen(d.currentRoute())
+}
+
+func (d *DesktopApp) lockEdits() {
+	if d.hub == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
+		defer cancel()
+		res, err := d.hub.PostAction(ctx, ActionRequest{Action: "lock_edit"})
+		if err != nil {
+			d.setToast(err.Error(), true)
+			return
+		}
+		d.mu.Lock()
+		d.screen.Shell.Auth = res.Auth
+		d.mu.Unlock()
+		d.setToast("Editing locked.", false)
+		d.invalidate()
+	}()
+}
+
+func (d *DesktopApp) executeMutation(act coreui.Action, secretField string, secretBytes []byte, grant string) {
+	if d.hub == nil {
+		clear(secretBytes)
+		d.setToast("Connect to your Hub to save changes.", true)
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(d.ctx, 20*time.Second)
+		defer cancel()
+
+		res, err := d.hub.PostAction(ctx, ActionRequest{
+			Action:      act.ID,
+			Target:      act.Target,
+			Grant:       grant,
+			Payload:     act.Payload,
+			SecretField: secretField,
+			SecretBytes: secretBytes,
+		})
+		if err != nil {
+			var pkErr *PasskeyRequiredError
+			if errors.As(err, &pkErr) {
+				// Allow at most 1 automatic passkey-unlock retry. If a grant was already
+				// supplied (including a cached grant from StartAppConfirm), refuse re-entering
+				// startUnlockFlow so a rejected or mismatched grant never loops.
+				if grant != "" {
+					clear(secretBytes)
+					d.setToast(pkErr.Error(), true)
+					return
+				}
+				d.startUnlockFlow(pkErr.Action, pkErr.Summary, &pendingMutation{
+					act:         act,
+					secretField: secretField,
+					secretBytes: secretBytes,
+				})
+				return
+			}
+			clear(secretBytes)
+			if errors.Is(err, ErrSignInRequired) {
+				d.startSignInFlow(d.currentRoute())
+				return
+			}
+			d.setToast(err.Error(), true)
+			return
+		}
+		clear(secretBytes)
+		if res.Message != "" {
+			d.setToast(res.Message, false)
+		}
+		if res.Redirect != "" && coreui.IsSafeRoute(res.Redirect) {
+			d.navigate(res.Redirect)
+			return
+		}
+		d.fetchLiveScreen(d.currentRoute())
+	}()
+}
+
+func (d *DesktopApp) closeAuthModal() {
+	d.cancelPoll()
+	d.mu.Lock()
+	if d.pending != nil {
+		d.pending.clearSecret()
+		d.pending = nil
+	}
+	if len(d.confirmSecB) > 0 {
+		clear(d.confirmSecB)
+		d.confirmSecB = nil
+	}
+	d.confirmAct = nil
+	d.confirmSecF = ""
+	d.modalMode = authModalNone
+	d.modalTitle = ""
+	d.modalBody = ""
+	d.modalCode = ""
+	d.modalURL = ""
+	d.modalPoll = ""
+	d.modalErr = ""
+	d.modalBusy = false
+	d.mu.Unlock()
+	d.invalidate()
+}
+
+func (d *DesktopApp) cancelPoll() {
+	d.mu.Lock()
+	cancel := d.pollCancel
+	d.pollCancel = nil
+	d.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (d *DesktopApp) currentRoute() string {
+	d.mu.RLock()
+	r := d.route
+	d.mu.RUnlock()
+	return r
+}
+
+func (d *DesktopApp) setToast(msg string, isErr bool) {
+	d.mu.Lock()
+	d.toastText = msg
+	d.toastIsErr = isErr
+	d.toastUntil = time.Now().Add(5 * time.Second)
+	d.mu.Unlock()
+	d.invalidate()
+}
+
+func (d *DesktopApp) eventLoop(w *app.Window) error {
+	var ops op.Ops
+	for {
+		switch e := w.Event().(type) {
+		case app.DestroyEvent:
+			d.closeAuthModal()
+			return e.Err
+		case app.FrameEvent:
+			gtx := app.NewContext(&ops, e)
+			d.layoutFrame(gtx)
+			e.Frame(gtx.Ops)
+		}
+	}
+}
+
+func (d *DesktopApp) layoutFrame(gtx layout.Context) {
+	th := d.activeTheme()
+
+	// Global keyboard shortcuts: Cmd/Ctrl+K (search), Cmd/Ctrl+R (reload), Esc (dismiss modal).
+	event.Op(gtx.Ops, d)
+	for {
+		ev, ok := gtx.Event(
+			key.Filter{Name: "K", Required: key.ModShortcut},
+			key.Filter{Name: "R", Required: key.ModShortcut},
+			key.Filter{Name: key.NameEscape},
+		)
+		if !ok {
+			break
+		}
+		ke, isKey := ev.(key.Event)
+		if !isKey || ke.State != key.Press {
+			continue
+		}
+		switch ke.Name {
+		case "K":
+			d.renderer.FocusSearch(gtx)
+		case "R":
+			cur := d.currentRoute()
+			if cur == policy.ThisMachinePath {
+				d.machine.Refresh()
+			} else {
+				d.fetchLiveScreen(cur)
+			}
+		case key.NameEscape:
+			d.mu.RLock()
+			hasModal := d.modalMode != authModalNone
+			d.mu.RUnlock()
+			if hasModal {
+				d.closeAuthModal()
+			}
+		}
+	}
+
+	d.mu.RLock()
+	curRoute := d.route
+	scr := d.screen
+	hasScreen := d.hasScreen
+	offline := d.offline
+	modalMode := d.modalMode
+	toast := d.toastText
+	toastErr := d.toastIsErr
+	toastActive := toast != "" && time.Now().Before(d.toastUntil)
+	d.mu.RUnlock()
+
+	// Sync ChromeState from active Screen & Desktop updater.
+	d.chrome.ActiveSection = navSectionForRoute(curRoute)
+	d.chrome.ThemeMode = d.themeMode
+	d.chrome.UpdateAvailable = d.machine.UpdatePillLabel()
+	d.chrome.EditUnlocked = scr.Shell.Auth.EditUnlocked
+	if scr.Shell.Auth.EditUnlocked {
+		d.chrome.EditUnlockLabel = formatUnlockRemaining(scr.Shell.Auth.EditUntilUnix)
+	} else {
+		d.chrome.EditUnlockLabel = "Unlock editing"
+	}
+	if offline || scr.Shell.Auth.Offline {
+		d.chrome.Sync = SyncStatus{Tone: LEDMuted, Label: "Offline"}
+	} else {
+		d.chrome.Sync = syncStatusFromCore(scr.Shell.Auth)
+	}
+
+	var navItems []NavItem
+	if len(scr.Shell.Nav) > 0 {
+		navItems = NavItemsFromShell(scr.Shell)
+	} else {
+		navItems = DefaultNavItems(0, 0, 0, 0, 0, 0, 0)
+	}
+
+	chromeCB := ChromeCallbacks{
+		OnSelectSection: func(sec NavSection) {
+			d.navigate(routeForNavSection(sec))
+		},
+		OnToggleUnlock: func() {
+			if scr.Shell.Auth.EditUnlocked {
+				d.lockEdits()
+			} else {
+				d.startUnlockFlow("unlock_edit", "", nil)
+			}
+		},
+		OnUpdate: func() {
+			d.machine.TriggerSidebarUpdate()
+		},
+		OnThemeMode: func(m ThemeMode) {
+			d.mu.Lock()
+			d.themeMode = m
+			d.mu.Unlock()
+			d.invalidate()
+		},
+	}
+
+	layout.Stack{}.Layout(gtx,
+		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+			return LayoutAppChrome(gtx, th, &d.chrome, navItems, chromeCB, func(gtx layout.Context) layout.Dimensions {
+				return layout.Stack{}.Layout(gtx,
+					layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+						if curRoute == policy.ThisMachinePath || d.cfg.WindowMode == policy.ModeMain {
+							return d.machine.Layout(gtx, th)
+						}
+						if !hasScreen {
+							return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return th.StatusLED(gtx, LEDAccent, "Loading Mixtape…")
+							})
+						}
+						return d.renderer.Layout(gtx, th, scr, ScreenCallbacks{
+							OnNavigate: d.navigate,
+							OnSearch: func(q string) {
+								base := stripRouteQuery(curRoute)
+								if q == "" {
+									d.navigate(base)
+								} else {
+									d.navigate(base + "?q=" + url.QueryEscape(q))
+								}
+							},
+							OnOpenExternal: func(raw string) {
+								if err := OpenExternalURL(raw); err != nil {
+									d.setToast(err.Error(), true)
+								}
+							},
+							OnBoardReply: func(machineID, threadID, msg string) {
+								d.executeMutation(coreui.Action{
+									ID:     "board_reply",
+									Kind:   coreui.ActionMutate,
+									Target: threadID,
+									Payload: map[string]string{
+										"machine_id": machineID,
+										"thread_id":  threadID,
+										"message":    msg,
+									},
+								}, "", nil, "")
+							},
+							OnAction: func(act coreui.Action, secretField string, secretBytes []byte) {
+								if act.Kind == coreui.ActionUnlockEdit {
+									clear(secretBytes)
+									d.startUnlockFlow("unlock_edit", "", nil)
+									return
+								}
+								if act.Kind == coreui.ActionLockEdit {
+									clear(secretBytes)
+									d.lockEdits()
+									return
+								}
+								if act.ConfirmText != "" {
+									cp := act
+									d.mu.Lock()
+									d.modalMode = authModalConfirmAction
+									d.modalTitle = strings.ToUpper(act.Label)
+									d.modalBody = act.ConfirmText
+									d.confirmAct = &cp
+									d.confirmSecF = secretField
+									d.confirmSecB = secretBytes
+									d.mu.Unlock()
+									d.invalidate()
+									return
+								}
+								d.executeMutation(act, secretField, secretBytes, "")
+							},
+						})
+					}),
+					layout.Stacked(func(gtx layout.Context) layout.Dimensions {
+						if !toastActive {
+							return layout.Dimensions{}
+						}
+						return layout.SE.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Bottom: unit.Dp(16), Right: unit.Dp(20)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								tone := LEDLive
+								if toastErr {
+									tone = LEDProblem
+								}
+								return SectionCard{}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+									return th.StatusLED(gtx, tone, toast)
+								})
+							})
+						})
+					}),
+				)
+			})
+		}),
+		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
+			if modalMode == authModalNone {
+				return layout.Dimensions{}
+			}
+			return d.layoutAuthModal(gtx, th)
+		}),
+	)
+}
+
+func (d *DesktopApp) layoutAuthModal(gtx layout.Context, th *Theme) layout.Dimensions {
+	d.mu.RLock()
+	mode := d.modalMode
+	title := d.modalTitle
+	body := d.modalBody
+	code := d.modalCode
+	approveURL := d.modalURL
+	busy := d.modalBusy
+	errMsg := d.modalErr
+	d.mu.RUnlock()
+
+	if d.modalCancelBtn.Clicked(gtx) {
+		d.closeAuthModal()
+		return layout.Dimensions{}
+	}
+
+	if d.modalReopenBtn.Clicked(gtx) && approveURL != "" {
+		_ = OpenExternalURL(approveURL)
+	}
+
+	if d.modalPrimaryBtn.Clicked(gtx) {
+		switch mode {
+		case authModalSignIn:
+			if approveURL != "" {
+				_ = OpenExternalURL(approveURL)
+			} else {
+				d.startSignInFlow(d.currentRoute())
+			}
+		case authModalUnlock:
+			if approveURL != "" {
+				_ = OpenExternalURL(approveURL)
+			} else {
+				d.startUnlockFlow("unlock_edit", body, nil)
+			}
+		case authModalConfirmAction:
+			d.mu.Lock()
+			act := d.confirmAct
+			sf := d.confirmSecF
+			sb := d.confirmSecB
+			d.confirmAct = nil
+			d.confirmSecF = ""
+			d.confirmSecB = nil
+			d.modalMode = authModalNone
+			d.mu.Unlock()
+			if act != nil {
+				d.executeMutation(*act, sf, sb, "")
+			}
+			return layout.Dimensions{}
+		}
+	}
+
+	return Modal(gtx, th, unit.Dp(430), func(gtx layout.Context) layout.Dimensions {
+		primaryLabel := "Open in browser"
+		cancelLabel := "Cancel"
+		primaryVariant := ButtonPrimary
+		if mode == authModalSignIn {
+			cancelLabel = "Continue offline"
+			if approveURL == "" {
+				primaryLabel = "Sign in with passkey"
+			}
+		} else if mode == authModalUnlock {
+			cancelLabel = "Stay read-only"
+			if approveURL == "" {
+				primaryLabel = "Unlock with passkey"
+			}
+		} else if mode == authModalConfirmAction {
+			primaryLabel = "Confirm"
+			primaryVariant = ButtonDanger
+		}
+
+		return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(4), Left: unit.Dp(4), Right: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			var rows []layout.FlexChild
+			rows = append(rows,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return DrawCassetteMark(gtx, unit.Dp(30))
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return th.Text(gtx, FontDisplay(), unit.Sp(17), th.Palette.BrandInk, title)
+						}),
+					)
+				}),
+				layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return th.Text(gtx, FontUI(), unit.Sp(13), th.Palette.InkSoft, body)
+				}),
+			)
+			if busy {
+				rows = append(rows,
+					layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return th.StatusLED(gtx, LEDAccent, "Contacting Hub…")
+					}),
+				)
+			}
+			if code != "" {
+				formatted := strings.ReplaceAll(code, " ", " · ")
+				rows = append(rows,
+					layout.Rigid(layout.Spacer{Height: unit.Dp(14)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return SectionCard{NoPad: true}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10), Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return th.StatusLED(gtx, LEDAccent, "Verification code")
+									}),
+									layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+										return layout.Dimensions{}
+									}),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return th.Text(gtx, FontMonoMedium(), unit.Sp(16), th.Palette.Ink, formatted)
+									}),
+								)
+							})
+						})
+					}),
+				)
+			}
+			if errMsg != "" {
+				rows = append(rows,
+					layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return th.Text(gtx, FontUIMedium(), unit.Sp(12.5), th.Palette.Problem, errMsg)
+					}),
+				)
+			}
+			rows = append(rows,
+				layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+							return HardwareButton{
+								Label:   primaryLabel,
+								Variant: primaryVariant,
+								Icon:    IconUnlock,
+								Fill:    true,
+							}.Layout(gtx, th, &d.modalPrimaryBtn)
+						}),
+						layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return HardwareButton{
+								Label:   cancelLabel,
+								Variant: ButtonSecondary,
+							}.Layout(gtx, th, &d.modalCancelBtn)
+						}),
+					)
+				}),
+			)
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+		})
+	})
+}
+
+func normalizeDesktopRoute(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "/"
+	}
+	if strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://") {
+		if rel := extractRouteFromURL(trimmed); rel != "" {
+			return rel
+		}
+		return "/"
+	}
+	if norm, ok := coreui.NormalizeRoute(trimmed); ok {
+		return norm
+	}
+	return "/"
+}
+
+func extractRouteFromURL(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return ""
+	}
+	p := u.Path
+	if p == "" {
+		p = "/"
+	}
+	if u.RawQuery != "" {
+		p += "?" + u.RawQuery
+	}
+	if norm, ok := coreui.NormalizeRoute(p); ok {
+		return norm
+	}
+	return ""
+}
+
+func stripRouteQuery(route string) string {
+	if idx := strings.IndexAny(route, "?#"); idx >= 0 {
+		return route[:idx]
+	}
+	return route
+}
+
+func navSectionForRoute(route string) NavSection {
+	if meta, ok := coreui.RouteByPath(route); ok {
+		return NavSection(meta.ID)
+	}
+	return NavHome
+}
+
+func routeForNavSection(sec NavSection) string {
+	for _, r := range coreui.CanonicalRoutes {
+		if NavSection(r.ID) == sec {
+			return r.Path
+		}
+	}
+	return "/"
+}
+
+func syncStatusFromCore(a coreui.AuthState) SyncStatus {
+	lbl := a.SyncLabel
+	switch a.SyncState {
+	case coreui.SyncSyncing:
+		if lbl == "" {
+			lbl = "Syncing…"
+		}
+		return SyncStatus{Tone: LEDAccent, Label: lbl}
+	case coreui.SyncPaused:
+		if lbl == "" {
+			lbl = "Sync paused"
+		}
+		return SyncStatus{Tone: LEDWarn, Label: lbl}
+	case coreui.SyncOffline:
+		if lbl == "" {
+			lbl = "Offline"
+		}
+		return SyncStatus{Tone: LEDMuted, Label: lbl}
+	case coreui.SyncAttention:
+		if lbl == "" {
+			lbl = "Needs attention"
+		}
+		return SyncStatus{Tone: LEDWarn, Label: lbl}
+	default:
+		if lbl == "" {
+			lbl = "Synced"
+		}
+		return SyncStatus{Tone: LEDLive, Label: lbl}
+	}
+}
+
+func formatUnlockRemaining(untilUnix int64) string {
+	if untilUnix <= 0 {
+		return "Edits unlocked"
+	}
+	rem := time.Until(time.Unix(untilUnix, 0))
+	if rem <= 0 {
+		return "Edits unlocked"
+	}
+	if rem >= time.Hour {
+		return fmt.Sprintf("Edits unlocked · %dh", int(rem.Hours()))
+	}
+	return fmt.Sprintf("Edits unlocked · %dm", max(int(rem.Minutes()), 1))
+}

@@ -47,7 +47,7 @@ Once connected and synced, every workspace appears in three places:
 
 - **Agents page (`/agents` and `/agents/<slug>`):** Shows each workspace's per-agent avatar (synced custom raster `avatar.(png|jpg|webp)` or faithful OpenBot Bloub / deterministic color SVG avatar served via authenticated `GET/HEAD /agents/<slug>/avatar`, falling back cleanly to a distinct OpenBot, GrokBot, or Muse provider mark), backup mode, live sync badge (`Synced`, `Pending`, `Error`, or `Conflict`), last sync timestamp, accurate file/memory/skill/routine/MCP server counts, and sanitized Markdown previews for every backed-up file.
 - **Grouped scope picker on [Instructions](/instructions/) and [Memory](/memory/):** The scope switcher groups scopes cleanly into **Global**, **Projects**, and **Agents** (`?scope=agent:<slug>`), so you can inspect an agent's instruction files or memory notes right where you already work.
-- **Offline Mixtape Desktop:** Because backed-up workspace files live in your signed knowledge repo, **Mixtape Desktop** renders `/agents`, `/agents/<slug>`, and `Agents` scopes on `/instructions` and `/memory` instantaneously offline from local synced copies (`localui`). Once signed in with your Hub passkey and online, edits and management actions happen directly in the same view.
+- **Offline Mixtape Desktop:** Because backed-up workspace files live in your signed knowledge repo, **Mixtape Desktop** renders `/agents`, `/agents/<slug>`, and `Agents` scopes on `/instructions` and `/memory` instantaneously offline from local synced copies in its native Pure-Go UI. Once signed in with your Hub passkey and online, edits and management actions happen directly in the same view.
 
 ## What gets backed up — and what never leaves your agent
 

@@ -175,11 +175,19 @@ check_gofmt() {
 }
 
 check_desktop_vet() {
-  (cd "$repo_root/desktop" && go vet ./...)
+  if [ "$(uname -s)" = "Linux" ]; then
+    (cd "$repo_root/desktop" && go vet -tags novulkan ./...)
+  else
+    (cd "$repo_root/desktop" && go vet ./...)
+  fi
 }
 
 check_desktop_test() {
-  (cd "$repo_root/desktop" && go test -race -p "$MIXTAPE_GO_TEST_P" -count=1 ./...)
+  if [ "$(uname -s)" = "Linux" ]; then
+    (cd "$repo_root/desktop" && go test -tags novulkan -race -p "$MIXTAPE_GO_TEST_P" -count=1 ./...)
+  else
+    (cd "$repo_root/desktop" && go test -race -p "$MIXTAPE_GO_TEST_P" -count=1 ./...)
+  fi
 }
 
 run_desktop_checks() {

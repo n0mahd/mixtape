@@ -1,4 +1,4 @@
-package webview
+package nativeui
 
 import (
 	"errors"
@@ -108,7 +108,6 @@ func TestPromptSubmitterConcurrentSubmitAndEventClose(t *testing.T) {
 			st.finish()
 		}()
 
-		// finish() must wait for in-flight OnSubmit instead of racing ahead to OnCancel.
 		select {
 		case <-finishDone:
 			t.Fatal("finish() returned while OnSubmit was still in flight")

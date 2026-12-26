@@ -1,6 +1,4 @@
-// Package webview also hosts the zero-WebKit native OS passkey unlock PIN modal
-// used by mixtape-desktop-ui in policy.ModePasskeyPrompt.
-package webview
+package nativeui
 
 import (
 	"crypto/subtle"
@@ -11,12 +9,12 @@ import (
 )
 
 const (
-	defaultPasskeyPromptWidth     = 420
-	defaultPasskeyPromptHeight    = 380
-	defaultPasskeyPromptMinWidth  = 380
-	defaultPasskeyPromptMinHeight = 340
+	defaultPasskeyPromptWidth     = 440
+	defaultPasskeyPromptHeight    = 400
+	defaultPasskeyPromptMinWidth  = 400
+	defaultPasskeyPromptMinHeight = 360
 	passkeyPromptMinPINRunes      = 6
-	passkeyPromptLinuxHintText    = "Tip: Enable Fingerprint / Touch ID in Settings → Passkeys or This machine to unlock without a PIN." // #nosec G101 -- user-facing UI hint text, not a credential
+	passkeyPromptLinuxHintText    = "Tip: Enable Fingerprint / Touch ID in Settings (Passkeys) or This machine to unlock without a PIN." // #nosec G101 -- user-facing UI hint text, not a credential
 )
 
 // PasskeyPromptInfo is the non-secret metadata fetched from passkey_prompt_info.
@@ -27,7 +25,8 @@ type PasskeyPromptInfo struct {
 	LinuxHelperHint bool   `json:"linuxHelperHint"`
 }
 
-// PasskeyPromptConfig configures the zero-WebKit native OS passkey PIN modal.
+// PasskeyPromptConfig configures the zero-WebKit, zero-GTK3 native passkey PIN modal
+// (rendered via Gio on Linux and AppKit NSPanel on macOS).
 type PasskeyPromptConfig struct {
 	Title           string
 	Width           int
@@ -46,6 +45,10 @@ type PasskeyPromptConfig struct {
 	OnSubmit func(pin []byte) error
 	// OnCancel notifies passkey_prompt_cancel when dismissed, escaped, or closed.
 	OnCancel func()
+	// OnShutdown, when non-nil, runs after window destruction and in-flight submit
+	// completion before a Gio window exits the process, so callers can close IPC
+	// clients and wipe bearer tokens even when os.Exit bypasses defers.
+	OnShutdown func()
 }
 
 type passkeyPromptView struct {
