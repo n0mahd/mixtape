@@ -285,6 +285,18 @@ func TestParseCreateTableColumnsConstraintWordBoundary(t *testing.T) {
 			wantCols:  []string{"checked", "id"},
 			wantRowID: 1,
 		},
+		{
+			name:      "utf8 lookalike columns are preserved",
+			ddl:       "CREATE TABLE t (checké INTEGER, uniqué TEXT, id INTEGER PRIMARY KEY)",
+			wantCols:  []string{"checké", "uniqué", "id"},
+			wantRowID: 2,
+		},
+		{
+			name:      "unicode whitespace after constraint keyword still skipped",
+			ddl:       "CREATE TABLE t (checké INTEGER, CHECK\u00a0(checké > 0), id INTEGER PRIMARY KEY)",
+			wantCols:  []string{"checké", "id"},
+			wantRowID: 1,
+		},
 	}
 
 	for _, tc := range tests {

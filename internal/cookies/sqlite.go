@@ -1166,7 +1166,7 @@ func isSQLIdentByte(b byte) bool {
 	return (b >= 'A' && b <= 'Z') ||
 		(b >= 'a' && b <= 'z') ||
 		(b >= '0' && b <= '9') ||
-		b == '_' || b == '$'
+		b == '_' || b == '$' || b >= 0x80
 }
 
 func hasConstraintPrefix(upper, pfx string) bool {
