@@ -470,3 +470,100 @@ items = [
 		}
 	}
 }
+
+func TestLoadCatalogProjectManagedSymlinksAllowedAndAdversarialRejected(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	knowledge := filepath.Join(home, "Knowledge")
+	pub := filepath.Join(home, "Skills")
+	proj := filepath.Join(home, "Projects", "acme")
+	mxtpSources := filepath.Join(home, ".local", "share", "mixtape", "sources")
+
+	privSkill := filepath.Join(mxtpSources, "knowledge", "skills", "priv-only")
+	pubSkill := filepath.Join(mxtpSources, "public-skills", "pub-only")
+	otherSkill := filepath.Join(mxtpSources, "knowledge", "skills", "other-sk")
+	evilSkill := filepath.Join(mxtpSources, "knowledge", "evil")
+	foreignSkill := filepath.Join(tmp, "foreign-sk")
+	for _, dir := range []string{privSkill, pubSkill, otherSkill, evilSkill, foreignSkill} {
+		mustWriteTestFile(t, filepath.Join(dir, "SKILL.md"), "---\nname: sample\ndescription: Sample\n---\n# sample\n")
+	}
+
+	mustWriteTestFile(t, filepath.Join(knowledge, "AGENTS.md"), "# Global\n")
+	if err := os.MkdirAll(pub, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteTestFile(t, filepath.Join(proj, ".agents", "skills", "own-skill", "SKILL.md"),
+		"---\nname: own-skill\ndescription: Own skill\n---\n# own\n")
+
+	// Positive: Mixtape-managed symlinks in project .agents/skills/ to both
+	// sources/knowledge/skills/<name> and sources/public-skills/<name>.
+	if err := os.Symlink(privSkill, filepath.Join(proj, ".agents", "skills", "priv-only")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(pubSkill, filepath.Join(proj, ".agents", "skills", "pub-only")); err != nil {
+		t.Fatal(err)
+	}
+
+	srcs := Sources{
+		Home:         home,
+		Knowledge:    knowledge,
+		PublicSkills: pub,
+		Projects:     []Project{{Name: "acme", Root: proj}},
+	}
+	cat := LoadCatalog(srcs)
+	if len(cat.Problems) != 0 {
+		t.Fatalf("expected 0 problems for Mixtape-managed project symlinks, got %+v", cat.Problems)
+	}
+	var projSkillNames []string
+	for _, sk := range cat.Skills {
+		if sk.Home.Kind == catalog.SkillHomeProject {
+			projSkillNames = append(projSkillNames, sk.Name.String())
+		}
+	}
+	if !slices.Equal(projSkillNames, []string{"own-skill"}) {
+		t.Fatalf("project skills = %v, want [own-skill] (managed symlinks must not be loaded as project skills)", projSkillNames)
+	}
+
+	// Negative: symlinks in Knowledge store and foreign/mismatched/traversal symlinks in project .agents/skills/
+	// must all still emit "is a symlink; Mixtape doesn't follow links in the store".
+	if err := os.MkdirAll(filepath.Join(knowledge, "skills"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	negLinks := []struct {
+		link   string
+		target string
+		label  string
+	}{
+		{filepath.Join(knowledge, "skills", "kn-link"), privSkill, "Knowledge store symlink"},
+		{filepath.Join(proj, ".agents", "skills", "foreign-sk"), foreignSkill, "foreign project symlink"},
+		{filepath.Join(proj, ".agents", "skills", "mismatched-sk"), otherSkill, "mismatched-slug project symlink"},
+		{filepath.Join(proj, ".agents", "skills", "traversal-sk"), filepath.Join(mxtpSources, "knowledge", "skills") + "/../evil", "traversal project symlink"},
+	}
+	for _, tc := range negLinks {
+		if err := os.Symlink(tc.target, tc.link); err != nil {
+			t.Fatalf("symlink %s: %v", tc.label, err)
+		}
+	}
+
+	catNeg := LoadCatalog(srcs)
+	const wantMsg = "is a symlink; Mixtape doesn't follow links in the store"
+	for _, tc := range negLinks {
+		wantPath := srcs.Display(tc.link)
+		found := false
+		for _, p := range catNeg.Problems {
+			if p.Path == wantPath && p.Message == wantMsg {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("%s: expected problem (%q, %q), got %+v", tc.label, wantPath, wantMsg, catNeg.Problems)
+		}
+	}
+	for _, sk := range catNeg.Skills {
+		switch sk.Name.String() {
+		case "priv-only", "pub-only", "kn-link", "foreign-sk", "mismatched-sk", "traversal-sk":
+			t.Errorf("symlink %q must never be loaded into catalog.Skills", sk.Name)
+		}
+	}
+}

@@ -1205,6 +1205,47 @@ func relativeLinkTarget(dir, target, coRoot string) string {
 	return target
 }
 
+func managedSkillSourceRoots(managedRoots []string, desired Desired) []string {
+	seen := make(map[string]struct{}, len(managedRoots)*3)
+	var out []string
+	add := func(dir string) {
+		clean := filepath.Clean(dir)
+		if clean == "" || !filepath.IsAbs(clean) {
+			return
+		}
+		if _, ok := seen[clean]; ok {
+			return
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	for _, r := range managedRoots {
+		clean := filepath.Clean(r)
+		if clean == "" || !filepath.IsAbs(clean) {
+			continue
+		}
+		add(filepath.Join(clean, "knowledge", "skills"))
+		add(filepath.Join(clean, "public-skills"))
+		add(filepath.Join(clean, "skills"))
+		if base := filepath.Base(clean); base == "public-skills" || base == "skills" {
+			add(clean)
+		}
+	}
+	for _, sk := range desired.Skills {
+		if sk.SourceDir == "" {
+			continue
+		}
+		cleanSrc := filepath.Clean(sk.SourceDir)
+		if filepath.Base(cleanSrc) != sk.Name {
+			continue
+		}
+		if isUnderAnyRoot(cleanSrc, managedRoots) {
+			add(filepath.Dir(cleanSrc))
+		}
+	}
+	return out
+}
+
 func planProjectCheckouts(home string, present []harness.Layout, checkouts []Checkout, desired Desired, managedRoots []string, memStore MemoryStore, plan *Plan) {
 	allProjectSkillDirs := make(map[string]struct{})
 	for _, l := range harness.Layouts() {
@@ -1212,6 +1253,7 @@ func planProjectCheckouts(home string, present []harness.Layout, checkouts []Che
 			allProjectSkillDirs[d] = struct{}{}
 		}
 	}
+	skillRoots := managedSkillSourceRoots(managedRoots, desired)
 
 	for _, co := range checkouts {
 		coSlug, slugErr := kernel.NewSlug(co.Name)
@@ -1224,7 +1266,7 @@ func planProjectCheckouts(home string, present []harness.Layout, checkouts []Che
 			continue
 		}
 
-		ownSkills := skillsIn(filepath.Join(co.Dir, filepath.FromSlash(projectOwnSkillsDir)), co.Dir, &plan.Conflicts, &plan.Typed)
+		ownSkills := skillsInWithManagedRoots(filepath.Join(co.Dir, filepath.FromSlash(projectOwnSkillsDir)), co.Dir, skillRoots, &plan.Conflicts, &plan.Typed)
 		dirDesired := make(map[string]map[string]string)
 		addWanted := func(relDir, name, src string) {
 			if _, ok := dirDesired[relDir]; !ok {

@@ -529,6 +529,9 @@ func (r *catalogReader) loadSkills(dir *safefs.Root, root, rel string, home cata
 		shown := filepath.Join(base, entry.name)
 		switch entry.kind {
 		case dirEntrySymlink:
+			if home.Kind == catalog.SkillHomeProject && isPlacedGlobalSkillSymlink(base, entry.name, r.sources) {
+				continue
+			}
 			r.problem(shown, "is a symlink; Mixtape doesn't follow links in the store")
 			continue
 		case dirEntryFile:
