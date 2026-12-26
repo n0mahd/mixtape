@@ -58,9 +58,6 @@
         {{if .Page.HubOrigin}}
         <a class="foot-link" href="{{hubURL .Page.HubOrigin "/settings"}}" title="Settings and passkeys" aria-label="Settings"><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 18v3c0 .6.4 1 1 1h4v-3h3v-3h2l1.4-1.4a6.5 6.5 0 1 0-4-4Z"/><circle cx="16.5" cy="7.5" r=".5" fill="currentColor"/></svg><span class="label">Settings</span></a>
         {{end}}
-        {{if .Page.LiveHref}}
-        <a class="foot-link" data-live-href href="{{.Page.LiveHref}}" title="View live on Hub" aria-label="View live on Hub"><svg class="nav-icon foot-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg><span class="label">View live on Hub</span></a>
-        {{end}}
         {{else}}
         {{with .Page.Sync}}
         <a class="live-pill" href="{{$.Page.NavHref "/settings#sync"}}" data-sync="{{.Key}}" aria-label="Sync: {{.Word}}" title="{{.Title}}"><span class="led {{.LED}}" aria-hidden="true"></span><span class="label">{{.Word}}</span></a>
@@ -104,7 +101,7 @@
         {{if .Page.BackHref}}<a class="icon-button back-button" href="{{route .Page.Base .Page.BackHref}}" title="Back" aria-label="Back"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg></a>{{end}}
         {{if .Page.TitleStripe}}<span class="title-stripe stripe-{{.Page.TitleStripe}}" aria-hidden="true"></span>{{end}}<h1{{if .Page.IsDetail}} class="detail-title"{{end}}>{{.Page.Title}}</h1>
         {{if .Page.Totals}}<span class="title-totals" id="page-totals">{{.Page.Totals}}</span>{{end}}
-        {{if and .Page.EditHref (or (not .Page.LocalMode) .Page.HubOrigin)}}<a class="edit-button" href="{{if .Page.LocalMode}}{{hubURL .Page.HubOrigin .Page.EditHref}}{{else}}{{route .Page.Base .Page.EditHref}}{{end}}" title="{{if .Page.LocalMode}}Edit on Hub{{else}}Edit{{end}}" aria-label="{{if .Page.LocalMode}}Edit {{.Page.Title}} on Hub{{else}}Edit {{.Page.Title}}{{end}}"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.17 6.81a1 1 0 0 0-3.98-3.98L3.84 16.17a2 2 0 0 0-.5.83l-1.32 4.35a.5.5 0 0 0 .62.62l4.35-1.32a2 2 0 0 0 .83-.5z"/><path d="m15 5 4 4"/></svg></a>{{end}}
+        {{if and .Page.EditHref (or (not .Page.LocalMode) .Page.HubOrigin)}}<a class="edit-button" href="{{if .Page.LocalMode}}{{hubURL .Page.HubOrigin .Page.EditHref}}{{else}}{{route .Page.Base .Page.EditHref}}{{end}}" title="Edit" aria-label="Edit {{.Page.Title}}"><svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.17 6.81a1 1 0 0 0-3.98-3.98L3.84 16.17a2 2 0 0 0-.5.83l-1.32 4.35a.5.5 0 0 0 .62.62l4.35-1.32a2 2 0 0 0 .83-.5z"/><path d="m15 5 4 4"/></svg></a>{{end}}
         {{if .Page.ShowScope}}
         <form class="scope" method="get" action="{{route .Page.Base .Page.Section}}">
           <span>Showing</span>

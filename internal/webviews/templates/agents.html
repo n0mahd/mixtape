@@ -11,7 +11,7 @@
     </div>
     <div class="agent-top-actions">
       {{if .Page.LocalMode}}
-        {{if .Page.HubOrigin}}<a class="button-ink button-small" href="{{hubURL .Page.HubOrigin "/agents?live=1"}}">Manage on Hub</a>{{end}}
+        {{if .Page.HubOrigin}}<a class="button-ink button-small" href="{{hubURL .Page.HubOrigin "/agents?live=1"}}">Manage</a>{{end}}
       {{else if .Page.SignedIn}}
         {{if .V.OpenConnect}}
         <a class="button-plain button-small" href="{{route .Page.Base .V.CancelHref}}">Close manual form</a>

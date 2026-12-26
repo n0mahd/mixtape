@@ -200,7 +200,6 @@ type Page struct {
 	LocalOnline      bool
 	LocalStatusTitle string
 	HubOrigin        string
-	LiveHref         string
 }
 
 // IsValidBase reports whether base is empty, OverlayBase (`/__mixtape__`),

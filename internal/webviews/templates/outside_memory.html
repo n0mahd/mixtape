@@ -155,7 +155,7 @@
           {{else if and $.Page.CanSignIn (or (eq .State "new") (eq .State "differs") (eq .State "pending"))}}
           <a class="link-cap" href="/signin?next=/memory%23outside">Sign in to import</a>
           {{else if and $.Page.LocalMode $.Page.HubOrigin (or (eq .State "new") (eq .State "differs") (eq .State "pending"))}}
-          <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/memory?live=1#outside"}}">Manage on Hub</a>
+          <a class="link-cap" href="{{hubURL $.Page.HubOrigin "/memory?live=1#outside"}}">Manage</a>
           {{end}}
         </div>
       </details>
@@ -165,7 +165,7 @@
   {{end}}
   {{if gt .Outside.Kept 0}}<p class="marginalia">{{.Outside.Kept}} more left outside by choice.</p>{{end}}
   {{end}}
-  {{if and (not .Page.SignedIn) .Page.CanSignIn (or (gt .Outside.Importable 0) .Outside.Groups .Outside.Stray .Outside.Remote)}}<p><a class="link-cap" href="/signin?next=/memory%23outside">Sign in to import</a></p>{{else if and .Page.LocalMode .Page.HubOrigin (or (gt .Outside.Importable 0) .Outside.Groups .Outside.Stray .Outside.Remote)}}<p><a class="link-cap" href="{{hubURL .Page.HubOrigin "/memory?live=1#outside"}}">Manage on Hub</a></p>{{end}}
+  {{if and (not .Page.SignedIn) .Page.CanSignIn (or (gt .Outside.Importable 0) .Outside.Groups .Outside.Stray .Outside.Remote)}}<p><a class="link-cap" href="/signin?next=/memory%23outside">Sign in to import</a></p>{{else if and .Page.LocalMode .Page.HubOrigin (or (gt .Outside.Importable 0) .Outside.Groups .Outside.Stray .Outside.Remote)}}<p><a class="link-cap" href="{{hubURL .Page.HubOrigin "/memory?live=1#outside"}}">Manage</a></p>{{end}}
   </div>
 </section>
 {{end}}{{end}}

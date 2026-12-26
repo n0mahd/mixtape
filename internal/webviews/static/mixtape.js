@@ -3814,41 +3814,6 @@
       var match = freshFootByHref[a.getAttribute("href")];
       if (match) syncActiveAttrs(a, match);
     });
-
-    // LocalMode "View live on Hub" link: sync href (http:/https: only) and insert/remove cleanly.
-    var curFoot = document.querySelector("#nav-rail .rail-foot");
-    var curLive = curFoot ? curFoot.querySelector("a[data-live-href]") : null;
-    var freshLive = freshDoc.querySelector("#nav-rail .rail-foot a[data-live-href]");
-    var safeLiveHref = "";
-    if (freshLive) {
-      var rawLiveHref = (freshLive.getAttribute("href") || "").trim();
-      var hasCtrl = false;
-      for (var ci = 0; ci < rawLiveHref.length; ci++) {
-        var code = rawLiveHref.charCodeAt(ci);
-        if (code < 0x20 || code === 0x7f) { hasCtrl = true; break; }
-      }
-      if (rawLiveHref && !hasCtrl) {
-        try {
-          var liveURL = new URL(rawLiveHref);
-          if ((liveURL.protocol === "http:" || liveURL.protocol === "https:") && liveURL.hostname) {
-            safeLiveHref = rawLiveHref;
-          }
-        } catch (_) {}
-      }
-    }
-    if (safeLiveHref) {
-      if (curLive) {
-        curLive.setAttribute("href", safeLiveHref);
-      } else if (curFoot) {
-        var importedLive = document.importNode(freshLive, true);
-        importedLive.setAttribute("href", safeLiveHref);
-        var themeSwitch = curFoot.querySelector(".theme-switch");
-        if (themeSwitch) curFoot.insertBefore(importedLive, themeSwitch);
-        else curFoot.appendChild(importedLive);
-      }
-    } else if (curLive) {
-      curLive.remove();
-    }
   }
 
   function scrollForURL(urlStr) {

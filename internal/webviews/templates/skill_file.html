@@ -14,7 +14,7 @@
     <button class="button-plain copy" type="button" data-copy="{{.Shown}}" hidden>Copy path</button>
     {{if and .Page.LocalMode .Page.HubOrigin .Page.EditHref}}
     <div class="skill-menu file-actions">
-      <a class="link-cap" href="{{hubURL .Page.HubOrigin .Page.EditHref}}">Edit on Hub</a>
+      <a class="link-cap" href="{{hubURL .Page.HubOrigin .Page.EditHref}}">Edit</a>
     </div>
     {{end}}
     {{if or .RenameHref .DeleteHref}}

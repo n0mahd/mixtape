@@ -10,7 +10,7 @@
     </div>
     <div class="routine-top-actions">
       {{if .Page.LocalMode}}
-        {{if .Page.HubOrigin}}<a class="button-plain button-small" href="{{hubURL .Page.HubOrigin "/routines?live=1"}}">Manage on Hub</a>{{end}}
+        {{if .Page.HubOrigin}}<a class="button-plain button-small" href="{{hubURL .Page.HubOrigin "/routines?live=1"}}">Manage</a>{{end}}
       {{else if and .Page.CanSignIn (not .Page.SignedIn)}}
         <a class="button-ink button-small" href="/signin?next=%2Froutines">Sign in to manage</a>
       {{end}}

@@ -1167,7 +1167,7 @@ func TestLocalUIAgentsReadOnlyOfflineAndGroupedScopes(t *testing.T) {
 	if detail.StatusCode != http.StatusOK {
 		t.Fatalf("GET /agents/openbot-ops = %d", detail.StatusCode)
 	}
-	for _, want := range []string{"OpenBot · Ops", "Synced backup (read-only)", "Stay calm.", "SOUL.md", "memory/oncall.md", `role="tablist"`, "Manage on Hub"} {
+	for _, want := range []string{"OpenBot · Ops", "Synced backup (read-only)", "Stay calm.", "SOUL.md", "memory/oncall.md", `role="tablist"`, ">Manage<"} {
 		if !strings.Contains(strings.ReplaceAll(detail.Body, "<wbr>", ""), want) {
 			t.Fatalf("GET /agents/openbot-ops missing %q", want)
 		}
@@ -1862,7 +1862,7 @@ func TestLocalUIAgentSkillsTabReadOnlyAndRefusesPost(t *testing.T) {
 		"Mixtape skills",
 		"daily-brief",
 		"Summarize priority threads every morning.",
-		"Manage on Hub",
+		">Manage<",
 		"https://hub.example.test/agents/openbot-local?tab=skills&amp;live=1",
 		"native-helper",
 	} {
