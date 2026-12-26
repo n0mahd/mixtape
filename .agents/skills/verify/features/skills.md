@@ -1,18 +1,30 @@
 # Skills
 
 ## Routes
-- `GET /`
+- `GET /{$}` (`GET /`)
 - `GET /skills`
 - `POST /import/skill`
+- `POST /import/skill/theirs`
 - `POST /import/skills`
 - `POST /import/keep`
+- `GET /import/compare`
+- `GET /import/compare-copies`
 - `POST /proposals/{id}/approve`
 - `POST /proposals/{id}/decline`
+- `GET /api/admin/skills`
+- `POST /api/admin/skills/github`
 - `GET /api/admin/skills/outside`
 - `POST /api/admin/skills/import`
+- `GET /api/admin/skills/{home}/{name}`
+- `PUT /api/admin/skills/{home}/{name}`
+- `DELETE /api/admin/skills/{home}/{name}`
+- `POST /api/admin/skills/{home}/{name}/agents`
+- `POST /api/admin/skills/{home}/{name}/scope`
 - `GET /skills/{home}/{name}`
 - `GET /skills/{home}/{name}/drawer`
+- `POST /skills/{home}/{name}/agents`
 - `POST /skills/{home}/{name}/machines`
+- `POST /skills/{home}/{name}/use`
 - `POST /skills/{home}/{name}/duplicate`
 - `GET /api/admin/skills/{home}/{name}/machines`
 - `POST /api/admin/skills/{home}/{name}/machines`
@@ -20,34 +32,45 @@
 - `POST /skills/{home}/{name}/edit`
 - `GET /skills/new`
 - `POST /skills/new`
+- `GET /skills/tidy`
+- `POST /skills/tidy`
+- `GET /tidy`
+- `POST /tidy`
+- `GET /skills/updates`
+- `POST /skills/updates/check`
+- `GET /skills/updates/all`
+- `POST /skills/updates/all`
+- `POST /skills/updates/auto`
+- `GET /skills/{home}/{name}/update`
+- `POST /skills/{home}/{name}/update`
 - `GET /skills/add-github`
 - `POST /skills/add-github/discover`
 - `POST /skills/add-github/install`
 - `GET /skills/confirm`
 - `POST /skills/bulk`
-- `GET /skills/{home}/{name}/files/{*path}`
-- `GET /skills/{home}/{name}/edit/{*path}`
-- `POST /skills/{home}/{name}/edit/{*path}`
+- `GET /skills/{home}/{name}/files/{path...}`
+- `GET /skills/{home}/{name}/edit/{path...}`
+- `POST /skills/{home}/{name}/edit/{path...}`
 - `GET /skills/{home}/{name}/add`
-- `GET /skills/{home}/{name}/rename/{*path}`
-- `GET /skills/{home}/{name}/delete/{*path}`
+- `GET /skills/{home}/{name}/rename/{path...}`
+- `GET /skills/{home}/{name}/delete/{path...}`
 - `POST /skills/{home}/{name}/files`
 - `POST /preview/markdown`
 - `POST /send/start`
 - `POST /send/finish`
-- `GET /static/{*path}`
+- `GET /static/{path...}`
 
 ## Sub-features
-- List: Global section (private `~/Knowledge/skills` and public `~/Skills` together), **Pending skill proposals** (`#skill-proposals`, surfacing staged `Kind::Skill` proposals from paired machines with passkey-confirmed Approve, Decline, and Review), a unified collapsible **Agent & tool skills** section (`#built-in`) grouping Mixtape's always-on built-ins (`$mixtape`, `$dream`), conditional `$mixtape-artifacts` (when Artifacts is enabled), and tool/vendor-bundled skills with calm `tool_tag` provenance badges (plus opt-in passkey-confirmed **Copy into Mixtape** via `POST /import/skill` `allow_tool=1` and **Leave it outside** for external tool-managed skills), an **Outside Mixtape** section (`#outside`) for both hub-local and paired remote-machine outside skills with calm machine pills, status badges (`Ready to import`, `Differs` with **Review proposal**, `Waiting to upload`, `Blocked`, calm neutral `Installed by <tool>`), collapsible CLI disclosures (`mxtp skills propose <name> [--allow-tool]`), 1-click passkey-confirmed **Import** / **Copy into Mixtape**, **Import all** (atomic commit excluding tool-managed, flagged, secret, and script-bearing remote proposals), machine-qualified **Leave it outside** (`skill:<machine>:<path>`), and **Sign in to import** when signed out, and a lazy row drawer (`GET /skills/{home}/{name}/drawer`) with provenance (`Tool`/`Source`/`Author`/`Homepage`), `.drawer-machines` (**Manage machines** link), file path, file count, per-agent states, **Open on GitHub** / **Copy URL**, and "Read the skill".
+- List: Global section (private `~/Knowledge/skills` and public `~/Skills` together), **Pending skill proposals** (`#skill-proposals`, surfacing staged `catalog.ProposalSkill` proposals from paired machines with passkey-confirmed Approve, Decline, and Review), a unified collapsible **Agent & tool skills** section (`#built-in`) grouping Mixtape's always-on built-ins (`$mixtape`, `$dream`), conditional `$mixtape-artifacts` (when Artifacts is enabled), and tool/vendor-bundled skills with calm `tool_tag` provenance badges (plus opt-in passkey-confirmed **Copy into Mixtape** via `POST /import/skill` `allow_tool=1` and **Leave it outside** for external tool-managed skills), an **Outside Mixtape** section (`#outside`) for both hub-local and paired remote-machine outside skills with calm machine pills, status badges (`Ready to import`, `Differs` with **Review proposal**, `Waiting to upload`, `Blocked`, calm neutral `Installed by <tool>`), collapsible CLI disclosures (`mxtp skills propose <name> [--allow-tool]`), 1-click passkey-confirmed **Import** / **Copy into Mixtape**, **Import all** (atomic commit excluding tool-managed, flagged, secret, and script-bearing remote proposals), machine-qualified **Leave it outside** (`skill:<machine>:<path>`), and **Sign in to import** when signed out, and a lazy row drawer (`GET /skills/{home}/{name}/drawer`) with provenance (`Tool`/`Source`/`Author`/`Homepage`), `.drawer-machines` (**Manage machines** link), file path, file count, per-agent states, **Open on GitHub** / **Copy URL**, and "Read the skill".
 - Filter box (`data-live`, matches name, description, and `tool_tag` / provenance fields;
   "No skill here matches.").
 - **Showing** scope picker: `All`, Global, or a project; a project adds "This project"
   first and nav links carry `?scope=`. Unknown project names fall back to Global.
 - Machine picker: when only the hub is selectable, it renders as muted context (`on <hub>`) instead of a dropdown with disabled options; a `<select>` appears only when switchable alternatives exist.
-- Editor preview: markdown editors (`edit.html`, new instruction creation) offer a JS-only **Edit / Preview** tab backed by `POST /preview/markdown` (authenticated, CSRF-checked, `ammonia`-sanitised HTML, strips YAML frontmatter, resolves `[[wiki]]` links); without JS the form submits normally.
-- Skill page: description, rendered body, "Lives in" (`Global, private` / `Global, public` / `The <project> repo`), provenance facts (`Tool`, `Source`, `Author`, `Homepage`) & **Open on GitHub** / **Copy URL**, file path, extra files, agents, Smart Hybrid **Machines** disclosure (`details#machines`), **Duplicate skill** (`POST /skills/{home}/{name}/duplicate`), and **Copy raw markdown**. Missing skills return `404` (styled Tactile Studio `not_found.html` `"Not in the mixtape."` + **Back to Home** for browser HTML requests; plain-text `"Not in the mixtape.\n"` for non-HTML callers).
-- Project `From <source>` groups also offer **Move to Global** and carry lock records into
-  the hub's global `.skill-lock.json` when moving between scopes.
+- Editor preview: markdown editors (`edit.html`, new instruction creation) offer a JS-only **Edit / Preview** tab backed by `POST /preview/markdown` (authenticated, CSRF-checked, `bluemonday`-sanitised HTML in `internal/webviews/markdown.go`, strips YAML frontmatter, resolves `[[wiki]]` links); without JS the form submits normally.
+- Skill page: description, rendered body, "Lives in" (`Global, private` / `Global, public` / `The <project> repo`), provenance facts (`Source`, `Author`, `Homepage`), file path, extra files, Smart Hybrid **Machines** disclosure (`details#machines`), **Duplicate skill** (`POST /skills/{home}/{name}/duplicate`, inline `<details class="confirm-remove">`), and **Copy raw markdown**. **Delete…** links to `/skills/confirm?action=delete&s=...` (hidden on `public` skills). Missing skills return `404` (styled Tactile Studio `not_found.html` `"Not in the mixtape."` + **Back to Home** for browser HTML `GET` requests; plain-text `"Not in the mixtape.\n"` for non-HTML callers).
+- Single-skill **Move to Global** renders in `skill_place.html` on project skills (moving the folder into Knowledge).
+- Mobile row alignment (`<= 720px`): `.row > summary`, `.row-switch`, `.row-switch-slot`, `.marks.all`, `.tool-badge`, `#outside .row.static`, and `.toggle-item` stack cleanly without horizontal overflow.
 - Edit and Save (passkey session): one commit of exactly that file, `Edit skill <name> in
   Mixtape`, in the repo that owns it. Knowledge saves also send via background sync (or a
   passkey tap when sync is paused). Public saves are never pushed. Project saves commit to
@@ -58,11 +81,10 @@
 - Content scanner (decision "Content scanner flags risky text without blocking"): a flagged skill (its `SKILL.md` or
   another text file in its folder) shows the red `!` and a few words on its row (before
   Conflict and placement flags), its lines (place, label, reason; never a secret) first in
-  the drawer, and counts in **Needs attention**; the skill page has the same flag at the
-  top of the margin, its lines behind an expand, plus owner-only SHA-256-pinned
-  **Dismiss** / **Restore** controls (`POST /flags/dismiss`, `POST /flags/restore` in
-  `security.md`) that suppress false positives until any file in the skill changes. Clean
-  skills show nothing.
+  the drawer, and counts in **Needs attention**; the skill page and skill drawer both render
+  owner-only SHA-256-pinned **Dismiss alert** / **Restore alert** controls (`_risk_ack.html`,
+  `POST /flags/dismiss`, `POST /flags/restore` in `security.md`) that suppress false positives
+  until any file in the skill changes. Clean skills show nothing.
 - Library (decision 0027): **New skill** (name, one-line description, Global or this
   project; a taken or invalid name is refused in place), **Delete…** with a confirmation,
   **Select** with a bulk bar (turn on or off for one or every agent, move to Global or a
@@ -154,18 +176,19 @@ without the file's text.
 ## Gaps
 - Library browser journeys cover new, delete, confirm, bulk (off/on, move, delete) and
   the file viewer. Not driven in a browser (HTTP tests in
-  `internal/web/skills_handlers.go` only): moves Project → Global or to the public repo,
-  carrying a `skills` CLI record between locks, the Conflict mark, groups other than
+  `internal/web/skills_handlers_test.go` only): moves Project → Global or to the public repo,
+  the Conflict mark, groups other than
   From owner/repo (`updates.md`), and Copy path. Needs attention is driven only for a
   skill machines skip (`security/paths.spec.mjs`). Switches and "Use in…" are in
   `placements.md`; Import and Tidy up in `import.md`; Check for updates in
   `updates.md`.
+- Note on current Go parity gaps: `#built-in` currently populates `store.PlaceTool` entries only (`MixtapeBuiltins` is not yet populated in `skills_handlers.go`), `handleSkillDetail` / `buildSkillRow` do not yet populate `ToolTag`/`GitHubURL`/`Differs`, `GET /api/admin/skills/outside` returns hub-local outside skills only (while `POST /api/admin/skills/import` handles local + remote), and `moveSkillFolder` / bulk `move` do not yet migrate `.skill-lock.json` entries.
 - Saving on a project repo that isn't on `main` (refused) is covered by unit tests only.
 
 ## Gotchas
 - One world per worker, shared by every spec file on it: assert membership, not totals
   that other files may change, and undo hand edits (`git checkout`).
-- The hub uses a sliced 3 s stale-while-revalidate snapshot cache plus a 2 s filesystem watcher (`WATCH_EVERY` in `internal/hubapi/snapshot.go`); after an out-of-band hand edit on disk, poll (`expect.poll(...)`) rather than asserting immediately. The editor itself reads the file fresh.
+- The hub uses a sliced 3 s stale-while-revalidate snapshot cache plus an adaptive filesystem watcher (`SnapshotWatchInterval` = 2 s active / `SnapshotWatchIdleInterval` = 30 s idle in `internal/hubapi/snapshot.go`); after an out-of-band hand edit on disk, poll (`expect.poll(...)`) rather than asserting immediately. The editor itself reads the file fresh.
 - A refused save answers 409, which Chrome logs as a console error: use
   `allowConsole(owner, /409/)`. With the page script it answers JSON `{error}` and the
   reason shows in place (posted once); a plain form post gets the HTML page.

@@ -1,4 +1,4 @@
-# Herdr Desktop Overlay (`herdr_overlay.rs`)
+# Herdr Desktop Overlay (`internal/overlay/herdr.go`)
 
 Zero-fork native GPUI Mixtape overlay for **Herdr Desktop** (`internal/overlay/herdr.go`, `internal/overlay/assets/herdr-overlay/`), reusing the shared `overlay-core.js` client and `0600` `overlay-session.json` local loopback service with T3 Code Overlay.
 
@@ -30,11 +30,10 @@ None (client-side GPUI mod in `~/.config/herdr-app/mods/mixtape-overlay/` talkin
 
 ## Real-target verification
 
-### 1. Rust unit & CLI tests (always run, including headless hosts)
+### 1. Go unit & CLI tests (always run, including headless hosts)
 
 ```sh
-go test -race -count=1 ./internal/overlay/...
-go test -race -count=1 ./internal/overlay/...
+go test -race -count=1 ./internal/overlay/... ./internal/client/...
 ```
 
 Also exercise `mxtp herdr-overlay status --json` against an isolated `HOME` (or `control-mixtape mxtp ... -- herdr-overlay status --json`) to confirm clean JSON output and exit code `0`.
@@ -69,21 +68,20 @@ Open **every** captured PNG via `read_file` and verify:
 - Zero JS/mod errors in `herdr-app check`.
 - Matte Tactile Studio surface parity (no glass sheen, checkerboard grain, or veil) in both Light and Dark themes.
 - Live tabs (Skills, Instructions, Memory, Hooks, MCP, optional Artifacts, Review), counts, and cassette mark (`mark.svg`) render crisply with no clipped text or broken tab highlights.
-- Disabling Herdr overlay while T3 Code overlay is enabled prints plain-text confirmation that the shared loopback service stayed running (backed internally by `DisableHerdrOutcome.kept_shared_service == true`; `disable` has no `--json` flag).
+- Disabling Herdr overlay while T3 Code overlay is enabled keeps the shared loopback service running (`DisableHerdrOutcome.KeptSharedService == true`); note the CLI prints `"Disabled Herdr overlay."` (`disable` has no `--json` flag).
 
 ## Honesty fallback (no Herdr Desktop / no display)
 
 If Herdr Desktop (`herdr-app`) is not installed or no active graphical display is available:
 
 - `$verify` **MUST** report **`UNVERIFIED (no Herdr Desktop / display)`** explicitly in the verification summary and PR description.
-- Leave any visual/UI Herdr Overlay PR in **draft** — never substitute Rust unit tests for `herdr-app check` and inspected Light & Dark `herdr-app shot` PNGs.
+- Leave any visual/UI Herdr Overlay PR in **draft** — never substitute Go unit tests for `herdr-app check` and inspected Light & Dark `herdr-app shot` PNGs.
 
 ## Journeys
 
-- `internal/overlay/herdr.go` (`mod tests`) — enable/disable file set, symlink rejection, shared-service coexistence with T3 overlay, and Look panel sync.
-- `internal/overlay/overlay_test.go` — live `serve_with_session`, `overlay-session.json` discovery, Bearer auth without T3, Look panel toggling, and `status --json` schema.
-- `internal/overlay/themes.go` (`mod tests`) — Herdr theme schema/WCAG AA contrast, Look layout/mod schema, `image()` mark rendering, matte surface parity across `mods/mixtape/*` and `mods/mixtape-overlay/main.js`, apply/remove + typing cleanup, and symlink refusal (plus T3 custom `mixtape.json` backup).
-- `internal/overlay/overlay_test.go` — live `herdr-app.sock` `layout.switch`/`app.theme` ordering and Look panel toggling.
+- `internal/overlay/themes_herdr_test.go` — `overlay-session.json` guard tests, Herdr Look apply/remove & panel omission/wiring, coexistence with T3 overlay, non-touch of `keys.json`/`desktop-settings.json`, and T3 custom `mixtape.json` backup.
+- `internal/overlay/overlay_test.go` — embedded assets integrity (`TestEmbeddedAssetsIntegrity`) and `RefreshHerdrOverlayIfInstalledWithEnv`.
+- `internal/client/overlay_cli_test.go` — `mxtp herdr-overlay` and `mxtp themes` CLI smoke & `status --json` checks.
 
 ## Evidence
 
@@ -97,4 +95,4 @@ If Herdr Desktop (`herdr-app`) is not installed or no active graphical display i
 ## Gotchas
 
 - `mxtp herdr-overlay` shares the exact same background loopback service (`mxtp-t3-overlay.service` / `dev.mxtp.t3-overlay.plist`) and `overlay-session.json` file as `mxtp t3-overlay`. Always verify both coexistence (disabling one keeps the service running for the other) and full teardown (disabling both stops and removes the service).
-- Symlinks anywhere along `~/.config/herdr-app/mods/mixtape-overlay/` are refused fail-closed by `reject_symlinks_along`.
+- Symlinks anywhere along `~/.config/herdr-app/mods/mixtape-overlay/` are refused fail-closed by `rejectSymlinksAlong`.
