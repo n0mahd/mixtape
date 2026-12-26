@@ -27,6 +27,9 @@
 - `POST /settings/keys/{id}/remove`
 - `POST /settings/tokens`
 - `POST /settings/tokens/{id}/remove`
+- `GET /api/ui/csrf` (passkey-authenticated masked CSRF + unified `AuthState`, `no-store`, `NoCompress`)
+- `GET /api/ui/screen` (passkey-authenticated declarative `core/ui.Screen` JSON for all 13 Hub surfaces, `no-store`, `NoCompress`)
+- `POST /api/ui/action` (CSRF-checked & passkey edit-unlock gated JSON mutations, `lock_edit`, `board_reply`, `unlock_edit` handoff)
 - `GET /api/admin/machines`
 - `GET /skills/{home}/{name}/edit`
 - `POST /skills/{home}/{name}/edit`

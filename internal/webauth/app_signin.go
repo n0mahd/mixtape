@@ -344,6 +344,8 @@ func DescribeAction(action string, keyName func(id string) (string, bool)) strin
 		return "Change the sensitive-action passkey verification window."
 	case ConfirmHubUpdate:
 		return "Confirm updating Mixtape Hub."
+	case ConfirmUnlockEdit:
+		return "Unlock editing in Mixtape for your passkey verification window."
 	case ConfirmCreateToken:
 		return "Create a new CLI token."
 	case ConfirmEnrol:

@@ -539,6 +539,7 @@ func (s *Server) knownConfirmAction(action string) bool {
 		webauth.ConfirmImportToolSkill,
 		webauth.ConfirmImportAllSkills,
 		webauth.ConfirmHubUpdate,
+		webauth.ConfirmUnlockEdit,
 		confirmDream,
 		confirmSetKey,
 		confirmBringInKey:
