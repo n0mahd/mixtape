@@ -864,3 +864,178 @@ func TestIsManagedSkillSymlink(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadCatalogUntrackedProjectSymlinksPolicy(t *testing.T) {
+	tmp := t.TempDir()
+	home := filepath.Join(tmp, "home")
+	knowledge := filepath.Join(home, "Knowledge")
+	pub := filepath.Join(home, "PublicSkills")
+	siblingSkill := filepath.Join(tmp, "sibling-repo", ".agents", "skills", "ext-skill")
+	mustWriteTestFile(t, filepath.Join(siblingSkill, "SKILL.md"), "---\nname: ext-skill\ndescription: External\n---\n# ext\n")
+	mustWriteTestFile(t, filepath.Join(knowledge, "AGENTS.md"), "# Global\n")
+	if err := os.MkdirAll(filepath.Join(knowledge, "skills"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(pub, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	const wantMsg = "is a symlink; Mixtape doesn't follow links in the store"
+
+	t.Run("untracked external symlink in git project repo is silently ignored", func(t *testing.T) {
+		proj := filepath.Join(home, "Projects", "git-proj")
+		mustWriteTestFile(t, filepath.Join(proj, ".agents", "skills", "own-skill", "SKILL.md"),
+			"---\nname: own-skill\ndescription: Own\n---\n# own\n")
+		if err := os.MkdirAll(filepath.Join(proj, ".git"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		idx := buildTestGitIndexV2([]string{".agents/skills/own-skill/SKILL.md"})
+		if err := os.WriteFile(filepath.Join(proj, ".git", "index"), idx, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(siblingSkill, filepath.Join(proj, ".agents", "skills", "ext-skill")); err != nil {
+			t.Fatal(err)
+		}
+
+		cat := LoadCatalog(Sources{
+			Home:         home,
+			Knowledge:    knowledge,
+			PublicSkills: pub,
+			Projects:     []Project{{Name: "git-proj", Root: proj}},
+		})
+		if len(cat.Problems) != 0 {
+			t.Fatalf("expected 0 problems for untracked external project symlink, got %+v", cat.Problems)
+		}
+		var names []string
+		for _, sk := range cat.Skills {
+			if sk.Home.Kind == catalog.SkillHomeProject {
+				names = append(names, sk.Name.String())
+			}
+		}
+		if !slices.Equal(names, []string{"own-skill"}) {
+			t.Fatalf("project skills = %v, want [own-skill] (untracked symlink must not be loaded)", names)
+		}
+	})
+
+	t.Run("git-tracked symlink in project repo still emits problem", func(t *testing.T) {
+		proj := filepath.Join(home, "Projects", "tracked-proj")
+		if err := os.MkdirAll(filepath.Join(proj, ".agents", "skills"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(proj, ".git"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		idx := buildTestGitIndexV2([]string{".agents/skills/tracked-link"})
+		if err := os.WriteFile(filepath.Join(proj, ".git", "index"), idx, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		linkPath := filepath.Join(proj, ".agents", "skills", "tracked-link")
+		if err := os.Symlink(siblingSkill, linkPath); err != nil {
+			t.Fatal(err)
+		}
+
+		srcs := Sources{
+			Home:         home,
+			Knowledge:    knowledge,
+			PublicSkills: pub,
+			Projects:     []Project{{Name: "tracked-proj", Root: proj}},
+		}
+		cat := LoadCatalog(srcs)
+		wantPath := srcs.Display(linkPath)
+		found := false
+		for _, p := range cat.Problems {
+			if p.Path == wantPath && p.Message == wantMsg {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected problem (%q, %q), got %+v", wantPath, wantMsg, cat.Problems)
+		}
+		for _, sk := range cat.Skills {
+			if sk.Name == "tracked-link" {
+				t.Fatalf("tracked symlink must not be loaded into catalog.Skills")
+			}
+		}
+	})
+
+	t.Run("non-git project dir fails closed on external symlink", func(t *testing.T) {
+		proj := filepath.Join(home, "Projects", "nongit-proj")
+		if err := os.MkdirAll(filepath.Join(proj, ".agents", "skills"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		linkPath := filepath.Join(proj, ".agents", "skills", "ext-skill")
+		if err := os.Symlink(siblingSkill, linkPath); err != nil {
+			t.Fatal(err)
+		}
+
+		srcs := Sources{
+			Home:         home,
+			Knowledge:    knowledge,
+			PublicSkills: pub,
+			Projects:     []Project{{Name: "nongit-proj", Root: proj}},
+		}
+		cat := LoadCatalog(srcs)
+		wantPath := srcs.Display(linkPath)
+		found := false
+		for _, p := range cat.Problems {
+			if p.Path == wantPath && p.Message == wantMsg {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected fail-closed problem (%q, %q) in non-git project, got %+v", wantPath, wantMsg, cat.Problems)
+		}
+	})
+
+	t.Run("untracked external symlinks in Knowledge and PublicSkills still emit problem", func(t *testing.T) {
+		knRepo := filepath.Join(tmp, "kn-git")
+		pubRepo := filepath.Join(tmp, "pub-git")
+		mustWriteTestFile(t, filepath.Join(knRepo, "AGENTS.md"), "# Global\n")
+		if err := os.MkdirAll(filepath.Join(knRepo, ".git"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(knRepo, "skills"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(pubRepo, ".git"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		emptyIdx := buildTestGitIndexV2(nil)
+		if err := os.WriteFile(filepath.Join(knRepo, ".git", "index"), emptyIdx, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(pubRepo, ".git", "index"), emptyIdx, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		knLink := filepath.Join(knRepo, "skills", "ext-kn")
+		pubLink := filepath.Join(pubRepo, "ext-pub")
+		if err := os.Symlink(siblingSkill, knLink); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(siblingSkill, pubLink); err != nil {
+			t.Fatal(err)
+		}
+
+		srcs := Sources{
+			Home:         home,
+			Knowledge:    knRepo,
+			PublicSkills: pubRepo,
+		}
+		cat := LoadCatalog(srcs)
+		for _, link := range []string{knLink, pubLink} {
+			wantPath := srcs.Display(link)
+			found := false
+			for _, p := range cat.Problems {
+				if p.Path == wantPath && p.Message == wantMsg {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Errorf("expected problem (%q, %q), got %+v", wantPath, wantMsg, cat.Problems)
+			}
+		}
+	})
+}

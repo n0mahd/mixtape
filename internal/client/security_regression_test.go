@@ -3,7 +3,6 @@ package client
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,6 +12,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/harness"
+	"github.com/n0mahd/mixtape/internal/store"
 )
 
 func TestEnsurePrivateDirRefusesSymlinkParentAndLeaf(t *testing.T) {
@@ -361,51 +361,6 @@ func TestQueueNewMemoryNotesHandlesStrayNotes(t *testing.T) {
 	}
 }
 
-func TestParseGitIndexV4VarintOverflowNoPanic(t *testing.T) {
-	t.Run("first entry 12 continuation bytes", func(t *testing.T) {
-		buf := []byte("DIRC")
-		buf = binary.BigEndian.AppendUint32(buf, 4)
-		buf = binary.BigEndian.AppendUint32(buf, 1)
-		buf = append(buf, make([]byte, 40+20+2)...)
-		buf = append(buf, bytes.Repeat([]byte{0xff}, 12)...)
-		buf = append(buf, 0x00)
-		buf = append(buf, "a\x00"...)
-
-		if _, err := parseGitIndex(buf, 20); err == nil {
-			t.Fatal("expected error for malformed v4 varint with 12 continuation bytes")
-		}
-	})
-
-	t.Run("second entry 12 continuation bytes with non-empty prev", func(t *testing.T) {
-		buf := []byte("DIRC")
-		buf = binary.BigEndian.AppendUint32(buf, 4)
-		buf = binary.BigEndian.AppendUint32(buf, 2)
-		// Entry 1: drop=0, name="hello/world"
-		buf = append(buf, make([]byte, 40+20+2)...)
-		buf = append(buf, 0x00)
-		buf = append(buf, "hello/world\x00"...)
-		// Entry 2: 12 continuation bytes (0xff) then 0x00
-		buf = append(buf, make([]byte, 40+20+2)...)
-		buf = append(buf, bytes.Repeat([]byte{0xff}, 12)...)
-		buf = append(buf, 0x00)
-		buf = append(buf, "x\x00"...)
-
-		if _, err := parseGitIndex(buf, 20); err == nil {
-			t.Fatal("expected error for second entry v4 varint overflow")
-		}
-	})
-
-	t.Run("huge entry count rejected before allocation", func(t *testing.T) {
-		buf := []byte("DIRC")
-		buf = binary.BigEndian.AppendUint32(buf, 4)
-		buf = binary.BigEndian.AppendUint32(buf, 0xffffffff)
-
-		if _, err := parseGitIndex(buf, 20); err == nil {
-			t.Fatal("expected error for entry count exceeding buffer size")
-		}
-	})
-}
-
 func TestReadGitIndexPathsRefusesSymlinkAndNonDirGit(t *testing.T) {
 	t.Run("symlinked .git dir without index", func(t *testing.T) {
 		base := t.TempDir()
@@ -420,7 +375,7 @@ func TestReadGitIndexPathsRefusesSymlinkAndNonDirGit(t *testing.T) {
 		if err := os.Symlink(realGit, filepath.Join(repo, ".git")); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := readGitIndexPaths(repo); err == nil {
+		if _, err := store.ReadGitIndexPaths(repo); err == nil {
 			t.Fatal("expected error when .git is a symlink even if index is absent")
 		}
 	})
@@ -430,7 +385,7 @@ func TestReadGitIndexPathsRefusesSymlinkAndNonDirGit(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(repo, ".git"), []byte("gitdir: ../real\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := readGitIndexPaths(repo); err == nil {
+		if _, err := store.ReadGitIndexPaths(repo); err == nil {
 			t.Fatal("expected error when .git is a regular file")
 		}
 	})
@@ -443,7 +398,7 @@ func TestReadGitIndexPathsRefusesSymlinkAndNonDirGit(t *testing.T) {
 		if err := os.Symlink(filepath.Join(repo, "missing-index"), filepath.Join(repo, ".git", "index")); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := readGitIndexPaths(repo); err == nil {
+		if _, err := store.ReadGitIndexPaths(repo); err == nil {
 			t.Fatal("expected error when .git/index is a dangling symlink")
 		}
 	})
@@ -453,7 +408,7 @@ func TestReadGitIndexPathsRefusesSymlinkAndNonDirGit(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o750); err != nil {
 			t.Fatal(err)
 		}
-		paths, err := readGitIndexPaths(repo)
+		paths, err := store.ReadGitIndexPaths(repo)
 		if err != nil {
 			t.Fatalf("unexpected error for empty real .git dir: %v", err)
 		}

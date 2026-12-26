@@ -97,13 +97,14 @@ type Desired struct {
 // skillsIn scans dir (inside repo) for skill folders, validating each with
 // store.InstallableFolder and reporting skipped skills with ProblemSkillSkipped.
 func skillsIn(dir, repo string, problems *[]string, typed *[]catalog.ReportedProblem) map[string]string {
-	return skillsInWithManagedRoots(dir, repo, nil, problems, typed)
+	return skillsInWithManagedRoots(dir, repo, nil, nil, problems, typed)
 }
 
 // skillsInWithManagedRoots is skillsIn, additionally skipping symlinks that point
 // directly to a Mixtape-managed global skill source folder (<managedRoot>/<name>)
-// without loading them as project-owned skills or emitting external-symlink errors.
-func skillsInWithManagedRoots(dir, repo string, managedSkillRoots []string, problems *[]string, typed *[]catalog.ReportedProblem) map[string]string {
+// and, when isTracked is provided, untracked external symlinks in a project's
+// .agents/skills folder without loading them or emitting external-symlink errors.
+func skillsInWithManagedRoots(dir, repo string, managedSkillRoots []string, isTracked func(rel string) bool, problems *[]string, typed *[]catalog.ReportedProblem) map[string]string {
 	skip := func(name, text string) {
 		*problems = append(*problems, text)
 		*typed = append(*typed, catalog.ReportedProblem{
@@ -127,8 +128,13 @@ func skillsInWithManagedRoots(dir, repo string, managedSkillRoots []string, prob
 			continue
 		}
 		isLink := meta.Mode()&os.ModeSymlink != 0
-		if isLink && len(managedSkillRoots) > 0 && store.IsManagedSkillSymlink(dir, name, managedSkillRoots) {
-			continue
+		if isLink {
+			if len(managedSkillRoots) > 0 && store.IsManagedSkillSymlink(dir, name, managedSkillRoots) {
+				continue
+			}
+			if isTracked != nil && !isTracked(projectOwnSkillsDir+"/"+name) {
+				continue
+			}
 		}
 		_, mdErr := os.Lstat(filepath.Join(path, "SKILL.md"))
 		hasEntry := mdErr == nil
