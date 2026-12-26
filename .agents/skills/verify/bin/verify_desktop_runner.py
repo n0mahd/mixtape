@@ -571,6 +571,15 @@ def capture_hypr_window(env: dict[str, str], png_path: Path, target_pid: int | N
     x, y = client["at"]
     w, h = client["size"]
     geom = f"{x},{y} {w}x{h}"
+    # Dismiss any Hyprland notification banners (e.g. startup/deprecation notices)
+    # right before each capture so screenshots stay unobstructed.
+    subprocess.run(
+        ["hyprctl", "dismissnotify", "-1"],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    time.sleep(0.05)
     subprocess.check_call(["grim", "-g", geom, str(png_path)], env=env)
     info = inspect_png(png_path)
     info["geometry"] = geom
@@ -698,6 +707,41 @@ def build_desktop_binaries(mode: str) -> dict[str, Any]:
     return {"daemon": str(daemon_bin), "ui": str(ui_bin), "tags": tags}
 
 
+def installed_hyprland_version() -> tuple[int, int, int] | None:
+    try:
+        out = subprocess.check_output(
+            ["Hyprland", "--version"], text=True, stderr=subprocess.STDOUT, timeout=5
+        )
+    except Exception:
+        return None
+    m = re.search(r"Hyprland\s+(\d+)\.(\d+)(?:\.(\d+))?", out)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+
+def _rmtree_force(path: Path) -> None:
+    """Remove a directory tree even if files/dirs inside were sealed read-only."""
+    if not path.exists():
+        return
+    for root_p, dirs, files in os.walk(path):
+        for d in dirs:
+            p = os.path.join(root_p, d)
+            if not os.path.islink(p):
+                try:
+                    os.chmod(p, 0o700)
+                except OSError:
+                    pass
+        for f in files:
+            p = os.path.join(root_p, f)
+            if not os.path.islink(p):
+                try:
+                    os.chmod(p, 0o600)
+                except OSError:
+                    pass
+    shutil.rmtree(path, ignore_errors=True)
+
+
 def start_isolated_hyprland(tmp_root: Path, log_path: Path) -> tuple[subprocess.Popen[Any], dict[str, str]]:
     xdg = tmp_root / "r"
     xdg.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -715,28 +759,33 @@ def start_isolated_hyprland(tmp_root: Path, log_path: Path) -> tuple[subprocess.
                 parent_wl_path = Path(cand)
                 break
 
+    conf_lines = [
+        "monitor = HEADLESS-1,1280x800@60,0x0,1",
+        "monitor = WAYLAND-1,1280x800@60,0x0,1",
+        "misc {",
+        "    disable_hyprland_logo = true",
+        "    disable_splash_rendering = true",
+        "}",
+        "general {",
+        "    gaps_in = 0",
+        "    gaps_out = 0",
+        "    border_size = 0",
+        "}",
+        "animations {",
+        "    enabled = false",
+        "}",
+    ]
+    hypr_ver = installed_hyprland_version()
+    if hypr_ver is not None and hypr_ver >= (0, 45, 0):
+        conf_lines += [
+            "ecosystem {",
+            "    no_update_news = true",
+            "    no_donation_nag = true",
+            "}",
+        ]
+    conf_lines.append("")
     conf_path = tmp_root / "hyprland.conf"
-    conf_path.write_text(
-        "\n".join(
-            [
-                "monitor = HEADLESS-1,1280x800@60,0x0,1",
-                "monitor = WAYLAND-1,1280x800@60,0x0,1",
-                "misc {",
-                "    disable_hyprland_logo = true",
-                "    disable_splash_rendering = true",
-                "}",
-                "general {",
-                "    gaps_in = 0",
-                "    gaps_out = 0",
-                "    border_size = 0",
-                "}",
-                "animations {",
-                "    enabled = false",
-                "}",
-                "",
-            ]
-        )
-    )
+    conf_path.write_text("\n".join(conf_lines))
 
     hypr_env = {
         "PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"),
@@ -762,20 +811,19 @@ def start_isolated_hyprland(tmp_root: Path, log_path: Path) -> tuple[subprocess.
         hypr_env["LIBGL_ALWAYS_SOFTWARE"] = "1"
         log("starting isolated standalone headless Hyprland")
 
-    logf = log_path.open("w")
-    proc = subprocess.Popen(
-        ["Hyprland", "-c", str(conf_path)],
-        env=hypr_env,
-        stdout=logf,
-        stderr=logf,
-    )
+    with log_path.open("w") as logf:
+        proc = subprocess.Popen(
+            ["Hyprland", "-c", str(conf_path)],
+            env=hypr_env,
+            stdout=logf,
+            stderr=logf,
+        )
 
     sig: str | None = None
     wdisp: str | None = None
     deadline = time.monotonic() + 15.0
     while time.monotonic() < deadline:
         if proc.poll() is not None:
-            logf.close()
             tail = log_path.read_text(errors="ignore")[-2000:]
             raise RuntimeError(f"Hyprland exited early (code={proc.returncode}):\n{tail}")
         socks = glob.glob(str(xdg / "hypr" / "*" / ".socket.sock"))
@@ -792,7 +840,6 @@ def start_isolated_hyprland(tmp_root: Path, log_path: Path) -> tuple[subprocess.
 
     if not sig or not wdisp:
         terminate_proc(proc, "Hyprland")
-        logf.close()
         tail = log_path.read_text(errors="ignore")[-2000:]
         raise RuntimeError(f"timed out waiting for isolated Hyprland sockets:\n{tail}")
 
@@ -1074,9 +1121,11 @@ def main() -> int:
     os.chmod(tmp_root, 0o700)
 
     hub_run_id = f"{run_id}-hub"
+    hub_run_dir = VERIFY_ROOT / hub_run_id
     hypr_proc: subprocess.Popen[Any] | None = None
     desktop_proc: subprocess.Popen[Any] | None = None
     proxy: HubTelemetryProxy | None = None
+    hub_launch_attempted = False
     hub_launched = False
     desktop_log_path = evidence_dir / "desktop.log"
     hypr_log_path = evidence_dir / "hyprland.log"
@@ -1102,7 +1151,7 @@ def main() -> int:
         if proxy is not None:
             proxy.stop()
             proxy = None
-        if hub_launched:
+        if hub_launch_attempted or hub_run_dir.exists():
             try:
                 subprocess.run(
                     [str(CONTROL_MIXTAPE), "cleanup", "--run-id", hub_run_id],
@@ -1113,25 +1162,10 @@ def main() -> int:
                 )
             except Exception:
                 pass
+            if not hub_launched and hub_run_dir.exists():
+                _rmtree_force(hub_run_dir)
         shutil.rmtree(tmp_root, ignore_errors=True)
-        # Make read-only mxtp source trees writable before removing world-desktop
-        if world_desktop.exists():
-            for root_p, dirs, files in os.walk(world_desktop):
-                for d in dirs:
-                    p = os.path.join(root_p, d)
-                    if not os.path.islink(p):
-                        try:
-                            os.chmod(p, 0o700)
-                        except OSError:
-                            pass
-                for f in files:
-                    p = os.path.join(root_p, f)
-                    if not os.path.islink(p):
-                        try:
-                            os.chmod(p, 0o600)
-                        except OSError:
-                            pass
-            shutil.rmtree(world_desktop, ignore_errors=True)
+        _rmtree_force(world_desktop)
 
     def _sig_handler(signum: int, _frame: Any) -> None:
         log(f"received signal {signum}; cleaning up...")
@@ -1143,10 +1177,17 @@ def main() -> int:
 
     try:
         # 1. Launch isolated real Hub via control-mixtape
+        playwright_pkg = REPO_ROOT / "e2e" / "node_modules" / "@playwright" / "test"
+        if not playwright_pkg.exists():
+            raise RuntimeError(
+                f"missing Playwright dependencies ({playwright_pkg}); "
+                "run: cd e2e && npm ci && npx playwright install chromium"
+            )
         launch_cmd = [str(CONTROL_MIXTAPE), "launch", "--run-id", hub_run_id]
         if args.skip_build and (DEBUG_BIN_DIR / "mxtp").exists():
             launch_cmd.append("--no-build")
         log(f"launching isolated control-mixtape Hub world ({hub_run_id})...")
+        hub_launch_attempted = True
         launch_out = subprocess.check_output(launch_cmd, cwd=REPO_ROOT, text=True)
         hub_launched = True
         hub_info = json.loads(launch_out)
@@ -1218,11 +1259,11 @@ def main() -> int:
                 cmd += ["--hub", hub_origin]
             if dark:
                 cmd.append("--dark-mode")
-            logf = desktop_log_path.open("a")
-            logf.write(f"\n=== launch dark={dark} hub={hub_origin or 'unpaired'} ===\n")
-            logf.flush()
-            env = build_desktop_env()
-            proc = subprocess.Popen(cmd, env=env, stdout=logf, stderr=logf)
+            with desktop_log_path.open("a") as logf:
+                logf.write(f"\n=== launch dark={dark} hub={hub_origin or 'unpaired'} ===\n")
+                logf.flush()
+                env = build_desktop_env()
+                proc = subprocess.Popen(cmd, env=env, stdout=logf, stderr=logf)
             desktop_proc = proc
             wait_for_control_socket(sock_path, timeout=10.0)
             # Wait for mixtape-desktop-ui child PID
@@ -1365,12 +1406,15 @@ def main() -> int:
                         stdout=subprocess.DEVNULL,
                     )
                 else:
+                    script = (
+                        'tell application "System Events"\n'
+                        f"    set frontmost of (first process whose unix id is {uipid}) to true\n"
+                        "    delay 0.25\n"
+                        '    keystroke "w" using command down\n'
+                        "end tell\n"
+                    )
                     subprocess.run(
-                        [
-                            "osascript",
-                            "-e",
-                            'tell application "System Events" to keystroke "w" using command down',
-                        ],
+                        ["osascript", "-e", script],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     )
