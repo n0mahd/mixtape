@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/n0mahd/mixtape/desktop/internal/ipc"
@@ -47,7 +48,9 @@ type hubReachability struct {
 	online      bool
 	statusTitle string
 
+	idle      atomic.Bool
 	triggerCh chan struct{}
+	idleCh    chan struct{}
 }
 
 func newHubReachability(hubOrigin string, localSrv *localui.Server) *hubReachability {
@@ -59,6 +62,7 @@ func newHubReachability(hubOrigin string, localSrv *localui.Server) *hubReachabi
 		online:        false,
 		statusTitle:   statusTitleOffline,
 		triggerCh:     make(chan struct{}, 1),
+		idleCh:        make(chan struct{}, 1),
 		client: &http.Client{
 			Timeout: hubProbeTimeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
@@ -95,6 +99,25 @@ func (r *hubReachability) TriggerProbe() {
 	select {
 	case r.triggerCh <- struct{}{}:
 	default:
+	}
+}
+
+// SetWindowIdle pauses periodic Hub reachability probes while the Desktop window
+// is unfocused/occluded or hibernated, and triggers an immediate probe on wake.
+func (r *hubReachability) SetWindowIdle(idle bool) {
+	if r == nil {
+		return
+	}
+	prev := r.idle.Swap(idle)
+	if prev == idle {
+		return
+	}
+	select {
+	case r.idleCh <- struct{}{}:
+	default:
+	}
+	if !idle {
+		r.TriggerProbe()
 	}
 }
 
@@ -144,6 +167,8 @@ func (r *hubReachability) probeOnce(ctx context.Context) bool {
 }
 
 // Start runs the initial background probe and periodic re-probes until ctx is canceled.
+// Periodic probes pause automatically while SetWindowIdle(true) is active and resume
+// with an immediate probe on wake.
 func (r *hubReachability) Start(ctx context.Context) {
 	if r == nil || r.hubOrigin == "" {
 		return
@@ -153,16 +178,53 @@ func (r *hubReachability) Start(ctx context.Context) {
 	if interval <= 0 {
 		interval = hubProbeInterval
 	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+
+	var (
+		timer   *time.Timer
+		timerCh <-chan time.Time
+	)
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer = nil
+			timerCh = nil
+		}
+	}
+	defer stopTimer()
+
+	armTimer := func() {
+		stopTimer()
+		if r.idle.Load() {
+			return
+		}
+		timer = time.NewTimer(interval)
+		timerCh = timer.C
+	}
+
+	armTimer()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			r.probeOnce(ctx)
+		case <-timerCh:
+			timer = nil
+			timerCh = nil
+			if !r.idle.Load() {
+				r.probeOnce(ctx)
+			}
+			armTimer()
+		case <-r.idleCh:
+			armTimer()
 		case <-r.triggerCh:
-			r.probeOnce(ctx)
+			if !r.idle.Load() {
+				r.probeOnce(ctx)
+				armTimer()
+			}
 		}
 	}
 }

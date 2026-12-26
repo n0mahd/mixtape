@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -24,8 +25,10 @@ import (
 )
 
 type procMem struct {
-	RSSKiB uint64
-	PSSKiB uint64
+	RSSKiB     uint64
+	PSSKiB     uint64
+	PSSAnonKiB uint64
+	PSSFileKiB uint64
 }
 
 func readProcMem(pid int) (procMem, error) {
@@ -42,19 +45,26 @@ func readProcMem(pid int) (procMem, error) {
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		line := sc.Text()
-		if strings.HasPrefix(line, "Rss:") {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 {
-				if v, parseErr := strconv.ParseUint(fields[1], 10, 64); parseErr == nil {
-					out.RSSKiB = v
-				}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		switch fields[0] {
+		case "Rss:":
+			if v, parseErr := strconv.ParseUint(fields[1], 10, 64); parseErr == nil {
+				out.RSSKiB = v
 			}
-		} else if strings.HasPrefix(line, "Pss:") {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 {
-				if v, parseErr := strconv.ParseUint(fields[1], 10, 64); parseErr == nil {
-					out.PSSKiB = v
-				}
+		case "Pss:":
+			if v, parseErr := strconv.ParseUint(fields[1], 10, 64); parseErr == nil {
+				out.PSSKiB = v
+			}
+		case "Pss_Anon:":
+			if v, parseErr := strconv.ParseUint(fields[1], 10, 64); parseErr == nil {
+				out.PSSAnonKiB = v
+			}
+		case "Pss_File:":
+			if v, parseErr := strconv.ParseUint(fields[1], 10, 64); parseErr == nil {
+				out.PSSFileKiB = v
 			}
 		}
 	}
@@ -533,4 +543,566 @@ func maxI64(xs []int64) int64 {
 		}
 	}
 	return m
+}
+
+type procMemRow struct {
+	PID        int
+	PPID       int
+	Comm       string
+	RSSKiB     uint64
+	PSSKiB     uint64
+	PSSAnonKiB uint64
+	PSSFileKiB uint64
+}
+
+type subtreeTotals struct {
+	RSSKiB     uint64
+	PSSKiB     uint64
+	PSSAnonKiB uint64
+	PSSFileKiB uint64
+}
+
+func snapshotSubtreeMem(daemonPID int) (procMem, []procMemRow, subtreeTotals, error) {
+	dMem, err := readProcMem(daemonPID)
+	if err != nil {
+		return procMem{}, nil, subtreeTotals{}, err
+	}
+	descs := descendantsOf(daemonPID)
+	rows := make([]procMemRow, 0, len(descs))
+	var totals subtreeTotals
+	for _, p := range descs {
+		m, mErr := readProcMem(p.PID)
+		if mErr != nil {
+			continue
+		}
+		rows = append(rows, procMemRow{
+			PID:        p.PID,
+			PPID:       p.PPID,
+			Comm:       p.Comm,
+			RSSKiB:     m.RSSKiB,
+			PSSKiB:     m.PSSKiB,
+			PSSAnonKiB: m.PSSAnonKiB,
+			PSSFileKiB: m.PSSFileKiB,
+		})
+		totals.RSSKiB += m.RSSKiB
+		totals.PSSKiB += m.PSSKiB
+		totals.PSSAnonKiB += m.PSSAnonKiB
+		totals.PSSFileKiB += m.PSSFileKiB
+	}
+	return dMem, rows, totals, nil
+}
+
+func formatSubtreeRows(rows []procMemRow) string {
+	if len(rows) == 0 {
+		return "none"
+	}
+	parts := make([]string, 0, len(rows))
+	for _, r := range rows {
+		parts = append(parts, fmt.Sprintf("%s(%d): RSS=%.2f MiB PSS=%.2f MiB (anon=%.2f file=%.2f)",
+			r.Comm, r.PID,
+			float64(r.RSSKiB)/1024.0, float64(r.PSSKiB)/1024.0,
+			float64(r.PSSAnonKiB)/1024.0, float64(r.PSSFileKiB)/1024.0))
+	}
+	return strings.Join(parts, "; ")
+}
+
+func hasWebKitSubprocess(rows []procMemRow) bool {
+	for _, r := range rows {
+		if strings.Contains(r.Comm, "WebKitWebProces") || strings.Contains(r.Comm, "WebKitNetworkPr") {
+			return true
+		}
+	}
+	return false
+}
+
+func TestRealWebKitHibernation(t *testing.T) {
+	if os.Getenv("MIXTAPE_WEBVIEW_BENCH") != "1" {
+		t.Skip("set MIXTAPE_WEBVIEW_BENCH=1 to run live headless WebKitGTK hibernation RSS/PSS benchmark")
+	}
+	broadwayBin, err := exec.LookPath("broadwayd")
+	if err != nil {
+		t.Skip("broadwayd not installed")
+	}
+
+	tmp, err := os.MkdirTemp("", "mxtp-hib-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if rmErr := os.RemoveAll(tmp); rmErr != nil {
+			t.Logf("remove temp dir: %v", rmErr)
+		}
+	}()
+
+	daemonBin := filepath.Join(tmp, "mixtape-desktop")
+	uiBin := filepath.Join(tmp, "mixtape-desktop-ui")
+
+	ctx := context.Background()
+	b1 := exec.CommandContext(ctx, "go", "build", "-trimpath", "-ldflags=-s -w", "-o", daemonBin, ".") // #nosec G204 -- test binary build
+	b1.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, bErr := b1.CombinedOutput(); bErr != nil {
+		t.Fatalf("build daemon: %v\n%s", bErr, out)
+	}
+	b2 := exec.CommandContext(ctx, "go", "build", "-trimpath", "-ldflags=-s -w", "-o", uiBin, "../mixtape-desktop-ui") // #nosec G204 -- test binary build
+	b2.Env = append(os.Environ(), "CGO_ENABLED=1")
+	if out, bErr := b2.CombinedOutput(); bErr != nil {
+		t.Fatalf("build ui: %v\n%s", bErr, out)
+	}
+
+	rtDir := filepath.Join(tmp, "rt")
+	if mkErr := os.MkdirAll(rtDir, 0o700); mkErr != nil {
+		t.Fatal(mkErr)
+	}
+
+	const broadwayDisplay = ":21"
+	broadwayCmd := exec.CommandContext(ctx, broadwayBin, "--address=127.0.0.1", broadwayDisplay) // #nosec G204 -- test broadwayd
+	broadwayCmd.Env = []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + tmp,
+		"XDG_RUNTIME_DIR=" + rtDir,
+	}
+	if startErr := broadwayCmd.Start(); startErr != nil {
+		t.Fatalf("start broadwayd: %v", startErr)
+	}
+	defer func() {
+		if kErr := broadwayCmd.Process.Kill(); kErr != nil {
+			_ = kErr
+		}
+		if wErr := broadwayCmd.Wait(); wErr != nil {
+			_ = wErr
+		}
+	}()
+	time.Sleep(300 * time.Millisecond)
+
+	type hibReport struct {
+		Phase        string `json:"phase"`
+		LoadNum      int    `json:"loadNum"`
+		ScrollY      int    `json:"scrollY"`
+		ScrollHeight int    `json:"scrollHeight"`
+		InnerHeight  int    `json:"innerHeight"`
+		IdleAttr     string `json:"idleAttr"`
+		SSETicks     int    `json:"sseTicks"`
+		Cards        int    `json:"cards"`
+	}
+	reportCh := make(chan hibReport, 32)
+	var (
+		pageLoads    atomic.Int64
+		cookieMu     sync.Mutex
+		wakeCookieOK bool
+	)
+
+	var cardMarkup strings.Builder
+	for i := 1; i <= 120; i++ {
+		fmt.Fprintf(&cardMarkup,
+			`<article class="card" data-idx="%d"><header class="card-head"><h3>Skill #%03d</h3><span class="pill">active</span></header><p class="card-body">Deterministic realistic catalog card simulating synced instructions, memory notes, and hook manifests for WebKitGTK RSS/PSS measurement.</p></article>`,
+			i, i)
+	}
+	realisticCardsHTML := cardMarkup.String()
+
+	const realisticCSS = `:root{--ground:#F5F2EB;--surface:#FFF;--ink:#17171A;--muted:#5C5866;--hair:#E4E0D7}
+*{box-sizing:border-box}
+body{margin:0;background:var(--ground);color:var(--ink);font:14px/1.5 system-ui,sans-serif}
+.shell{display:grid;grid-template-columns:220px 1fr;min-height:100vh}
+.rail{background:var(--surface);border-right:1px solid var(--hair);padding:16px}
+.main{padding:20px}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px}
+.card{background:var(--surface);border:1px solid var(--hair);border-radius:10px;padding:14px;box-shadow:0 1px 3px rgba(0,0,0,.04)}
+.card-head{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
+.card-head h3{margin:0;font-size:15px}
+.pill{font-size:11px;padding:2px 8px;border-radius:999px;background:#E8F4EC;color:#1D6A3B}
+.card-body{margin:0;color:var(--muted);font-size:13px}`
+
+	const realisticJS = `(function(){
+  var loadNum = Number(document.body.getAttribute("data-load-num") || "1");
+  var sseTicks = 0;
+  var es = null;
+  var reportedLoaded = false;
+  var reportedIdle = false;
+  var tickEl = document.getElementById("sse-ticks");
+
+  function postReport(payload) {
+    fetch("/_bench/report", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(payload)
+    }).catch(function () {});
+  }
+
+  function reportLoaded() {
+    if (reportedLoaded) return;
+    reportedLoaded = true;
+    window.scrollTo(0, 420);
+    setTimeout(function () {
+      postReport({
+        phase: "loaded",
+        loadNum: loadNum,
+        scrollY: Math.round(window.scrollY || document.documentElement.scrollTop || 0),
+        scrollHeight: document.documentElement.scrollHeight || 0,
+        innerHeight: window.innerHeight || 0,
+        sseTicks: sseTicks,
+        cards: document.querySelectorAll(".card").length
+      });
+    }, 80);
+  }
+
+  function connectSSE() {
+    if (es) return;
+    es = new EventSource("/ui/events");
+    es.addEventListener("state", function () {
+      sseTicks += 1;
+      if (tickEl) tickEl.textContent = String(sseTicks);
+      if (loadNum === 1 && document.readyState === "complete") {
+        reportLoaded();
+      }
+    });
+  }
+
+  function closeSSE() {
+    if (es) {
+      es.close();
+      es = null;
+    }
+  }
+
+  window.addEventListener("mixtape:window-idle", function (ev) {
+    var isIdle = !!(ev && ev.detail && ev.detail.idle);
+    if (isIdle) {
+      closeSSE();
+      if (!reportedIdle) {
+        reportedIdle = true;
+        postReport({
+          phase: "soft_idle",
+          loadNum: loadNum,
+          scrollY: Math.round(window.scrollY || document.documentElement.scrollTop || 0),
+          scrollHeight: document.documentElement.scrollHeight || 0,
+          innerHeight: window.innerHeight || 0,
+          idleAttr: (document.documentElement && document.documentElement.dataset.windowIdle) || "",
+          sseTicks: sseTicks,
+          cards: document.querySelectorAll(".card").length
+        });
+      }
+    } else {
+      connectSSE();
+    }
+  });
+
+  window.addEventListener("load", function () {
+    connectSSE();
+    if (loadNum === 1) {
+      setTimeout(reportLoaded, 120);
+    } else if (loadNum >= 2) {
+      setTimeout(function () {
+        postReport({
+          phase: "woken",
+          loadNum: loadNum,
+          scrollY: Math.round(window.scrollY || document.documentElement.scrollTop || 0),
+          scrollHeight: document.documentElement.scrollHeight || 0,
+          innerHeight: window.innerHeight || 0,
+          sseTicks: sseTicks,
+          cards: document.querySelectorAll(".card").length
+        });
+      }, 250);
+    }
+  });
+})();`
+
+	hubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/_bench/report":
+			body, readErr := io.ReadAll(io.LimitReader(r.Body, 16*1024))
+			if readErr == nil {
+				var rep hibReport
+				if uErr := json.Unmarshal(body, &rep); uErr == nil {
+					reportCh <- rep
+				}
+			}
+			w.WriteHeader(http.StatusNoContent)
+		case "/static/bench.css":
+			w.Header().Set("Content-Type", "text/css; charset=utf-8")
+			if _, wErr := w.Write([]byte(realisticCSS)); wErr != nil {
+				_ = wErr
+			}
+		case "/static/bench.js":
+			w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+			if _, wErr := w.Write([]byte(realisticJS)); wErr != nil {
+				_ = wErr
+			}
+		case "/ui/events":
+			fl, ok := w.(http.Flusher)
+			if !ok {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.WriteHeader(http.StatusOK)
+			gen := 1
+			if _, wErr := fmt.Fprintf(w, "event: state\ndata: {\"gen\": %d}\n\n", gen); wErr != nil {
+				return
+			}
+			fl.Flush()
+			ticker := time.NewTicker(200 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-r.Context().Done():
+					return
+				case <-ticker.C:
+					gen++
+					if _, wErr := fmt.Fprintf(w, "event: state\ndata: {\"gen\": %d}\n\n", gen); wErr != nil {
+						return
+					}
+					fl.Flush()
+				}
+			}
+		case "/bench-page":
+			n := pageLoads.Add(1)
+			if n == 1 {
+				http.SetCookie(w, &http.Cookie{ // #nosec G124 -- loopback HTTP httptest server
+					Name:     "mixtape_hib_session",
+					Value:    "alive-across-hibernation",
+					Path:     "/",
+					MaxAge:   3600,
+					HttpOnly: true,
+					SameSite: http.SameSiteLaxMode,
+				})
+			} else if c, cErr := r.Cookie("mixtape_hib_session"); cErr == nil && c.Value == "alive-across-hibernation" {
+				cookieMu.Lock()
+				wakeCookieOK = true
+				cookieMu.Unlock()
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			page := fmt.Sprintf(`<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/static/bench.css"></head><body data-load-num="%d"><div class="shell"><aside class="rail"><h2>Mixtape</h2><p>SSE ticks: <span id="sse-ticks">0</span></p></aside><main class="main"><h1>Catalog Benchmark</h1><div class="grid">%s</div></main></div><script src="/static/bench.js"></script></body></html>`, n, realisticCardsHTML)
+			if _, wErr := w.Write([]byte(page)); wErr != nil {
+				_ = wErr
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer hubSrv.Close()
+	hubOrigin := strings.Replace(hubSrv.URL, "127.0.0.1", "localhost", 1)
+
+	sockPath := filepath.Join(rtDir, "mixtape-desktop-hib.sock")
+	cleanEnv := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + tmp,
+		"XDG_RUNTIME_DIR=" + rtDir,
+		"XDG_CACHE_HOME=" + filepath.Join(tmp, "cache"),
+		"XDG_CONFIG_HOME=" + filepath.Join(tmp, "config"),
+		"XDG_DATA_HOME=" + filepath.Join(tmp, "data"),
+		"GDK_BACKEND=broadway",
+		"BROADWAY_DISPLAY=" + broadwayDisplay,
+		"WEBKIT_DISABLE_COMPOSITING_MODE=1",
+		"WEBKIT_DISABLE_DMABUF_RENDERER=1",
+		"MIXTAPE_IDLE_SECS=1",
+		"MIXTAPE_HIBERNATE_SECS=2",
+	}
+
+	daemonCmd := exec.CommandContext(ctx, daemonBin, // #nosec G204 -- test daemon binary
+		"--socket", sockPath,
+		"--hub", hubOrigin,
+		"--client-id", "a1b2c3d4e5f60708",
+		"--ui-bin", uiBin,
+		"--no-tray",
+		"--start-hidden",
+	)
+	daemonCmd.Env = cleanEnv
+	var daemonStderr strings.Builder
+	daemonCmd.Stderr = &daemonStderr
+	if startErr := daemonCmd.Start(); startErr != nil {
+		t.Fatalf("start daemon: %v", startErr)
+	}
+	defer func() {
+		if sigErr := daemonCmd.Process.Signal(syscall.SIGTERM); sigErr != nil {
+			_ = sigErr
+		}
+		if wErr := daemonCmd.Wait(); wErr != nil {
+			_ = wErr
+		}
+		if t.Failed() {
+			t.Logf("daemon stderr:\n%s", daemonStderr.String())
+		}
+	}()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, statErr := os.Lstat(sockPath); statErr == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(200 * time.Millisecond)
+
+	// 1. Measure closed daemon (before open).
+	closedBefore, _, _, err := snapshotSubtreeMem(daemonCmd.Process.Pid)
+	if err != nil {
+		t.Fatalf("snapshotSubtreeMem closedBefore: %v", err)
+	}
+
+	// 2. Open realistic page and wait for initial load + scroll.
+	if !control.TryActivate(sockPath, control.Command{Kind: control.KindOpen, Path: "/bench-page"}) {
+		t.Fatal("TryActivate(/bench-page) failed")
+	}
+
+	waitPhase := func(want string, timeout time.Duration) hibReport {
+		t.Helper()
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		for {
+			select {
+			case rep := <-reportCh:
+				if rep.Phase == want {
+					return rep
+				}
+			case <-timer.C:
+				t.Fatalf("timed out waiting for hibernation benchmark phase %q", want)
+			}
+		}
+	}
+
+	loadedRep := waitPhase("loaded", 12*time.Second)
+	if loadedRep.Cards != 120 {
+		t.Fatalf("unexpected loaded report: %+v", loadedRep)
+	}
+	scrolledOnLoad := loadedRep.InnerHeight > 0 && loadedRep.ScrollY >= 300
+
+	activeDaemon, activeRows, activeSub, err := snapshotSubtreeMem(daemonCmd.Process.Pid)
+	if err != nil {
+		t.Fatalf("snapshotSubtreeMem active: %v", err)
+	}
+	var uiDirectPID int
+	for _, r := range activeRows {
+		if r.PPID == daemonCmd.Process.Pid {
+			uiDirectPID = r.PID
+		}
+	}
+	if uiDirectPID == 0 {
+		t.Fatal("could not find mixtape-desktop-ui direct child PID")
+	}
+	if !hasWebKitSubprocess(activeRows) {
+		t.Fatalf("expected active WebKit subprocesses in subtree, got: %s", formatSubtreeRows(activeRows))
+	}
+
+	// 3. Verify Stage 1 Soft Idle fires (MIXTAPE_IDLE_SECS=1).
+	idleRep := waitPhase("soft_idle", 6*time.Second)
+	if idleRep.IdleAttr != "1" {
+		t.Fatalf("soft_idle report data-window-idle = %q, want \"1\"", idleRep.IdleAttr)
+	}
+
+	// 4. Wait for Stage 2 Deep Hibernation (MIXTAPE_HIBERNATE_SECS=2 -> WebKitWebProcess + WebKitNetworkProcess exit).
+	var (
+		hibDaemon procMem
+		hibRows   []procMemRow
+		hibSub    subtreeTotals
+		hibDone   bool
+	)
+	hibDeadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(hibDeadline) {
+		_, rows, _, snapErr := snapshotSubtreeMem(daemonCmd.Process.Pid)
+		if snapErr == nil && !hasWebKitSubprocess(rows) {
+			time.Sleep(250 * time.Millisecond)
+			hibDaemon, hibRows, hibSub, err = snapshotSubtreeMem(daemonCmd.Process.Pid)
+			if err != nil {
+				t.Fatalf("snapshotSubtreeMem hibernated: %v", err)
+			}
+			hibDone = !hasWebKitSubprocess(hibRows)
+			if hibDone {
+				break
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !hibDone {
+		t.Fatalf("Stage 2 hibernation did not terminate WebKit subprocesses in time; subtree: %s", formatSubtreeRows(hibRows))
+	}
+
+	// 5. Wake hibernated window via control socket Focus (`open /` -> EventFocus) and verify warm restore (same PID + cookie + scroll).
+	if !control.TryActivate(sockPath, control.Command{Kind: control.KindOpen, Path: "/"}) {
+		t.Fatal("TryActivate(open / -> EventFocus) wake failed")
+	}
+	wokenRep := waitPhase("woken", 12*time.Second)
+	if wokenRep.LoadNum < 2 || wokenRep.Cards != 120 {
+		t.Fatalf("unexpected woken report: %+v", wokenRep)
+	}
+	if scrolledOnLoad && wokenRep.ScrollY < 300 {
+		t.Fatalf("woken page did not restore scroll position: scrollY=%d (want >= 300)", wokenRep.ScrollY)
+	}
+	cookieMu.Lock()
+	gotWakeCookie := wakeCookieOK
+	cookieMu.Unlock()
+	if !gotWakeCookie {
+		t.Errorf("FAIL: persistent session cookie was NOT preserved across Stage 2 hibernation and wake")
+	}
+
+	wokenDaemon, wokenRows, wokenSub, err := snapshotSubtreeMem(daemonCmd.Process.Pid)
+	if err != nil {
+		t.Fatalf("snapshotSubtreeMem woken: %v", err)
+	}
+	var wokenDirectPID int
+	for _, r := range wokenRows {
+		if r.PPID == daemonCmd.Process.Pid {
+			wokenDirectPID = r.PID
+		}
+	}
+	if wokenDirectPID != uiDirectPID {
+		t.Fatalf("wake respawned mixtape-desktop-ui: before=%d after=%d", uiDirectPID, wokenDirectPID)
+	}
+
+	// 6. Close UI window cleanly and measure closed daemon (after).
+	if kErr := syscall.Kill(uiDirectPID, syscall.SIGTERM); kErr != nil {
+		t.Fatalf("SIGTERM ui child: %v", kErr)
+	}
+	lingering := waitZeroDescendants(t, daemonCmd.Process.Pid, 5*time.Second)
+	time.Sleep(200 * time.Millisecond)
+	closedAfter, _, _, err := snapshotSubtreeMem(daemonCmd.Process.Pid)
+	if err != nil {
+		t.Fatalf("snapshotSubtreeMem closedAfter: %v", err)
+	}
+
+	t.Logf("=== HIBERNATION BENCHMARK SUMMARY ===")
+	t.Logf("Closed daemon (before): daemon RSS=%.2f MiB PSS=%.2f MiB (anon=%.2f file=%.2f)",
+		float64(closedBefore.RSSKiB)/1024.0, float64(closedBefore.PSSKiB)/1024.0,
+		float64(closedBefore.PSSAnonKiB)/1024.0, float64(closedBefore.PSSFileKiB)/1024.0)
+	t.Logf("Active open window:     daemon RSS=%.2f MiB PSS=%.2f MiB | subtree RSS=%.2f MiB PSS=%.2f MiB (anon=%.2f file=%.2f) | total PSS=%.2f MiB | procs=[%s]",
+		float64(activeDaemon.RSSKiB)/1024.0, float64(activeDaemon.PSSKiB)/1024.0,
+		float64(activeSub.RSSKiB)/1024.0, float64(activeSub.PSSKiB)/1024.0,
+		float64(activeSub.PSSAnonKiB)/1024.0, float64(activeSub.PSSFileKiB)/1024.0,
+		float64(activeDaemon.PSSKiB+activeSub.PSSKiB)/1024.0, formatSubtreeRows(activeRows))
+	t.Logf("Hibernated window:      daemon RSS=%.2f MiB PSS=%.2f MiB | subtree RSS=%.2f MiB PSS=%.2f MiB (anon=%.2f file=%.2f) | total PSS=%.2f MiB | procs=[%s]",
+		float64(hibDaemon.RSSKiB)/1024.0, float64(hibDaemon.PSSKiB)/1024.0,
+		float64(hibSub.RSSKiB)/1024.0, float64(hibSub.PSSKiB)/1024.0,
+		float64(hibSub.PSSAnonKiB)/1024.0, float64(hibSub.PSSFileKiB)/1024.0,
+		float64(hibDaemon.PSSKiB+hibSub.PSSKiB)/1024.0, formatSubtreeRows(hibRows))
+	t.Logf("Woken window (scrollY=%d cookieOK=%t): daemon RSS=%.2f MiB PSS=%.2f MiB | subtree RSS=%.2f MiB PSS=%.2f MiB (anon=%.2f file=%.2f) | total PSS=%.2f MiB | procs=[%s]",
+		wokenRep.ScrollY, gotWakeCookie,
+		float64(wokenDaemon.RSSKiB)/1024.0, float64(wokenDaemon.PSSKiB)/1024.0,
+		float64(wokenSub.RSSKiB)/1024.0, float64(wokenSub.PSSKiB)/1024.0,
+		float64(wokenSub.PSSAnonKiB)/1024.0, float64(wokenSub.PSSFileKiB)/1024.0,
+		float64(wokenDaemon.PSSKiB+wokenSub.PSSKiB)/1024.0, formatSubtreeRows(wokenRows))
+	t.Logf("Closed daemon (after):  daemon RSS=%.2f MiB PSS=%.2f MiB (anon=%.2f file=%.2f) | lingering=%d",
+		float64(closedAfter.RSSKiB)/1024.0, float64(closedAfter.PSSKiB)/1024.0,
+		float64(closedAfter.PSSAnonKiB)/1024.0, float64(closedAfter.PSSFileKiB)/1024.0, lingering)
+
+	const (
+		maxClosedDaemonRSSKiB  = 22 * 1024
+		minHibernatePSSDropKiB = 75 * 1024
+		maxHibernatedAnonKiB   = 60 * 1024
+	)
+	if lingering != 0 {
+		t.Errorf("FAIL: found %d lingering UI/WebKit PIDs after close", lingering)
+	}
+	if closedAfter.RSSKiB > maxClosedDaemonRSSKiB {
+		t.Errorf("FAIL: closed daemon RSS = %.2f MiB (> 22 MiB target)", float64(closedAfter.RSSKiB)/1024.0)
+	}
+	if hibSub.PSSKiB >= activeSub.PSSKiB || (activeSub.PSSKiB-hibSub.PSSKiB) < minHibernatePSSDropKiB {
+		t.Errorf("FAIL: hibernated subtree PSS (%.2f MiB) did not drop sharply from active subtree PSS (%.2f MiB; want >= 75 MiB drop)",
+			float64(hibSub.PSSKiB)/1024.0, float64(activeSub.PSSKiB)/1024.0)
+	}
+	// On Linux, libwebkit2gtk-4.1.so + libjavascriptcoregtk-4.1.so + libLLVM.so + mixtape-desktop-ui
+	// keep ~73 MiB of clean read-only file-backed code pages (Pss_File) mapped while GtkWindow stays open;
+	// private anonymous heap (Pss_Anon) must drop and stay <= 60 MiB with zero WebKit subprocesses.
+	if hibSub.PSSAnonKiB > maxHibernatedAnonKiB {
+		t.Errorf("FAIL: hibernated subtree private anonymous PSS = %.2f MiB (> 60 MiB target)", float64(hibSub.PSSAnonKiB)/1024.0)
+	}
 }

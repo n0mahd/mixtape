@@ -104,6 +104,9 @@
   var addDocListener = document.addEventListener.bind(document);
   var removeDocListener = document.removeEventListener.bind(document);
   var addWinListener = window.addEventListener.bind(window);
+  var setTimeoutFn = window.setTimeout.bind(window);
+  var clearTimeoutFn = window.clearTimeout.bind(window);
+  var IPC_TIMEOUT_MS = 60000;
 
   function hasInvalidPercentEscape(s) {
     for (var i = 0; i < s.length; i++) {
@@ -180,6 +183,7 @@
         var entry = pending[id];
         if (!entry) return;
         delete pending[id];
+        if (entry.timer) clearTimeoutFn(entry.timer);
         if (ok) {
           entry.resolve(payload);
         } else {
@@ -194,14 +198,23 @@
     return;
   }
 
-  function nativeInvoke(method, params) {
+  function nativeInvoke(method, params, noTimeout) {
     return new PromiseCtor(function (resolve, reject) {
       var id = String(nextReqId++);
-      pending[id] = { resolve: resolve, reject: reject };
+      var timer = null;
+      if (!noTimeout) {
+        timer = setTimeoutFn(function () {
+          if (!pending[id]) return;
+          delete pending[id];
+          reject({ error: "Desktop IPC request timed out.", code: "timeout", domName: "TimeoutError" });
+        }, IPC_TIMEOUT_MS);
+      }
+      pending[id] = { resolve: resolve, reject: reject, timer: timer };
       try {
         postNative(JsonStringify({ id: id, nonce: BRIDGE_NONCE, method: method, params: params || {} }));
       } catch (e) {
         delete pending[id];
+        if (timer) clearTimeoutFn(timer);
         reject(e);
       }
     });
@@ -257,8 +270,8 @@
     return err;
   }
 
-  function callIpc(cmd, args) {
-    return nativeInvoke(cmd, args || {}).catch(function (err) {
+  function callIpc(cmd, args, noTimeout) {
+    return nativeInvoke(cmd, args || {}, noTimeout).catch(function (err) {
       throw ipcError(err);
     });
   }
@@ -277,7 +290,7 @@
     var finish = function () {
       if (activePasskeyCeremonies > 0) activePasskeyCeremonies -= 1;
     };
-    return callIpc(cmd, args).then(
+    return callIpc(cmd, args, true).then(
       function (res) {
         finish();
         return res;

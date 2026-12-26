@@ -113,6 +113,9 @@
   var decodeURIComponentFn = window.decodeURIComponent;
   var addDocListener = document.addEventListener.bind(document);
   var removeDocListener = document.removeEventListener.bind(document);
+  var setTimeoutFn = window.setTimeout.bind(window);
+  var clearTimeoutFn = window.clearTimeout.bind(window);
+  var IPC_TIMEOUT_MS = 60000;
 
   function hasInvalidPercentEscape(s) {
     for (var i = 0; i < s.length; i++) {
@@ -189,6 +192,7 @@
         var entry = pending[id];
         if (!entry) return;
         delete pending[id];
+        if (entry.timer) clearTimeoutFn(entry.timer);
         if (ok) {
           entry.resolve(payload);
         } else {
@@ -206,11 +210,17 @@
   function nativeInvoke(method, params) {
     return new PromiseCtor(function (resolve, reject) {
       var id = String(nextReqId++);
-      pending[id] = { resolve: resolve, reject: reject };
+      var timer = setTimeoutFn(function () {
+        if (!pending[id]) return;
+        delete pending[id];
+        reject({ error: "Desktop IPC request timed out.", code: "timeout", domName: "TimeoutError" });
+      }, IPC_TIMEOUT_MS);
+      pending[id] = { resolve: resolve, reject: reject, timer: timer };
       try {
         postNative(JsonStringify({ id: id, nonce: LOCAL_BRIDGE_NONCE, method: method, params: params || {} }));
       } catch (e) {
         delete pending[id];
+        clearTimeoutFn(timer);
         reject(e);
       }
     });

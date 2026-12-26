@@ -18,6 +18,12 @@ extern int  mixtape_run_cocoa(const char *titleUTF8,
                               const char *userAgentUTF8,
                               const char *initScriptUTF8,
                               const char *localInitScriptUTF8,
+                              const char *softIdleEnterJSUTF8,
+                              const char *softIdleExitJSUTF8,
+                              const char *hibernateCheckJSUTF8,
+                              int isEphemeral,
+                              int idleSecs,
+                              int hibernateSecs,
                               int width,
                               int height,
                               int minWidth,
@@ -31,7 +37,9 @@ extern int  mixtape_run_cocoa(const char *titleUTF8,
 import "C"
 
 import (
+	"os"
 	"runtime"
+	"runtime/debug"
 	"sync"
 	"time"
 	"unsafe"
@@ -89,6 +97,43 @@ func goWebViewLoadFinished(nativeURI *C.char) {
 	if cfg != nil && cfg.OnLoadFinished != nil {
 		go cfg.OnLoadFinished(uriStr)
 	}
+}
+
+//export goWebViewOnWindowIdle
+func goWebViewOnWindowIdle(idle C.int) {
+	activeMu.RLock()
+	cfg := activeCfg
+	activeMu.RUnlock()
+	if cfg != nil && cfg.OnWindowIdle != nil {
+		go cfg.OnWindowIdle(idle != 0)
+	}
+}
+
+//export goWebViewParseHibernateCheck
+func goWebViewParseHibernateCheck(jsonStr *C.char, outURL **C.char, outScrollX *C.int, outScrollY *C.int) C.int {
+	raw := C.GoString(jsonStr)
+	pageURL, sx, sy, ok := parseHibernateCheckJSON(raw)
+	if !ok {
+		return 0
+	}
+	if outURL != nil && pageURL != "" {
+		*outURL = C.CString(pageURL)
+	}
+	if outScrollX != nil {
+		*outScrollX = C.int(sx)
+	}
+	if outScrollY != nil {
+		*outScrollY = C.int(sy)
+	}
+	return 1
+}
+
+//export goWebViewFreeOSMemory
+func goWebViewFreeOSMemory() {
+	go func() {
+		runtime.GC()
+		debug.FreeOSMemory()
+	}()
 }
 
 //export goWebViewBuildLoadFailedHTML
@@ -200,16 +245,29 @@ func Run(cfg Config) error {
 		}(cfg.AutoCloseTestMS)
 	}
 
+	mode := cfg.effectiveMode()
+	idleSecs, hibernateSecs := resolveHibernationTimeouts(mode, os.Getenv)
+	isEphemeral := 0
+	if mode != policy.ModeHub {
+		isEphemeral = 1
+	}
+
 	cTitle := C.CString(cfg.Title)
 	cURL := C.CString(cfg.InitialURL)
 	cUA := C.CString(cfg.UserAgent)
 	cScript := C.CString(cfg.InitScript)
 	cLocalScript := C.CString(cfg.LocalInitScript)
+	cSoftIdleEnter := C.CString(softIdleEnterJS)
+	cSoftIdleExit := C.CString(softIdleExitJS)
+	cHibernateCheck := C.CString(hibernateCheckJS)
 	defer C.free(unsafe.Pointer(cTitle))
 	defer C.free(unsafe.Pointer(cURL))
 	defer C.free(unsafe.Pointer(cUA))
 	defer C.free(unsafe.Pointer(cScript))
 	defer C.free(unsafe.Pointer(cLocalScript))
+	defer C.free(unsafe.Pointer(cSoftIdleEnter))
+	defer C.free(unsafe.Pointer(cSoftIdleExit))
+	defer C.free(unsafe.Pointer(cHibernateCheck))
 
 	nonRes := 0
 	if cfg.NonResizable {
@@ -222,6 +280,8 @@ func Run(cfg Config) error {
 
 	C.mixtape_run_cocoa(
 		cTitle, cURL, cUA, cScript, cLocalScript,
+		cSoftIdleEnter, cSoftIdleExit, cHibernateCheck,
+		C.int(isEphemeral), C.int(idleSecs), C.int(hibernateSecs),
 		C.int(cfg.Width), C.int(cfg.Height),
 		C.int(cfg.MinWidth), C.int(cfg.MinHeight),
 		C.int(nonRes), C.int(topMost),

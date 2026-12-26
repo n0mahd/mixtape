@@ -14,12 +14,14 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"strings"
 
 	"github.com/n0mahd/mixtape/desktop/internal/ipc"
 	"github.com/n0mahd/mixtape/desktop/internal/localui"
 	"github.com/n0mahd/mixtape/desktop/internal/policy"
 	"github.com/n0mahd/mixtape/desktop/internal/webview"
+	"github.com/n0mahd/mixtape/internal/webviews"
 )
 
 func main() {
@@ -27,6 +29,12 @@ func main() {
 }
 
 func run() int {
+	// Keep the disposable Go UI helper's heap tightly bounded and skip pre-allocating
+	// gzip copies of embedded static assets for loopback-only local serving.
+	debug.SetGCPercent(25)
+	debug.SetMemoryLimit(16 << 20)
+	webviews.SetPrecompressAssets(false)
+
 	fdNum := flag.Uint("bootstrap-fd", 3, "inherited pipe file descriptor carrying bootstrap JSON")
 	flag.Parse()
 
@@ -196,6 +204,14 @@ func run() int {
 		DarkMode:         cfg.DarkMode,
 		AutoCloseTestMS:  cfg.AutoCloseTestMS,
 		CookieDir:        cfg.CookieDir,
+		OnWindowIdle: func(idle bool) {
+			if localSrv != nil {
+				localSrv.SetWindowIdle(idle)
+			}
+			if reach != nil {
+				reach.SetWindowIdle(idle)
+			}
+		},
 		OnIPC: func(method, nativeURL string, params json.RawMessage) (any, error) {
 			if res, handled, hErr := ctrl.handleLocalIPC(method, params); handled {
 				return res, hErr

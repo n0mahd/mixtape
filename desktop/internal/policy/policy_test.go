@@ -899,3 +899,36 @@ func TestBuildInitScriptWithLocalAndBuildLocalInitScript(t *testing.T) {
 		t.Error("BuildLocalInitScript accepted empty nonce, want empty")
 	}
 }
+
+func TestBridgeIPCSafetyTimeouts(t *testing.T) {
+	const (
+		hubOrigin   = "https://hub.example.ts.net:7443"
+		mainOrigin  = "http://127.0.0.1:41234"
+		localOrigin = "http://127.0.0.1:41235"
+		localBase   = "/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+		nonce       = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	)
+
+	scripts := map[string]string{
+		"bridge.js":       BuildInitScript(hubOrigin, "encrypted-vault", "", nonce),
+		"local_bridge.js": BuildLocalInitScript(localOrigin, localBase, hubOrigin, nonce),
+		"main_bridge.js":  BuildMainInitScript(mainOrigin, nonce),
+	}
+	for name, src := range scripts {
+		for _, want := range []string{
+			"var IPC_TIMEOUT_MS = 60000;",
+			"setTimeoutFn",
+			"clearTimeoutFn",
+			`code: "timeout"`,
+		} {
+			if !strings.Contains(src, want) {
+				t.Errorf("%s missing IPC safety timeout construct %q", name, want)
+			}
+		}
+	}
+
+	// Interactive passkey ceremonies in bridge.js MUST opt out of the 60s IPC timeout.
+	if !strings.Contains(scripts["bridge.js"], "callIpc(cmd, args, true)") {
+		t.Errorf("bridge.js callPasskeyCeremony must exclude interactive passkey ceremonies from the 60s timeout")
+	}
+}

@@ -8,13 +8,36 @@ extern void  goWebViewOnIPC(char *msgJSON, char *webViewURI, char *frameURI);
 extern int   goWebViewDecideNavigation(char *uri, int isNewWindow);
 extern int   goWebViewDecideMainFrameResponse(char *uri);
 extern void  goWebViewLoadFinished(char *nativeURI);
+extern void  goWebViewOnWindowIdle(int idle);
+extern int   goWebViewParseHibernateCheck(char *jsonStr, char **outURL, int *outScrollX, int *outScrollY);
+extern void  goWebViewFreeOSMemory(void);
 extern char *goWebViewBuildLoadFailedHTML(char *failingURI, char *errMsg);
 extern char *goWebViewBuildTerminatedHTML(char *currentURI, int reason);
 
-@interface MixtapeWebViewHost : NSObject <NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate>
+@interface MixtapeWebViewHost : NSObject <NSApplicationDelegate, NSWindowDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate>
 @property (strong) NSWindow *window;
 @property (strong) WKWebView *webView;
 @property (copy) NSString *lastValidURL;
+@property (copy) NSString *userAgent;
+@property (copy) NSString *initScript;
+@property (copy) NSString *localInitScript;
+@property (copy) NSString *softIdleEnterJS;
+@property (copy) NSString *softIdleExitJS;
+@property (copy) NSString *hibernateCheckJS;
+@property (assign) BOOL isEphemeral;
+@property (assign) int idleSecs;
+@property (assign) int hibernateSecs;
+@property (assign) BOOL lastOccluded;
+@property (assign) BOOL initialLoadDone;
+@property (assign) BOOL softIdle;
+@property (assign) BOOL hibernated;
+@property (assign) BOOL hibernatePending;
+@property (strong) NSTimer *idleTimer;
+@property (strong) NSTimer *hibernateTimer;
+@property (copy) NSString *hibernatedURL;
+@property (assign) int hibernatedScrollX;
+@property (assign) int hibernatedScrollY;
+@property (assign) BOOL pendingScrollRestore;
 @end
 
 static MixtapeWebViewHost *g_host = nil;
@@ -37,10 +60,325 @@ static void mixtape_activate_app(void) {
     return YES;
 }
 
+- (void)cancelBackgroundTimers {
+    if (self.idleTimer != nil) {
+        [self.idleTimer invalidate];
+        self.idleTimer = nil;
+    }
+    if (self.hibernateTimer != nil) {
+        [self.hibernateTimer invalidate];
+        self.hibernateTimer = nil;
+    }
+}
+
+- (void)purgeWebKitCaches {
+    [[NSURLCache sharedURLCache] removeAllCachedResponses];
+    if (self.isEphemeral) {
+        return;
+    }
+    // Purge only memory and disk caches; NEVER touch cookies or auth storage.
+    NSSet<NSString *> *cacheTypes = [NSSet setWithObjects:
+        WKWebsiteDataTypeMemoryCache,
+        WKWebsiteDataTypeDiskCache,
+        nil];
+    NSDate *since = [NSDate dateWithTimeIntervalSince1970:0];
+    [[WKWebsiteDataStore defaultDataStore] removeDataOfTypes:cacheTypes
+                                               modifiedSince:since
+                                           completionHandler:^{}];
+}
+
+- (WKWebView *)buildConfiguredWebView {
+    WKWebViewConfiguration *wvCfg = [[WKWebViewConfiguration alloc] init];
+    if (self.isEphemeral) {
+        wvCfg.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
+    } else {
+        wvCfg.websiteDataStore = [WKWebsiteDataStore defaultDataStore];
+    }
+
+    WKUserContentController *ucc = [[WKUserContentController alloc] init];
+    if (self.initScript.length > 0) {
+        WKUserScript *script = [[WKUserScript alloc] initWithSource:self.initScript
+                                                      injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                   forMainFrameOnly:YES];
+        [ucc addUserScript:script];
+    }
+    if (self.localInitScript.length > 0) {
+        WKUserScript *localScript = [[WKUserScript alloc] initWithSource:self.localInitScript
+                                                           injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                        forMainFrameOnly:YES];
+        [ucc addUserScript:localScript];
+    }
+    [ucc addScriptMessageHandler:self name:@"mixtape"];
+    wvCfg.userContentController = ucc;
+
+    NSRect bounds = self.window != nil ? self.window.contentView.bounds : NSMakeRect(0, 0, 800, 600);
+    WKWebView *wv = [[WKWebView alloc] initWithFrame:bounds configuration:wvCfg];
+    wv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    wv.navigationDelegate = self;
+    wv.UIDelegate = self;
+    if (self.userAgent.length > 0) {
+        wv.customUserAgent = self.userAgent;
+    }
+    return wv;
+}
+
+- (void)releaseWebViewCleanly {
+    if (self.webView == nil) {
+        return;
+    }
+    WKWebView *wv = self.webView;
+    self.webView = nil;
+    [wv stopLoading];
+    [wv.configuration.userContentController removeScriptMessageHandlerForName:@"mixtape"];
+    wv.navigationDelegate = nil;
+    wv.UIDelegate = nil;
+    [wv removeFromSuperview];
+}
+
+- (void)exitSoftIdle {
+    if (!self.softIdle) {
+        return;
+    }
+    self.softIdle = NO;
+    if (!self.hibernated && self.webView != nil && self.softIdleExitJS.length > 0) {
+        [self.webView evaluateJavaScript:self.softIdleExitJS completionHandler:nil];
+    }
+    goWebViewOnWindowIdle(0);
+}
+
+- (void)wakeFromHibernationWithURL:(NSString *)overrideURL {
+    [self cancelBackgroundTimers];
+    self.hibernatePending = NO;
+    self.hibernated = NO;
+    if (self.softIdle) {
+        self.softIdle = NO;
+        goWebViewOnWindowIdle(0);
+    }
+
+    NSString *targetURL = nil;
+    if (overrideURL != nil && overrideURL.length > 0) {
+        targetURL = overrideURL;
+        self.pendingScrollRestore = NO;
+        self.hibernatedScrollX = 0;
+        self.hibernatedScrollY = 0;
+    } else {
+        targetURL = self.hibernatedURL.length > 0 ? self.hibernatedURL : self.lastValidURL;
+        self.pendingScrollRestore = (self.hibernatedScrollX > 0 || self.hibernatedScrollY > 0);
+    }
+    self.hibernatedURL = nil;
+
+    if (self.webView == nil && self.window != nil) {
+        WKWebView *wv = [self buildConfiguredWebView];
+        [self.window.contentView addSubview:wv];
+        self.webView = wv;
+    }
+    if (self.webView != nil && targetURL.length > 0) {
+        NSURL *url = [NSURL URLWithString:targetURL];
+        if (url != nil) {
+            self.lastValidURL = targetURL;
+            [self.webView loadRequest:[NSURLRequest requestWithURL:url]];
+        }
+    }
+}
+
+- (BOOL)isWindowFocusedAndVisible {
+    if (self.window == nil || self.window.isMiniaturized) {
+        return NO;
+    }
+    BOOL visible = (self.window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+    return visible && self.window.isKeyWindow;
+}
+
+- (void)updateBackgroundTimers {
+    if (self.window == nil) {
+        return;
+    }
+    if ([self isWindowFocusedAndVisible]) {
+        [self cancelBackgroundTimers];
+        self.hibernatePending = NO;
+        if (self.hibernated || self.webView == nil) {
+            [self wakeFromHibernationWithURL:nil];
+        } else if (self.softIdle) {
+            [self exitSoftIdle];
+        }
+        return;
+    }
+
+    if (self.hibernated || !self.initialLoadDone) {
+        return;
+    }
+    if (self.idleSecs > 0 && !self.softIdle && self.idleTimer == nil) {
+        self.idleTimer = [NSTimer scheduledTimerWithTimeInterval:(NSTimeInterval)self.idleSecs
+                                                          target:self
+                                                        selector:@selector(onSoftIdleTimerFired:)
+                                                        userInfo:nil
+                                                         repeats:NO];
+    }
+    if (self.hibernateSecs > 0 && !self.hibernatePending && self.hibernateTimer == nil) {
+        self.hibernateTimer = [NSTimer scheduledTimerWithTimeInterval:(NSTimeInterval)self.hibernateSecs
+                                                               target:self
+                                                             selector:@selector(onHibernateTimerFired:)
+                                                             userInfo:nil
+                                                              repeats:NO];
+    }
+}
+
+- (void)onSoftIdleTimerFired:(NSTimer *)timer {
+    (void)timer;
+    self.idleTimer = nil;
+    if (self.window == nil || self.webView == nil || self.hibernated || [self isWindowFocusedAndVisible]) {
+        return;
+    }
+    if (!self.softIdle) {
+        self.softIdle = YES;
+        if (self.softIdleEnterJS.length > 0) {
+            [self.webView evaluateJavaScript:self.softIdleEnterJS completionHandler:nil];
+        }
+        [self purgeWebKitCaches];
+        goWebViewOnWindowIdle(1);
+    }
+}
+
+- (void)rescheduleHibernateTimerIfBackground {
+    if (self.hibernateSecs > 0 && self.hibernateTimer == nil && !self.hibernated &&
+        self.window != nil && ![self isWindowFocusedAndVisible]) {
+        self.hibernateTimer = [NSTimer scheduledTimerWithTimeInterval:(NSTimeInterval)self.hibernateSecs
+                                                               target:self
+                                                             selector:@selector(onHibernateTimerFired:)
+                                                             userInfo:nil
+                                                              repeats:NO];
+    }
+}
+
+- (void)onHibernateTimerFired:(NSTimer *)timer {
+    (void)timer;
+    self.hibernateTimer = nil;
+    if (self.window == nil || self.webView == nil || self.hibernated || self.hibernatePending || [self isWindowFocusedAndVisible]) {
+        return;
+    }
+    if (self.hibernateCheckJS.length == 0) {
+        return;
+    }
+    self.hibernatePending = YES;
+    WKWebView *targetWV = self.webView;
+    __weak MixtapeWebViewHost *weakSelf = self;
+    [targetWV evaluateJavaScript:self.hibernateCheckJS completionHandler:^(id result, NSError *error) {
+        MixtapeWebViewHost *strongSelf = weakSelf;
+        if (strongSelf == nil) {
+            return;
+        }
+        if (!strongSelf.hibernatePending || strongSelf.window == nil || strongSelf.webView != targetWV ||
+            strongSelf.hibernated || [strongSelf isWindowFocusedAndVisible]) {
+            strongSelf.hibernatePending = NO;
+            return;
+        }
+        strongSelf.hibernatePending = NO;
+
+        if (error != nil || ![result isKindOfClass:[NSString class]]) {
+            [strongSelf rescheduleHibernateTimerIfBackground];
+            return;
+        }
+
+        NSString *jsonStr = (NSString *)result;
+        char *parsedURL = NULL;
+        int scrollX = 0;
+        int scrollY = 0;
+        int allowHibernate = goWebViewParseHibernateCheck((char *)[jsonStr UTF8String], &parsedURL, &scrollX, &scrollY);
+        if (!allowHibernate) {
+            if (parsedURL != NULL) {
+                free(parsedURL);
+            }
+            [strongSelf rescheduleHibernateTimerIfBackground];
+            return;
+        }
+
+        NSString *savedURL = nil;
+        if (parsedURL != NULL) {
+            savedURL = [NSString stringWithUTF8String:parsedURL];
+            free(parsedURL);
+        }
+        if (savedURL.length == 0) {
+            NSString *cur = targetWV.URL.absoluteString;
+            if (cur.length > 0 && ![targetWV.URL.scheme.lowercaseString isEqualToString:@"about"]) {
+                savedURL = cur;
+            } else {
+                savedURL = strongSelf.lastValidURL;
+            }
+        }
+        if (savedURL.length == 0) {
+            [strongSelf rescheduleHibernateTimerIfBackground];
+            return;
+        }
+
+        if (!strongSelf.softIdle) {
+            strongSelf.softIdle = YES;
+            goWebViewOnWindowIdle(1);
+        }
+        [strongSelf cancelBackgroundTimers];
+
+        strongSelf.hibernatedURL = savedURL;
+        strongSelf.lastValidURL = savedURL;
+        strongSelf.hibernatedScrollX = scrollX;
+        strongSelf.hibernatedScrollY = scrollY;
+        strongSelf.hibernated = YES;
+
+        // Release WKWebView (and its WebContent process) while keeping NSWindow intact on its Space.
+        [strongSelf releaseWebViewCleanly];
+        [strongSelf purgeWebKitCaches];
+        goWebViewFreeOSMemory();
+    }];
+}
+
+- (void)onWindowDidBecomeKey:(NSNotification *)notification {
+    (void)notification;
+    [self updateBackgroundTimers];
+}
+
+- (void)onWindowDidResignKey:(NSNotification *)notification {
+    (void)notification;
+    [self updateBackgroundTimers];
+}
+
+- (void)onWindowDidMiniaturize:(NSNotification *)notification {
+    (void)notification;
+    [self updateBackgroundTimers];
+}
+
+- (void)onWindowDidDeminiaturize:(NSNotification *)notification {
+    (void)notification;
+    if (self.hibernated || self.webView == nil) {
+        [self wakeFromHibernationWithURL:nil];
+    }
+    [self updateBackgroundTimers];
+}
+
+- (void)onWindowDidChangeOcclusionState:(NSNotification *)notification {
+    (void)notification;
+    if (self.window == nil) {
+        return;
+    }
+    BOOL visible = (self.window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+    BOOL becameVisible = visible && self.lastOccluded && !self.window.isMiniaturized;
+    self.lastOccluded = !visible;
+    if (becameVisible && (self.hibernated || self.webView == nil)) {
+        [self wakeFromHibernationWithURL:nil];
+        return;
+    }
+    [self updateBackgroundTimers];
+}
+
+- (void)windowWillClose:(NSNotification *)notification {
+    (void)notification;
+    [self cancelBackgroundTimers];
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+    [self releaseWebViewCleanly];
+    self.window = nil;
+}
+
 - (void)userContentController:(WKUserContentController *)userContentController
       didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)userContentController;
-    if (!message.frameInfo.isMainFrame) {
+    if (self.hibernated || self.webView == nil || !message.frameInfo.isMainFrame) {
         return;
     }
     NSString *bodyStr = nil;
@@ -115,7 +453,7 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
     (void)windowFeatures;
     NSString *uri = navigationAction.request.URL.absoluteString ?: @"";
     int verdict = goWebViewDecideNavigation((char *)[uri UTF8String], 1);
-    if (verdict == 2 && navigationAction.request != nil) {
+    if (verdict == 2 && navigationAction.request != nil && self.webView != nil) {
         [self.webView loadRequest:navigationAction.request];
     }
     return nil;
@@ -123,14 +461,35 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     (void)navigation;
+    if (self.hibernated || webView != self.webView) {
+        return;
+    }
     NSString *uri = webView.URL.absoluteString ?: @"";
-    if (webView.URL != nil && ![webView.URL.scheme.lowercaseString isEqualToString:@"about"]) {
+    BOOL isAbout = (webView.URL == nil || [webView.URL.scheme.lowercaseString isEqualToString:@"about"]);
+    if (!isAbout) {
         self.lastValidURL = uri;
     }
+    if (self.pendingScrollRestore) {
+        self.pendingScrollRestore = NO;
+        if (!isAbout && (self.hibernatedScrollX > 0 || self.hibernatedScrollY > 0)) {
+            NSString *scrollJS = [NSString stringWithFormat:@"(function(){try{window.scrollTo(%d,%d);}catch(_){}})();",
+                                  self.hibernatedScrollX, self.hibernatedScrollY];
+            [webView evaluateJavaScript:scrollJS completionHandler:nil];
+        }
+        self.hibernatedScrollX = 0;
+        self.hibernatedScrollY = 0;
+    }
     goWebViewLoadFinished((char *)[uri UTF8String]);
+    if (!self.initialLoadDone) {
+        self.initialLoadDone = YES;
+        [self updateBackgroundTimers];
+    }
 }
 
 - (void)handleNavigationError:(NSError *)error inWebView:(WKWebView *)webView {
+    if (self.hibernated || webView != self.webView) {
+        return;
+    }
     if (error != nil) {
         if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) {
             return;
@@ -176,6 +535,9 @@ didFailNavigation:(WKNavigation *)navigation
 }
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+    if (self.hibernated || webView != self.webView) {
+        return;
+    }
     NSString *uri = self.lastValidURL ?: (webView.URL.absoluteString ?: @"");
     char *html = goWebViewBuildTerminatedHTML((char *)[uri UTF8String], 0);
     if (html != NULL) {
@@ -193,7 +555,7 @@ void mixtape_eval_js(const char *jsUTF8) {
     if (jsUTF8 == NULL) return;
     NSString *script = [NSString stringWithUTF8String:jsUTF8];
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (g_host != nil && g_host.webView != nil) {
+        if (g_host != nil && !g_host.hibernated && g_host.webView != nil && script != nil) {
             [g_host.webView evaluateJavaScript:script completionHandler:nil];
         }
     });
@@ -203,13 +565,18 @@ void mixtape_navigate(const char *urlUTF8) {
     if (urlUTF8 == NULL) return;
     NSString *urlStr = [NSString stringWithUTF8String:urlUTF8];
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (g_host != nil && g_host.webView != nil) {
+        if (g_host == nil) {
+            return;
+        }
+        if (g_host.hibernated || g_host.webView == nil) {
+            [g_host wakeFromHibernationWithURL:urlStr];
+        } else if (urlStr != nil) {
             NSURL *url = [NSURL URLWithString:urlStr];
             if (url != nil) {
                 [g_host.webView loadRequest:[NSURLRequest requestWithURL:url]];
             }
         }
-        if (g_host != nil && g_host.window != nil) {
+        if (g_host.window != nil) {
             [g_host.window deminiaturize:nil];
             [g_host.window makeKeyAndOrderFront:nil];
             mixtape_activate_app();
@@ -219,7 +586,15 @@ void mixtape_navigate(const char *urlUTF8) {
 
 void mixtape_focus(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (g_host != nil && g_host.window != nil) {
+        if (g_host == nil) {
+            return;
+        }
+        if (g_host.hibernated || g_host.webView == nil) {
+            [g_host wakeFromHibernationWithURL:nil];
+        } else if (g_host.softIdle) {
+            [g_host exitSoftIdle];
+        }
+        if (g_host.window != nil) {
             [g_host.window deminiaturize:nil];
             [g_host.window makeKeyAndOrderFront:nil];
             mixtape_activate_app();
@@ -229,7 +604,12 @@ void mixtape_focus(void) {
 
 void mixtape_reload(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (g_host != nil && g_host.webView != nil) {
+        if (g_host == nil) {
+            return;
+        }
+        if (g_host.hibernated || g_host.webView == nil) {
+            [g_host wakeFromHibernationWithURL:nil];
+        } else {
             NSURL *cur = g_host.webView.URL;
             if ((cur == nil || [cur.scheme.lowercaseString isEqualToString:@"about"]) && g_host.lastValidURL.length > 0) {
                 NSURL *retryURL = [NSURL URLWithString:g_host.lastValidURL];
@@ -240,7 +620,7 @@ void mixtape_reload(void) {
                 [g_host.webView reload];
             }
         }
-        if (g_host != nil && g_host.window != nil) {
+        if (g_host.window != nil) {
             [g_host.window deminiaturize:nil];
             [g_host.window makeKeyAndOrderFront:nil];
             mixtape_activate_app();
@@ -262,6 +642,12 @@ int mixtape_run_cocoa(const char *titleUTF8,
                       const char *userAgentUTF8,
                       const char *initScriptUTF8,
                       const char *localInitScriptUTF8,
+                      const char *softIdleEnterJSUTF8,
+                      const char *softIdleExitJSUTF8,
+                      const char *hibernateCheckJSUTF8,
+                      int isEphemeral,
+                      int idleSecs,
+                      int hibernateSecs,
                       int width,
                       int height,
                       int minWidth,
@@ -272,10 +658,36 @@ int mixtape_run_cocoa(const char *titleUTF8,
                       double bgG,
                       double bgB) {
     @autoreleasepool {
+        // Bound shared NSURLCache strictly (4 MiB RAM, 16 MiB disk).
+        NSURLCache *urlCache = [NSURLCache sharedURLCache];
+        urlCache.memoryCapacity = 4 * 1024 * 1024;
+        urlCache.diskCapacity = 16 * 1024 * 1024;
+
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
 
         g_host = [[MixtapeWebViewHost alloc] init];
+        g_host.isEphemeral = (isEphemeral != 0);
+        g_host.idleSecs = idleSecs;
+        g_host.hibernateSecs = hibernateSecs;
+        if (userAgentUTF8 != NULL && userAgentUTF8[0] != '\0') {
+            g_host.userAgent = [NSString stringWithUTF8String:userAgentUTF8];
+        }
+        if (initScriptUTF8 != NULL && initScriptUTF8[0] != '\0') {
+            g_host.initScript = [NSString stringWithUTF8String:initScriptUTF8];
+        }
+        if (localInitScriptUTF8 != NULL && localInitScriptUTF8[0] != '\0') {
+            g_host.localInitScript = [NSString stringWithUTF8String:localInitScriptUTF8];
+        }
+        if (softIdleEnterJSUTF8 != NULL && softIdleEnterJSUTF8[0] != '\0') {
+            g_host.softIdleEnterJS = [NSString stringWithUTF8String:softIdleEnterJSUTF8];
+        }
+        if (softIdleExitJSUTF8 != NULL && softIdleExitJSUTF8[0] != '\0') {
+            g_host.softIdleExitJS = [NSString stringWithUTF8String:softIdleExitJSUTF8];
+        }
+        if (hibernateCheckJSUTF8 != NULL && hibernateCheckJSUTF8[0] != '\0') {
+            g_host.hibernateCheckJS = [NSString stringWithUTF8String:hibernateCheckJSUTF8];
+        }
         [NSApp setDelegate:g_host];
 
         NSRect frame = NSMakeRect(0, 0, width, height);
@@ -295,42 +707,20 @@ int mixtape_run_cocoa(const char *titleUTF8,
         if (alwaysOnTop) {
             win.level = NSFloatingWindowLevel;
         }
+        win.delegate = g_host;
         [win center];
 
-        WKWebViewConfiguration *wvCfg = [[WKWebViewConfiguration alloc] init];
-        WKUserContentController *ucc = [[WKUserContentController alloc] init];
-        if (initScriptUTF8 != NULL && initScriptUTF8[0] != '\0') {
-            NSString *src = [NSString stringWithUTF8String:initScriptUTF8];
-            if (src != nil) {
-                WKUserScript *script = [[WKUserScript alloc] initWithSource:src
-                                                              injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-                                                           forMainFrameOnly:YES];
-                [ucc addUserScript:script];
-            }
-        }
-        if (localInitScriptUTF8 != NULL && localInitScriptUTF8[0] != '\0') {
-            NSString *localSrc = [NSString stringWithUTF8String:localInitScriptUTF8];
-            if (localSrc != nil) {
-                WKUserScript *localScript = [[WKUserScript alloc] initWithSource:localSrc
-                                                                   injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-                                                                forMainFrameOnly:YES];
-                [ucc addUserScript:localScript];
-            }
-        }
-        [ucc addScriptMessageHandler:g_host name:@"mixtape"];
-        wvCfg.userContentController = ucc;
-
-        WKWebView *webView = [[WKWebView alloc] initWithFrame:win.contentView.bounds configuration:wvCfg];
-        webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        webView.navigationDelegate = g_host;
-        webView.UIDelegate = g_host;
-        if (userAgentUTF8 != NULL && userAgentUTF8[0] != '\0') {
-            webView.customUserAgent = [NSString stringWithUTF8String:userAgentUTF8];
-        }
-
-        [win.contentView addSubview:webView];
         g_host.window = win;
+        WKWebView *webView = [g_host buildConfiguredWebView];
+        [win.contentView addSubview:webView];
         g_host.webView = webView;
+
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserver:g_host selector:@selector(onWindowDidChangeOcclusionState:) name:NSWindowDidChangeOcclusionStateNotification object:win];
+        [nc addObserver:g_host selector:@selector(onWindowDidResignKey:) name:NSWindowDidResignKeyNotification object:win];
+        [nc addObserver:g_host selector:@selector(onWindowDidBecomeKey:) name:NSWindowDidBecomeKeyNotification object:win];
+        [nc addObserver:g_host selector:@selector(onWindowDidMiniaturize:) name:NSWindowDidMiniaturizeNotification object:win];
+        [nc addObserver:g_host selector:@selector(onWindowDidDeminiaturize:) name:NSWindowDidDeminiaturizeNotification object:win];
 
         if (initialURLUTF8 != NULL && initialURLUTF8[0] != '\0') {
             NSString *initStr = [NSString stringWithUTF8String:initialURLUTF8];

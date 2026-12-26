@@ -660,3 +660,76 @@ func TestDecideMainFrameResponseFailClosedMatrix(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveHibernationTimeouts(t *testing.T) {
+	env := func(vals map[string]string) func(string) string {
+		return func(k string) string { return vals[k] }
+	}
+
+	// Defaults in ModeHub.
+	idle, hib := resolveHibernationTimeouts(policy.ModeHub, env(nil))
+	if idle != 30 || hib != 300 {
+		t.Fatalf("ModeHub default timeouts = (%d, %d), want (30, 300)", idle, hib)
+	}
+
+	// Custom values & explicit 0 disable.
+	idle, hib = resolveHibernationTimeouts(policy.ModeHub, env(map[string]string{
+		"MIXTAPE_IDLE_SECS":      "1",
+		"MIXTAPE_HIBERNATE_SECS": "2",
+	}))
+	if idle != 1 || hib != 2 {
+		t.Fatalf("ModeHub custom timeouts = (%d, %d), want (1, 2)", idle, hib)
+	}
+
+	idle, hib = resolveHibernationTimeouts(policy.ModeHub, env(map[string]string{
+		"MIXTAPE_IDLE_SECS":      "0",
+		"MIXTAPE_HIBERNATE_SECS": "0",
+	}))
+	if idle != 0 || hib != 0 {
+		t.Fatalf("ModeHub disabled timeouts = (%d, %d), want (0, 0)", idle, hib)
+	}
+
+	// Invalid or negative values fall back to defaults.
+	idle, hib = resolveHibernationTimeouts(policy.ModeHub, env(map[string]string{
+		"MIXTAPE_IDLE_SECS":      "-5",
+		"MIXTAPE_HIBERNATE_SECS": "abc",
+	}))
+	if idle != 30 || hib != 300 {
+		t.Fatalf("ModeHub invalid timeouts = (%d, %d), want (30, 300)", idle, hib)
+	}
+
+	// Non-Hub modes NEVER hibernate regardless of env.
+	for _, mode := range []policy.WindowMode{policy.ModeMain, policy.ModePasskeyPrompt} {
+		idle, hib = resolveHibernationTimeouts(mode, env(map[string]string{
+			"MIXTAPE_IDLE_SECS":      "1",
+			"MIXTAPE_HIBERNATE_SECS": "2",
+		}))
+		if idle != 0 || hib != 0 {
+			t.Fatalf("%s timeouts = (%d, %d), want (0, 0)", mode, idle, hib)
+		}
+	}
+}
+
+func TestParseHibernateCheckJSON(t *testing.T) {
+	// Normal idle page with scroll coordinates.
+	u, sx, sy, ok := parseHibernateCheckJSON(`{"busy":false,"url":"https://hub.example.ts.net/skills","scrollX":12,"scrollY":420}`)
+	if !ok || u != "https://hub.example.ts.net/skills" || sx != 12 || sy != 420 {
+		t.Fatalf("parseHibernateCheckJSON(normal) = (%q, %d, %d, %t)", u, sx, sy, ok)
+	}
+
+	// Busy page (passkey ceremony or unsaved form) must refuse hibernation.
+	if _, _, _, busyOK := parseHibernateCheckJSON(`{"busy":true,"url":"https://hub.example.ts.net/skills/new","scrollX":0,"scrollY":100}`); busyOK {
+		t.Fatal("parseHibernateCheckJSON(busy=true) = ok, want false")
+	}
+
+	// Malformed JSON fails closed (skips hibernation).
+	if _, _, _, badOK := parseHibernateCheckJSON(`not-json`); badOK {
+		t.Fatal("parseHibernateCheckJSON(malformed) = ok, want false")
+	}
+
+	// Non-http(s) URLs are stripped so C falls back to lastValidURL; scroll is clamped.
+	u, sx, sy, ok = parseHibernateCheckJSON(`{"busy":false,"url":"javascript:alert(1)","scrollX":-10,"scrollY":9999999}`)
+	if !ok || u != "" || sx != 0 || sy != maxScrollRestorePX {
+		t.Fatalf("parseHibernateCheckJSON(clamped) = (%q, %d, %d, %t)", u, sx, sy, ok)
+	}
+}

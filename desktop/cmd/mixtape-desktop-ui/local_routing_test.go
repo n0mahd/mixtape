@@ -490,3 +490,72 @@ func TestValidateNavigationPathLocalDetailRoutes(t *testing.T) {
 		}
 	}
 }
+
+func TestHubReachabilityWindowIdlePauseAndWake(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		probes int
+	)
+	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		probes++
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hub.Close()
+
+	reach := newHubReachability(hub.URL, nil)
+	reach.probeInterval = 40 * time.Millisecond
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		reach.Start(ctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	// Wait for initial probe.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := probes
+		mu.Unlock()
+		if n >= 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// Pause probes on idle.
+	reach.SetWindowIdle(true)
+	time.Sleep(60 * time.Millisecond)
+	mu.Lock()
+	idleCount := probes
+	mu.Unlock()
+
+	time.Sleep(180 * time.Millisecond)
+	mu.Lock()
+	afterIdleCount := probes
+	mu.Unlock()
+	if afterIdleCount != idleCount {
+		t.Fatalf("probes continued while idle: before=%d after=%d", idleCount, afterIdleCount)
+	}
+
+	// Wake triggers immediate probe and resumes periodic probing.
+	reach.SetWindowIdle(false)
+	wakeDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(wakeDeadline) {
+		mu.Lock()
+		n := probes
+		mu.Unlock()
+		if n > afterIdleCount {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("SetWindowIdle(false) did not trigger immediate wake probe (count stayed %d)", afterIdleCount)
+}

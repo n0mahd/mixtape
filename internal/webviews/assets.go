@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 )
@@ -84,7 +85,18 @@ type assetStore struct {
 	marks  map[string]template.HTML
 }
 
-var getAssets = sync.OnceValue(buildAssets)
+var (
+	skipPrecompressAssets atomic.Bool
+	getAssets             = sync.OnceValue(buildAssets)
+)
+
+// SetPrecompressAssets controls whether embedded static assets pre-allocate
+// gzip buffers when the asset store is built. Defaults to true (used by the
+// Hub). Loopback-only desktop UI processes can call SetPrecompressAssets(false)
+// at startup before serving any requests to avoid allocating gzip copies.
+func SetPrecompressAssets(enabled bool) {
+	skipPrecompressAssets.Store(!enabled)
+}
 
 func buildAssets() assetStore {
 	fontBytes := make([][]byte, 0, 4)
@@ -151,7 +163,7 @@ func buildAssets() assetStore {
 
 func newAsset(name, mime string, raw []byte, version string, compress bool) *Asset {
 	var gz []byte
-	if compress {
+	if compress && !skipPrecompressAssets.Load() {
 		if compressed, ok := gzipBytes(raw); ok && len(compressed) < len(raw) {
 			gz = compressed
 		}

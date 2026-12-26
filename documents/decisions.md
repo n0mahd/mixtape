@@ -5353,3 +5353,71 @@ machine fault at all: a global skill whose only project has its own skill of tha
 - **Consequences.** Mixtape's UI, CLI, Core MCP surface (42 tools), Desktop app, and
   overlays are simpler and free of the Agents-vs-Subagents naming overlap, while existing
   hubs and older paired clients upgrade cleanly without errors or touching user files.
+
+## 00XX · 2026-12-25 · Universal cross-platform low-RAM Desktop engine, hibernation, and zero-leak frontend
+
+- **Context.** Mixtape Desktop's two-process architecture already keeps closed-to-tray
+  daemon RSS `<= 22 MiB`, but an open background Hub window left on another workspace or
+  macOS Space kept WebKitGTK 4.1 (`WebKitWebProcess` + `WebKitNetworkProcess`) or macOS
+  `WKWebView` renderer/JIT/GPU/cache memory resident indefinitely alongside unbounded Go
+  helper allocations, 2-second `localui` project polling, and 15-second Hub reachability
+  probes. On Linux across diverse GPUs (Wayland/X11, NVIDIA/AMD/Intel/VM), WebKitGTK's
+  DMABUF renderer, DFG/FTL JavaScriptCore JIT tiers, and multi-arena glibc heap pools also
+  inflated RSS and risked hangs on GPU/driver edge cases.
+- **Decision.**
+  - **Linux WebKitGTK 4.1 memory & stability diet (`desktop/internal/app/daemon.go`,
+    `desktop/internal/webview/webview_linux.go`):**
+    - Inject default low-RAM/cross-GPU env vars when spawning `mixtape-desktop-ui` on
+      Linux ONLY when unset in the inherited environment (preserving explicit user
+      overrides): `WEBKIT_DISABLE_DMABUF_RENDERER=1`, `JSC_useDFGJIT=0`, `JSC_useFTLJIT=0`,
+      `MALLOC_ARENA_MAX=2`, and
+      `GLIBC_TUNABLES=glibc.malloc.trim_threshold=4194304:glibc.malloc.mmap_threshold=2097152`.
+    - Configure `WebKitMemoryPressureSettings` globally for `NetworkProcess` (`32 MiB`,
+      `0.60`/`0.80`, `30s`, `kill=0`) before creating any data manager, use an ephemeral
+      `WebKitWebsiteDataManager` for `ModeMain`/`ModePasskeyPrompt` and a persistent one
+      rooted under `mixtape-desktop` for `ModeHub` (preserving `0600` `cookies.sqlite`),
+      construct a dedicated `WebKitWebContext` with `WebProcess` pressure settings
+      (`96 MiB`, `0.60`/`0.80`, `15s`, `kill=0`), `WEBKIT_CACHE_MODEL_DOCUMENT_VIEWER`,
+      spell-checking off, page-cache off, hardware acceleration off by default (opt-in via
+      `MIXTAPE_WEBKIT_HW_ACCEL=1`), and unused WebCore subsystems (`WebGL`, `WebRTC`,
+      `EME`, `MSE`, `MediaStream`, accelerated 2D canvas, WebSQL, AppCache, `WebAudio`)
+      disabled while keeping standard 2D `<canvas>` and `<video>`/`<audio>`.
+    - Add an unresponsive-renderer watchdog on `notify::is-web-process-responsive`
+      (12-second grace, rate-limited to 2 auto-recoveries per 60s before showing recovery
+      HTML, suppressed while hibernated).
+  - **macOS `WKWebView` diet (`desktop/internal/webview/webview_darwin.m`):**
+    - Attach `[WKWebsiteDataStore nonPersistentDataStore]` for `ModeMain` and
+      `ModePasskeyPrompt` while keeping `defaultDataStore` for `ModeHub` session cookies,
+      bound `[NSURLCache sharedURLCache]` to `4 MiB` memory / `16 MiB` disk, and purge
+      only `WKWebsiteDataTypeMemoryCache` and `WKWebsiteDataTypeDiskCache` on idle or
+      hibernation (never touching cookies or auth storage).
+  - **Universal two-stage background hibernation (`desktop/internal/webview/`):**
+    - Applies to `ModeHub` only (configurable via `MIXTAPE_IDLE_SECS`, default `30`, and
+      `MIXTAPE_HIBERNATE_SECS`, default `300`; `0` disables either stage).
+    - **Stage 1 (Soft Idle):** After 30s unfocused/occluded, sets
+      `document.documentElement.dataset.windowIdle = "1"`, dispatches
+      `mixtape:window-idle`, and notifies Go (`OnWindowIdle(true)`) to pause `localui`
+      polling, shrink `ReadCache`, and pause `hubReachability` probes.
+    - **Stage 2 (Deep Hibernation):** After 300s unfocused/occluded, checks
+      `__MIXTAPE_PASSKEY_BUSY__` and `__MIXTAPE_HAS_UNSAVED_STATE__()` first (skipping and
+      re-checking if busy), then snapshots `{url, scrollX, scrollY}`, terminates Linux's
+      `WebKitWebProcess` (with `webkit_web_context_clear_cache` + `malloc_trim(0)`) or
+      releases macOS's `WKWebView` while keeping `NSWindow` intact on its Space, and calls
+      `runtime.GC(); debug.FreeOSMemory()`. Focus, visibility return, or
+      `Navigate`/`Focus`/`Reload` wakes instantly without double-loading and restores
+      scroll position once on load finish.
+  - **Go helper & IPC bridge diet (`desktop/cmd/mixtape-desktop-ui/`,
+    `desktop/internal/localui/`, `desktop/internal/policy/`,
+    `internal/webviews/assets.go`):**
+    - Set `debug.SetGCPercent(25)`, `debug.SetMemoryLimit(16 << 20)`, and
+      `webviews.SetPrecompressAssets(false)` in `mixtape-desktop-ui` (Hub default stays
+      `true`).
+    - Bound `localui`'s `ReadCache` (`512` scans / `512` files / `256` trees, shrunk on
+      idle), back off `watchLoop()` from `2s` to `30s` with zero `~/Projects` git polling
+      when 0 SSE subscribers exist, pause completely while idle, and add a 60-second safety
+      timeout on pending IPC requests in `bridge.js`, `local_bridge.js`, and
+      `main_bridge.js` (excluding interactive passkey ceremonies).
+- **Consequences.** Closed-to-tray `mixtape-desktop` remains pure-Go (`CGO_ENABLED=0` on
+  Linux, `<= 22 MiB` RSS), open Hub windows run leaner across Linux and macOS without
+  GPU/JIT blowups, and background windows automatically drop WebProcess RAM under
+  `60 MiB` PSS while restoring warmly to the exact URL and scroll position on return.

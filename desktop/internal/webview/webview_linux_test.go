@@ -418,3 +418,32 @@ func TestLinuxTrayReloadRecovery(t *testing.T) {
 		t.Fatalf("lastValidURL for uppercase HTTP = %q, want %q", got, upperHTTP)
 	}
 }
+
+func TestLinuxWatchdogRateLimiter(t *testing.T) {
+	testWatchdogReset()
+	t.Cleanup(testWatchdogReset)
+
+	const sec = int64(1_000_000)
+	// First two recoveries within 60s are allowed.
+	if !testWatchdogAllow(10 * sec) {
+		t.Fatal("1st recovery at 10s denied, want allowed")
+	}
+	if !testWatchdogAllow(25 * sec) {
+		t.Fatal("2nd recovery at 25s denied, want allowed")
+	}
+	// Third recovery within the same 60s window is rate-limited.
+	if testWatchdogAllow(40 * sec) {
+		t.Fatal("3rd recovery at 40s allowed, want rate-limited")
+	}
+	if testWatchdogAllow(69 * sec) {
+		t.Fatal("recovery at 69s (59s after 1st) allowed, want rate-limited")
+	}
+	// Once the 1st recovery ages past 60s, a new auto-recovery is permitted.
+	if !testWatchdogAllow(71 * sec) {
+		t.Fatal("recovery at 71s (61s after 1st) denied, want allowed")
+	}
+	// Two recoveries now exist at 25s and 71s, so 80s is rate-limited again.
+	if testWatchdogAllow(80 * sec) {
+		t.Fatal("recovery at 80s allowed with 25s & 71s active, want rate-limited")
+	}
+}
