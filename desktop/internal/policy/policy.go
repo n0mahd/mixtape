@@ -31,9 +31,9 @@ const (
 	ThisMachinePath = "/_desktop/this-machine"
 
 	// DefaultWindowWidth is the initial desktop OS window width in logical pixels.
-	DefaultWindowWidth = 1180
+	DefaultWindowWidth = 1040
 	// DefaultWindowHeight is the initial desktop OS window height in logical pixels.
-	DefaultWindowHeight = 780
+	DefaultWindowHeight = 700
 	// MinWindowWidth is the minimum desktop OS window width in logical pixels.
 	MinWindowWidth = 640
 	// MinWindowHeight is the minimum desktop OS window height in logical pixels.

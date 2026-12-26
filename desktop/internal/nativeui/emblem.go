@@ -7,6 +7,7 @@ import (
 
 	"gioui.org/f32"
 	"gioui.org/layout"
+	"gioui.org/op"
 	"gioui.org/op/clip"
 	"gioui.org/op/paint"
 	"gioui.org/unit"
@@ -58,10 +59,12 @@ func DrawCassetteMark(gtx layout.Context, size unit.Dp) layout.Dimensions {
 	StrokeRoundedRect(gtx.Ops, bodyRect, bodyRad, 1, hexNRGBA(0x17171A, 0x45))
 
 	// Five brand cassette stripes clipped to the body width.
-	bodyClip := clip.UniformRRect(bodyRect, bodyRad).Push(gtx.Ops)
+	bodySpec := cachedRRectPath(bodyRect.Dx(), bodyRect.Dy(), bodyRad, bodyRad, bodyRad, bodyRad)
+	bodyOff := op.Offset(bodyRect.Min).Push(gtx.Ops)
+	bodyClip := clip.Outline{Path: bodySpec}.Op().Push(gtx.Ops)
 	stripeYs := [5]float32{16.0, 19.3, 22.6, 25.9, 29.2}
 	for i, sy := range stripeYs {
-		sr := rectF(5, sy, 54, 2.6)
+		sr := rectF(5, sy, 54, 2.6).Sub(bodyRect.Min)
 		if sr.Dy() < 1 {
 			sr.Max.Y = sr.Min.Y + 1
 		}
@@ -70,6 +73,7 @@ func DrawCassetteMark(gtx layout.Context, size unit.Dp) layout.Dimensions {
 		st.Pop()
 	}
 	bodyClip.Pop()
+	bodyOff.Pop()
 
 	// Tape window pill: x=17 y=35 w=30 h=10 rx=5
 	winRect := rectF(17, 35, 30, 10)
@@ -149,8 +153,9 @@ func DrawIcon(gtx layout.Context, kind IconKind, size unit.Dp, c color.NRGBA) la
 	s := float32(px)
 	strokeW := max(s*0.11, 1.35)
 
-	strokePath := func(p clip.PathSpec) {
-		st := clip.Stroke{Path: p, Width: strokeW}.Op().Push(gtx.Ops)
+	strokeCached := func(build func(*op.Ops) clip.PathSpec) {
+		spec := cachedIconPath(kind, px, build)
+		st := clip.Stroke{Path: spec, Width: strokeW}.Op().Push(gtx.Ops)
 		paint.Fill(gtx.Ops, c)
 		st.Pop()
 	}
@@ -160,13 +165,15 @@ func DrawIcon(gtx layout.Context, kind IconKind, size unit.Dp, c color.NRGBA) la
 		// Monitor + stand base.
 		mon := image.Rect(int(s*0.12), int(s*0.16), int(s*0.88), int(s*0.68))
 		StrokeRoundedRect(gtx.Ops, mon, 2, strokeW, c)
-		var p clip.Path
-		p.Begin(gtx.Ops)
-		p.MoveTo(f32.Pt(s*0.50, s*0.68))
-		p.LineTo(f32.Pt(s*0.50, s*0.84))
-		p.MoveTo(f32.Pt(s*0.30, s*0.84))
-		p.LineTo(f32.Pt(s*0.70, s*0.84))
-		strokePath(p.End())
+		strokeCached(func(ops *op.Ops) clip.PathSpec {
+			var p clip.Path
+			p.Begin(ops)
+			p.MoveTo(f32.Pt(s*0.50, s*0.68))
+			p.LineTo(f32.Pt(s*0.50, s*0.84))
+			p.MoveTo(f32.Pt(s*0.30, s*0.84))
+			p.LineTo(f32.Pt(s*0.70, s*0.84))
+			return p.End()
+		})
 
 	case IconAgents:
 		// Two-node agent badge (head + shoulders).
@@ -179,34 +186,40 @@ func DrawIcon(gtx layout.Context, kind IconKind, size unit.Dp, c color.NRGBA) la
 		// Clock ring + hands.
 		ring := image.Rect(int(s*0.14), int(s*0.14), int(s*0.86), int(s*0.86))
 		StrokeRoundedRect(gtx.Ops, ring, ring.Dx()/2, strokeW, c)
-		var p clip.Path
-		p.Begin(gtx.Ops)
-		p.MoveTo(f32.Pt(s*0.50, s*0.30))
-		p.LineTo(f32.Pt(s*0.50, s*0.52))
-		p.LineTo(f32.Pt(s*0.68, s*0.60))
-		strokePath(p.End())
+		strokeCached(func(ops *op.Ops) clip.PathSpec {
+			var p clip.Path
+			p.Begin(ops)
+			p.MoveTo(f32.Pt(s*0.50, s*0.30))
+			p.LineTo(f32.Pt(s*0.50, s*0.52))
+			p.LineTo(f32.Pt(s*0.68, s*0.60))
+			return p.End()
+		})
 
 	case IconArtifacts:
 		// Stacked document / card frame.
 		box := image.Rect(int(s*0.16), int(s*0.14), int(s*0.84), int(s*0.86))
 		StrokeRoundedRect(gtx.Ops, box, 2, strokeW, c)
-		var p clip.Path
-		p.Begin(gtx.Ops)
-		p.MoveTo(f32.Pt(s*0.30, s*0.38))
-		p.LineTo(f32.Pt(s*0.70, s*0.38))
-		p.MoveTo(f32.Pt(s*0.30, s*0.58))
-		p.LineTo(f32.Pt(s*0.60, s*0.58))
-		strokePath(p.End())
+		strokeCached(func(ops *op.Ops) clip.PathSpec {
+			var p clip.Path
+			p.Begin(ops)
+			p.MoveTo(f32.Pt(s*0.30, s*0.38))
+			p.LineTo(f32.Pt(s*0.70, s*0.38))
+			p.MoveTo(f32.Pt(s*0.30, s*0.58))
+			p.LineTo(f32.Pt(s*0.60, s*0.58))
+			return p.End()
+		})
 
 	case IconSettings:
 		// Studio sliders (two horizontal tracks with knobs).
-		var p clip.Path
-		p.Begin(gtx.Ops)
-		p.MoveTo(f32.Pt(s*0.14, s*0.32))
-		p.LineTo(f32.Pt(s*0.86, s*0.32))
-		p.MoveTo(f32.Pt(s*0.14, s*0.68))
-		p.LineTo(f32.Pt(s*0.86, s*0.68))
-		strokePath(p.End())
+		strokeCached(func(ops *op.Ops) clip.PathSpec {
+			var p clip.Path
+			p.Begin(ops)
+			p.MoveTo(f32.Pt(s*0.14, s*0.32))
+			p.LineTo(f32.Pt(s*0.86, s*0.32))
+			p.MoveTo(f32.Pt(s*0.14, s*0.68))
+			p.LineTo(f32.Pt(s*0.86, s*0.68))
+			return p.End()
+		})
 		k1 := image.Rect(int(s*0.54), int(s*0.20), int(s*0.74), int(s*0.44))
 		k2 := image.Rect(int(s*0.26), int(s*0.56), int(s*0.46), int(s*0.80))
 		FillRoundedRect(gtx.Ops, k1, k1.Dx()/2, c)
@@ -215,74 +228,88 @@ func DrawIcon(gtx layout.Context, kind IconKind, size unit.Dp, c color.NRGBA) la
 	case IconLock, IconUnlock:
 		body := image.Rect(int(s*0.20), int(s*0.46), int(s*0.80), int(s*0.86))
 		StrokeRoundedRect(gtx.Ops, body, 2, strokeW, c)
-		var p clip.Path
-		p.Begin(gtx.Ops)
-		p.MoveTo(f32.Pt(s*0.34, s*0.46))
-		p.LineTo(f32.Pt(s*0.34, s*0.28))
-		p.LineTo(f32.Pt(s*0.66, s*0.28))
-		if kind == IconLock {
-			p.LineTo(f32.Pt(s*0.66, s*0.46))
-		}
-		strokePath(p.End())
+		strokeCached(func(ops *op.Ops) clip.PathSpec {
+			var p clip.Path
+			p.Begin(ops)
+			p.MoveTo(f32.Pt(s*0.34, s*0.46))
+			p.LineTo(f32.Pt(s*0.34, s*0.28))
+			p.LineTo(f32.Pt(s*0.66, s*0.28))
+			if kind == IconLock {
+				p.LineTo(f32.Pt(s*0.66, s*0.46))
+			}
+			return p.End()
+		})
 
 	case IconSearch:
 		lens := image.Rect(int(s*0.16), int(s*0.16), int(s*0.68), int(s*0.68))
 		StrokeRoundedRect(gtx.Ops, lens, lens.Dx()/2, strokeW, c)
-		var p clip.Path
-		p.Begin(gtx.Ops)
-		p.MoveTo(f32.Pt(s*0.62, s*0.62))
-		p.LineTo(f32.Pt(s*0.86, s*0.86))
-		strokePath(p.End())
+		strokeCached(func(ops *op.Ops) clip.PathSpec {
+			var p clip.Path
+			p.Begin(ops)
+			p.MoveTo(f32.Pt(s*0.62, s*0.62))
+			p.LineTo(f32.Pt(s*0.86, s*0.86))
+			return p.End()
+		})
 
 	case IconChevronRight:
-		var p clip.Path
-		p.Begin(gtx.Ops)
-		p.MoveTo(f32.Pt(s*0.36, s*0.22))
-		p.LineTo(f32.Pt(s*0.66, s*0.50))
-		p.LineTo(f32.Pt(s*0.36, s*0.78))
-		strokePath(p.End())
+		strokeCached(func(ops *op.Ops) clip.PathSpec {
+			var p clip.Path
+			p.Begin(ops)
+			p.MoveTo(f32.Pt(s*0.36, s*0.22))
+			p.LineTo(f32.Pt(s*0.66, s*0.50))
+			p.LineTo(f32.Pt(s*0.36, s*0.78))
+			return p.End()
+		})
 
 	case IconChevronDown:
-		var p clip.Path
-		p.Begin(gtx.Ops)
-		p.MoveTo(f32.Pt(s*0.22, s*0.36))
-		p.LineTo(f32.Pt(s*0.50, s*0.66))
-		p.LineTo(f32.Pt(s*0.78, s*0.36))
-		strokePath(p.End())
+		strokeCached(func(ops *op.Ops) clip.PathSpec {
+			var p clip.Path
+			p.Begin(ops)
+			p.MoveTo(f32.Pt(s*0.22, s*0.36))
+			p.LineTo(f32.Pt(s*0.50, s*0.66))
+			p.LineTo(f32.Pt(s*0.78, s*0.36))
+			return p.End()
+		})
 
 	case IconExternal:
-		var p clip.Path
-		p.Begin(gtx.Ops)
-		p.MoveTo(f32.Pt(s*0.46, s*0.22))
-		p.LineTo(f32.Pt(s*0.80, s*0.22))
-		p.LineTo(f32.Pt(s*0.80, s*0.56))
-		p.MoveTo(f32.Pt(s*0.80, s*0.22))
-		p.LineTo(f32.Pt(s*0.38, s*0.64))
-		p.MoveTo(f32.Pt(s*0.58, s*0.80))
-		p.LineTo(f32.Pt(s*0.20, s*0.80))
-		p.LineTo(f32.Pt(s*0.20, s*0.42))
-		strokePath(p.End())
+		strokeCached(func(ops *op.Ops) clip.PathSpec {
+			var p clip.Path
+			p.Begin(ops)
+			p.MoveTo(f32.Pt(s*0.46, s*0.22))
+			p.LineTo(f32.Pt(s*0.80, s*0.22))
+			p.LineTo(f32.Pt(s*0.80, s*0.56))
+			p.MoveTo(f32.Pt(s*0.80, s*0.22))
+			p.LineTo(f32.Pt(s*0.38, s*0.64))
+			p.MoveTo(f32.Pt(s*0.58, s*0.80))
+			p.LineTo(f32.Pt(s*0.20, s*0.80))
+			p.LineTo(f32.Pt(s*0.20, s*0.42))
+			return p.End()
+		})
 
 	case IconInfo:
 		ring := image.Rect(int(s*0.12), int(s*0.12), int(s*0.88), int(s*0.88))
 		StrokeRoundedRect(gtx.Ops, ring, ring.Dx()/2, strokeW, c)
 		dot := image.Rect(int(s*0.45), int(s*0.28), int(s*0.55), int(s*0.38))
 		FillRoundedRect(gtx.Ops, dot, 2, c)
-		var p clip.Path
-		p.Begin(gtx.Ops)
-		p.MoveTo(f32.Pt(s*0.50, s*0.46))
-		p.LineTo(f32.Pt(s*0.50, s*0.72))
-		strokePath(p.End())
+		strokeCached(func(ops *op.Ops) clip.PathSpec {
+			var p clip.Path
+			p.Begin(ops)
+			p.MoveTo(f32.Pt(s*0.50, s*0.46))
+			p.LineTo(f32.Pt(s*0.50, s*0.72))
+			return p.End()
+		})
 
 	case IconUpdate:
-		var p clip.Path
-		p.Begin(gtx.Ops)
-		p.MoveTo(f32.Pt(s*0.50, s*0.78))
-		p.LineTo(f32.Pt(s*0.50, s*0.22))
-		p.MoveTo(f32.Pt(s*0.28, s*0.44))
-		p.LineTo(f32.Pt(s*0.50, s*0.22))
-		p.LineTo(f32.Pt(s*0.72, s*0.44))
-		strokePath(p.End())
+		strokeCached(func(ops *op.Ops) clip.PathSpec {
+			var p clip.Path
+			p.Begin(ops)
+			p.MoveTo(f32.Pt(s*0.50, s*0.78))
+			p.LineTo(f32.Pt(s*0.50, s*0.22))
+			p.MoveTo(f32.Pt(s*0.28, s*0.44))
+			p.LineTo(f32.Pt(s*0.50, s*0.22))
+			p.LineTo(f32.Pt(s*0.72, s*0.44))
+			return p.End()
+		})
 	}
 
 	return layout.Dimensions{Size: image.Pt(px, px)}

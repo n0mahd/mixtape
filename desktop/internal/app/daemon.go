@@ -1150,12 +1150,15 @@ func isValidFragment(frag string) bool {
 	return true
 }
 
-// linuxUIEnvDefaults appends low-RAM malloc tunables for the Linux native Gio
-// UI child process, strictly preserving any key already present in baseEnv.
+// linuxUIEnvDefaults appends low-RAM malloc tunables and Wayland/GL vblank
+// overrides for the Linux native Gio UI child process, strictly preserving any
+// key already present in baseEnv.
 func linuxUIEnvDefaults(baseEnv []string) []string {
 	defaults := [][2]string{
 		{"MALLOC_ARENA_MAX", "2"},
-		{"GLIBC_TUNABLES", "glibc.malloc.trim_threshold=4194304:glibc.malloc.mmap_threshold=2097152"},
+		{"GLIBC_TUNABLES", "glibc.malloc.trim_threshold=131072:glibc.malloc.mmap_threshold=131072"},
+		{"vblank_mode", "0"},
+		{"__GL_SYNC_TO_VBLANK", "0"},
 	}
 	out := make([]string, len(baseEnv), len(baseEnv)+len(defaults))
 	copy(out, baseEnv)

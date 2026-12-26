@@ -652,8 +652,8 @@ func (c *HubClient) StartAppConfirm(ctx context.Context, action string) (AppConf
 	if err := json.Unmarshal(raw, &parsed); err != nil {
 		return AppConfirmStart{}, err
 	}
-	if parsed.Grant != "" {
-		return AppConfirmStart{Grant: parsed.Grant}, nil
+	if grant := strings.TrimSpace(parsed.Grant); grant != "" {
+		return AppConfirmStart{Grant: grant}, nil
 	}
 	approveURL, err := c.validateSameOriginApproveURL(parsed.Approve, "/auth/app/confirm/")
 	if err != nil {

@@ -156,6 +156,20 @@ func (c *LocalCache) Invalidate() {
 	c.mu.Unlock()
 }
 
+// Release drops cached snapshot and store read buffers after a live Hub screen
+// succeeds so the UI process does not retain both local-disk and live-Hub state.
+// Subsequent offline/local reads rebuild the cache lazily.
+func (c *LocalCache) Release() {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.snap = nil
+	c.readCache = nil
+	c.dirty = true
+	c.mu.Unlock()
+}
+
 // BuildScreen builds an instant local-cache coreui.Screen for route.
 func (c *LocalCache) BuildScreen(route string, auth coreui.AuthState, theme coreui.ThemeMode) (coreui.Screen, error) {
 	if c == nil || c.home == "" {
@@ -200,6 +214,9 @@ func (c *LocalCache) get() *localSnapshot {
 	fp = c.fingerprintLocked()
 	if c.snap != nil && !c.dirty && c.snap.fingerprint == fp {
 		return c.snap
+	}
+	if c.readCache == nil {
+		c.readCache = store.NewReadCache()
 	}
 	loaded := loadLocalSnapshot(c.paths, c.readCache, fp)
 	if c.readCache != nil {

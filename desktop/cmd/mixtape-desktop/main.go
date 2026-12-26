@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/n0mahd/mixtape/desktop/internal/app"
 	"github.com/n0mahd/mixtape/desktop/internal/control"
@@ -33,8 +34,8 @@ import (
 )
 
 const (
-	gcPercentTarget = 25
-	memoryLimit     = 16 << 20 // 16 MiB soft Go runtime memory limit
+	gcPercentTarget = 20
+	memoryLimit     = 12 << 20 // 12 MiB soft Go runtime memory limit
 )
 
 func init() {
@@ -243,6 +244,16 @@ func main() {
 	}
 
 	d.StartPollers(ctx)
+
+	go func() {
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			debug.FreeOSMemory()
+		case <-ctx.Done():
+		}
+	}()
 
 	if !*startHiddenFlag {
 		d.HandleControlCommand(startupCmd)

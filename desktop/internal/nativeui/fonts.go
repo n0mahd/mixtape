@@ -34,19 +34,38 @@ var (
 	fontErr        error
 )
 
+type varFace struct {
+	font       *tsfont.Font
+	variations []tsfont.Variation
+}
+
+func (v varFace) Face() *tsfont.Face {
+	f := tsfont.NewFace(v.font)
+	if len(v.variations) > 0 {
+		f.SetVariations(v.variations)
+	}
+	return f
+}
+
 // FontCollection parses and caches all embedded Mixtape OpenType fonts.
 func FontCollection() ([]font.FontFace, error) {
 	fontOnce.Do(func() {
 		var out []font.FontFace
 
-		// inter.ttf is a variable font (wght 400..900). Parse an independent
-		// opentype.Face per weight and pin its OpenType `wght` variation axis so
-		// Normal/Medium/SemiBold/Bold render with exact variable-font strokes.
+		// inter.ttf is a variable font (wght 400..900). Parse it once into a shared
+		// *tsfont.Font and wrap each weight in a varFace whose Face() applies the
+		// exact OpenType `wght` variation axis on every constructed *tsfont.Face.
 		interRaw, err := fontFS.ReadFile("assets/fonts/inter.ttf")
 		if err != nil {
 			fontErr = fmt.Errorf("read embedded font inter.ttf: %w", err)
 			return
 		}
+		parsedInter, err := opentype.Parse(interRaw)
+		if err != nil {
+			fontErr = fmt.Errorf("parse embedded font inter.ttf: %w", err)
+			return
+		}
+		interFont := parsedInter.Face().Font
 		wghtTag := tsot.NewTag('w', 'g', 'h', 't')
 		interWeights := []struct {
 			weight font.Weight
@@ -58,19 +77,16 @@ func FontCollection() ([]font.FontFace, error) {
 			{font.Bold, 700},
 		}
 		for _, iw := range interWeights {
-			face, err := opentype.Parse(interRaw)
-			if err != nil {
-				fontErr = fmt.Errorf("parse embedded font inter.ttf (wght=%v): %w", iw.axis, err)
-				return
-			}
-			face.Face().SetVariations([]tsfont.Variation{{Tag: wghtTag, Value: iw.axis}})
 			out = append(out, font.FontFace{
 				Font: font.Font{
 					Typeface: FamilyUI,
 					Weight:   iw.weight,
 					Style:    font.Regular,
 				},
-				Face: face,
+				Face: varFace{
+					font:       interFont,
+					variations: []tsfont.Variation{{Tag: wghtTag, Value: iw.axis}},
+				},
 			})
 		}
 

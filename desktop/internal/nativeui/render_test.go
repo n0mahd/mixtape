@@ -2,6 +2,7 @@ package nativeui
 
 import (
 	"image"
+	"image/color"
 	"image/png"
 	"os"
 	"path/filepath"
@@ -12,10 +13,12 @@ import (
 	"testing"
 	"time"
 
+	"gioui.org/font"
 	"gioui.org/gpu/headless"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/unit"
+	tsfont "github.com/go-text/typesetting/font"
 
 	coreui "github.com/n0mahd/mixtape/internal/core/ui"
 )
@@ -34,6 +37,115 @@ func TestFontsLoadAndShape(t *testing.T) {
 	}
 	if shaper == nil {
 		t.Fatal("NewShaper returned nil")
+	}
+}
+
+func TestInterVariableFontSingleParseAndDistinctWeights(t *testing.T) {
+	col, err := FontCollection()
+	if err != nil {
+		t.Fatalf("FontCollection failed: %v", err)
+	}
+
+	wantWeights := []font.Weight{font.Normal, font.Medium, font.SemiBold, font.Bold}
+	byWeight := make(map[font.Weight]font.Face, len(wantWeights))
+	for _, ff := range col {
+		if ff.Font.Typeface == FamilyUI {
+			byWeight[ff.Font.Weight] = ff.Face
+		}
+	}
+
+	var sharedFont *tsfont.Font
+	coords := make([]int16, 0, len(wantWeights))
+	for _, w := range wantWeights {
+		face, ok := byWeight[w]
+		if !ok {
+			t.Fatalf("missing Inter weight %v in FontCollection", w)
+		}
+		f1 := face.Face()
+		f2 := face.Face()
+		if f1 == nil || f2 == nil {
+			t.Fatalf("Inter weight %v returned nil *tsfont.Face", w)
+		}
+		if sharedFont == nil {
+			sharedFont = f1.Font
+		} else if f1.Font != sharedFont {
+			t.Fatalf("Inter weight %v did not share the single parsed *tsfont.Font", w)
+		}
+		c1 := f1.Coords()
+		c2 := f2.Coords()
+		if len(c1) == 0 || len(c2) == 0 || c1[0] != c2[0] {
+			t.Fatalf("Inter weight %v lost variation coords across Face() calls: c1=%v c2=%v", w, c1, c2)
+		}
+		coords = append(coords, int16(c1[0]))
+	}
+
+	for i := 1; i < len(coords); i++ {
+		if coords[i] <= coords[i-1] {
+			t.Fatalf("expected strictly increasing Inter wght coords across 400/500/600/700, got %v", coords)
+		}
+	}
+}
+
+func TestShapePathCacheBounded(t *testing.T) {
+	var ops op.Ops
+	c := color.NRGBA{R: 0x20, G: 0x20, B: 0x20, A: 0xFF}
+	for i := 0; i < 400; i++ {
+		ops.Reset()
+		r := image.Rect(i%17, i%13, i%17+40+i, i%13+24+(i%50))
+		FillRoundedRect(&ops, r, 6, c)
+		StrokeRoundedRect(&ops, r, 6, 1, c)
+		FillVerticalGradient(&ops, r, 6, c, c)
+		gtx := layout.Context{
+			Ops:         &ops,
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Constraints: layout.Exact(image.Pt(32, 32)),
+		}
+		DrawIcon(gtx, IconKind((i%int(IconUpdate))+1), unit.Dp(14+(i%8)), c)
+		if n := cachedShapePathCount(); n > maxCachedPaths {
+			t.Fatalf("shapePathCache grew to %d entries, cap is %d", n, maxCachedPaths)
+		}
+	}
+	if n := cachedShapePathCount(); n == 0 || n > maxCachedPaths {
+		t.Fatalf("unexpected final shapePathCache size %d (want 1..%d)", n, maxCachedPaths)
+	}
+}
+
+func TestLocalCacheReleaseAndLazyReload(t *testing.T) {
+	home := t.TempDir()
+	cache := NewLocalCache(home)
+
+	scr1, err := cache.BuildScreen("/", coreui.AuthState{}, coreui.ThemeDark)
+	if err != nil {
+		t.Fatalf("initial BuildScreen failed: %v", err)
+	}
+	if scr1.Route == "" {
+		t.Fatal("initial BuildScreen returned empty route")
+	}
+
+	cache.mu.RLock()
+	hasSnapBefore := cache.snap != nil
+	hasReadCacheBefore := cache.readCache != nil
+	cache.mu.RUnlock()
+	if !hasSnapBefore || !hasReadCacheBefore {
+		t.Fatalf("expected populated cache before Release: snap=%v readCache=%v", hasSnapBefore, hasReadCacheBefore)
+	}
+
+	cache.Release()
+
+	cache.mu.RLock()
+	hasSnapAfter := cache.snap != nil
+	hasReadCacheAfter := cache.readCache != nil
+	cache.mu.RUnlock()
+	if hasSnapAfter || hasReadCacheAfter {
+		t.Fatalf("expected empty cache after Release: snap=%v readCache=%v", hasSnapAfter, hasReadCacheAfter)
+	}
+
+	scr2, err := cache.BuildScreen("/", coreui.AuthState{}, coreui.ThemeDark)
+	if err != nil {
+		t.Fatalf("lazy reload BuildScreen after Release failed: %v", err)
+	}
+	if scr2.Route != scr1.Route {
+		t.Fatalf("lazy reload route = %q, want %q", scr2.Route, scr1.Route)
 	}
 }
 
