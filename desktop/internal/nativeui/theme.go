@@ -3,6 +3,7 @@ package nativeui
 import (
 	"image"
 	"image/color"
+	"strings"
 
 	"gioui.org/f32"
 	"gioui.org/layout"
@@ -11,6 +12,8 @@ import (
 	"gioui.org/op/paint"
 	"gioui.org/text"
 	"gioui.org/unit"
+
+	coreui "github.com/n0mahd/mixtape/internal/core/ui"
 )
 
 // ThemeMode selects light, dark, or OS-matched appearance.
@@ -22,21 +25,78 @@ const (
 	ThemeSystem
 )
 
-// BrandStripes are the five Mixtape cassette colours in canonical order.
-var BrandStripes = [5]color.NRGBA{
-	hexNRGBA(0xFF4436, 0xFF), // Skills (red)
-	hexNRGBA(0xFF8A1F, 0xFF), // Instructions (orange)
-	hexNRGBA(0xFFB800, 0xFF), // Memory (amber)
-	hexNRGBA(0x3DBE7A, 0xFF), // Hooks (green)
-	hexNRGBA(0x3EC6E0, 0xFF), // MCP / Board (cyan)
+// ToCoreThemeMode converts nativeui.ThemeMode to internal/core/ui.ThemeMode.
+func (m ThemeMode) ToCoreThemeMode() coreui.ThemeMode {
+	switch m {
+	case ThemeLight:
+		return coreui.ThemeLight
+	case ThemeDark:
+		return coreui.ThemeDark
+	default:
+		return coreui.ThemeSystem
+	}
 }
 
-// StripeCookies is the distinct magenta accent for opt-in Cookies.
-var StripeCookies = hexNRGBA(0xD85AA8, 0xFF)
+// ThemeModeFromCore converts internal/core/ui.ThemeMode to nativeui.ThemeMode.
+func ThemeModeFromCore(m coreui.ThemeMode) ThemeMode {
+	switch m {
+	case coreui.ThemeLight:
+		return ThemeLight
+	case coreui.ThemeDark:
+		return ThemeDark
+	default:
+		return ThemeSystem
+	}
+}
 
-// Palette holds the Tactile Studio color tokens from documents/design.md.
-// Field names mirror internal/core/ui.Tokens so this kit can consume shared
-// tokens directly without reshaping.
+var sharedTokens = coreui.DefaultTokens()
+
+// SharedLayoutTokens returns the canonical Tactile Studio geometric metrics from internal/core/ui.
+func SharedLayoutTokens() coreui.LayoutTokens {
+	return sharedTokens.Layout
+}
+
+// BrandStripes are the five Mixtape cassette colours loaded directly from internal/core/ui.
+var BrandStripes = [5]color.NRGBA{
+	mustHexNRGBA(sharedTokens.Stripes.Brand[0]),
+	mustHexNRGBA(sharedTokens.Stripes.Brand[1]),
+	mustHexNRGBA(sharedTokens.Stripes.Brand[2]),
+	mustHexNRGBA(sharedTokens.Stripes.Brand[3]),
+	mustHexNRGBA(sharedTokens.Stripes.Brand[4]),
+}
+
+// StripeCookies is the distinct magenta accent for opt-in Cookies loaded from internal/core/ui.
+var StripeCookies = mustHexNRGBA(sharedTokens.Stripes.Cookies)
+
+// StripeColor resolves a canonical section stripe name ("skills", "instructions",
+// "memory", "hooks", "mcp", "board", "cookies") or hex string into color.NRGBA.
+func StripeColor(name string) color.NRGBA {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "skills":
+		return mustHexNRGBA(sharedTokens.Stripes.Skills)
+	case "instructions":
+		return mustHexNRGBA(sharedTokens.Stripes.Instructions)
+	case "memory":
+		return mustHexNRGBA(sharedTokens.Stripes.Memory)
+	case "hooks":
+		return mustHexNRGBA(sharedTokens.Stripes.Hooks)
+	case "mcp":
+		return mustHexNRGBA(sharedTokens.Stripes.MCP)
+	case "board":
+		return mustHexNRGBA(sharedTokens.Stripes.Board)
+	case "cookies":
+		return mustHexNRGBA(sharedTokens.Stripes.Cookies)
+	default:
+		if strings.HasPrefix(name, "#") {
+			if c, err := coreui.HexColor(name); err == nil {
+				return color.NRGBA{R: c.R, G: c.G, B: c.B, A: c.A}
+			}
+		}
+		return color.NRGBA{}
+	}
+}
+
+// Palette holds the Tactile Studio color tokens sourced from internal/core/ui.DefaultTokens().
 type Palette struct {
 	Ground      color.NRGBA
 	Grain       color.NRGBA
@@ -103,142 +163,168 @@ type Palette struct {
 	Scrim color.NRGBA
 }
 
-// LightPalette returns the warm paper Tactile Studio palette.
+// LightPalette returns the warm paper Tactile Studio palette built from internal/core/ui.DefaultTokens().
 func LightPalette() Palette {
-	return Palette{
-		Ground:      hexNRGBA(0xF5F2EB, 0xFF),
-		Grain:       hexNRGBA(0x17171A, 0x0A), // ~3.5% ink micro-dot
-		Wash:        hexNRGBA(0xFFFFFF, 0x80),
-		Surface:     hexNRGBA(0xFFFFFF, 0xFF),
-		SurfaceHead: hexNRGBA(0xFAF7F0, 0xFF),
-		Bevel:       hexNRGBA(0xFFFFFF, 0xE6),
-		Shadow:      hexNRGBA(0x17171A, 0x12),
-		Well:        hexNRGBA(0xEAE5DA, 0xFF),
-		WellShade:   hexNRGBA(0x17171A, 0x1A),
-		WellLip:     hexNRGBA(0xFFFFFF, 0xCC),
-		TrackOn:     hexNRGBA(0xFFFFFF, 0xFF),
-		Thumb:       hexNRGBA(0xFFFFFF, 0xFF),
-		ThumbNotch:  hexNRGBA(0x17171A, 0x38),
-		Field:       hexNRGBA(0xFFFFFF, 0xFF),
+	p := sharedTokens.Light
+	ink := mustHexNRGBA(p.Ink)
+	accent := mustHexNRGBA(p.Accent)
+	problem := mustHexNRGBA(p.Problem)
+	live := mustHexNRGBA(p.Live)
+	locked := mustHexNRGBA(p.Locked)
+	btnBg := mustHexNRGBA(p.ButtonBg)
+	btnInk := mustHexNRGBA(p.ButtonInk)
 
-		NavPlate: hexNRGBA(0xE8E6E0, 0xFF),
-		NavBezel: hexNRGBA(0xBDBAB2, 0xFF),
+	return Palette{
+		Ground:      mustHexNRGBA(p.Ground),
+		Grain:       withAlpha(ink, 0x0A), // ~3.5% ink micro-dot
+		Wash:        hexNRGBA(0xFFFFFF, 0x80),
+		Surface:     mustHexNRGBA(p.Surface),
+		SurfaceHead: mustHexNRGBA(p.SurfaceHead),
+		Bevel:       mustHexNRGBA(p.Bevel),
+		Shadow:      withAlpha(ink, 0x12),
+		Well:        mustHexNRGBA(p.Well),
+		WellShade:   withAlpha(ink, 0x1A),
+		WellLip:     hexNRGBA(0xFFFFFF, 0xCC),
+		TrackOn:     mustHexNRGBA(p.Surface),
+		Thumb:       mustHexNRGBA(p.Surface),
+		ThumbNotch:  withAlpha(ink, 0x38),
+		Field:       mustHexNRGBA(p.Surface),
+
+		NavPlate: mustHexNRGBA(p.NavPlate),
+		NavBezel: mustHexNRGBA(p.NavBezel),
 		BrandInk: hexNRGBA(0x16161A, 0xFF),
 
-		KeyBgTop:        hexNRGBA(0xF8F7F4, 0xFF),
-		KeyBgBottom:     hexNRGBA(0xE5E3DC, 0xFF),
+		KeyBgTop:        mustHexNRGBA(p.KeyTop),
+		KeyBgBottom:     mustHexNRGBA(p.KeyBottom),
 		KeyActiveTop:    hexNRGBA(0xE2E0D9, 0xFF),
 		KeyActiveBottom: hexNRGBA(0xECEAE3, 0xFF),
-		KeyBorder:       hexNRGBA(0xB5B2AA, 0xFF),
+		KeyBorder:       mustHexNRGBA(p.KeyBorder),
 		KeyHighlight:    hexNRGBA(0xFFFFFF, 0xD9),
 		KeyExtrude:      hexNRGBA(0x9D9A91, 0xFF),
 
 		BtnInkTop:     hexNRGBA(0x28272E, 0xFF),
-		BtnInkBottom:  hexNRGBA(0x16161A, 0xFF),
+		BtnInkBottom:  btnBg,
 		BtnInkBorder:  hexNRGBA(0x121114, 0xFF),
-		BtnInkFg:      hexNRGBA(0xFFF4DC, 0xFF),
+		BtnInkFg:      btnInk,
 		BtnInkExtrude: hexNRGBA(0x070709, 0xFF),
 
-		Ink:        hexNRGBA(0x17171A, 0xFF),
+		Ink:        ink,
 		InkSoft:    hexNRGBA(0x3B3842, 0xFF),
-		Muted:      hexNRGBA(0x5C5866, 0xFF),
-		Hair:       hexNRGBA(0xE4E0D7, 0xFF),
+		Muted:      mustHexNRGBA(p.Muted),
+		Hair:       mustHexNRGBA(p.Hair),
 		HairStrong: hexNRGBA(0xCFCAC0, 0xFF),
 
-		Accent:      hexNRGBA(0x1A6F82, 0xFF),
+		Accent:      accent,
 		AccentDeep:  hexNRGBA(0x12505E, 0xFF),
-		AccentSoft:  hexNRGBA(0x1A6F82, 0x18),
-		Problem:     hexNRGBA(0xBA2A20, 0xFF),
-		ProblemSoft: hexNRGBA(0xBA2A20, 0x16),
+		AccentSoft:  withAlpha(accent, 0x18),
+		Problem:     problem,
+		ProblemSoft: withAlpha(problem, 0x16),
 		WarnInk:     hexNRGBA(0x8A5A00, 0xFF),
-		WarnBg:      hexNRGBA(0xFFB800, 0x24),
+		WarnBg:      withAlpha(locked, 0x24),
 		WarnBorder:  hexNRGBA(0xB47A00, 0x8C),
-		Live:        hexNRGBA(0x3DBE7A, 0xFF),
-		LiveSoft:    hexNRGBA(0x3DBE7A, 0x24),
+		Live:        live,
+		LiveSoft:    withAlpha(live, 0x24),
 		LiveBorder:  hexNRGBA(0x1B6E43, 0x6B),
-		Locked:      hexNRGBA(0xFFB800, 0xFF),
-		Cream:       hexNRGBA(0xFFF4DC, 0xFF),
-		Tape:        hexNRGBA(0x0A0A0C, 0xFF),
+		Locked:      locked,
+		Cream:       mustHexNRGBA(p.Cream),
+		Tape:        mustHexNRGBA(p.Tape),
 
-		CodeBg:    hexNRGBA(0x17171A, 0xFF),
-		CodeFg:    hexNRGBA(0xEDEAE4, 0xFF),
-		DiffAdd:   hexNRGBA(0x8FDCEB, 0xFF),
-		DiffDel:   hexNRGBA(0xFF9C94, 0xFF),
-		DiffHunk:  hexNRGBA(0xA29DAA, 0xFF),
-		DiffAddBg: hexNRGBA(0x3EC6E0, 0x2E),
-		DiffDelBg: hexNRGBA(0xFF6B60, 0x38),
+		CodeBg:    ink,
+		CodeFg:    mustHexNRGBA(sharedTokens.Dark.Ink),
+		DiffAdd:   mustHexNRGBA(p.DiffAdd),
+		DiffDel:   mustHexNRGBA(p.DiffDel),
+		DiffHunk:  mustHexNRGBA(p.DiffHunk),
+		DiffAddBg: mustHexNRGBA(p.DiffAddBg),
+		DiffDelBg: mustHexNRGBA(p.DiffDelBg),
 
-		Scrim: hexNRGBA(0x0A0A0C, 0x70),
+		Scrim: withAlpha(mustHexNRGBA(p.Tape), 0x70),
 	}
 }
 
-// DarkPalette returns the anodized dark studio chassis Tactile Studio palette.
+// DarkPalette returns the anodized dark studio chassis Tactile Studio palette built from internal/core/ui.DefaultTokens().
 func DarkPalette() Palette {
+	p := sharedTokens.Dark
+	cream := mustHexNRGBA(p.Cream)
+	accent := mustHexNRGBA(p.Accent)
+	problem := mustHexNRGBA(p.Problem)
+	live := mustHexNRGBA(p.Live)
+	locked := mustHexNRGBA(p.Locked)
+	btnBg := mustHexNRGBA(p.ButtonBg)
+	btnInk := mustHexNRGBA(p.ButtonInk)
+
 	return Palette{
-		Ground:      hexNRGBA(0x0D0C10, 0xFF),
-		Grain:       hexNRGBA(0xFFF4DC, 0x09), // ~3.5% cream micro-dot
+		Ground:      mustHexNRGBA(p.Ground),
+		Grain:       withAlpha(cream, 0x09), // ~3.5% cream micro-dot
 		Wash:        hexNRGBA(0xFFECC8, 0x0A),
-		Surface:     hexNRGBA(0x18171D, 0xFF),
-		SurfaceHead: hexNRGBA(0x1F1E25, 0xFF),
-		Bevel:       hexNRGBA(0xFFF4DC, 0x16),
+		Surface:     mustHexNRGBA(p.Surface),
+		SurfaceHead: mustHexNRGBA(p.SurfaceHead),
+		Bevel:       mustHexNRGBA(p.Bevel),
 		Shadow:      hexNRGBA(0x000000, 0x7A),
-		Well:        hexNRGBA(0x09080C, 0xFF),
+		Well:        mustHexNRGBA(p.Well),
 		WellShade:   hexNRGBA(0x000000, 0xB3),
-		WellLip:     hexNRGBA(0xFFF4DC, 0x0C),
+		WellLip:     withAlpha(cream, 0x0C),
 		TrackOn:     hexNRGBA(0x2A282F, 0xFF),
-		Thumb:       hexNRGBA(0xEDEAE4, 0xFF),
-		ThumbNotch:  hexNRGBA(0x0A0A0C, 0x59),
+		Thumb:       mustHexNRGBA(p.Ink),
+		ThumbNotch:  withAlpha(mustHexNRGBA(p.Tape), 0x59),
 		Field:       hexNRGBA(0x131217, 0xFF),
 
-		NavPlate: hexNRGBA(0x19191E, 0xFF),
-		NavBezel: hexNRGBA(0x2F2E37, 0xFF),
-		BrandInk: hexNRGBA(0xFFF4DC, 0xFF),
+		NavPlate: mustHexNRGBA(p.NavPlate),
+		NavBezel: mustHexNRGBA(p.NavBezel),
+		BrandInk: cream,
 
-		KeyBgTop:        hexNRGBA(0x2A2A32, 0xFF),
-		KeyBgBottom:     hexNRGBA(0x1F1F26, 0xFF),
+		KeyBgTop:        mustHexNRGBA(p.KeyTop),
+		KeyBgBottom:     mustHexNRGBA(p.KeyBottom),
 		KeyActiveTop:    hexNRGBA(0x16161B, 0xFF),
 		KeyActiveBottom: hexNRGBA(0x1D1D24, 0xFF),
-		KeyBorder:       hexNRGBA(0x383742, 0xFF),
-		KeyHighlight:    hexNRGBA(0xFFF4DC, 0x1A),
+		KeyBorder:       mustHexNRGBA(p.KeyBorder),
+		KeyHighlight:    withAlpha(cream, 0x1A),
 		KeyExtrude:      hexNRGBA(0x09090B, 0xFF),
 
 		BtnInkTop:     hexNRGBA(0xFFF7E6, 0xFF),
 		BtnInkBottom:  hexNRGBA(0xEBDDC0, 0xFF),
-		BtnInkBorder:  hexNRGBA(0xFFF4DC, 0xFF),
-		BtnInkFg:      hexNRGBA(0x0A0A0C, 0xFF),
+		BtnInkBorder:  btnBg,
+		BtnInkFg:      btnInk,
 		BtnInkExtrude: hexNRGBA(0x09090B, 0xFF),
 
-		Ink:        hexNRGBA(0xEDEAE4, 0xFF),
+		Ink:        mustHexNRGBA(p.Ink),
 		InkSoft:    hexNRGBA(0xCBC6CF, 0xFF),
-		Muted:      hexNRGBA(0xA29DAA, 0xFF),
-		Hair:       hexNRGBA(0x2B2930, 0xFF),
+		Muted:      mustHexNRGBA(p.Muted),
+		Hair:       mustHexNRGBA(p.Hair),
 		HairStrong: hexNRGBA(0x3C3943, 0xFF),
 
-		Accent:      hexNRGBA(0x3EC6E0, 0xFF),
+		Accent:      accent,
 		AccentDeep:  hexNRGBA(0x7FD9EA, 0xFF),
-		AccentSoft:  hexNRGBA(0x3EC6E0, 0x1B),
-		Problem:     hexNRGBA(0xFF6B60, 0xFF),
-		ProblemSoft: hexNRGBA(0xFF6B60, 0x20),
+		AccentSoft:  withAlpha(accent, 0x1B),
+		Problem:     problem,
+		ProblemSoft: withAlpha(problem, 0x20),
 		WarnInk:     hexNRGBA(0xFFCB47, 0xFF),
-		WarnBg:      hexNRGBA(0xFFB800, 0x24),
+		WarnBg:      withAlpha(locked, 0x24),
 		WarnBorder:  hexNRGBA(0xFFCB47, 0x80),
-		Live:        hexNRGBA(0x3DBE7A, 0xFF),
-		LiveSoft:    hexNRGBA(0x3DBE7A, 0x2C),
+		Live:        live,
+		LiveSoft:    withAlpha(live, 0x2C),
 		LiveBorder:  hexNRGBA(0x5ED695, 0x7A),
-		Locked:      hexNRGBA(0xFFB800, 0xFF),
-		Cream:       hexNRGBA(0xFFF4DC, 0xFF),
-		Tape:        hexNRGBA(0x0A0A0C, 0xFF),
+		Locked:      locked,
+		Cream:       cream,
+		Tape:        mustHexNRGBA(p.Tape),
 
-		CodeBg:    hexNRGBA(0x0A0A0C, 0xFF),
-		CodeFg:    hexNRGBA(0xEDEAE4, 0xFF),
-		DiffAdd:   hexNRGBA(0x8FDCEB, 0xFF),
-		DiffDel:   hexNRGBA(0xFF9C94, 0xFF),
-		DiffHunk:  hexNRGBA(0xA29DAA, 0xFF),
-		DiffAddBg: hexNRGBA(0x3EC6E0, 0x2E),
-		DiffDelBg: hexNRGBA(0xFF6B60, 0x38),
+		CodeBg:    mustHexNRGBA(p.Tape),
+		CodeFg:    mustHexNRGBA(p.Ink),
+		DiffAdd:   mustHexNRGBA(p.DiffAdd),
+		DiffDel:   mustHexNRGBA(p.DiffDel),
+		DiffHunk:  mustHexNRGBA(p.DiffHunk),
+		DiffAddBg: mustHexNRGBA(p.DiffAddBg),
+		DiffDelBg: mustHexNRGBA(p.DiffDelBg),
 
 		Scrim: hexNRGBA(0x050508, 0xB8),
 	}
+}
+
+func mustHexNRGBA(s string) color.NRGBA {
+	c, err := coreui.HexColor(s)
+	if err != nil {
+		panic("nativeui: invalid core/ui token hex " + s + ": " + err.Error())
+	}
+	return color.NRGBA{R: c.R, G: c.G, B: c.B, A: c.A}
 }
 
 // Theme bundles the active Tactile Studio palette, shaper, and cached grain tile.

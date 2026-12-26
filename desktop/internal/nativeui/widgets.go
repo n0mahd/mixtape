@@ -3,11 +3,13 @@ package nativeui
 import (
 	"image"
 	"image/color"
+	"strconv"
 	"strings"
 
 	"gioui.org/font"
 	"gioui.org/io/event"
 	"gioui.org/io/key"
+	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/op/clip"
@@ -15,6 +17,8 @@ import (
 	"gioui.org/text"
 	"gioui.org/unit"
 	"gioui.org/widget"
+
+	coreui "github.com/n0mahd/mixtape/internal/core/ui"
 )
 
 // Text draws a styled label using the theme's shaper.
@@ -472,7 +476,11 @@ func (sc *SegmentedControl) Layout(gtx layout.Context, th *Theme, opts []Segment
 	}
 
 	m := op.Record(gtx.Ops)
-	dims := layout.UniformInset(pad).Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+	innerGtx := gtx
+	if !sc.Fill {
+		innerGtx.Constraints.Min.X = 0
+	}
+	dims := layout.UniformInset(pad).Layout(innerGtx, func(gtx layout.Context) layout.Dimensions {
 		children := make([]layout.FlexChild, len(opts))
 		for i, opt := range opts {
 			idx := i
@@ -598,11 +606,11 @@ func (s *SearchInput) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 
 // CountTile describes one Tactile Studio Home count tile.
 type CountTile struct {
-	Title    string
-	Count    string
-	Detail   string
-	Stripe   color.NRGBA // Zero alpha = unstriped (e.g. Artifacts).
-	Click    *widget.Clickable
+	Title  string
+	Count  string
+	Detail string
+	Stripe color.NRGBA // Zero alpha = unstriped (e.g. Artifacts).
+	Click  *widget.Clickable
 }
 
 // Layout draws a CountTile with an optional 28×4dp top stripe bar.
@@ -900,119 +908,93 @@ func (d DiffView) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 }
 
 // MarkdownView renders lightweight Markdown blocks (headings, paragraphs,
-// bullet lists, fenced IBM Plex Mono code blocks, and clickable links).
+// bullet/ordered lists, blockquotes, rules, fenced IBM Plex Mono code blocks,
+// and clickable http/https links). Supports either structured coreui.MarkdownBlock
+// slices (preferred) or raw Markdown source.
 type MarkdownView struct {
 	Source     string
+	Blocks     []coreui.MarkdownBlock
 	OnOpenLink func(url string)
 	linkClicks []widget.Clickable
 }
 
-type mdBlockKind uint8
-
-const (
-	mdParagraph mdBlockKind = iota
-	mdHeading
-	mdBullet
-	mdCode
-	mdLink
-)
-
-type mdBlock struct {
-	kind  mdBlockKind
-	level int
-	text  string
-	url   string
-}
-
-func parseMarkdownBlocks(src string) []mdBlock {
-	lines := strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n")
-	var out []mdBlock
-	var inCode bool
-	var codeBuf []string
-
-	for _, raw := range lines {
-		trimmed := strings.TrimSpace(raw)
-		if strings.HasPrefix(trimmed, "```") {
-			if inCode {
-				out = append(out, mdBlock{kind: mdCode, text: strings.Join(codeBuf, "\n")})
-				codeBuf = nil
-				inCode = false
-			} else {
-				inCode = true
-			}
-			continue
-		}
-		if inCode {
-			codeBuf = append(codeBuf, raw)
-			continue
-		}
-		if trimmed == "" {
-			continue
-		}
-		switch {
-		case strings.HasPrefix(trimmed, "### "):
-			out = append(out, mdBlock{kind: mdHeading, level: 3, text: strings.TrimPrefix(trimmed, "### ")})
-		case strings.HasPrefix(trimmed, "## "):
-			out = append(out, mdBlock{kind: mdHeading, level: 2, text: strings.TrimPrefix(trimmed, "## ")})
-		case strings.HasPrefix(trimmed, "# "):
-			out = append(out, mdBlock{kind: mdHeading, level: 1, text: strings.TrimPrefix(trimmed, "# ")})
-		case strings.HasPrefix(trimmed, "- ") || strings.HasPrefix(trimmed, "* "):
-			out = append(out, mdBlock{kind: mdBullet, text: trimmed[2:]})
-		case strings.HasPrefix(trimmed, "[") && strings.Contains(trimmed, "](") && strings.HasSuffix(trimmed, ")"):
-			idx := strings.Index(trimmed, "](")
-			label := trimmed[1:idx]
-			url := trimmed[idx+2 : len(trimmed)-1]
-			out = append(out, mdBlock{kind: mdLink, text: label, url: url})
-		default:
-			out = append(out, mdBlock{kind: mdParagraph, text: trimmed})
-		}
-	}
-	if inCode && len(codeBuf) > 0 {
-		out = append(out, mdBlock{kind: mdCode, text: strings.Join(codeBuf, "\n")})
-	}
-	return out
-}
-
 // Layout draws the parsed Markdown blocks.
 func (mv *MarkdownView) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
-	blocks := parseMarkdownBlocks(mv.Source)
+	blocks := mv.Blocks
+	if len(blocks) == 0 && strings.TrimSpace(mv.Source) != "" {
+		blocks = coreui.ParseMarkdown(mv.Source)
+	}
 	var children []layout.FlexChild
 	linkIdx := 0
+
+	nextLinkClick := func() *widget.Clickable {
+		for len(mv.linkClicks) <= linkIdx {
+			mv.linkClicks = append(mv.linkClicks, widget.Clickable{})
+		}
+		clk := &mv.linkClicks[linkIdx]
+		linkIdx++
+		return clk
+	}
+
+	openSafeLink := func(rawURL string) {
+		if mv.OnOpenLink == nil {
+			return
+		}
+		if safeURL, ok := ValidateExternalURL(rawURL); ok {
+			mv.OnOpenLink(safeURL)
+		}
+	}
 
 	for i, blk := range blocks {
 		b := blk
 		if i > 0 {
 			gap := unit.Dp(7)
-			if b.kind == mdHeading {
+			if b.Kind == coreui.MarkdownHeading {
 				gap = unit.Dp(12)
 			}
 			children = append(children, layout.Rigid(layout.Spacer{Height: gap}.Layout))
 		}
-		switch b.kind {
-		case mdHeading:
-			size := unit.Sp(16)
-			if b.level == 1 {
+		switch b.Kind {
+		case coreui.MarkdownHeading:
+			size := unit.Sp(15)
+			switch b.Level {
+			case 1:
 				size = unit.Sp(18)
-			} else if b.level == 3 {
+			case 2:
+				size = unit.Sp(16)
+			case 3:
 				size = unit.Sp(14.5)
+			default:
+				size = unit.Sp(13.5)
 			}
 			children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return th.Text(gtx, FontUIBold(), size, th.Palette.Ink, b.text)
+				return th.Text(gtx, FontUIBold(), size, th.Palette.Ink, b.Text)
 			}))
-		case mdBullet:
-			children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Start}.Layout(gtx,
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layout.Inset{Left: unit.Dp(4), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return th.Text(gtx, FontUIBold(), unit.Sp(13.5), th.Palette.Accent, "•")
-						})
-					}),
-					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-						return th.Text(gtx, FontUI(), unit.Sp(13.5), th.Palette.InkSoft, b.text)
-					}),
-				)
-			}))
-		case mdCode:
+		case coreui.MarkdownList:
+			for idx, item := range b.Items {
+				prefix := "•"
+				if b.Ordered {
+					prefix = strconv.Itoa(idx+1) + "."
+				}
+				it := item
+				pref := prefix
+				if idx > 0 {
+					children = append(children, layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout))
+				}
+				children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Start}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Left: unit.Dp(4), Right: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return th.Text(gtx, FontUIBold(), unit.Sp(13), th.Palette.Accent, pref)
+							})
+						}),
+						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+							return th.Text(gtx, FontUI(), unit.Sp(13.5), th.Palette.InkSoft, it)
+						}),
+					)
+				}))
+			}
+		case coreui.MarkdownCode:
 			children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				m := op.Record(gtx.Ops)
 				dims := layout.Inset{
@@ -1021,7 +1003,7 @@ func (mv *MarkdownView) Layout(gtx layout.Context, th *Theme) layout.Dimensions 
 					Left:   unit.Dp(12),
 					Right:  unit.Dp(12),
 				}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return th.Text(gtx, FontMono(), unit.Sp(12), th.Palette.CodeFg, b.text)
+					return th.Text(gtx, FontMono(), unit.Sp(12), th.Palette.CodeFg, b.Text)
 				})
 				call := m.Stop()
 				rect := image.Rectangle{Max: image.Pt(gtx.Constraints.Max.X, dims.Size.Y)}
@@ -1031,24 +1013,71 @@ func (mv *MarkdownView) Layout(gtx layout.Context, th *Theme) layout.Dimensions 
 				call.Add(gtx.Ops)
 				return layout.Dimensions{Size: rect.Max}
 			}))
-		case mdLink:
-			for len(mv.linkClicks) <= linkIdx {
-				mv.linkClicks = append(mv.linkClicks, widget.Clickable{})
-			}
-			idx := linkIdx
-			linkIdx++
-			if mv.linkClicks[idx].Clicked(gtx) && mv.OnOpenLink != nil {
-				mv.OnOpenLink(b.url)
-			}
+		case coreui.MarkdownQuote:
 			children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return mv.linkClicks[idx].Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return th.Text(gtx, FontUIMedium(), unit.Sp(13.5), th.Palette.Accent, b.text)
+				m := op.Record(gtx.Ops)
+				dims := layout.Inset{
+					Top:    unit.Dp(4),
+					Bottom: unit.Dp(4),
+					Left:   unit.Dp(12),
+					Right:  unit.Dp(8),
+				}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return th.Text(gtx, FontUI(), unit.Sp(13), th.Palette.Muted, b.Text)
+				})
+				call := m.Stop()
+				bar := clip.Rect(image.Rect(0, 0, gtx.Dp(unit.Dp(3)), dims.Size.Y)).Push(gtx.Ops)
+				paint.Fill(gtx.Ops, th.Palette.Accent)
+				bar.Pop()
+				call.Add(gtx.Ops)
+				return dims
+			}))
+		case coreui.MarkdownRule:
+			children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					st := clip.Rect(image.Rect(0, 0, gtx.Constraints.Max.X, 1)).Push(gtx.Ops)
+					paint.Fill(gtx.Ops, th.Palette.Hair)
+					st.Pop()
+					return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 1)}
 				})
 			}))
 		default:
+			// Check if paragraph is a single safe external link span.
+			if len(b.Spans) == 1 && b.Spans[0].Href != "" {
+				sp := b.Spans[0]
+				clk := nextLinkClick()
+				if clk.Clicked(gtx) {
+					openSafeLink(sp.Href)
+				}
+				children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return th.Text(gtx, FontUIMedium(), unit.Sp(13.5), th.Palette.Accent, sp.Text)
+					})
+				}))
+				continue
+			}
+			// Render paragraph text, plus clickable link pills for any inline external links.
 			children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return th.Text(gtx, FontUI(), unit.Sp(13.5), th.Palette.InkSoft, b.text)
+				return th.Text(gtx, FontUI(), unit.Sp(13.5), th.Palette.InkSoft, b.Text)
 			}))
+			for _, sp := range b.Spans {
+				if sp.Href == "" {
+					continue
+				}
+				if _, ok := ValidateExternalURL(sp.Href); !ok {
+					continue
+				}
+				link := sp
+				clk := nextLinkClick()
+				if clk.Clicked(gtx) {
+					openSafeLink(link.Href)
+				}
+				children = append(children, layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout))
+				children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return th.Text(gtx, FontUIMedium(), unit.Sp(12.5), th.Palette.Accent, link.Text+" ↗")
+					})
+				}))
+			}
 		}
 	}
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
@@ -1162,11 +1191,26 @@ func (ce *CodeEditor) triggerSave() {
 	}
 }
 
-// Modal draws a dimmed scrim backdrop and a centered Tactile Studio dialog card.
+var modalScrimTag = new(int)
+
+// Modal draws a dimmed scrim backdrop that absorbs pointer events (so controls
+// beneath the modal cannot be clicked through) and a centered Tactile Studio dialog card.
 func Modal(gtx layout.Context, th *Theme, maxWidth unit.Dp, content layout.Widget) layout.Dimensions {
 	full := image.Rectangle{Max: gtx.Constraints.Max}
 	st := clip.Rect(full).Push(gtx.Ops)
 	paint.Fill(gtx.Ops, th.Palette.Scrim)
+	// Absorb all pointer interactions across the dimmed scrim so clicks never
+	// fall through to underlying widgets.
+	event.Op(gtx.Ops, modalScrimTag)
+	for {
+		_, ok := gtx.Event(pointer.Filter{
+			Target: modalScrimTag,
+			Kinds:  pointer.Press | pointer.Release | pointer.Scroll | pointer.Move | pointer.Drag,
+		})
+		if !ok {
+			break
+		}
+	}
 	st.Pop()
 
 	return layout.Center.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -1176,4 +1220,71 @@ func Modal(gtx layout.Context, th *Theme, maxWidth unit.Dp, content layout.Widge
 		gtx.Constraints.Min.Y = 0
 		return SectionCard{}.Layout(gtx, th, content)
 	})
+}
+
+// TextInput renders a Tactile Studio recessed text input box supporting
+// single-line, multi-line, monospace, masked secrets, and read-only display.
+type TextInput struct {
+	Editor      widget.Editor
+	Placeholder string
+	Mono        bool
+	Masked      bool
+	ReadOnly    bool
+	MinHeight   unit.Dp
+}
+
+// Layout renders the text input.
+func (ti *TextInput) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
+	if ti.Masked {
+		ti.Editor.Mask = '•'
+	} else {
+		ti.Editor.Mask = 0
+	}
+	ti.Editor.ReadOnly = ti.ReadOnly
+
+	f := FontUI()
+	sz := unit.Sp(13)
+	if ti.Mono {
+		f = FontMono()
+		sz = unit.Sp(12.5)
+	}
+
+	m := op.Record(gtx.Ops)
+	dims := layout.Inset{
+		Top:    unit.Dp(8),
+		Bottom: unit.Dp(8),
+		Left:   unit.Dp(10),
+		Right:  unit.Dp(10),
+	}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		if ti.Editor.Len() == 0 && ti.Placeholder != "" {
+			th.Text(gtx, f, sz, th.Palette.Muted, ti.Placeholder)
+		}
+		tm := op.Record(gtx.Ops)
+		fg := th.Palette.Ink
+		if ti.ReadOnly {
+			fg = th.Palette.Muted
+		}
+		paint.ColorOp{Color: fg}.Add(gtx.Ops)
+		textCol := tm.Stop()
+		sm := op.Record(gtx.Ops)
+		paint.ColorOp{Color: th.Palette.AccentSoft}.Add(gtx.Ops)
+		selCol := sm.Stop()
+		return ti.Editor.Layout(gtx, th.Shaper, f, sz, textCol, selCol)
+	})
+	call := m.Stop()
+
+	minH := gtx.Dp(ti.MinHeight)
+	if minH <= 0 {
+		minH = gtx.Dp(unit.Dp(34))
+	}
+	rect := image.Rectangle{Max: image.Pt(gtx.Constraints.Max.X, max(dims.Size.Y, minH))}
+	rad := gtx.Dp(unit.Dp(6))
+	bg := th.Palette.Field
+	if ti.ReadOnly {
+		bg = th.Palette.Well
+	}
+	FillRoundedRect(gtx.Ops, rect, rad, bg)
+	StrokeRoundedRect(gtx.Ops, rect, rad, 1, th.Palette.HairStrong)
+	call.Add(gtx.Ops)
+	return layout.Dimensions{Size: rect.Max}
 }

@@ -2,6 +2,8 @@ package nativeui
 
 import (
 	"image"
+	"strconv"
+	"strings"
 
 	"gioui.org/layout"
 	"gioui.org/op"
@@ -9,6 +11,8 @@ import (
 	"gioui.org/op/paint"
 	"gioui.org/unit"
 	"gioui.org/widget"
+
+	coreui "github.com/n0mahd/mixtape/internal/core/ui"
 )
 
 // BoardTab identifies the three Work Board triage queues.
@@ -25,6 +29,7 @@ type BoardMessage struct {
 	Role      string // "Agent" or "You"
 	Timestamp string
 	Markdown  string
+	Blocks    []coreui.MarkdownBlock
 	Preview   *BoardHTMLPreview
 }
 
@@ -48,6 +53,7 @@ type BoardThread struct {
 	Tone     LEDTone
 	Status   string
 	Messages []BoardMessage
+	Actions  []coreui.Action
 }
 
 // WorkBoardState holds interactive state for the Work Board split view.
@@ -55,7 +61,12 @@ type WorkBoardState struct {
 	Tab           BoardTab
 	SelectedID    string
 	Threads       []BoardThread
+	TabCounts     [3]int
+	HasTabCounts  bool
+	OnSelectTab   func(BoardTab)
+	OnSelectID    func(string)
 	OnSendReply   func(threadID, reply string)
+	OnAction      func(coreui.Action)
 	OnOpenBrowser func(url string)
 
 	tabs           SegmentedControl
@@ -63,9 +74,75 @@ type WorkBoardState struct {
 	readerList     widget.List
 	threadClicks   map[string]*widget.Clickable
 	previewClicks  map[string]*widget.Clickable
+	actionClicks   map[string]*widget.Clickable
 	mdViews        map[string]*MarkdownView
 	replyEditor    widget.Editor
 	sendBtn        widget.Clickable
+	lastThreadKeys string
+}
+
+func (wb *WorkBoardState) pruneStaleState() {
+	var b strings.Builder
+	liveThreads := make(map[string]struct{}, len(wb.Threads))
+	liveMsgKeys := make(map[string]struct{}, len(wb.Threads)*2)
+	liveActionKeys := make(map[string]struct{})
+	for _, t := range wb.Threads {
+		b.WriteString(t.ID)
+		b.WriteByte('|')
+		liveThreads[t.ID] = struct{}{}
+		for idx := range t.Messages {
+			liveMsgKeys[t.ID+":"+strconv.Itoa(idx+1)] = struct{}{}
+		}
+		for idx := range t.Actions {
+			liveActionKeys[t.ID+":act:"+strconv.Itoa(idx)] = struct{}{}
+		}
+	}
+	sig := b.String()
+	if sig == wb.lastThreadKeys {
+		return
+	}
+	wb.lastThreadKeys = sig
+	for k := range wb.threadClicks {
+		if _, ok := liveThreads[k]; !ok {
+			delete(wb.threadClicks, k)
+		}
+	}
+	for k := range wb.previewClicks {
+		if _, ok := liveMsgKeys[k]; !ok {
+			delete(wb.previewClicks, k)
+		}
+	}
+	for k := range wb.mdViews {
+		if _, ok := liveMsgKeys[k]; !ok {
+			delete(wb.mdViews, k)
+		}
+	}
+	for k := range wb.actionClicks {
+		if _, ok := liveActionKeys[k]; !ok {
+			delete(wb.actionClicks, k)
+		}
+	}
+}
+
+func (wb *WorkBoardState) actionClick(key string) *widget.Clickable {
+	if wb.actionClicks == nil {
+		wb.actionClicks = make(map[string]*widget.Clickable)
+	}
+	if c, ok := wb.actionClicks[key]; ok {
+		return c
+	}
+	c := &widget.Clickable{}
+	wb.actionClicks[key] = c
+	return c
+}
+
+func (wb *WorkBoardState) openSafeBrowser(rawURL string) {
+	if wb.OnOpenBrowser == nil {
+		return
+	}
+	if safe, ok := ValidateExternalURL(rawURL); ok {
+		wb.OnOpenBrowser(safe)
+	}
 }
 
 func (wb *WorkBoardState) threadClick(id string) *widget.Clickable {
@@ -92,16 +169,18 @@ func (wb *WorkBoardState) previewClick(key string) *widget.Clickable {
 	return c
 }
 
-func (wb *WorkBoardState) mdView(key, src string) *MarkdownView {
+func (wb *WorkBoardState) mdView(key, src string, blocks []coreui.MarkdownBlock) *MarkdownView {
 	if wb.mdViews == nil {
 		wb.mdViews = make(map[string]*MarkdownView)
 	}
 	mv, ok := wb.mdViews[key]
 	if !ok {
-		mv = &MarkdownView{OnOpenLink: wb.OnOpenBrowser}
+		mv = &MarkdownView{}
 		wb.mdViews[key] = mv
 	}
+	mv.OnOpenLink = wb.openSafeBrowser
 	mv.Source = src
+	mv.Blocks = blocks
 	return mv
 }
 
@@ -109,14 +188,19 @@ func (wb *WorkBoardState) mdView(key, src string) *MarkdownView {
 // top masthead + tabs, left thread list, right scrollable Markdown reader +
 // inline HTML preview card + pinned reply dock.
 func (wb *WorkBoardState) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
+	wb.pruneStaleState()
 	wb.threadList.Axis = layout.Vertical
 	wb.readerList.Axis = layout.Vertical
 	wb.tabs.Selected = int(wb.Tab)
 
 	counts := [3]int{}
-	for _, t := range wb.Threads {
-		if int(t.Tab) >= 0 && int(t.Tab) < len(counts) {
-			counts[t.Tab]++
+	if wb.HasTabCounts {
+		counts = wb.TabCounts
+	} else {
+		for _, t := range wb.Threads {
+			if int(t.Tab) >= 0 && int(t.Tab) < len(counts) {
+				counts[t.Tab]++
+			}
 		}
 	}
 
@@ -140,7 +224,7 @@ func (wb *WorkBoardState) Layout(gtx layout.Context, th *Theme) layout.Dimension
 	}
 
 	if wb.sendBtn.Clicked(gtx) && active != nil {
-		msg := wb.replyEditor.Text()
+		msg := strings.TrimSpace(wb.replyEditor.Text())
 		if msg != "" {
 			if wb.OnSendReply != nil {
 				wb.OnSendReply(active.ID, msg)
@@ -162,12 +246,15 @@ func (wb *WorkBoardState) Layout(gtx layout.Context, th *Theme) layout.Dimension
 					Stripe: BrandStripes[4],
 					Actions: func(gtx layout.Context) layout.Dimensions {
 						dims, changed := wb.tabs.Layout(gtx, th, []SegmentOption{
-							{Label: "Needs you", Count: itoaPos(counts[BoardNeedsYou])},
-							{Label: "Running", Count: itoaPos(counts[BoardRunning])},
-							{Label: "Done", Count: itoaPos(counts[BoardDone])},
+							{Label: "Needs you", Count: posCountStr(counts[BoardNeedsYou])},
+							{Label: "Running", Count: posCountStr(counts[BoardRunning])},
+							{Label: "Done", Count: posCountStr(counts[BoardDone])},
 						}, false)
 						if changed {
 							wb.Tab = BoardTab(wb.tabs.Selected)
+							if wb.OnSelectTab != nil {
+								wb.OnSelectTab(wb.Tab)
+							}
 						}
 						return dims
 					},
@@ -206,6 +293,9 @@ func (wb *WorkBoardState) layoutThreadList(gtx layout.Context, th *Theme, thread
 		clk := wb.threadClick(t.ID)
 		if clk.Clicked(gtx) {
 			wb.SelectedID = t.ID
+			if wb.OnSelectID != nil {
+				wb.OnSelectID(t.ID)
+			}
 		}
 		selected := t.ID == wb.SelectedID
 		return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -307,19 +397,25 @@ func (wb *WorkBoardState) layoutReaderPane(gtx layout.Context, th *Theme, active
 					}),
 					layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return th.Badge(gtx, active.Project, BadgeNeutral)
-							}),
-							layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return th.Badge(gtx, active.Branch, BadgeAccent)
-							}),
-							layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return th.Badge(gtx, active.Machine, BadgeNeutral)
-							}),
-						)
+						var badges []layout.FlexChild
+						addBadge := func(txt string, tone BadgeTone) {
+							if txt == "" {
+								return
+							}
+							if len(badges) > 0 {
+								badges = append(badges, layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout))
+							}
+							badges = append(badges, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return th.Badge(gtx, txt, tone)
+							}))
+						}
+						addBadge(active.Project, BadgeNeutral)
+						addBadge(active.Branch, BadgeAccent)
+						addBadge(active.Machine, BadgeNeutral)
+						if len(badges) == 0 {
+							return layout.Dimensions{}
+						}
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, badges...)
 					}),
 				)
 			})
@@ -350,6 +446,46 @@ func (wb *WorkBoardState) layoutReaderPane(gtx layout.Context, th *Theme, active
 				})
 			})
 		}),
+		// Optional quick-reply / preview actions row above reply dock.
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			if active == nil || len(active.Actions) == 0 {
+				return layout.Dimensions{}
+			}
+			return layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				var cols []layout.FlexChild
+				for i, act := range active.Actions {
+					a := act
+					clk := wb.actionClick(active.ID + ":act:" + strconv.Itoa(i))
+					if clk.Clicked(gtx) {
+						if a.Kind == coreui.ActionOpenExternal {
+							wb.openSafeBrowser(a.Target)
+						} else if wb.OnAction != nil {
+							wb.OnAction(a)
+						}
+					}
+					if i > 0 {
+						cols = append(cols, layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout))
+					}
+					variant := ButtonSecondary
+					if a.Tone == coreui.ActionTonePrimary {
+						variant = ButtonPrimary
+					}
+					icon := IconNone
+					if a.Kind == coreui.ActionOpenExternal {
+						icon = IconExternal
+					}
+					cols = append(cols, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return HardwareButton{
+							Label:   a.Label,
+							Variant: variant,
+							Icon:    icon,
+							Compact: true,
+						}.Layout(gtx, th, clk)
+					}))
+				}
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, cols...)
+			})
+		}),
 		// Pinned reply dock.
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			return wb.layoutReplyDock(gtx, th)
@@ -363,8 +499,8 @@ func (wb *WorkBoardState) layoutReaderPane(gtx layout.Context, th *Theme, active
 }
 
 func (wb *WorkBoardState) layoutMessage(gtx layout.Context, th *Theme, threadID string, idx int, msg BoardMessage) layout.Dimensions {
-	key := threadID + ":" + itoaPos(idx+1)
-	mv := wb.mdView(key, msg.Markdown)
+	key := threadID + ":" + strconv.Itoa(idx+1)
+	mv := wb.mdView(key, msg.Markdown, msg.Blocks)
 
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -399,8 +535,8 @@ func (wb *WorkBoardState) layoutMessage(gtx layout.Context, th *Theme, threadID 
 
 func (wb *WorkBoardState) layoutHTMLPreviewCard(gtx layout.Context, th *Theme, key string, prev *BoardHTMLPreview) layout.Dimensions {
 	clk := wb.previewClick(key)
-	if clk.Clicked(gtx) && wb.OnOpenBrowser != nil {
-		wb.OnOpenBrowser(prev.URL)
+	if clk.Clicked(gtx) {
+		wb.openSafeBrowser(prev.URL)
 	}
 	return SectionCard{
 		Title: prev.Title,

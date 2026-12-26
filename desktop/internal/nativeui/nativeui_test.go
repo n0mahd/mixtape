@@ -1,0 +1,392 @@
+//go:build unix
+
+package nativeui
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	coreui "github.com/n0mahd/mixtape/internal/core/ui"
+)
+
+func TestThemeUsesSharedCoreTokens(t *testing.T) {
+	toks := coreui.DefaultTokens()
+	light := LightPalette()
+	dark := DarkPalette()
+
+	if light.Ground != mustHexNRGBA(toks.Light.Ground) {
+		t.Fatalf("light ground mismatch: got %v want %v", light.Ground, mustHexNRGBA(toks.Light.Ground))
+	}
+	if dark.Ground != mustHexNRGBA(toks.Dark.Ground) {
+		t.Fatalf("dark ground mismatch: got %v want %v", dark.Ground, mustHexNRGBA(toks.Dark.Ground))
+	}
+	if StripeColor("skills") != mustHexNRGBA(toks.Stripes.Skills) {
+		t.Fatalf("skills stripe mismatch")
+	}
+	if StripeColor("cookies") != mustHexNRGBA(toks.Stripes.Cookies) {
+		t.Fatalf("cookies stripe mismatch")
+	}
+	if SharedLayoutTokens().RailWidth != toks.Layout.RailWidth {
+		t.Fatalf("rail width mismatch: got %d want %d", SharedLayoutTokens().RailWidth, toks.Layout.RailWidth)
+	}
+}
+
+func TestValidateExternalURL(t *testing.T) {
+	valid := []string{
+		"https://hub.example.ts.net:7443/auth/app/approve/abc",
+		"http://localhost:7443/a/demo/",
+		"https://docs.mxtp.dev/security",
+	}
+	for _, u := range valid {
+		if got, ok := ValidateExternalURL(u); !ok || got == "" {
+			t.Errorf("ValidateExternalURL(%q) = (%q, %v), want valid", u, got, ok)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"javascript:alert(1)",
+		"JAVASCRIPT:alert(1)",
+		"file:///etc/passwd",
+		"data:text/html,<script>alert(1)</script>",
+		"vbscript:msgbox(1)",
+		"//evil.example/path",
+		"https://user:pass@hub.example/",
+		"https://hub.example/path\r\nX-Inject: 1",
+		"https://hub.example\\evil",
+		"https:///missing-host",
+	}
+	for _, u := range invalid {
+		if got, ok := ValidateExternalURL(u); ok {
+			t.Errorf("ValidateExternalURL(%q) = (%q, true), want refused", u, got)
+		}
+	}
+}
+
+func TestSessionStorePersistenceOriginBindingAndSymlinkRefusal(t *testing.T) {
+	tmp := t.TempDir()
+	storeDir := filepath.Join(tmp, "session")
+	st, err := NewSessionStore(storeDir, tmp)
+	if err != nil {
+		t.Fatalf("NewSessionStore: %v", err)
+	}
+
+	const origin = "https://hub.example.ts.net:7443"
+	cookie := []byte("sess-token-1234567890abcdef")
+	if err := st.Save(origin, cookie); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	// Verify 0700 dir and 0600 file perms.
+	dInfo, err := os.Lstat(storeDir)
+	if err != nil || dInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("session dir perms = %v (err=%v), want 0700", dInfo.Mode().Perm(), err)
+	}
+	fInfo, err := os.Lstat(filepath.Join(storeDir, "session.json"))
+	if err != nil || fInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("session file perms = %v (err=%v), want 0600", fInfo.Mode().Perm(), err)
+	}
+
+	// Same origin loads cleanly.
+	loaded, err := st.Load(origin)
+	if err != nil || string(loaded) != string(cookie) {
+		t.Fatalf("Load(same origin) = (%q, %v), want %q", loaded, err, cookie)
+	}
+	clear(loaded)
+
+	// Different origin must NEVER receive the cookie.
+	other, err := st.Load("https://other.example.ts.net:7443")
+	if err != nil || len(other) != 0 {
+		t.Fatalf("Load(other origin) = (%q, %v), want nil", other, err)
+	}
+
+	// Clear deletes cleanly.
+	if err := st.Clear(); err != nil {
+		t.Fatalf("Clear: %v", err)
+	}
+	afterClear, err := st.Load(origin)
+	if err != nil || len(afterClear) != 0 {
+		t.Fatalf("Load after Clear = (%q, %v), want nil", afterClear, err)
+	}
+
+	// Symlinked session.json must be refused.
+	target := filepath.Join(tmp, "target.json")
+	if err := os.WriteFile(target, []byte(`{"hub_origin":"https://hub.example.ts.net:7443","cookie":"evil"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, filepath.Join(storeDir, "session.json")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Load(origin); err == nil {
+		t.Fatal("Load accepted symlinked session.json, want error")
+	}
+}
+
+func TestHubClientAuthUnlockActionAndSSE(t *testing.T) {
+	var (
+		signedIn atomic.Bool
+		unlocked atomic.Bool
+		gotGrant atomic.Value
+		gotSec   atomic.Value
+	)
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/auth/app/start":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"poll":    "poll-signin-1",
+				"approve": srvURL + "/auth/app/approve/id1",
+				"code":    "123 456",
+			})
+		case "/auth/app/poll":
+			signedIn.Store(true)
+			w.Header().Set("Set-Cookie", "__Host-mixtape=live-sess-abc; Path=/; HttpOnly; SameSite=Strict")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{"next": "/skills"})
+		case "/api/ui/screen":
+			if !signedIn.Load() || !strings.Contains(r.Header.Get("Cookie"), "__Host-mixtape=live-sess-abc") {
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "sign_in_required"})
+				return
+			}
+			w.Header().Set("X-Mixtape-CSRF", "csrf-tok-1")
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(coreui.Screen{
+				Route: "/skills",
+				Kind:  "list",
+				Title: "Skills",
+				Shell: coreui.Shell{
+					Auth: coreui.AuthState{SignedIn: true, EditUnlocked: unlocked.Load()},
+				},
+			})
+		case "/api/ui/csrf":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"csrf": "csrf-tok-1",
+				"auth": coreui.AuthState{SignedIn: true, EditUnlocked: unlocked.Load()},
+			})
+		case "/auth/app/confirm/start":
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"poll":    "poll-confirm-1",
+				"approve": srvURL + "/auth/app/confirm/cid1",
+				"code":    "999 111",
+			})
+		case "/auth/app/confirm/poll":
+			unlocked.Store(true)
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{"grant": "grant-xyz"})
+		case "/api/ui/action":
+			if r.Header.Get("X-Mixtape-CSRF") != "csrf-tok-1" {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": "invalid_csrf"})
+				return
+			}
+			var req struct {
+				Action  string            `json:"action"`
+				Grant   string            `json:"grant"`
+				Payload map[string]string `json:"payload"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			if !unlocked.Load() && req.Grant == "" {
+				w.WriteHeader(http.StatusForbidden)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error":   "passkey_required",
+					"action":  "set_key",
+					"summary": "Confirm saving MCP key.",
+				})
+				return
+			}
+			gotGrant.Store(req.Grant)
+			gotSec.Store(req.Payload["value"])
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(ActionResult{
+				OK:      true,
+				Message: "Saved secret.",
+				Auth:    coreui.AuthState{SignedIn: true, EditUnlocked: true},
+			})
+		case "/ui/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("event: state\ndata: {\"gen\":7}\n\n"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	tmp := t.TempDir()
+	store, err := NewSessionStore(filepath.Join(tmp, "sess"), tmp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := NewHubClient(srvURL, "a1b2c3d4", store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	ctx := context.Background()
+
+	// 1. Unauthenticated FetchScreen returns ErrSignInRequired.
+	if _, err := client.FetchScreen(ctx, "/skills"); !errors.Is(err, ErrSignInRequired) {
+		t.Fatalf("FetchScreen signed out = %v, want ErrSignInRequired", err)
+	}
+
+	// 2. Start + Poll sign-in persists session cookie and loads live Screen.
+	ho, err := client.StartAppSignIn(ctx, "/skills")
+	if err != nil || ho.Code != "123 456" {
+		t.Fatalf("StartAppSignIn = (%+v, %v)", ho, err)
+	}
+	approved, next, err := client.PollAppSignIn(ctx, ho.Poll)
+	if err != nil || !approved || next != "/skills" {
+		t.Fatalf("PollAppSignIn = (%v, %q, %v)", approved, next, err)
+	}
+	scr, err := client.FetchScreen(ctx, "/skills")
+	if err != nil || scr.Title != "Skills" {
+		t.Fatalf("FetchScreen signed in = (%+v, %v)", scr, err)
+	}
+
+	// 3. Mutation while locked returns *PasskeyRequiredError, then confirm hand-off yields grant, then retry succeeds.
+	secVal := []byte("sk-live-secret-999")
+	_, err = client.PostAction(ctx, ActionRequest{
+		Action:      "set_mcp_secret",
+		Payload:     map[string]string{"name": "search_key"},
+		SecretField: "value",
+		SecretBytes: secVal,
+	})
+	var pkErr *PasskeyRequiredError
+	if !errors.As(err, &pkErr) || pkErr.Action != "set_key" {
+		t.Fatalf("expected PasskeyRequiredError(set_key), got %v", err)
+	}
+
+	cStart, err := client.StartAppConfirm(ctx, pkErr.Action)
+	if err != nil || cStart.Code != "999 111" {
+		t.Fatalf("StartAppConfirm = (%+v, %v)", cStart, err)
+	}
+	okConf, grant, err := client.PollAppConfirm(ctx, cStart.Poll)
+	if err != nil || !okConf || grant != "grant-xyz" {
+		t.Fatalf("PollAppConfirm = (%v, %q, %v)", okConf, grant, err)
+	}
+
+	res, err := client.PostAction(ctx, ActionRequest{
+		Action:      "set_mcp_secret",
+		Grant:       grant,
+		Payload:     map[string]string{"name": "search_key"},
+		SecretField: "value",
+		SecretBytes: secVal,
+	})
+	clear(secVal)
+	if err != nil || !res.OK {
+		t.Fatalf("PostAction retry = (%+v, %v)", res, err)
+	}
+	if gotGrant.Load() != "grant-xyz" || gotSec.Load() != "sk-live-secret-999" {
+		t.Fatalf("server received grant=%v sec=%v", gotGrant.Load(), gotSec.Load())
+	}
+
+	// 4. SSE /ui/events delivers state generation.
+	sseCtx, sseCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer sseCancel()
+	genCh := make(chan int64, 1)
+	go client.StreamEvents(sseCtx, func(gen int64) {
+		select {
+		case genCh <- gen:
+			sseCancel()
+		default:
+		}
+	})
+	select {
+	case gen := <-genCh:
+		if gen != 7 {
+			t.Fatalf("SSE gen = %d, want 7", gen)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SSE gen=7")
+	}
+}
+
+func TestLocalCacheConfigAndFrame1Screen(t *testing.T) {
+	home := t.TempDir()
+	cfgDir := filepath.Join(home, ".config", "mixtape")
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	rawCfg := `
+hub = "https://hub.example.ts.net:7443"
+machine = "studio-box"
+token = "super-secret-machine-token-must-never-be-parsed"
+project_roots = ["~/Projects"]
+`
+	if err := os.WriteFile(filepath.Join(cfgDir, "client.toml"), []byte(rawCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := ReadLocalReaderConfig(home)
+	if err != nil {
+		t.Fatalf("ReadLocalReaderConfig: %v", err)
+	}
+	if !cfg.Paired || cfg.HubOrigin() != "https://hub.example.ts.net:7443" || cfg.Machine != "studio-box" {
+		t.Fatalf("unexpected LocalReaderConfig: %+v", cfg)
+	}
+
+	cache := NewLocalCache(home)
+	scr, err := cache.BuildScreen("/", coreui.AuthState{Offline: true}, coreui.ThemeDark)
+	if err != nil {
+		t.Fatalf("BuildScreen(/): %v", err)
+	}
+	if scr.Title != "Home" || scr.Shell.Auth.HubURL != "https://hub.example.ts.net:7443" {
+		t.Fatalf("unexpected local frame-1 screen: %+v", scr)
+	}
+}
+
+func TestWorkBoardPrunesStaleStateAndRefreshesOnOpenLink(t *testing.T) {
+	var opened []string
+	wb := &WorkBoardState{
+		OnOpenBrowser: func(u string) { opened = append(opened, u) },
+		Threads: []BoardThread{
+			{ID: "t1", Messages: []BoardMessage{{Markdown: "hi"}}},
+			{ID: "t2", Messages: []BoardMessage{{Markdown: "bye"}}},
+		},
+	}
+	wb.pruneStaleState()
+	_ = wb.threadClick("t1")
+	_ = wb.threadClick("t2")
+	_ = wb.previewClick("t2:1")
+	mv1 := wb.mdView("t1:1", "hi", nil)
+	_ = wb.mdView("t2:1", "bye", nil)
+
+	// Remove t2 and verify stale entries are pruned.
+	wb.Threads = wb.Threads[:1]
+	wb.pruneStaleState()
+	if _, exists := wb.threadClicks["t2"]; exists {
+		t.Fatal("stale threadClick t2 was not pruned")
+	}
+	if _, exists := wb.previewClicks["t2:1"]; exists {
+		t.Fatal("stale previewClick t2:1 was not pruned")
+	}
+	if _, exists := wb.mdViews["t2:1"]; exists {
+		t.Fatal("stale mdView t2:1 was not pruned")
+	}
+
+	// Verify OnOpenLink refreshes cleanly and rejects unsafe URLs.
+	var opened2 []string
+	wb.OnOpenBrowser = func(u string) { opened2 = append(opened2, u) }
+	mv1 = wb.mdView("t1:1", "hi", nil)
+	mv1.OnOpenLink("javascript:alert(1)")
+	mv1.OnOpenLink("https://docs.mxtp.dev/")
+	if len(opened) != 0 || len(opened2) != 1 || opened2[0] != "https://docs.mxtp.dev/" {
+		t.Fatalf("unexpected opened URLs: old=%v new=%v", opened, opened2)
+	}
+}

@@ -162,12 +162,13 @@ extra text behind an intentional expand or click.
   (decision 0108).
 
 ## Desktop app
-The tray app (`desktop/ui/`) is one ~480×680 window in the same Tactile Studio look: the 3px
-trim, the mark and `MIXTAPE` wordmark in its header, sheets, wells and keys, the System /
-Light / Dark switch, and the hub's tokens (repeated in `desktop/ui/app.css`). Its light is
-about this machine, not the hub's background sync, so it never says Paused: **Synced**
-(emerald), **Syncing** (cyan, blinking), **Waiting** (amber: paired, no update yet),
-**Attention** (red: a fault to fix here) and **Not paired** (grey), always beside its word.
-The tray menu leads with the same line ("Synced · Update 14"). The Attention card follows
-decision 0089: faults in red with `!`, notes such as Claude Code notes to bring in muted
-with `i`. Anything that needs a passkey opens in the system browser.
+Mixtape Desktop (`desktop/internal/nativeui/`) renders natively in Pure-Go Gio using the
+exact same Tactile Studio tokens from `internal/core/ui/tokens.json` and embedded Inter,
+Alfa Slab One, and IBM Plex Mono fonts: the 3px five-stripe trim, cassette mark and
+`MIXTAPE` wordmark in the sticky 204dp rail, beveled sheets, recessed wells, tactile
+keycap buttons, and the Light / Dark / Auto switch. Its sync LED and native **This machine**
+view track this machine's local sync state (**Synced**, **Syncing**, **Waiting**,
+**Attention**, **Not paired**) alongside live Hub status. Sign-in and edit-unlock passkey
+confirmations use crisp Tactile Studio modals with 6-digit verification codes and browser
+passkey hand-off, while local device passkey PIN prompts render natively (Gio on Linux,
+AppKit `NSPanel` on macOS) with zero WebKit or GTK3 dependencies.

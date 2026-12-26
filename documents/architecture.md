@@ -53,11 +53,11 @@ about which `internal/` packages exist or when any living doc names a path that 
 | The built-in `mixtape` skill on machines | `BuiltinMixtapeSkillMD` in `internal/client/builtins.go` (written read-only, `<= 90` lines checked by `internal/client/builtins_test.go`) |
 | Zero-fork T3 Code MCP, app themes (Herdr Desktop & T3 Code), keybindings, and overlays | `internal/harness/`, `internal/overlay/themes.go`, `internal/overlay/onboarding.go`, `internal/overlay/proxy.go`, `internal/overlay/api.go`, `internal/overlay/herdr.go`, `internal/overlay/assets/` |
 | Local Mixtape (`mxtp ui`) | `documents/local-mixtape.md`, `internal/client/ui/`, `internal/client/ui_backend.go` |
-| The desktop app (two-process Go daemon + WebView child, local-first offline browsing, native This machine tab, in-app self-updater, tray, first-run pairing) | "Mixtape desktop" below, `desktop/cmd/mixtape-desktop/`, `desktop/cmd/mixtape-desktop-ui/`, `desktop/cmd/mixtape-passkey-helper/`, `desktop/internal/app/`, `desktop/internal/localui/`, `desktop/internal/policy/`, `desktop/internal/policy/local_bridge.js`, `desktop/internal/ipc/`, `desktop/internal/updater/`, `desktop/internal/passkey/`, `desktop/internal/control/`, `desktop/internal/tray/`, `desktop/internal/webview/`, `desktop/ui/`, `internal/webviews/local_builders.go`, `internal/webviews/templates/desktop_this_machine.html`, `internal/webviews/static/this-machine.js` |
+| The desktop app (two-process Pure-Go daemon + Gio native UI child, instant local cache + live Hub JSON Screen/Action API, unified passkey sign-in & edit-unlock, native This machine tab, zero-GTK3/zero-WebKit passkey PIN prompt, in-app self-updater, tray, first-run pairing) | "Mixtape desktop" below, `desktop/cmd/mixtape-desktop/`, `desktop/cmd/mixtape-desktop-ui/`, `desktop/cmd/mixtape-passkey-helper/`, `desktop/internal/app/`, `desktop/internal/nativeui/`, `desktop/internal/policy/`, `desktop/internal/ipc/`, `desktop/internal/updater/`, `desktop/internal/passkey/`, `desktop/internal/control/`, `desktop/internal/tray/`, `internal/core/ui/`, `internal/ui/` |
 | Cookie sync (decision 0110) | `internal/core/cookies/` (pure rules & `CookieStore` port; never a value), `internal/keystore/vault.go` (encrypted per-domain entries), `internal/hubapi/cookies.go`, `internal/web/board_cookies_machines_settings.go`, `internal/cookies/` (pure-Go read-only SQLite + WAL, Chromium/Firefox, keyring, sink launcher, UID-checked CDP) |
 | Artifacts (decision 0111) | `internal/core/artifacts/` (pure rules, policy & `ArtifactStore` port), `internal/store/artifacts_store.go`, `internal/store/artifact_mirror.go`, `internal/hubapi/artifacts_api.go`, `internal/web/artifacts_handlers.go`, `internal/hubapi/core_mcp_tools.go`, `internal/client/admin.go`, `internal/client/builtins.go` |
 | Live Work Board | `internal/core/board/` (bounded DTOs, zero-regex `.t3-project/board.md` parser, classifier, redactor, `BoardStore` port), `internal/store/board_store.go`, `internal/hubapi/board.go`, `internal/web/board_cookies_machines_settings.go`, `internal/board/` (read-only SQLite collector, allowlisted `t3` CLI runner, WAL-debounced daemon sync, `mxtp board` CLI) |
-| External agent workspaces | `internal/core/agents/` (workspace config, bounded snapshots, discovery, migration, 3-way reconciler & `PlanHash` push confirmations, `StateStore` & `Provider` ports across `openbot`, `grokbot`, `muse`, and `dot`), `internal/agents/` (`FileStateStore` under `<stateDir>/agents/`, read-only OpenBot SQLite collector, local GrokBot & Muse adapters, non-pulling `DotProvider` in `dot.go`, SSRF/Tailnet remote client, portable `.zip` bundle builder), `internal/store/workspaces.go`, `internal/hubapi/agents.go`, `internal/hubapi/agents_migrate.go`, `internal/hubapi/agents_twoway.go` (`POST /api/agents/sync`, `GET /api/agents/pending-pushes`, `POST /api/agents/push-ack`, `/api/admin/agents*`, read-only Core MCP tools plus write-scoped `backup_agent_workspace` for Dot), `internal/web/agents_handlers.go` (Flows 1A–4 including guided Connect Dot via MCP, `/mode`, `/conflicts/resolve`, `/push/preview`, `/push`), `internal/webviews/views_agents.go`, `desktop/internal/localui/` (offline `/agents`, `/agents/{slug}`, & grouped scope picker), `internal/client/agents.go` (`mxtp agents`, opt-in daemon sync & dual-consent `allow_push = true` push worker with `replaced/agents/<slug>/` backups, skipping MCP-push-only `dot` workspaces) |
+| External agent workspaces | `internal/core/agents/` (workspace config, bounded snapshots, discovery, migration, 3-way reconciler & `PlanHash` push confirmations, `StateStore` & `Provider` ports across `openbot`, `grokbot`, `muse`, and `dot`), `internal/agents/` (`FileStateStore` under `<stateDir>/agents/`, read-only OpenBot SQLite collector, local GrokBot & Muse adapters, non-pulling `DotProvider` in `dot.go`, SSRF/Tailnet remote client, portable `.zip` bundle builder), `internal/store/workspaces.go`, `internal/hubapi/agents.go`, `internal/hubapi/agents_migrate.go`, `internal/hubapi/agents_twoway.go` (`POST /api/agents/sync`, `GET /api/agents/pending-pushes`, `POST /api/agents/push-ack`, `/api/admin/agents*`, read-only Core MCP tools plus write-scoped `backup_agent_workspace` for Dot), `internal/web/agents_handlers.go` (Flows 1A–4 including guided Connect Dot via MCP, `/mode`, `/conflicts/resolve`, `/push/preview`, `/push`), `internal/webviews/views_agents.go`, `desktop/internal/nativeui/` (instant offline cache + live `/agents` & `/agents/{slug}`), `internal/client/agents.go` (`mxtp agents`, opt-in daemon sync & dual-consent `allow_push = true` push worker with `replaced/agents/<slug>/` backups, skipping MCP-push-only `dot` workspaces) |
 | Routines (scheduled tasks backup) | `internal/core/routines/` (schema v1 `routine.toml` parser/formatter, slug derivation, backup-only 3-way reconciler, `StateStore` port), `internal/routines/` (`FileStateStore` under `<stateDir>/routines/`, read-only T3 `scheduled_tasks` SQLite collector), `internal/store/routines.go` |
 | Standalone passkey setup, outbound tunnels & relay | `internal/hub/init.go` (`mxtp hub init`), `internal/relay/tunnel.go`, `internal/relay/frame.go`, `internal/relay/relay.go` (`mxtp relay`) |
 | Public documentation site (`docs.mxtp.dev`, human HTML + agent `llms.txt` / `.md`) | `docs/content/`, `docs/build.mjs` (zero-dependency builder and `--check` drift verifier), `docs/verify.mjs`, `docs/assets/`, `docs/wrangler.jsonc`, `docs/public/` |
@@ -70,11 +70,11 @@ about which `internal/` packages exist or when any living doc names a path that 
   or when invoked via a `mixtape-hub` symlink), and the self-hostable relay (`mxtp relay`).
 - **Local Mixtape**: `mxtp ui`, a page `mxtp` serves for its own login on `127.0.0.1`
   and opens in the system browser. See "Local Mixtape" below and `documents/local-mixtape.md`.
-- **Mixtape desktop (`desktop/`)**: an optional two-process Go desktop app in its own
-  Go module (`desktop/go.mod`) — a pure-Go background daemon (`mixtape-desktop`, tray +
-  control socket + updater + IPC policy) that spawns a disposable WebView child
-  (`mixtape-desktop-ui`) only while a window is open, plus the optional Linux Polkit
-  passkey helper (`mixtape-passkey-helper`).
+- **Mixtape desktop (`desktop/`)**: an optional two-process Pure-Go desktop app in its own
+  Go module (`desktop/go.mod`) — an ultra-light resident daemon (`mixtape-desktop`, tray +
+  control socket + updater + IPC policy) that spawns a disposable Pure-Go Gio native UI child
+  (`mixtape-desktop-ui`) only while a window is open (zero WebKit, zero WKWebView, zero GTK3),
+  plus the optional Linux Polkit passkey helper (`mixtape-passkey-helper`).
 
 Clients store the hub's address at pairing time. No hostname appears in the code.
 
@@ -185,53 +185,46 @@ Design: `documents/local-mixtape.md`. Served by `mxtp ui` (`internal/client/ui/`
 
 ## Mixtape desktop
 Built in `desktop/` as an independent Go module (`desktop/go.mod`, `replace github.com/n0mahd/mixtape => ..`):
-- Two-process architecture: `desktop/cmd/mixtape-desktop` (pure-Go daemon: system tray,
-  single-instance `control.sock`, in-app self-updater, IPC origin/path policy, native
-  passkey bridge — zero `localui`, `internal/store`, `internal/webviews`, or WebKit imports,
-  tuned to `GOGC=25` / `GOMEMLIMIT=16 MiB`, deduplicated D-Bus/AppKit tray updates,
-  macOS `@autoreleasepool` + zero-capacity `NSURLCache`, and adaptive `15s` → `60s` idle
-  tray poller backoff, keeping idle RSS `<= 22 MiB`) spawns `desktop/cmd/mixtape-desktop-ui`
+- Two-process Pure-Go architecture: `desktop/cmd/mixtape-desktop` (resident `CGO_ENABLED=0`
+  Linux / AppKit macOS daemon: system tray, single-instance `control.sock`, in-app
+  self-updater, IPC origin/path policy, native passkey bridge — zero `internal/store`,
+  `internal/webviews`, `gioui.org`, or `desktop/internal/nativeui/` imports, tuned to
+  `GOGC=25` / `GOMEMLIMIT=16 MiB`, deduplicated D-Bus/AppKit tray updates, macOS
+  `@autoreleasepool` + zero-capacity `NSURLCache`, and adaptive `15s` → `60s` idle tray
+  poller backoff, keeping idle RSS `<= 22 MiB`) spawns `desktop/cmd/mixtape-desktop-ui`
   only while a window is open, so closed-to-tray background RSS stays minimal.
-- Zero-WebKit native passkey PIN modal (`desktop/internal/webview/prompt.go`,
-  `desktop/internal/webview/prompt_linux.go`, `desktop/internal/webview/prompt_darwin.go`,
-  `desktop/internal/webview/prompt_darwin.m`, `desktop/internal/webview/prompt_other.go`):
-  in `policy.ModePasskeyPrompt`, `mixtape-desktop-ui` renders a native GTK3 / AppKit PIN
-  dialog directly over the authenticated Unix-socket IPC (`passkey_prompt_info`,
-  `passkey_prompt_submit`, `passkey_prompt_cancel`) with zero WebKit subprocesses and no
-  loopback HTTP server.
-- Universal low-RAM engine & two-stage background hibernation (`desktop/internal/webview/`,
-  `desktop/cmd/mixtape-desktop-ui/`, `desktop/internal/localui/`): Linux WebKitGTK 4.1
-  injects overridable low-RAM/cross-GPU defaults (`WEBKIT_DISABLE_DMABUF_RENDERER=1`,
-  DFG/FTL JIT disabled, `MALLOC_ARENA_MAX=2`, glibc trim/mmap tunables), configures
-  per-process `WebKitMemoryPressureSettings` (`32 MiB` NetworkProcess / `96 MiB`
-  WebProcess), disables unused WebCore subsystems, and runs a rate-limited 12s
-  unresponsive-renderer watchdog; macOS `WKWebView` bounds `NSURLCache` (`4 MiB` RAM /
-  `16 MiB` disk), uses `nonPersistentDataStore` for onboarding/PIN windows, and purges only
-  memory/disk caches on idle; `ModeHub` windows run two-stage background hibernation
-  (Stage 1 Soft Idle at `MIXTAPE_IDLE_SECS=30` pausing `localui` polling and Hub
-  reachability probes, Stage 2 Deep Hibernation at `MIXTAPE_HIBERNATE_SECS=300` guarding
-  passkey/unsaved-form state before terminating the WebProcess or releasing `WKWebView` and
-  restoring URL + scroll position on wake), while `mixtape-desktop-ui` bounds its Go heap
-  (`GOGC=25`, `GOMEMLIMIT=16 MiB`), skips pre-allocating static gzip buffers via
-  `webviews.SetPrecompressAssets(false)`, bounds `localui` `ReadCache`, and enforces a 60s
-  IPC safety timeout in `desktop/internal/policy/` bridges (excluding passkey ceremonies).
-- Local-first browsing inside `mixtape-desktop-ui`: `desktop/internal/localui/` serves
-  read-only synced pages (`Home`, `Skills`, `Instructions`, `Memory`, `Hooks`, `MCP`,
-  `Agents`, `Artifacts`, `This machine`) directly from local synced files using shared
-  read-only builders in `internal/webviews/local_builders.go` and `internal/webviews/views_agents.go`, over dual loopback listeners
-  (`LocalOrigin` + sandboxed `ArtifactOrigin` on `127.0.0.1:0` with distinct 256-bit
-  capability bases), refreshing live via `EventLocalSynced` → `/ui/events` SSE and switching
-  in the same window to `HubOrigin` for live-only pages, edits, or `?live=1`.
+- Pure-Go Gio native Tactile Studio UI (`desktop/internal/nativeui/`, `gioui.org v0.10.3`,
+  zero WebKitGTK, zero `WKWebView`, zero GTK3, built with `-tags novulkan` on Linux):
+  consumes `DefaultTokens()` in `internal/core/ui/` directly as the single token source shared
+  with Web, renders all 14 surfaces (`Home`, `Board`, `Skills`, `Instructions`, `Memory`,
+  `Hooks`, `MCP` with write-only Secrets inputs, `Cookies`, `Machines`, `Agents`,
+  `Routines`, `Artifacts`, `Settings`, and native `This machine` at `/_desktop/this-machine`
+  plus unpaired onboarding) in one unified native window (`< 100 MiB` open PSS, exiting `0`
+  on close to immediately reclaim 100% of UI memory).
+- Instant frame-1 local cache + live Hub upgrade & unified passkey auth
+  (`desktop/internal/nativeui/cache.go`, `hubclient.go`, `session_store.go`, `app.go`):
+  Frame 1 loads instantaneously offline via `BuildLocalScreen` in `internal/ui/` using a byte-only
+  allowlisted `client.toml` parser (never copying `token` into a Go `string`) and read-only
+  `store.OpenArtifactMirrorReadOnly`, then upgrades seamlessly to live Hub `GET /api/ui/screen`
+  and `/ui/events` SSE with `0700`/`0600` symlink-refused session persistence. Signed-out
+  users sign in once with their passkey (`/auth/app/start` → `/auth/app/poll`); clicking
+  **Unlock editing** or triggering any `403 passkey_required` mutation opens the Tactile Studio
+  `UNLOCK MIXTAPE` modal (`/auth/app/confirm/start` → `/auth/app/confirm/poll`) and retries
+  the pending action automatically. External artifact/preview links open in the OS browser
+  after strict `http://`/`https://` validation.
+- Zero-WebKit, zero-GTK3 native passkey PIN modal (`desktop/internal/nativeui/passkey_prompt.go`,
+  `passkey_prompt_widget.go`, `passkey_prompt_gio.go`, `prompt_darwin.go`, `prompt_darwin.m`):
+  in `policy.ModePasskeyPrompt`, `mixtape-desktop-ui` renders a native Gio Tactile Studio PIN
+  dialog on Linux and a native AppKit `NSPanel` (`NSSecureTextField`) on macOS directly over
+  authenticated Unix-socket IPC (`passkey_prompt_info`, `passkey_prompt_submit`,
+  `passkey_prompt_cancel`) with wiped `[]byte` PIN buffers.
 - Optional Linux root-isolated Polkit Fingerprint/Touch ID helper
   (`desktop/cmd/mixtape-passkey-helper`, installed via `desktop/linux/install-passkey-helper.sh`
   and `desktop/linux/dev.mxtp.passkey.policy`).
-- Strict dual-origin IPC policy (`desktop/internal/policy/`, `desktop/internal/policy/local_bridge.js`):
-  separate 256-bit nonces (`BridgeNonce` for `HubOrigin`, `LocalBridgeNonce` for
-  write-once-registered `LocalOrigin`); `/_desktop/this-machine` IPCs run only on the exact
-  paired hub or registered local origin and path; passkey ceremonies stay locked to
-  `HubOrigin`; untrusted artifact/preview paths (`/a/`, `/s/`, `/board/preview/`) and
-  `ArtifactOrigin` receive zero Desktop IPC capabilities and enforce `RESPONSE`-stage
-  main-frame walls on Linux and macOS.
+- Fail-closed mode & origin IPC policy (`desktop/internal/policy/`, `desktop/internal/ipc/`):
+  per-child 256-bit bearer token delivered exclusively via inherited pipe fd 3 (never argv/env),
+  kernel peer UID check (`SO_PEERCRED`/`LOCAL_PEERCRED`), and strict path/mode confinement
+  refusing untrusted artifact/preview paths (`/a/`, `/s/`, `/board/preview/`).
 - Icons and packaging assets live in `desktop/icons/` and `desktop/linux/`.
 
 ## Supply chain

@@ -3,6 +3,7 @@ package nativeui
 import (
 	"image"
 	"image/color"
+	"strconv"
 	"strings"
 
 	"gioui.org/layout"
@@ -11,6 +12,8 @@ import (
 	"gioui.org/op/paint"
 	"gioui.org/unit"
 	"gioui.org/widget"
+
+	coreui "github.com/n0mahd/mixtape/internal/core/ui"
 )
 
 // NavSection identifies a destination in the Tactile Studio left rail.
@@ -79,13 +82,13 @@ type ChromeCallbacks struct {
 // DefaultNavItems returns the canonical Mixtape left rail section list.
 func DefaultNavItems(boardNeedsYou, skills, instructions, memory, hooks, mcp, machines int) []NavItem {
 	items := []NavItem{
-		{ID: NavBoard, Label: "Board", Stripe: BrandStripes[4], Badge: itoaPos(boardNeedsYou), BadgeTone: BadgeWarn},
-		{ID: NavSkills, Label: "Skills", Stripe: BrandStripes[0], Badge: itoaPos(skills), BadgeTone: BadgeNeutral},
-		{ID: NavInstructions, Label: "Instructions", Stripe: BrandStripes[1], Badge: itoaPos(instructions), BadgeTone: BadgeNeutral},
-		{ID: NavMemory, Label: "Memory", Stripe: BrandStripes[2], Badge: itoaPos(memory), BadgeTone: BadgeNeutral},
-		{ID: NavHooks, Label: "Hooks", Stripe: BrandStripes[3], Badge: itoaPos(hooks), BadgeTone: BadgeNeutral},
-		{ID: NavMCP, Label: "MCP", Stripe: BrandStripes[4], Badge: itoaPos(mcp), BadgeTone: BadgeNeutral},
-		{ID: NavMachines, Label: "Machines", Icon: IconMachines, Badge: itoaPos(machines), BadgeTone: BadgeNeutral, Divider: true},
+		{ID: NavBoard, Label: "Board", Stripe: BrandStripes[4], Badge: posCountStr(boardNeedsYou), BadgeTone: BadgeWarn},
+		{ID: NavSkills, Label: "Skills", Stripe: BrandStripes[0], Badge: posCountStr(skills), BadgeTone: BadgeNeutral},
+		{ID: NavInstructions, Label: "Instructions", Stripe: BrandStripes[1], Badge: posCountStr(instructions), BadgeTone: BadgeNeutral},
+		{ID: NavMemory, Label: "Memory", Stripe: BrandStripes[2], Badge: posCountStr(memory), BadgeTone: BadgeNeutral},
+		{ID: NavHooks, Label: "Hooks", Stripe: BrandStripes[3], Badge: posCountStr(hooks), BadgeTone: BadgeNeutral},
+		{ID: NavMCP, Label: "MCP", Stripe: BrandStripes[4], Badge: posCountStr(mcp), BadgeTone: BadgeNeutral},
+		{ID: NavMachines, Label: "Machines", Icon: IconMachines, Badge: posCountStr(machines), BadgeTone: BadgeNeutral, Divider: true},
 		{ID: NavAgents, Label: "Agents", Icon: IconAgents},
 		{ID: NavRoutines, Label: "Routines", Icon: IconRoutines},
 		{ID: NavArtifacts, Label: "Artifacts", Icon: IconArtifacts},
@@ -94,19 +97,79 @@ func DefaultNavItems(boardNeedsYou, skills, instructions, memory, hooks, mcp, ma
 	return items
 }
 
-func itoaPos(n int) string {
+// NavItemsFromShell converts a shared coreui.Shell navigation list into Tactile Studio rail keys,
+// always appending the native "This machine" entry at the end of the secondary section.
+func NavItemsFromShell(shell coreui.Shell) []NavItem {
+	var items []NavItem
+	sawSecondary := false
+	for _, n := range shell.Nav {
+		if n.ID == "home" || n.ID == "settings" || n.ID == "this-machine" {
+			continue
+		}
+		sec := NavSection(n.ID)
+		divider := false
+		if n.Group == coreui.NavGroupSecondary && !sawSecondary {
+			sawSecondary = true
+			divider = len(items) > 0
+		}
+		items = append(items, NavItem{
+			ID:        sec,
+			Label:     n.Label,
+			Stripe:    StripeColor(n.Stripe),
+			Icon:      iconForNavID(n.ID),
+			Badge:     posCountStr(n.Count),
+			BadgeTone: badgeToneFromCore(n.BadgeTone),
+			Divider:   divider,
+		})
+	}
+	items = append(items, NavItem{
+		ID:      NavThisMachine,
+		Label:   "This machine",
+		Icon:    IconThisMachine,
+		Divider: !sawSecondary && len(items) > 0,
+	})
+	return items
+}
+
+func iconForNavID(id string) IconKind {
+	switch id {
+	case "machines":
+		return IconMachines
+	case "agents":
+		return IconAgents
+	case "routines":
+		return IconRoutines
+	case "artifacts":
+		return IconArtifacts
+	case "this-machine":
+		return IconThisMachine
+	case "settings":
+		return IconSettings
+	default:
+		return IconNone
+	}
+}
+
+func badgeToneFromCore(t coreui.Tone) BadgeTone {
+	switch t {
+	case coreui.ToneAccent:
+		return BadgeAccent
+	case coreui.ToneWarn:
+		return BadgeWarn
+	case coreui.ToneLive:
+		return BadgeSuccess
+	case coreui.ToneProblem:
+		return BadgeProblem
+	default:
+		return BadgeNeutral
+	}
+}
+
+func posCountStr(n int) string {
 	if n <= 0 {
 		return ""
 	}
-	const digits = "0123456789"
-	var buf [12]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = digits[n%10]
-		n /= 10
-	}
-	return string(buf[i:])
+	return strconv.Itoa(n)
 }
 
 func (cs *ChromeState) clickFor(id NavSection) *widget.Clickable {
@@ -176,7 +239,7 @@ func layoutRail(
 	items []NavItem,
 	cb ChromeCallbacks,
 ) layout.Dimensions {
-	railW := gtx.Dp(unit.Dp(204))
+	railW := gtx.Dp(unit.Dp(SharedLayoutTokens().RailWidth))
 	railH := gtx.Constraints.Max.Y
 	gtx.Constraints.Min = image.Pt(railW, railH)
 	gtx.Constraints.Max = image.Pt(railW, railH)

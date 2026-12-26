@@ -1,15 +1,15 @@
 //go:build unix
 
-// Command mixtape-desktop-ui is the on-demand native WebView child process spawned by
-// mixtape-desktop. It reads its ephemeral 256-bit IPC bearer token exclusively from an
-// inherited pipe file descriptor (never argv or env), subscribes to live daemon control
-// events (navigate, focus, reload, update status push, main events, close), and exits 0
-// on window close so the OS kernel immediately reclaims 100% of WebKit / WKWebView memory.
+// Command mixtape-desktop-ui is the on-demand Pure-Go Gio native window process
+// spawned by mixtape-desktop. It reads its ephemeral 256-bit IPC bearer token
+// exclusively from an inherited pipe file descriptor (never argv or env), renders
+// all 14 Mixtape surfaces natively via Tactile Studio Gio (zero WebKit, zero GTK3,
+// zero WKWebView), subscribes to live daemon control events, and exits 0 on window
+// close so the OS kernel immediately reclaims 100% of UI memory.
 package main
 
 import (
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -21,15 +21,13 @@ import (
 	"sync"
 
 	"github.com/n0mahd/mixtape/desktop/internal/ipc"
-	"github.com/n0mahd/mixtape/desktop/internal/localui"
+	"github.com/n0mahd/mixtape/desktop/internal/nativeui"
 	"github.com/n0mahd/mixtape/desktop/internal/policy"
-	"github.com/n0mahd/mixtape/desktop/internal/webview"
-	"github.com/n0mahd/mixtape/internal/webviews"
 )
 
 func init() {
-	// Lock the main goroutine to OS thread 0 so macOS AppKit / Cocoa run loop always
-	// executes on the primary OS thread (matching mixtape-desktop).
+	// Lock the main goroutine to OS thread 0 so macOS AppKit / Cocoa run loop and
+	// Gio's native window loop execute on the primary OS thread.
 	runtime.LockOSThread()
 }
 
@@ -38,11 +36,9 @@ func main() {
 }
 
 func run() int {
-	// Keep the disposable Go UI helper's heap tightly bounded and skip pre-allocating
-	// gzip copies of embedded static assets for loopback-only local serving.
+	// Keep the disposable Pure-Go Gio UI process heap tightly bounded.
 	debug.SetGCPercent(25)
-	debug.SetMemoryLimit(16 << 20)
-	webviews.SetPrecompressAssets(false)
+	debug.SetMemoryLimit(48 << 20)
 
 	fdNum := flag.Uint("bootstrap-fd", 3, "inherited pipe file descriptor carrying bootstrap JSON")
 	flag.Parse()
@@ -61,195 +57,22 @@ func run() int {
 		return runNativePasskeyPrompt(cfg, client)
 	}
 
-	bridgeNonce, err := ipc.GenerateToken()
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "mixtape-desktop-ui: generate bridge nonce: %v\n", err)
-		return 2
-	}
-
-	var (
-		localSrv         *localui.Server
-		localBridgeNonce string
-		localOrigin      string
-		localBase        string
-		artifactOrigin   string
-		artifactBase     string
-		localInitScript  string
-		reach            *hubReachability
-	)
-
-	if mode == policy.ModeHub && strings.TrimSpace(cfg.Home) != "" {
-		srv, lErr := localui.New(localui.Config{
-			Home:          cfg.Home,
-			InitialOnline: false,
-		})
-		if lErr != nil {
-			fmt.Fprintf(os.Stderr, "mixtape-desktop-ui: start localui failed (falling back to hub): %v\n", lErr)
-		} else {
-			nonce, nErr := ipc.GenerateToken()
-			if nErr != nil {
-				if closeErr := srv.Close(); closeErr != nil {
-					_ = closeErr
-				}
-				fmt.Fprintf(os.Stderr, "mixtape-desktop-ui: generate local bridge nonce: %v\n", nErr)
-				return 2
-			}
-			if subtle.ConstantTimeCompare([]byte(nonce), []byte(bridgeNonce)) == 1 {
-				if closeErr := srv.Close(); closeErr != nil {
-					_ = closeErr
-				}
-				fmt.Fprintf(os.Stderr, "mixtape-desktop-ui: duplicate bridge nonce\n")
-				return 2
-			}
-			regErr := client.RegisterLocalOrigin(ipc.LocalOriginRegistration{
-				LocalOrigin:    srv.LocalOrigin(),
-				LocalBase:      srv.LocalBase(),
-				ArtifactOrigin: srv.ArtifactOrigin(),
-				ArtifactBase:   srv.ArtifactBase(),
-			})
-			if regErr != nil {
-				if closeErr := srv.Close(); closeErr != nil {
-					_ = closeErr
-				}
-				fmt.Fprintf(os.Stderr, "mixtape-desktop-ui: register local origin failed (falling back to hub): %v\n", regErr)
-			} else {
-				localSrv = srv
-				defer func() {
-					if closeErr := localSrv.Close(); closeErr != nil {
-						_ = closeErr
-					}
-				}()
-				localBridgeNonce = nonce
-				localOrigin = srv.LocalOrigin()
-				localBase = srv.LocalBase()
-				artifactOrigin = srv.ArtifactOrigin()
-				artifactBase = srv.ArtifactBase()
-				localInitScript = policy.BuildLocalInitScript(localOrigin, localBase, cfg.HubOrigin, localBridgeNonce)
-				reach = newHubReachability(cfg.HubOrigin, localSrv)
-			}
-		}
-	}
-
-	var initScript string
-	var ua string
-	switch mode {
-	case policy.ModeHub:
-		initScript = policy.BuildInitScriptWithLocal(cfg.HubOrigin, cfg.BackendName, cfg.CredentialBackend, bridgeNonce, localSrv != nil)
-		ua = policy.UserAgent(cfg.ClientID)
-	case policy.ModeMain, policy.ModePasskeyPrompt:
-		initScript = policy.BuildMainInitScript(cfg.MainOrigin, bridgeNonce)
-		ua = policy.UserAgent("")
-	}
-
-	ctrl := &uiController{
-		mode:        mode,
-		hubOrigin:   cfg.HubOrigin,
-		mainOrigin:  cfg.MainOrigin,
-		localOrigin: localOrigin,
-		localBase:   localBase,
-		localSrv:    localSrv,
-		reach:       reach,
-		navigate:    webview.Navigate,
-		focus:       webview.Focus,
-		reload:      webview.Reload,
-		eval:        webview.Eval,
-		closeWin:    webview.Close,
-	}
-
-	subCtx, subCancel := context.WithCancel(context.Background())
-	var subWG sync.WaitGroup
-	defer func() {
-		subCancel()
-		subWG.Wait()
-	}()
-
-	if reach != nil {
-		subWG.Add(1)
-		go func() {
-			defer subWG.Done()
-			reach.Start(subCtx)
-		}()
-	}
-
-	subWG.Add(1)
-	go func() {
-		defer subWG.Done()
-		if subErr := client.Subscribe(subCtx, ctrl.handleControlEvent); subErr != nil {
-			_ = subErr
-		}
-	}()
-
-	title := cfg.Title
-	if title == "" {
-		title = "Mixtape"
-	}
-	width := cfg.Width
-	if width <= 0 {
-		width = policy.DefaultWindowWidth
-	}
-	height := cfg.Height
-	if height <= 0 {
-		height = policy.DefaultWindowHeight
-	}
-	minWidth := cfg.MinWidth
-	if minWidth <= 0 {
-		minWidth = policy.MinWindowWidth
-	}
-	minHeight := cfg.MinHeight
-	if minHeight <= 0 {
-		minHeight = policy.MinWindowHeight
-	}
-
-	initialURL := chooseInitialURL(cfg, localOrigin, localBase)
-
-	err = webview.Run(webview.Config{
-		Title:            title,
-		WindowMode:       mode,
-		HubOrigin:        cfg.HubOrigin,
-		MainOrigin:       cfg.MainOrigin,
-		LocalOrigin:      localOrigin,
-		LocalBase:        localBase,
-		ArtifactOrigin:   artifactOrigin,
-		ArtifactBase:     artifactBase,
-		InitialURL:       initialURL,
-		UserAgent:        ua,
-		InitScript:       initScript,
-		LocalInitScript:  localInitScript,
-		BridgeNonce:      bridgeNonce,
-		LocalBridgeNonce: localBridgeNonce,
-		Width:            width,
-		Height:           height,
-		MinWidth:         minWidth,
-		MinHeight:        minHeight,
-		NonResizable:     cfg.NonResizable,
-		AlwaysOnTop:      cfg.AlwaysOnTop,
-		DarkMode:         cfg.DarkMode,
-		AutoCloseTestMS:  cfg.AutoCloseTestMS,
-		CookieDir:        cfg.CookieDir,
-		OnWindowIdle: func(idle bool) {
-			if localSrv != nil {
-				localSrv.SetWindowIdle(idle)
-			}
-			if reach != nil {
-				reach.SetWindowIdle(idle)
-			}
-		},
-		OnIPC: func(method, nativeURL string, params json.RawMessage) (any, error) {
-			if res, handled, hErr := ctrl.handleLocalIPC(method, params); handled {
-				return res, hErr
-			}
-			resp, callErr := client.Call(method, nativeURL, params)
-			if callErr != nil {
-				return nil, callErr
-			}
-			var decoded any
-			if len(resp.Result) > 0 {
-				if uerr := json.Unmarshal(resp.Result, &decoded); uerr != nil {
-					return nil, uerr
-				}
-			}
-			return decoded, nil
-		},
+	err = nativeui.Run(nativeui.RunConfig{
+		Title:           cfg.Title,
+		WindowMode:      mode,
+		HubOrigin:       cfg.HubOrigin,
+		MainOrigin:      cfg.MainOrigin,
+		InitialRoute:    cfg.InitialURL,
+		Home:            cfg.Home,
+		ClientID:        cfg.ClientID,
+		CookieDir:       cfg.CookieDir,
+		Width:           cfg.Width,
+		Height:          cfg.Height,
+		MinWidth:        cfg.MinWidth,
+		MinHeight:       cfg.MinHeight,
+		DarkMode:        cfg.DarkMode,
+		AutoCloseTestMS: cfg.AutoCloseTestMS,
+		IPC:             client,
 	})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "mixtape-desktop-ui: %v\n", err)
@@ -334,9 +157,9 @@ func runNativePasskeyPrompt(cfg ipc.Bootstrap, client *ipc.Client) int {
 		if subErr := client.Subscribe(subCtx, func(ev ipc.ControlEvent) {
 			switch ev.Kind {
 			case ipc.EventFocus:
-				webview.FocusPasskeyPrompt()
+				nativeui.FocusPasskeyPrompt()
 			case ipc.EventClose:
-				webview.ClosePasskeyPrompt()
+				nativeui.ClosePasskeyPrompt()
 			case ipc.EventNavigate, ipc.EventReload, ipc.EventEvalUpdate, ipc.EventMainEvent, ipc.EventLocalSynced:
 				// Native passkey prompt handles only focus and close control events.
 			}
@@ -345,7 +168,7 @@ func runNativePasskeyPrompt(cfg ipc.Bootstrap, client *ipc.Client) int {
 		}
 	}()
 
-	err := webview.RunPasskeyPrompt(webview.PasskeyPromptConfig{
+	err := nativeui.RunPasskeyPrompt(nativeui.PasskeyPromptConfig{
 		Title:           cfg.Title,
 		Width:           cfg.Width,
 		Height:          cfg.Height,
@@ -355,15 +178,15 @@ func runNativePasskeyPrompt(cfg ipc.Bootstrap, client *ipc.Client) int {
 		AlwaysOnTop:     cfg.AlwaysOnTop,
 		DarkMode:        cfg.DarkMode,
 		AutoCloseTestMS: cfg.AutoCloseTestMS,
-		FetchInfo: func() (webview.PasskeyPromptInfo, error) {
+		FetchInfo: func() (nativeui.PasskeyPromptInfo, error) {
 			resp, callErr := client.Call("passkey_prompt_info", promptPageURL, nil)
 			if callErr != nil {
-				return webview.PasskeyPromptInfo{}, callErr
+				return nativeui.PasskeyPromptInfo{}, callErr
 			}
-			var info webview.PasskeyPromptInfo
+			var info nativeui.PasskeyPromptInfo
 			if len(resp.Result) > 0 {
 				if uErr := json.Unmarshal(resp.Result, &info); uErr != nil {
-					return webview.PasskeyPromptInfo{}, uErr
+					return nativeui.PasskeyPromptInfo{}, uErr
 				}
 			}
 			return info, nil

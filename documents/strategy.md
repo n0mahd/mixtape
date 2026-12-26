@@ -116,14 +116,15 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   backups under `~/.local/state/mixtape-client/replaced/agents/<slug>/` (`internal/core/agents/`,
   `internal/hubapi/agents_twoway.go`, `internal/web/agents_handlers.go`,
   `internal/client/agents.go`).
-- Mixtape Desktop opens read-only synced pages locally from disk (`desktop/internal/localui/`
-  inside disposable `mixtape-desktop-ui`, switching seamlessly in one window to `HubOrigin`
-  for live-only pages and edits): resident `mixtape-desktop` stays pure-Go static
-  (`<= 22 MiB` idle RSS on Linux, zero `localui`/`internal/store`/`internal/webviews`/WebKit
-  imports), `localui` never reads or copies `client.toml`'s `token` into a Go `string`, and
-  mirrored artifacts run only on a separate loopback `ArtifactOrigin` with
-  `Content-Security-Policy: sandbox` (without `allow-same-origin`) and `RESPONSE`-stage
-  main-frame walls.
+- Mixtape Desktop renders all 14 surfaces natively in Pure-Go Gio (`desktop/internal/nativeui/`,
+  sharing `internal/core/ui/` design tokens and `internal/ui/` screen builders with Web —
+  zero WebKitGTK, zero `WKWebView`, zero GTK3): resident `mixtape-desktop` stays pure-Go
+  static (`<= 22 MiB` idle RSS on Linux, zero `internal/store`/`internal/webviews`/`gioui`/
+  `nativeui` imports), disposable `mixtape-desktop-ui` stays `< 100 MiB` PSS while open and
+  exits completely on window close, Frame 1 loads instantaneously offline via a byte-only
+  allowlisted `client.toml` parser that never copies `token` into a Go `string`, and unified
+  passkey auth signs in once and unlocks edits via `/api/ui/action` without any Local-vs-Live
+  origin split.
 
 ## Direction
 Build order: (1) read-only hub, (2) editing, (3) client service and local app, (4) MCP
