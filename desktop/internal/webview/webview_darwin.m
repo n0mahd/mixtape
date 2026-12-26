@@ -2,6 +2,7 @@
 
 #import <Cocoa/Cocoa.h>
 #import <WebKit/WebKit.h>
+#include <stdint.h>
 #include <stdlib.h>
 
 extern void  goWebViewOnIPC(char *msgJSON, char *webViewURI, char *frameURI);
@@ -9,7 +10,8 @@ extern int   goWebViewDecideNavigation(char *uri, int isNewWindow);
 extern int   goWebViewDecideMainFrameResponse(char *uri);
 extern void  goWebViewLoadFinished(char *nativeURI);
 extern void  goWebViewOnWindowIdle(int idle);
-extern int   goWebViewParseHibernateCheck(char *jsonStr, char **outURL, int *outScrollX, int *outScrollY);
+extern int   goWebViewIsAllowedRestoreURL(char *uri);
+extern int   goWebViewParseHibernateCheck(char *jsonStr, char *nativeURL, char *lastValidURL, char **outURL, int *outScrollX, int *outScrollY);
 extern void  goWebViewFreeOSMemory(void);
 extern char *goWebViewBuildLoadFailedHTML(char *failingURI, char *errMsg);
 extern char *goWebViewBuildTerminatedHTML(char *currentURI, int reason);
@@ -19,7 +21,7 @@ extern char *goWebViewBuildTerminatedHTML(char *currentURI, int reason);
 @property (strong) WKWebView *webView;
 @property (copy) NSString *lastValidURL;
 @property (copy) NSString *userAgent;
-@property (copy) NSString *initScript;
+@property (copy) NSString *hubInitScript;
 @property (copy) NSString *localInitScript;
 @property (copy) NSString *softIdleEnterJS;
 @property (copy) NSString *softIdleExitJS;
@@ -28,10 +30,11 @@ extern char *goWebViewBuildTerminatedHTML(char *currentURI, int reason);
 @property (assign) int idleSecs;
 @property (assign) int hibernateSecs;
 @property (assign) BOOL lastOccluded;
-@property (assign) BOOL initialLoadDone;
+@property (assign) BOOL firstLoadDone;
 @property (assign) BOOL softIdle;
 @property (assign) BOOL hibernated;
 @property (assign) BOOL hibernatePending;
+@property (assign) uint64_t hibernateCheckGen;
 @property (strong) NSTimer *idleTimer;
 @property (strong) NSTimer *hibernateTimer;
 @property (copy) NSString *hibernatedURL;
@@ -71,6 +74,11 @@ static void mixtape_activate_app(void) {
     }
 }
 
+- (void)cancelPendingHibernateCheck {
+    self.hibernatePending = NO;
+    self.hibernateCheckGen += 1;
+}
+
 - (void)purgeWebKitCaches {
     [[NSURLCache sharedURLCache] removeAllCachedResponses];
     if (self.isEphemeral) {
@@ -96,8 +104,8 @@ static void mixtape_activate_app(void) {
     }
 
     WKUserContentController *ucc = [[WKUserContentController alloc] init];
-    if (self.initScript.length > 0) {
-        WKUserScript *script = [[WKUserScript alloc] initWithSource:self.initScript
+    if (self.hubInitScript.length > 0) {
+        WKUserScript *script = [[WKUserScript alloc] initWithSource:self.hubInitScript
                                                       injectionTime:WKUserScriptInjectionTimeAtDocumentStart
                                                    forMainFrameOnly:YES];
         [ucc addUserScript:script];
@@ -148,7 +156,7 @@ static void mixtape_activate_app(void) {
 
 - (void)wakeFromHibernationWithURL:(NSString *)overrideURL {
     [self cancelBackgroundTimers];
-    self.hibernatePending = NO;
+    [self cancelPendingHibernateCheck];
     self.hibernated = NO;
     if (self.softIdle) {
         self.softIdle = NO;
@@ -162,8 +170,15 @@ static void mixtape_activate_app(void) {
         self.hibernatedScrollX = 0;
         self.hibernatedScrollY = 0;
     } else {
-        targetURL = self.hibernatedURL.length > 0 ? self.hibernatedURL : self.lastValidURL;
-        self.pendingScrollRestore = (self.hibernatedScrollX > 0 || self.hibernatedScrollY > 0);
+        NSString *candidate = self.hibernatedURL.length > 0 ? self.hibernatedURL : self.lastValidURL;
+        if (candidate.length > 0 && goWebViewIsAllowedRestoreURL((char *)[candidate UTF8String]) == 1) {
+            targetURL = candidate;
+            self.pendingScrollRestore = (self.hibernatedScrollX > 0 || self.hibernatedScrollY > 0);
+        } else {
+            self.pendingScrollRestore = NO;
+            self.hibernatedScrollX = 0;
+            self.hibernatedScrollY = 0;
+        }
     }
     self.hibernatedURL = nil;
 
@@ -175,7 +190,9 @@ static void mixtape_activate_app(void) {
     if (self.webView != nil && targetURL.length > 0) {
         NSURL *url = [NSURL URLWithString:targetURL];
         if (url != nil) {
-            self.lastValidURL = targetURL;
+            if (goWebViewIsAllowedRestoreURL((char *)[targetURL UTF8String]) == 1) {
+                self.lastValidURL = targetURL;
+            }
             [self.webView loadRequest:[NSURLRequest requestWithURL:url]];
         }
     }
@@ -195,7 +212,7 @@ static void mixtape_activate_app(void) {
     }
     if ([self isWindowFocusedAndVisible]) {
         [self cancelBackgroundTimers];
-        self.hibernatePending = NO;
+        [self cancelPendingHibernateCheck];
         if (self.hibernated || self.webView == nil) {
             [self wakeFromHibernationWithURL:nil];
         } else if (self.softIdle) {
@@ -204,7 +221,7 @@ static void mixtape_activate_app(void) {
         return;
     }
 
-    if (self.hibernated || !self.initialLoadDone) {
+    if (self.hibernated || !self.firstLoadDone) {
         return;
     }
     if (self.idleSecs > 0 && !self.softIdle && self.idleTimer == nil) {
@@ -260,6 +277,7 @@ static void mixtape_activate_app(void) {
         return;
     }
     self.hibernatePending = YES;
+    uint64_t reqGen = ++self.hibernateCheckGen;
     WKWebView *targetWV = self.webView;
     __weak MixtapeWebViewHost *weakSelf = self;
     [targetWV evaluateJavaScript:self.hibernateCheckJS completionHandler:^(id result, NSError *error) {
@@ -267,9 +285,12 @@ static void mixtape_activate_app(void) {
         if (strongSelf == nil) {
             return;
         }
-        if (!strongSelf.hibernatePending || strongSelf.window == nil || strongSelf.webView != targetWV ||
+        if (reqGen != strongSelf.hibernateCheckGen || !strongSelf.hibernatePending ||
+            strongSelf.window == nil || strongSelf.webView != targetWV ||
             strongSelf.hibernated || [strongSelf isWindowFocusedAndVisible]) {
-            strongSelf.hibernatePending = NO;
+            if (reqGen == strongSelf.hibernateCheckGen) {
+                strongSelf.hibernatePending = NO;
+            }
             return;
         }
         strongSelf.hibernatePending = NO;
@@ -280,11 +301,20 @@ static void mixtape_activate_app(void) {
         }
 
         NSString *jsonStr = (NSString *)result;
+        NSString *nativeURI = targetWV.URL.absoluteString ?: @"";
+        NSString *lastValid = strongSelf.lastValidURL ?: @"";
         char *parsedURL = NULL;
         int scrollX = 0;
         int scrollY = 0;
-        int allowHibernate = goWebViewParseHibernateCheck((char *)[jsonStr UTF8String], &parsedURL, &scrollX, &scrollY);
-        if (!allowHibernate) {
+        int allowHibernate = goWebViewParseHibernateCheck(
+            (char *)[jsonStr UTF8String],
+            (char *)[nativeURI UTF8String],
+            (char *)[lastValid UTF8String],
+            &parsedURL,
+            &scrollX,
+            &scrollY
+        );
+        if (!allowHibernate || parsedURL == NULL || parsedURL[0] == '\0') {
             if (parsedURL != NULL) {
                 free(parsedURL);
             }
@@ -292,19 +322,8 @@ static void mixtape_activate_app(void) {
             return;
         }
 
-        NSString *savedURL = nil;
-        if (parsedURL != NULL) {
-            savedURL = [NSString stringWithUTF8String:parsedURL];
-            free(parsedURL);
-        }
-        if (savedURL.length == 0) {
-            NSString *cur = targetWV.URL.absoluteString;
-            if (cur.length > 0 && ![targetWV.URL.scheme.lowercaseString isEqualToString:@"about"]) {
-                savedURL = cur;
-            } else {
-                savedURL = strongSelf.lastValidURL;
-            }
-        }
+        NSString *savedURL = [NSString stringWithUTF8String:parsedURL];
+        free(parsedURL);
         if (savedURL.length == 0) {
             [strongSelf rescheduleHibernateTimerIfBackground];
             return;
@@ -370,6 +389,7 @@ static void mixtape_activate_app(void) {
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
     [self cancelBackgroundTimers];
+    [self cancelPendingHibernateCheck];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [self releaseWebViewCleanly];
     self.window = nil;
@@ -466,7 +486,7 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
     }
     NSString *uri = webView.URL.absoluteString ?: @"";
     BOOL isAbout = (webView.URL == nil || [webView.URL.scheme.lowercaseString isEqualToString:@"about"]);
-    if (!isAbout) {
+    if (!isAbout && goWebViewIsAllowedRestoreURL((char *)[uri UTF8String]) == 1) {
         self.lastValidURL = uri;
     }
     if (self.pendingScrollRestore) {
@@ -480,8 +500,8 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
         self.hibernatedScrollY = 0;
     }
     goWebViewLoadFinished((char *)[uri UTF8String]);
-    if (!self.initialLoadDone) {
-        self.initialLoadDone = YES;
+    if (!self.firstLoadDone) {
+        self.firstLoadDone = YES;
         [self updateBackgroundTimers];
     }
 }
@@ -553,88 +573,108 @@ didFailNavigation:(WKNavigation *)navigation
 
 void mixtape_eval_js(const char *jsUTF8) {
     if (jsUTF8 == NULL) return;
-    NSString *script = [NSString stringWithUTF8String:jsUTF8];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (g_host != nil && !g_host.hibernated && g_host.webView != nil && script != nil) {
-            [g_host.webView evaluateJavaScript:script completionHandler:nil];
-        }
-    });
+    @autoreleasepool {
+        NSString *script = [NSString stringWithUTF8String:jsUTF8];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (g_host != nil && !g_host.hibernated && g_host.webView != nil && script != nil) {
+                [g_host.webView evaluateJavaScript:script completionHandler:nil];
+            }
+        });
+    }
 }
 
 void mixtape_navigate(const char *urlUTF8) {
     if (urlUTF8 == NULL) return;
-    NSString *urlStr = [NSString stringWithUTF8String:urlUTF8];
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (g_host == nil) {
-            return;
-        }
-        if (g_host.hibernated || g_host.webView == nil) {
-            [g_host wakeFromHibernationWithURL:urlStr];
-        } else if (urlStr != nil) {
-            NSURL *url = [NSURL URLWithString:urlStr];
-            if (url != nil) {
-                [g_host.webView loadRequest:[NSURLRequest requestWithURL:url]];
+    @autoreleasepool {
+        NSString *urlStr = [NSString stringWithUTF8String:urlUTF8];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (g_host == nil) {
+                return;
             }
-        }
-        if (g_host.window != nil) {
-            [g_host.window deminiaturize:nil];
-            [g_host.window makeKeyAndOrderFront:nil];
-            mixtape_activate_app();
-        }
-    });
+            if (g_host.hibernated || g_host.webView == nil) {
+                [g_host wakeFromHibernationWithURL:urlStr];
+            } else {
+                [g_host cancelBackgroundTimers];
+                [g_host cancelPendingHibernateCheck];
+                [g_host exitSoftIdle];
+                if (urlStr != nil) {
+                    NSURL *url = [NSURL URLWithString:urlStr];
+                    if (url != nil) {
+                        [g_host.webView loadRequest:[NSURLRequest requestWithURL:url]];
+                    }
+                }
+            }
+            if (g_host.window != nil) {
+                [g_host.window deminiaturize:nil];
+                [g_host.window makeKeyAndOrderFront:nil];
+                mixtape_activate_app();
+            }
+        });
+    }
 }
 
 void mixtape_focus(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (g_host == nil) {
-            return;
-        }
-        if (g_host.hibernated || g_host.webView == nil) {
-            [g_host wakeFromHibernationWithURL:nil];
-        } else if (g_host.softIdle) {
-            [g_host exitSoftIdle];
-        }
-        if (g_host.window != nil) {
-            [g_host.window deminiaturize:nil];
-            [g_host.window makeKeyAndOrderFront:nil];
-            mixtape_activate_app();
-        }
-    });
+    @autoreleasepool {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (g_host == nil) {
+                return;
+            }
+            if (g_host.hibernated || g_host.webView == nil) {
+                [g_host wakeFromHibernationWithURL:nil];
+            } else {
+                [g_host cancelBackgroundTimers];
+                [g_host cancelPendingHibernateCheck];
+                [g_host exitSoftIdle];
+            }
+            if (g_host.window != nil) {
+                [g_host.window deminiaturize:nil];
+                [g_host.window makeKeyAndOrderFront:nil];
+                mixtape_activate_app();
+            }
+        });
+    }
 }
 
 void mixtape_reload(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (g_host == nil) {
-            return;
-        }
-        if (g_host.hibernated || g_host.webView == nil) {
-            [g_host wakeFromHibernationWithURL:nil];
-        } else {
-            NSURL *cur = g_host.webView.URL;
-            if ((cur == nil || [cur.scheme.lowercaseString isEqualToString:@"about"]) && g_host.lastValidURL.length > 0) {
-                NSURL *retryURL = [NSURL URLWithString:g_host.lastValidURL];
-                if (retryURL != nil) {
-                    [g_host.webView loadRequest:[NSURLRequest requestWithURL:retryURL]];
-                }
-            } else {
-                [g_host.webView reload];
+    @autoreleasepool {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (g_host == nil) {
+                return;
             }
-        }
-        if (g_host.window != nil) {
-            [g_host.window deminiaturize:nil];
-            [g_host.window makeKeyAndOrderFront:nil];
-            mixtape_activate_app();
-        }
-    });
+            if (g_host.hibernated || g_host.webView == nil) {
+                [g_host wakeFromHibernationWithURL:nil];
+            } else {
+                [g_host cancelBackgroundTimers];
+                [g_host cancelPendingHibernateCheck];
+                [g_host exitSoftIdle];
+                NSURL *cur = g_host.webView.URL;
+                if ((cur == nil || [cur.scheme.lowercaseString isEqualToString:@"about"]) && g_host.lastValidURL.length > 0) {
+                    NSURL *retryURL = [NSURL URLWithString:g_host.lastValidURL];
+                    if (retryURL != nil) {
+                        [g_host.webView loadRequest:[NSURLRequest requestWithURL:retryURL]];
+                    }
+                } else {
+                    [g_host.webView reload];
+                }
+            }
+            if (g_host.window != nil) {
+                [g_host.window deminiaturize:nil];
+                [g_host.window makeKeyAndOrderFront:nil];
+                mixtape_activate_app();
+            }
+        });
+    }
 }
 
 void mixtape_close_window(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (g_host != nil && g_host.window != nil) {
-            [g_host.window close];
-        }
-        [NSApp terminate:nil];
-    });
+    @autoreleasepool {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (g_host != nil && g_host.window != nil) {
+                [g_host.window close];
+            }
+            [NSApp terminate:nil];
+        });
+    }
 }
 
 int mixtape_run_cocoa(const char *titleUTF8,
@@ -674,7 +714,7 @@ int mixtape_run_cocoa(const char *titleUTF8,
             g_host.userAgent = [NSString stringWithUTF8String:userAgentUTF8];
         }
         if (initScriptUTF8 != NULL && initScriptUTF8[0] != '\0') {
-            g_host.initScript = [NSString stringWithUTF8String:initScriptUTF8];
+            g_host.hubInitScript = [NSString stringWithUTF8String:initScriptUTF8];
         }
         if (localInitScriptUTF8 != NULL && localInitScriptUTF8[0] != '\0') {
             g_host.localInitScript = [NSString stringWithUTF8String:localInitScriptUTF8];
@@ -724,7 +764,9 @@ int mixtape_run_cocoa(const char *titleUTF8,
 
         if (initialURLUTF8 != NULL && initialURLUTF8[0] != '\0') {
             NSString *initStr = [NSString stringWithUTF8String:initialURLUTF8];
-            g_host.lastValidURL = initStr;
+            if (initStr.length > 0 && goWebViewIsAllowedRestoreURL((char *)[initStr UTF8String]) == 1) {
+                g_host.lastValidURL = initStr;
+            }
             NSURL *url = [NSURL URLWithString:initStr];
             if (url != nil) {
                 [webView loadRequest:[NSURLRequest requestWithURL:url]];

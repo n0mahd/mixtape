@@ -5399,13 +5399,16 @@ machine fault at all: a global skill whose only project has its own skill of tha
       `mixtape:window-idle`, and notifies Go (`OnWindowIdle(true)`) to pause `localui`
       polling, shrink `ReadCache`, and pause `hubReachability` probes.
     - **Stage 2 (Deep Hibernation):** After 300s unfocused/occluded, checks
-      `__MIXTAPE_PASSKEY_BUSY__` and `__MIXTAPE_HAS_UNSAVED_STATE__()` first (skipping and
-      re-checking if busy), then snapshots `{url, scrollX, scrollY}`, terminates Linux's
-      `WebKitWebProcess` (with `webkit_web_context_clear_cache` + `malloc_trim(0)`) or
-      releases macOS's `WKWebView` while keeping `NSWindow` intact on its Space, and calls
-      `runtime.GC(); debug.FreeOSMemory()`. Focus, visibility return, or
-      `Navigate`/`Focus`/`Reload` wakes instantly without double-loading and restores
-      scroll position once on load finish.
+      `__MIXTAPE_PASSKEY_BUSY__`, `__MIXTAPE_HAS_UNSAVED_STATE__()`, and
+      `__MIXTAPE_DESKTOP_FORM_DIRTY__()` first (skipping and re-checking if busy), then
+      strictly validates the trusted native WebView URL against allowed top-frame origins
+      (never trusting page JS URLs) alongside `{scrollX, scrollY}`, destroys Linux's
+      `WebKitWebView` & `WebKitWebContext` so both `WebKitWebProcess` and
+      `WebKitNetworkProcess` exit (with `webkit_web_context_clear_cache` + `malloc_trim(0)`)
+      or releases macOS's `WKWebView` while keeping `NSWindow` intact on its Space, and
+      calls `runtime.GC(); debug.FreeOSMemory()`. Focus, visibility return, or
+      `Navigate`/`Focus`/`Reload` cancels pending hibernation, exits Soft Idle, wakes
+      instantly without double-loading, and restores scroll position once on load finish.
   - **Go helper & IPC bridge diet (`desktop/cmd/mixtape-desktop-ui/`,
     `desktop/internal/localui/`, `desktop/internal/policy/`,
     `internal/webviews/assets.go`):**
@@ -5414,10 +5417,15 @@ machine fault at all: a global skill whose only project has its own skill of tha
       `true`).
     - Bound `localui`'s `ReadCache` (`512` scans / `512` files / `256` trees, shrunk on
       idle), back off `watchLoop()` from `2s` to `30s` with zero `~/Projects` git polling
-      when 0 SSE subscribers exist, pause completely while idle, and add a 60-second safety
-      timeout on pending IPC requests in `bridge.js`, `local_bridge.js`, and
-      `main_bridge.js` (excluding interactive passkey ceremonies).
+      when 0 SSE subscribers exist, pause completely while idle, and align pending IPC
+      safety timeouts in `bridge.js`, `local_bridge.js`, and `main_bridge.js` (`60s` for
+      fast RPCs, `330s` `> 310s` for long-running RPCs, and no timeout for interactive
+      user-prompt methods `passkey_create`, `passkey_get`, and
+      `install_linux_passkey_helper`).
 - **Consequences.** Closed-to-tray `mixtape-desktop` remains pure-Go (`CGO_ENABLED=0` on
   Linux, `<= 22 MiB` RSS), open Hub windows run leaner across Linux and macOS without
-  GPU/JIT blowups, and background windows automatically drop WebProcess RAM under
-  `60 MiB` PSS while restoring warmly to the exact URL and scroll position on return.
+  GPU/JIT blowups, and Stage 2 exits both WebProcess and NetworkProcess (`0 MiB`) while
+  dropping remaining UI host private anonymous heap (`Pss_Anon`) well under `60 MiB`
+  (`26.5 MiB` measured, alongside ~73 MiB clean shared library `Pss_File` while `GtkWindow`
+  remains open) and restoring warmly to the validated native URL and scroll position on
+  return.

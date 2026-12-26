@@ -90,6 +90,17 @@ func (c *snapshotCache) trimReadCacheLocked() {
 	}
 }
 
+// ReadCacheSizes returns the current (scans, files, trees) entry counts in ReadCache
+// while holding the snapshot cache read lock.
+func (c *snapshotCache) ReadCacheSizes() (scans, files, trees int) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.readCache == nil {
+		return 0, 0, 0
+	}
+	return c.readCache.Sizes()
+}
+
 // ShrinkForIdle releases cached scan/file/tree maps and lazy ArtifactMirror handles
 // when the Desktop window enters Soft Idle or Deep Hibernation.
 func (c *snapshotCache) ShrinkForIdle() {

@@ -109,14 +109,39 @@ func goWebViewOnWindowIdle(idle C.int) {
 	}
 }
 
-//export goWebViewParseHibernateCheck
-func goWebViewParseHibernateCheck(jsonStr *C.char, outURL **C.char, outScrollX *C.int, outScrollY *C.int) C.int {
-	raw := C.GoString(jsonStr)
-	pageURL, sx, sy, ok := parseHibernateCheckJSON(raw)
-	if !ok {
+//export goWebViewIsAllowedRestoreURL
+func goWebViewIsAllowedRestoreURL(rawURI *C.char) C.int {
+	if rawURI == nil {
 		return 0
 	}
-	if outURL != nil && pageURL != "" {
+	activeMu.RLock()
+	cfg := activeCfg
+	activeMu.RUnlock()
+	if _, ok := validateHibernateRestoreURL(cfg, C.GoString(rawURI)); ok {
+		return 1
+	}
+	return 0
+}
+
+//export goWebViewParseHibernateCheck
+func goWebViewParseHibernateCheck(jsonStr *C.char, nativeURL *C.char, lastValidURL *C.char, outURL **C.char, outScrollX *C.int, outScrollY *C.int) C.int {
+	raw := C.GoString(jsonStr)
+	nativeURI := ""
+	if nativeURL != nil {
+		nativeURI = C.GoString(nativeURL)
+	}
+	fallbackURI := ""
+	if lastValidURL != nil {
+		fallbackURI = C.GoString(lastValidURL)
+	}
+	activeMu.RLock()
+	cfg := activeCfg
+	activeMu.RUnlock()
+	pageURL, sx, sy, ok := resolveHibernateCheck(cfg, raw, nativeURI, fallbackURI)
+	if !ok || pageURL == "" {
+		return 0
+	}
+	if outURL != nil {
 		*outURL = C.CString(pageURL)
 	}
 	if outScrollX != nil {

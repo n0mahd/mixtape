@@ -23,7 +23,8 @@ extern int   goWebViewDecideLinuxNavigation(char *uri, int navType, int isUserGe
 extern int   goWebViewDecideMainFrameResponse(char *uri);
 extern void  goWebViewLoadFinished(char *nativeURI);
 extern void  goWebViewOnWindowIdle(int idle);
-extern int   goWebViewParseHibernateCheck(char *jsonStr, char **outURL, int *outScrollX, int *outScrollY);
+extern int   goWebViewIsAllowedRestoreURL(char *uri);
+extern int   goWebViewParseHibernateCheck(char *jsonStr, char *nativeURL, char *lastValidURL, char **outURL, int *outScrollX, int *outScrollY);
 extern void  goWebViewFreeOSMemory(void);
 extern char *goWebViewBuildLoadFailedHTML(char *failingURI, char *errMsg, char **outRetryURI);
 extern char *goWebViewBuildTerminatedHTML(char *currentURI, int reason, char **outRetryURI);
@@ -54,6 +55,7 @@ static gboolean          g_initial_load_done      = FALSE;
 static gboolean          g_soft_idle              = FALSE;
 static gboolean          g_hibernated             = FALSE;
 static gboolean          g_hibernate_pending      = FALSE;
+static guint64           g_hibernate_check_gen    = 0;
 static guint             g_idle_timer_id          = 0;
 static guint             g_hibernate_timer_id     = 0;
 static guint             g_unresponsive_timer_id  = 0;
@@ -94,12 +96,22 @@ static void record_last_valid_url(const gchar *uri) {
     g_last_valid_url = next;
 }
 
+static void record_allowed_valid_url(const gchar *uri) {
+    if (!is_http_or_https_uri(uri)) {
+        return;
+    }
+    if (goWebViewIsAllowedRestoreURL((char *)uri) != 1) {
+        return;
+    }
+    record_last_valid_url(uri);
+}
+
 static void clear_last_valid_url(void) {
     g_free(g_last_valid_url);
     g_last_valid_url = NULL;
 }
 
-static void cancel_all_timers(void) {
+static void cancel_background_timers(void) {
     if (g_idle_timer_id != 0) {
         g_source_remove(g_idle_timer_id);
         g_idle_timer_id = 0;
@@ -108,6 +120,15 @@ static void cancel_all_timers(void) {
         g_source_remove(g_hibernate_timer_id);
         g_hibernate_timer_id = 0;
     }
+}
+
+static void cancel_pending_hibernate_check(void) {
+    g_hibernate_pending = FALSE;
+    g_hibernate_check_gen++;
+}
+
+static void cancel_all_timers(void) {
+    cancel_background_timers();
     if (g_unresponsive_timer_id != 0) {
         g_source_remove(g_unresponsive_timer_id);
         g_unresponsive_timer_id = 0;
@@ -142,7 +163,7 @@ static void clear_hibernation_state(void) {
     g_initial_load_done = FALSE;
     g_soft_idle = FALSE;
     g_hibernated = FALSE;
-    g_hibernate_pending = FALSE;
+    cancel_pending_hibernate_check();
     g_hibernated_scroll_x = 0;
     g_hibernated_scroll_y = 0;
     g_pending_scroll_restore = FALSE;
@@ -199,7 +220,7 @@ static void exit_soft_idle(void) {
 
 static void wake_from_hibernation(const char *override_url) {
     cancel_all_timers();
-    g_hibernate_pending = FALSE;
+    cancel_pending_hibernate_check();
     g_hibernated = FALSE;
     if (g_soft_idle) {
         g_soft_idle = FALSE;
@@ -213,8 +234,15 @@ static void wake_from_hibernation(const char *override_url) {
         g_hibernated_scroll_x = 0;
         g_hibernated_scroll_y = 0;
     } else {
-        target = (g_hibernated_url != NULL && g_hibernated_url[0] != '\0') ? g_hibernated_url : g_last_valid_url;
-        g_pending_scroll_restore = (g_hibernated_scroll_x > 0 || g_hibernated_scroll_y > 0);
+        const gchar *candidate = (g_hibernated_url != NULL && g_hibernated_url[0] != '\0') ? g_hibernated_url : g_last_valid_url;
+        if (candidate != NULL && candidate[0] != '\0' && goWebViewIsAllowedRestoreURL((char *)candidate) == 1) {
+            target = candidate;
+            g_pending_scroll_restore = (g_hibernated_scroll_x > 0 || g_hibernated_scroll_y > 0);
+        } else {
+            g_pending_scroll_restore = FALSE;
+            g_hibernated_scroll_x = 0;
+            g_hibernated_scroll_y = 0;
+        }
     }
 
     gchar *target_copy = (target != NULL && target[0] != '\0') ? g_strdup(target) : NULL;
@@ -225,7 +253,7 @@ static void wake_from_hibernation(const char *override_url) {
         create_and_attach_webview();
     }
     if (g_webview != NULL && target_copy != NULL) {
-        record_last_valid_url(target_copy);
+        record_allowed_valid_url(target_copy);
         webkit_web_view_load_uri(g_webview, target_copy);
     }
     g_free(target_copy);
@@ -236,15 +264,8 @@ static void update_background_timers(void) {
         return;
     }
     if (g_window_focused && !g_window_iconified) {
-        if (g_idle_timer_id != 0) {
-            g_source_remove(g_idle_timer_id);
-            g_idle_timer_id = 0;
-        }
-        if (g_hibernate_timer_id != 0) {
-            g_source_remove(g_hibernate_timer_id);
-            g_hibernate_timer_id = 0;
-        }
-        g_hibernate_pending = FALSE;
+        cancel_background_timers();
+        cancel_pending_hibernate_check();
         if (g_hibernated || g_webview == NULL) {
             wake_from_hibernation(NULL);
         } else if (g_soft_idle) {
@@ -281,13 +302,21 @@ static gboolean on_soft_idle_timeout(gpointer user_data) {
 }
 
 static void on_hibernate_check_done(GObject *source, GAsyncResult *res, gpointer user_data) {
-    (void)user_data;
+    guint64 req_gen = 0;
+    if (user_data != NULL) {
+        req_gen = *(guint64 *)user_data;
+        g_free(user_data);
+    }
+
     GError *err = NULL;
     JSCValue *val = webkit_web_view_evaluate_javascript_finish(WEBKIT_WEB_VIEW(source), res, &err);
 
-    if (!g_hibernate_pending || g_window == NULL || g_webview == NULL || g_hibernated ||
-        (g_window_focused && !g_window_iconified)) {
-        g_hibernate_pending = FALSE;
+    if (req_gen == 0 || req_gen != g_hibernate_check_gen || !g_hibernate_pending ||
+        g_window == NULL || g_webview == NULL || WEBKIT_WEB_VIEW(source) != g_webview ||
+        g_hibernated || (g_window_focused && !g_window_iconified)) {
+        if (req_gen == g_hibernate_check_gen) {
+            g_hibernate_pending = FALSE;
+        }
         if (err != NULL) g_error_free(err);
         if (val != NULL) g_object_unref(val);
         return;
@@ -306,11 +335,20 @@ static void on_hibernate_check_done(GObject *source, GAsyncResult *res, gpointer
     int scroll_y = 0;
     int allow_hibernate = 0;
     if (json_str != NULL) {
-        allow_hibernate = goWebViewParseHibernateCheck((char *)json_str, &parsed_url, &scroll_x, &scroll_y);
+        const gchar *native_uri = webkit_web_view_get_uri(g_webview);
+        const gchar *last_valid = (g_last_valid_url != NULL) ? g_last_valid_url : "";
+        allow_hibernate = goWebViewParseHibernateCheck(
+            (char *)json_str,
+            (char *)(native_uri != NULL ? native_uri : ""),
+            (char *)last_valid,
+            &parsed_url,
+            &scroll_x,
+            &scroll_y
+        );
         g_free(json_str);
     }
 
-    if (!allow_hibernate) {
+    if (!allow_hibernate || parsed_url == NULL || parsed_url[0] == '\0') {
         if (parsed_url != NULL) free(parsed_url);
         if (g_hibernate_secs > 0 && g_hibernate_timer_id == 0 && !g_hibernated &&
             (!g_window_focused || g_window_iconified)) {
@@ -319,22 +357,8 @@ static void on_hibernate_check_done(GObject *source, GAsyncResult *res, gpointer
         return;
     }
 
-    const gchar *chosen_url = NULL;
-    if (parsed_url != NULL && is_http_or_https_uri(parsed_url)) {
-        chosen_url = parsed_url;
-    } else {
-        const gchar *cur = webkit_web_view_get_uri(g_webview);
-        if (is_http_or_https_uri(cur)) {
-            chosen_url = cur;
-        } else if (is_http_or_https_uri(g_last_valid_url)) {
-            chosen_url = g_last_valid_url;
-        }
-    }
-
-    gchar *saved_url = (chosen_url != NULL) ? g_strdup(chosen_url) : NULL;
-    if (parsed_url != NULL) {
-        free(parsed_url);
-    }
+    gchar *saved_url = g_strdup(parsed_url);
+    free(parsed_url);
 
     if (saved_url == NULL || saved_url[0] == '\0') {
         g_free(saved_url);
@@ -353,7 +377,7 @@ static void on_hibernate_check_done(GObject *source, GAsyncResult *res, gpointer
 
     g_free(g_hibernated_url);
     g_hibernated_url = saved_url;
-    record_last_valid_url(g_hibernated_url);
+    record_allowed_valid_url(g_hibernated_url);
     g_hibernated_scroll_x = scroll_x;
     g_hibernated_scroll_y = scroll_y;
     g_hibernated = TRUE;
@@ -388,6 +412,8 @@ static gboolean on_hibernate_timeout(gpointer user_data) {
         return G_SOURCE_REMOVE;
     }
     g_hibernate_pending = TRUE;
+    guint64 *gen_ptr = g_new(guint64, 1);
+    *gen_ptr = ++g_hibernate_check_gen;
     webkit_web_view_evaluate_javascript(
         g_webview,
         g_hibernate_check_js,
@@ -396,7 +422,7 @@ static gboolean on_hibernate_timeout(gpointer user_data) {
         NULL,
         NULL,
         on_hibernate_check_done,
-        NULL
+        gen_ptr
     );
     return G_SOURCE_REMOVE;
 }
@@ -433,7 +459,7 @@ static gboolean on_unresponsive_timeout(gpointer user_data) {
     }
 
     const gchar *cur = webkit_web_view_get_uri(g_webview);
-    record_last_valid_url(cur);
+    record_allowed_valid_url(cur);
 
     if (watchdog_allow_auto_recovery(g_get_monotonic_time())) {
         webkit_web_view_terminate_web_process(g_webview);
@@ -677,7 +703,7 @@ static void on_load_changed(WebKitWebView *web_view,
     }
     if (load_event == WEBKIT_LOAD_FINISHED) {
         const gchar *uri = webkit_web_view_get_uri(web_view);
-        record_last_valid_url(uri);
+        record_allowed_valid_url(uri);
         if (g_pending_scroll_restore) {
             g_pending_scroll_restore = FALSE;
             if (!is_about_or_empty_uri(uri) && (g_hibernated_scroll_x > 0 || g_hibernated_scroll_y > 0)) {
@@ -720,10 +746,15 @@ static void mixtape_eval_js(const char *js) {
 
 static gboolean idle_navigate(gpointer data) {
     char *url = (char *)data;
-    if (g_hibernated) {
+    if (g_hibernated || g_webview == NULL) {
         wake_from_hibernation(url);
-    } else if (g_webview != NULL && url != NULL) {
-        webkit_web_view_load_uri(g_webview, url);
+    } else {
+        cancel_background_timers();
+        cancel_pending_hibernate_check();
+        exit_soft_idle();
+        if (url != NULL) {
+            webkit_web_view_load_uri(g_webview, url);
+        }
     }
     if (g_window != NULL) {
         gtk_window_deiconify(GTK_WINDOW(g_window));
@@ -742,9 +773,11 @@ static void mixtape_navigate(const char *url) {
 
 static gboolean idle_focus(gpointer data) {
     (void)data;
-    if (g_hibernated) {
+    if (g_hibernated || g_webview == NULL) {
         wake_from_hibernation(NULL);
-    } else if (g_soft_idle) {
+    } else {
+        cancel_background_timers();
+        cancel_pending_hibernate_check();
         exit_soft_idle();
     }
     if (g_window != NULL) {
@@ -760,9 +793,12 @@ static void mixtape_focus(void) {
 
 static gboolean idle_reload(gpointer data) {
     (void)data;
-    if (g_hibernated) {
+    if (g_hibernated || g_webview == NULL) {
         wake_from_hibernation(NULL);
-    } else if (g_webview != NULL) {
+    } else {
+        cancel_background_timers();
+        cancel_pending_hibernate_check();
+        exit_soft_idle();
         const gchar *cur = webkit_web_view_get_uri(g_webview);
         const gchar *recovery = resolve_reload_url(cur, g_last_valid_url);
         if (recovery != NULL) {
@@ -1029,7 +1065,7 @@ static int mixtape_run_gtk(const char *wm_class,
     gtk_widget_show_all(win);
 
     if (initial_url != NULL && initial_url[0] != '\0' && g_webview != NULL) {
-        record_last_valid_url(initial_url);
+        record_allowed_valid_url(initial_url);
         webkit_web_view_load_uri(g_webview, initial_url);
     }
 
@@ -1148,14 +1184,39 @@ func goWebViewOnWindowIdle(idle C.int) {
 	}
 }
 
-//export goWebViewParseHibernateCheck
-func goWebViewParseHibernateCheck(jsonStr *C.char, outURL **C.char, outScrollX *C.int, outScrollY *C.int) C.int {
-	raw := C.GoString(jsonStr)
-	pageURL, sx, sy, ok := parseHibernateCheckJSON(raw)
-	if !ok {
+//export goWebViewIsAllowedRestoreURL
+func goWebViewIsAllowedRestoreURL(rawURI *C.char) C.int {
+	if rawURI == nil {
 		return 0
 	}
-	if outURL != nil && pageURL != "" {
+	activeMu.RLock()
+	cfg := activeCfg
+	activeMu.RUnlock()
+	if _, ok := validateHibernateRestoreURL(cfg, C.GoString(rawURI)); ok {
+		return 1
+	}
+	return 0
+}
+
+//export goWebViewParseHibernateCheck
+func goWebViewParseHibernateCheck(jsonStr *C.char, nativeURL *C.char, lastValidURL *C.char, outURL **C.char, outScrollX *C.int, outScrollY *C.int) C.int {
+	raw := C.GoString(jsonStr)
+	nativeURI := ""
+	if nativeURL != nil {
+		nativeURI = C.GoString(nativeURL)
+	}
+	fallbackURI := ""
+	if lastValidURL != nil {
+		fallbackURI = C.GoString(lastValidURL)
+	}
+	activeMu.RLock()
+	cfg := activeCfg
+	activeMu.RUnlock()
+	pageURL, sx, sy, ok := resolveHibernateCheck(cfg, raw, nativeURI, fallbackURI)
+	if !ok || pageURL == "" {
+		return 0
+	}
+	if outURL != nil {
 		*outURL = C.CString(pageURL)
 	}
 	if outScrollX != nil {

@@ -77,8 +77,9 @@ const (
 	softIdleEnterJS = `(function(){try{if(document.documentElement)document.documentElement.dataset.windowIdle="1";window.dispatchEvent(new CustomEvent("mixtape:window-idle",{detail:{idle:true}}));}catch(_){}})();`
 	// softIdleExitJS clears the idle marker and notifies page scripts that the window is active again.
 	softIdleExitJS = `(function(){try{if(document.documentElement)delete document.documentElement.dataset.windowIdle;window.dispatchEvent(new CustomEvent("mixtape:window-idle",{detail:{idle:false}}));}catch(_){}})();`
-	// hibernateCheckJS inspects passkey/unsaved-form state and captures the current URL and scroll offsets before Stage 2 hibernation.
-	hibernateCheckJS = `(function(){try{var b=Boolean(window.__MIXTAPE_PASSKEY_BUSY__)||(typeof window.__MIXTAPE_HAS_UNSAVED_STATE__==="function"&&Boolean(window.__MIXTAPE_HAS_UNSAVED_STATE__()));return JSON.stringify({busy:b,url:String(location.href||""),scrollX:Math.round(window.scrollX||0),scrollY:Math.round(window.scrollY||0)});}catch(_){return JSON.stringify({busy:true,url:"",scrollX:0,scrollY:0});}})()`
+	// hibernateCheckJS inspects passkey/unsaved-form state and captures scroll offsets before Stage 2 hibernation.
+	// Page URL is NEVER taken from page JS; native hosts pass the trusted WebView URI into Go for origin validation.
+	hibernateCheckJS = `(function(){try{var b=Boolean(window.__MIXTAPE_PASSKEY_BUSY__)||(typeof window.__MIXTAPE_HAS_UNSAVED_STATE__==="function"&&Boolean(window.__MIXTAPE_HAS_UNSAVED_STATE__()))||(typeof window.__MIXTAPE_DESKTOP_FORM_DIRTY__==="function"&&Boolean(window.__MIXTAPE_DESKTOP_FORM_DIRTY__()));return JSON.stringify({busy:b,scrollX:Math.round(window.scrollX||0),scrollY:Math.round(window.scrollY||0)});}catch(_){return JSON.stringify({busy:true,scrollX:0,scrollY:0});}})()`
 )
 
 func parseNonNegativeSecsEnv(raw string, fallback int) int {
@@ -107,27 +108,45 @@ func resolveHibernationTimeouts(mode policy.WindowMode, getenv func(string) stri
 	return idle, hib
 }
 
-// parseHibernateCheckJSON validates the JSON payload returned by hibernateCheckJS.
-// Returns ok=false when busy is true or the payload is malformed (skipping hibernation).
-func parseHibernateCheckJSON(raw string) (pageURL string, scrollX, scrollY int, ok bool) {
+// validateHibernateRestoreURL strictly validates a native WebView URL for Stage 2 hibernation
+// restore or lastValidURL recording. Requires http(s) without userinfo and cfg.isAllowedTopFrameURL(u)
+// (HubOrigin or LocalOrigin+LocalBase in ModeHub; MainOrigin in ModeMain/ModePasskeyPrompt; never ArtifactOrigin).
+func validateHibernateRestoreURL(cfg *Config, rawURL string) (string, bool) {
+	if cfg == nil {
+		return "", false
+	}
+	clean := strings.TrimSpace(rawURL)
+	if clean == "" || strings.ContainsRune(clean, 0) || strings.ContainsRune(clean, '\\') {
+		return "", false
+	}
+	u, err := url.Parse(clean)
+	if err != nil || u.Host == "" || u.User != nil {
+		return "", false
+	}
+	if !strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https") {
+		return "", false
+	}
+	if !cfg.isAllowedTopFrameURL(u) {
+		return "", false
+	}
+	return clean, true
+}
+
+// resolveHibernateCheck validates the JSON payload returned by hibernateCheckJS (busy flag and
+// scroll offsets only — any URL field from page JS is ignored) and resolves a strictly validated
+// restore URL from the trusted native WebView URL, falling back to a validated lastValidURL.
+// Returns ok=false when busy is true, JSON is malformed, or neither URL is an allowed http(s) top-frame URL.
+func resolveHibernateCheck(cfg *Config, rawJSON, nativeURL, lastValidURL string) (restoreURL string, scrollX, scrollY int, ok bool) {
 	var payload struct {
 		Busy    bool    `json:"busy"`
-		URL     string  `json:"url"`
 		ScrollX float64 `json:"scrollX"`
 		ScrollY float64 `json:"scrollY"`
 	}
-	if err := json.Unmarshal([]byte(strings.TrimSpace(raw)), &payload); err != nil {
+	if err := json.Unmarshal([]byte(strings.TrimSpace(rawJSON)), &payload); err != nil {
 		return "", 0, 0, false
 	}
 	if payload.Busy {
 		return "", 0, 0, false
-	}
-	cleanURL := strings.TrimSpace(payload.URL)
-	if cleanURL != "" {
-		u, err := url.Parse(cleanURL)
-		if err != nil || u.Host == "" || (!strings.EqualFold(u.Scheme, "http") && !strings.EqualFold(u.Scheme, "https")) {
-			cleanURL = ""
-		}
 	}
 	clamp := func(v float64) int {
 		if v <= 0 {
@@ -138,7 +157,13 @@ func parseHibernateCheckJSON(raw string) (pageURL string, scrollX, scrollY int, 
 		}
 		return int(v)
 	}
-	return cleanURL, clamp(payload.ScrollX), clamp(payload.ScrollY), true
+	if valid, vok := validateHibernateRestoreURL(cfg, nativeURL); vok {
+		return valid, clamp(payload.ScrollX), clamp(payload.ScrollY), true
+	}
+	if valid, vok := validateHibernateRestoreURL(cfg, lastValidURL); vok {
+		return valid, 0, 0, true
+	}
+	return "", 0, 0, false
 }
 
 func (c *Config) effectiveMode() policy.WindowMode {

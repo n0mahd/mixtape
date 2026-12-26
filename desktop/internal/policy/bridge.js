@@ -107,6 +107,32 @@
   var setTimeoutFn = window.setTimeout.bind(window);
   var clearTimeoutFn = window.clearTimeout.bind(window);
   var IPC_TIMEOUT_MS = 60000;
+  var IPC_LONG_TIMEOUT_MS = 330000;
+
+  function timeoutForMethod(method) {
+    switch (method) {
+      case "passkey_create":
+      case "passkey_get":
+      case "install_linux_passkey_helper":
+        return 0;
+      case "sync_now":
+      case "cli_status":
+      case "sync_cookies_now":
+      case "set_cookie_consent":
+      case "launch_cookie_browser":
+      case "set_t3_overlay":
+      case "set_herdr_overlay":
+      case "set_board_remote_actions":
+      case "apply_app_theme":
+      case "remove_app_theme":
+      case "connect_local_hub":
+      case "check_for_updates":
+      case "install_app_update":
+        return IPC_LONG_TIMEOUT_MS;
+      default:
+        return IPC_TIMEOUT_MS;
+    }
+  }
 
   function hasInvalidPercentEscape(s) {
     for (var i = 0; i < s.length; i++) {
@@ -201,13 +227,14 @@
   function nativeInvoke(method, params, noTimeout) {
     return new PromiseCtor(function (resolve, reject) {
       var id = String(nextReqId++);
+      var timeoutMs = noTimeout ? 0 : timeoutForMethod(method);
       var timer = null;
-      if (!noTimeout) {
+      if (timeoutMs > 0) {
         timer = setTimeoutFn(function () {
           if (!pending[id]) return;
           delete pending[id];
           reject({ error: "Desktop IPC request timed out.", code: "timeout", domName: "TimeoutError" });
-        }, IPC_TIMEOUT_MS);
+        }, timeoutMs);
       }
       pending[id] = { resolve: resolve, reject: reject, timer: timer };
       try {
@@ -390,43 +417,87 @@
     }
   }
 
-  if (LOCAL_MODE_ENABLED) {
-    var hasUnsavedFormEdits = false;
-    var isEditableInput = function (node) {
-      var el = node && node.nodeType === 3 ? node.parentElement : node;
-      if (!el || el.nodeType !== 1) return false;
-      var tag = (el.tagName || "").toUpperCase();
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
-      if (el.isContentEditable) return true;
-      return false;
-    };
-    var onFormEdit = function (event) {
-      var raw = event && event.target;
-      var el = raw && raw.nodeType === 3 ? raw.parentElement : raw;
-      if (!isEditableInput(el)) return;
-      if (el.closest && el.closest("form[data-optimistic], form[data-live], [data-no-dirty]")) return;
-      if (el.matches && el.matches("select[data-autosubmit]")) return;
-      hasUnsavedFormEdits = true;
-    };
-    var resetDirty = function () { hasUnsavedFormEdits = false; };
-    addDocListener("input", onFormEdit, true);
-    addDocListener("change", onFormEdit, true);
-    addDocListener("reset", resetDirty, true);
-    addDocListener("submit", function (event) {
-      if (event && !event.defaultPrevented) hasUnsavedFormEdits = false;
-    }, true);
-    addDocListener("mixtape:pjax", resetDirty, true);
-    addWinListener("pageshow", resetDirty, true);
-    addWinListener("popstate", resetDirty, true);
+  var dirtyContentEditables = [];
+  var isExcludedDirtyNode = function (el) {
+    if (!el || el.nodeType !== 1) return true;
+    if (el.disabled || el.readOnly) return true;
+    if (el.closest && el.closest("form[data-optimistic], form[data-live], [data-no-dirty]")) return true;
+    if (el.matches && el.matches("select[data-autosubmit]")) return true;
+    return false;
+  };
+  var onContentEditableInput = function (event) {
+    var raw = event && event.target;
+    var el = raw && raw.nodeType === 3 ? raw.parentElement : raw;
+    if (!el || el.nodeType !== 1 || !el.isContentEditable) return;
+    if (isExcludedDirtyNode(el)) return;
+    if (dirtyContentEditables.indexOf(el) === -1) {
+      dirtyContentEditables.push(el);
+    }
+  };
+  var resetDirty = function () { dirtyContentEditables.length = 0; };
+  addDocListener("input", onContentEditableInput, true);
+  addDocListener("reset", resetDirty, true);
+  addDocListener("submit", function (event) {
+    if (event && !event.defaultPrevented) resetDirty();
+  }, true);
+  addDocListener("mixtape:pjax", resetDirty, true);
+  addWinListener("pageshow", resetDirty, true);
+  addWinListener("popstate", resetDirty, true);
 
-    var isFormDirty = function () {
-      if (hasUnsavedFormEdits) return true;
-      if (document.documentElement && document.documentElement.hasAttribute("data-saving")) return true;
-      try {
-        if (document.querySelector('form[data-dirty="true"], form[data-dirty="1"], [data-unsaved="true"]')) return true;
-      } catch (_) {}
-      return false;
-    };
+  var isFormDirty = function () {
+    if (document.documentElement && document.documentElement.hasAttribute("data-saving")) return true;
+    try {
+      if (document.querySelector('form[data-dirty="true"], form[data-dirty="1"], [data-unsaved="true"]')) return true;
+    } catch (_) {}
+    for (var i = dirtyContentEditables.length - 1; i >= 0; i--) {
+      var ce = dirtyContentEditables[i];
+      if (!ce || !ce.isConnected || isExcludedDirtyNode(ce)) {
+        dirtyContentEditables.splice(i, 1);
+        continue;
+      }
+      return true;
+    }
+    try {
+      var controls = document.querySelectorAll("input, textarea, select");
+      for (var j = 0; j < controls.length; j++) {
+        var el = controls[j];
+        if (isExcludedDirtyNode(el)) continue;
+        var tag = (el.tagName || "").toUpperCase();
+        if (tag === "TEXTAREA") {
+          if (el.value !== el.defaultValue) return true;
+        } else if (tag === "INPUT") {
+          var typ = asciiLower(el.type || "text");
+          if (typ === "hidden" || typ === "submit" || typ === "reset" || typ === "button" || typ === "image") continue;
+          if (typ === "checkbox" || typ === "radio") {
+            if (el.checked !== el.defaultChecked) return true;
+          } else if (typ === "file") {
+            if (el.files && el.files.length > 0) return true;
+          } else if (el.value !== el.defaultValue) {
+            return true;
+          }
+        } else if (tag === "SELECT") {
+          var opts = el.options;
+          if (opts) {
+            for (var k = 0; k < opts.length; k++) {
+              if (opts[k].selected !== opts[k].defaultSelected) return true;
+            }
+          }
+        }
+      }
+    } catch (_) {}
+    return false;
+  };
+
+  try {
+    ObjectDefineProperty(window, "__MIXTAPE_DESKTOP_FORM_DIRTY__", {
+      value: isFormDirty,
+      writable: false,
+      configurable: false,
+      enumerable: false
+    });
+  } catch (_) {}
+
+  if (LOCAL_MODE_ENABLED) {
 
     var hasLiveQueryParam = function (search) {
       if (!search) return false;

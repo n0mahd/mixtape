@@ -1938,7 +1938,7 @@ func TestLocalUIWindowIdleBackoffAndReadCacheBound(t *testing.T) {
 	// 2. Populate ReadCache via Get() and verify ShrinkForIdle clears it cleanly.
 	_ = srv.cache.Get()
 	srv.SetWindowIdle(true)
-	scans, files, trees := srv.cache.readCache.Sizes()
+	scans, files, trees := srv.cache.ReadCacheSizes()
 	if scans != 0 || files != 0 || trees != 0 {
 		t.Fatalf("SetWindowIdle(true) left non-empty ReadCache: (%d, %d, %d)", scans, files, trees)
 	}
