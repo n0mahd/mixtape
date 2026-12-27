@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -3406,12 +3407,6 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 				RequiresEditUnlock: true,
 			})
 		}
-		syncActions = append(syncActions, coreui.Action{
-			ID:                 "send_update",
-			Label:              "Send update",
-			Kind:               coreui.ActionMutate,
-			RequiresEditUnlock: true,
-		})
 		autoAll := c.cat.Placements.Updates.AutoUpdateAll
 		nextAuto := "on"
 		if autoAll {
@@ -3504,17 +3499,20 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 			Kind:               coreui.ActionMutate,
 			RequiresEditUnlock: true,
 		},
-		{
+	}
+	if c.settingsOffersSend() {
+		updateActions = append(updateActions, coreui.Action{
 			ID:                 "send_update",
 			Label:              "Send update",
 			Kind:               coreui.ActionMutate,
 			RequiresEditUnlock: true,
-		},
+		})
 	}
-	if c.auth.UpdateAvailable {
+	availVer, availOK := c.settingsHubUpdateAvailable()
+	if availOK {
 		updateActions = append(updateActions, coreui.Action{
 			ID:                 "apply_updates",
-			Label:              "Update to " + c.auth.UpdateVersion,
+			Label:              "Update to " + availVer,
 			Kind:               coreui.ActionMutate,
 			Tone:               coreui.ActionTonePrimary,
 			RequiresEditUnlock: true,
@@ -3564,7 +3562,12 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 	}
 	hubVerDesc := "Mixtape Hub"
 	if c.hubVersion != "" {
-		hubVerDesc = "Mixtape Hub v" + strings.TrimPrefix(c.hubVersion, "v")
+		hubVerDesc = "Mixtape Hub v" + kernel.NormalizeVersionDisplay(c.hubVersion)
+	}
+	if availOK {
+		hubVerDesc += " · " + availVer + " available"
+	} else if c.state.HubUpdater != nil && c.state.HubUpdater.Status().State == webauth.HubUpdateUpToDate {
+		hubVerDesc += " · Up to date"
 	}
 	s.Sections = append(s.Sections, coreui.Section{
 		ID:          "updates",
@@ -4006,6 +4009,81 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 	_ = webauth.ConfirmUnlockEdit
 
 	return s
+}
+
+func (c *buildContext) settingsOffersSend() bool {
+	if !c.live || c.state == nil || c.state.Writer == nil {
+		return false
+	}
+	wr := c.state.Writer
+	if wr.Delegation == nil || wr.Delegation.IsPaused() || !wr.Delegation.IsActive(uint64(max(c.nowUnix, 0))) {
+		return true
+	}
+	if wr.Sync != nil {
+		if _, last := wr.Sync.Activity(); last != nil && last.Status == hubapi.AutoReleaseNeedsPasskey {
+			return true
+		}
+	}
+	if wr.Releases == nil {
+		return false
+	}
+	latest := wr.Releases.Latest()
+	if latest == nil {
+		return false
+	}
+	m, okM := hubapi.DecodeManifest(latest)
+	if !okM {
+		return false
+	}
+	for target, sha := range hubapi.ClientBuilds(filepath.Join(wr.StateDir, "dist")) {
+		if m.ClientBuilds[target] != sha {
+			return true
+		}
+	}
+	if wr.Signer != nil {
+		cur := wr.Signer.OwnerKeys()
+		if len(cur) != len(m.OwnerKeys) {
+			return true
+		}
+		have := make(map[string]string, len(m.OwnerKeys))
+		for _, k := range m.OwnerKeys {
+			have[k.CredentialID] = k.PublicKey
+		}
+		for _, k := range cur {
+			if pub, ok := have[k.CredentialID]; !ok || pub != k.PublicKey {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *buildContext) settingsHubUpdateAvailable() (string, bool) {
+	curVer := strings.TrimSpace(c.hubVersion)
+	var candidate string
+	if c.state != nil && c.state.HubUpdater != nil {
+		ust := c.state.HubUpdater.Status()
+		if curVer == "" {
+			curVer = strings.TrimSpace(ust.CurrentVersion)
+		}
+		if ust.State != webauth.HubUpdateAvailable || ust.LatestVersion == nil {
+			return "", false
+		}
+		candidate = strings.TrimSpace(*ust.LatestVersion)
+	} else if c.auth.UpdateAvailable {
+		candidate = strings.TrimSpace(c.auth.UpdateVersion)
+	}
+	if candidate == "" {
+		return "", false
+	}
+	if curVer != "" && !kernel.IsNewer(curVer, candidate) {
+		return "", false
+	}
+	norm := kernel.NormalizeVersionDisplay(candidate)
+	if norm == "" {
+		return "", false
+	}
+	return "v" + norm, true
 }
 
 func boolStr(v bool) string {

@@ -1287,7 +1287,7 @@ func TestLeftNavPointerClicks(t *testing.T) {
 		return d, cancel
 	}
 
-	for _, vp := range []image.Point{{X: 1280, Y: 760}, {X: 1522, Y: 802}} {
+	for _, vp := range []image.Point{{X: 1280, Y: 760}, {X: 1522, Y: 802}, {X: 1280, Y: 668}} {
 		t.Run(vp.String(), func(t *testing.T) {
 			d, _ := newTestApp(t)
 			var router input.Router
@@ -1338,22 +1338,22 @@ func TestLeftNavPointerClicks(t *testing.T) {
 			// Initial frame registers all hit areas.
 			render()
 
-			// 1. Primary & secondary sidebar nav items (including leaving /board back to /skills!).
+			// 1. Primary & secondary sidebar nav items (all 10 including Artifacts fit unclipped without scrolling!).
 			navTargets := []struct {
 				name  string
 				route string
 				pt    f32.Point
 			}{
-				{"Board", "/board", f32.Pt(100, 82)},
-				{"Skills", "/skills", f32.Pt(100, 135)},
-				{"Instructions", "/instructions", f32.Pt(100, 177)},
-				{"Memory", "/memory", f32.Pt(100, 219)},
-				{"Hooks", "/hooks", f32.Pt(100, 261)},
-				{"MCP", "/mcp", f32.Pt(100, 303)},
-				{"Cookies", "/cookies", f32.Pt(100, 345)},
-				{"Machines", "/machines", f32.Pt(100, 398)},
-				{"Agents", "/agents", f32.Pt(100, 440)},
-				{"Artifacts", "/artifacts", f32.Pt(100, 482)},
+				{"Board", "/board", f32.Pt(100, 74)},
+				{"Skills", "/skills", f32.Pt(100, 120)},
+				{"Instructions", "/instructions", f32.Pt(100, 158)},
+				{"Memory", "/memory", f32.Pt(100, 196)},
+				{"Hooks", "/hooks", f32.Pt(100, 234)},
+				{"MCP", "/mcp", f32.Pt(100, 272)},
+				{"Cookies", "/cookies", f32.Pt(100, 310)},
+				{"Machines", "/machines", f32.Pt(100, 356)},
+				{"Agents", "/agents", f32.Pt(100, 394)},
+				{"Artifacts", "/artifacts", f32.Pt(100, 432)},
 			}
 			for _, tc := range navTargets {
 				clickAt(tc.pt)
@@ -1365,7 +1365,7 @@ func TestLeftNavPointerClicks(t *testing.T) {
 			}
 
 			// 2. Brand MIXTAPE button navigates back to "/".
-			clickAt(f32.Pt(70, 30))
+			clickAt(f32.Pt(70, 28))
 			if got := d.currentRoute(); got != "/" {
 				t.Fatalf("click MIXTAPE brand: route = %q, want /", got)
 			}
@@ -1374,20 +1374,20 @@ func TestLeftNavPointerClicks(t *testing.T) {
 
 			// 3. Footer buttons: Synced -> /settings, This machine -> /_desktop/this-machine, Settings -> /settings.
 			h := float32(vp.Y)
-			clickAt(f32.Pt(100, h-192)) // Synced
+			clickAt(f32.Pt(100, h-173)) // Synced
 			if got := d.currentRoute(); got != "/settings" {
 				t.Fatalf("click Synced footer button: route = %q, want /settings", got)
 			}
 			waitScreenRoute("/settings")
 			render()
 
-			clickAt(f32.Pt(100, h-150)) // This machine
+			clickAt(f32.Pt(100, h-135)) // This machine
 			if got := d.currentRoute(); got != policy.ThisMachinePath {
 				t.Fatalf("click This machine footer button: route = %q, want %q", got, policy.ThisMachinePath)
 			}
 			render()
 
-			clickAt(f32.Pt(100, h-108)) // Settings
+			clickAt(f32.Pt(100, h-97)) // Settings
 			if got := d.currentRoute(); got != "/settings" {
 				t.Fatalf("click Settings footer button: route = %q, want /settings", got)
 			}
@@ -1395,7 +1395,7 @@ func TestLeftNavPointerClicks(t *testing.T) {
 			render()
 
 			// 4. Theme switch icons: [Monitor (System) | Sun (Light) | Moon (Dark)].
-			clickAt(f32.Pt(101, h-26)) // Sun -> ThemeLight
+			clickAt(f32.Pt(101, h-23)) // Sun -> ThemeLight
 			d.mu.RLock()
 			gotMode := d.themeMode
 			d.mu.RUnlock()
@@ -1404,7 +1404,7 @@ func TestLeftNavPointerClicks(t *testing.T) {
 			}
 			render()
 
-			clickAt(f32.Pt(42, h-26)) // Monitor -> ThemeSystem
+			clickAt(f32.Pt(42, h-23)) // Monitor -> ThemeSystem
 			d.mu.RLock()
 			gotMode = d.themeMode
 			d.mu.RUnlock()
@@ -1413,7 +1413,7 @@ func TestLeftNavPointerClicks(t *testing.T) {
 			}
 			render()
 
-			clickAt(f32.Pt(160, h-26)) // Moon -> ThemeDark
+			clickAt(f32.Pt(160, h-23)) // Moon -> ThemeDark
 			d.mu.RLock()
 			gotMode = d.themeMode
 			d.mu.RUnlock()
@@ -1423,7 +1423,7 @@ func TestLeftNavPointerClicks(t *testing.T) {
 			render()
 
 			// 5. Sign out footer button triggers sign-in modal & clears session.
-			clickAt(f32.Pt(100, h-66)) // Sign out
+			clickAt(f32.Pt(100, h-59)) // Sign out
 			d.mu.RLock()
 			gotModal := d.modalMode
 			d.mu.RUnlock()
@@ -1433,7 +1433,7 @@ func TestLeftNavPointerClicks(t *testing.T) {
 			render()
 
 			// While modal is open, scrim must block left-nav clicks underneath, and Esc closes the modal.
-			clickAt(f32.Pt(100, 135)) // Skills behind modal scrim
+			clickAt(f32.Pt(100, 120)) // Skills behind modal scrim
 			if got := d.currentRoute(); got != "/settings" {
 				t.Fatalf("click behind modal scrim changed route to %q, want /settings", got)
 			}
@@ -1488,7 +1488,7 @@ func TestLeftNavPointerClicks(t *testing.T) {
 		render()
 
 		// Click Skills inside the open slide-over drawer.
-		clickAt(f32.Pt(100, 138))
+		clickAt(f32.Pt(100, 122))
 		if d.chrome.DrawerOpen {
 			t.Fatal("click Skills in drawer: DrawerOpen = true, want false")
 		}
@@ -1559,12 +1559,12 @@ func TestLeftNavPointerClicks(t *testing.T) {
 		}
 
 		render()
-		clickAt(f32.Pt(100, 520-150)) // This machine
+		clickAt(f32.Pt(100, 520-135)) // This machine
 		if got := d.currentRoute(); got != policy.ThisMachinePath {
 			t.Fatalf("short viewport click This machine: route = %q, want %q", got, policy.ThisMachinePath)
 		}
 		render()
-		clickAt(f32.Pt(100, 520-108)) // Settings
+		clickAt(f32.Pt(100, 520-97)) // Settings
 		if got := d.currentRoute(); got != "/settings" {
 			t.Fatalf("short viewport click Settings: route = %q, want /settings", got)
 		}
@@ -1639,4 +1639,413 @@ func TestLeftNavPointerClicks(t *testing.T) {
 			t.Fatalf("Cmd+S on CodeEditor saved = %q, want %q", saved, "command = 'echo hi'")
 		}
 	})
+}
+
+func TestSendUpdateOpensPersistentSendReviewModal(t *testing.T) {
+	shaper, err := NewShaper()
+	if err != nil {
+		t.Fatalf("NewShaper: %v", err)
+	}
+
+	var confirmStartCalls atomic.Int32
+	var screenCalls atomic.Int32
+	var sendReviewURL atomic.Value
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/ui/csrf":
+			w.Header().Set("Content-Type", "application/json")
+			if encErr := json.NewEncoder(w).Encode(map[string]any{
+				"csrf": "csrf-send-update-test",
+				"auth": coreui.AuthState{SignedIn: true, EditUnlocked: true},
+			}); encErr != nil {
+				t.Errorf("encode csrf: %v", encErr)
+			}
+		case "/api/ui/screen":
+			screenCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if encErr := json.NewEncoder(w).Encode(buildTestNavScreen("/settings")); encErr != nil {
+				t.Errorf("encode screen: %v", encErr)
+			}
+		case "/auth/app/confirm/start":
+			confirmStartCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			if encErr := json.NewEncoder(w).Encode(map[string]string{
+				"grant": "cached-instant-grant",
+			}); encErr != nil {
+				t.Errorf("encode confirm start: %v", encErr)
+			}
+		case "/api/ui/action":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			u, ok := sendReviewURL.Load().(string)
+			if !ok {
+				u = ""
+			}
+			if encErr := json.NewEncoder(w).Encode(map[string]any{
+				"error":           "passkey_required",
+				"summary":         "Signing and sending this update requires your passkey. Review and sign it in your browser.",
+				"message":         "Signing and sending this update requires your passkey. Review and sign it in your browser.",
+				"send_review_url": u,
+			}); encErr != nil {
+				t.Errorf("encode action 403: %v", encErr)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	wantReviewURL := srv.URL + "/settings#updates"
+	sendReviewURL.Store(wantReviewURL)
+
+	hc, err := NewHubClient(srv.URL, "c1", nil)
+	if err != nil {
+		t.Fatalf("NewHubClient: %v", err)
+	}
+	defer hc.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var openedMu sync.Mutex
+	var openedURLs []string
+	d := &DesktopApp{
+		cfg: RunConfig{
+			WindowMode: policy.ModeHub,
+			HubOrigin:  srv.URL,
+		},
+		lightTh:   NewTheme(shaper, false),
+		darkTh:    NewTheme(shaper, true),
+		hub:       hc,
+		renderer:  &ScreenRenderer{},
+		machine:   NewThisMachineView(nil, "", "", false, nil),
+		route:     "/settings",
+		screen:    buildTestNavScreen("/settings"),
+		screenSeq: 1,
+		hasScreen: true,
+		themeMode: ThemeDark,
+		openExternalFn: func(u string) error {
+			openedMu.Lock()
+			openedURLs = append(openedURLs, u)
+			openedMu.Unlock()
+			return nil
+		},
+		ctx:    ctx,
+		cancel: cancel,
+		chrome: ChromeState{
+			ThemeMode: ThemeDark,
+			Sync:      SyncStatus{Tone: LEDLive, Label: "Synced"},
+		},
+	}
+
+	// 1. Clicking Send update opens persistent authModalSendReview without calling /auth/app/confirm/start.
+	d.executeMutation(coreui.Action{ID: "send_update", Label: "Send update", Kind: coreui.ActionMutate}, "", nil, "")
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		d.mu.RLock()
+		mode := d.modalMode
+		d.mu.RUnlock()
+		if mode == authModalSendReview {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	d.mu.RLock()
+	gotMode := d.modalMode
+	gotURL := d.modalURL
+	gotToast := d.toastText
+	prevSeq := d.screenSeq
+	d.mu.RUnlock()
+	if gotMode != authModalSendReview {
+		t.Fatalf("modalMode = %v, want authModalSendReview (toast=%q)", gotMode, gotToast)
+	}
+	if gotURL != wantReviewURL {
+		t.Fatalf("modalURL = %q, want %q", gotURL, wantReviewURL)
+	}
+	if gotToast != "" {
+		t.Fatalf("unexpected error toast while opening Send review modal: %q", gotToast)
+	}
+	if got := confirmStartCalls.Load(); got != 0 {
+		t.Fatalf("send_update must never call /auth/app/confirm/start, got %d calls", got)
+	}
+
+	// 2. Immediate SSE / live screen refresh must NOT dismiss or flash the confirmation modal.
+	d.fetchLiveScreen("/settings")
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		d.mu.RLock()
+		seq := d.screenSeq
+		d.mu.RUnlock()
+		if seq > prevSeq {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if screenCalls.Load() == 0 {
+		t.Fatal("expected live screen refresh to complete")
+	}
+	d.mu.RLock()
+	stillMode := d.modalMode
+	stillURL := d.modalURL
+	d.mu.RUnlock()
+	if stillMode != authModalSendReview || stillURL != wantReviewURL {
+		t.Fatalf("screen refresh clobbered Send review modal: mode=%v url=%q", stillMode, stillURL)
+	}
+
+	// 3. Clicking the primary "Review & sign in browser" button opens wantReviewURL and closes the modal.
+	var router input.Router
+	var ops op.Ops
+	vp := image.Pt(1280, 760)
+	render := func() {
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Now:         time.Now(),
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Constraints: layout.Exact(vp),
+			Source:      router.Source(),
+		}
+		d.layoutFrame(gtx)
+		router.Frame(&ops)
+	}
+	render()
+	var btnPt f32.Point
+	for y := 300; y < 560 && btnPt == (f32.Point{}); y += 6 {
+		for x := 430; x < 740; x += 20 {
+			pt := f32.Pt(float32(x), float32(y))
+			router.Queue(pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: pt})
+			render()
+			if d.modalPrimaryBtn.Hovered() {
+				btnPt = pt
+				break
+			}
+		}
+	}
+	if btnPt == (f32.Point{}) {
+		t.Fatal("Review & sign in browser button was not hoverable inside Send review modal")
+	}
+	router.Queue(
+		pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: btnPt},
+		pointer.Event{Kind: pointer.Release, Source: pointer.Mouse, Position: btnPt},
+	)
+	render()
+
+	openedMu.Lock()
+	opened := append([]string(nil), openedURLs...)
+	openedMu.Unlock()
+	if len(opened) != 1 || opened[0] != wantReviewURL {
+		t.Fatalf("opened URLs = %v, want [%q]", opened, wantReviewURL)
+	}
+	d.mu.RLock()
+	closedMode := d.modalMode
+	d.mu.RUnlock()
+	if closedMode != authModalNone {
+		t.Fatalf("modal should close after launching browser review, got mode=%v", closedMode)
+	}
+
+	// 4. Fail-closed: cross-origin send_review_url must be rejected and never open modal.
+	sendReviewURL.Store("https://evil.example/settings#updates")
+	d.mu.Lock()
+	d.toastText = ""
+	d.toastIsErr = false
+	d.mu.Unlock()
+	d.executeMutation(coreui.Action{ID: "send_update", Label: "Send update", Kind: coreui.ActionMutate}, "", nil, "")
+	errMsg := waitForErrorToast(t, d)
+	if !strings.Contains(errMsg, "paired hub origin") {
+		t.Fatalf("cross-origin send_review_url toast = %q, want paired hub origin refusal", errMsg)
+	}
+	d.mu.RLock()
+	badMode := d.modalMode
+	d.mu.RUnlock()
+	if badMode != authModalNone {
+		t.Fatalf("cross-origin send_review_url must not open modal, got mode=%v", badMode)
+	}
+}
+
+func TestVerificationCodeRowSpacerSeparatesDigits(t *testing.T) {
+	shaper, err := NewShaper()
+	if err != nil {
+		t.Fatalf("NewShaper: %v", err)
+	}
+	th := NewTheme(shaper, true)
+	const code = "193 082"
+	formatted := "193 · 082"
+
+	var ops op.Ops
+	measure := func(maxX int, fn func(layout.Context) layout.Dimensions) layout.Dimensions {
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Now:         time.Now(),
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Constraints: layout.Constraints{Max: image.Pt(maxX, 200)},
+		}
+		return fn(gtx)
+	}
+
+	ledDims := measure(400, func(gtx layout.Context) layout.Dimensions {
+		return th.StatusLED(gtx, LEDAccent, "Verification code")
+	})
+	codeDims := measure(400, func(gtx layout.Context) layout.Dimensions {
+		return th.Text(gtx, FontMonoMedium(), unit.Sp(16), th.Palette.Ink, formatted)
+	})
+
+	const modalWidth = 390
+	rowDims := measure(modalWidth, func(gtx layout.Context) layout.Dimensions {
+		return layoutVerificationCodeRow(gtx, th, code)
+	})
+	// Padding is 12dp left + 12dp right; Flexed(1) spacer must expand row to modalWidth
+	// and always leave strictly positive horizontal separation >= 12dp between label and digits.
+	minUnspacedWidth := ledDims.Size.X + codeDims.Size.X + 24
+	if rowDims.Size.X < modalWidth-2 {
+		t.Fatalf("verification code row width = %d, want full card width (~%d) via Flexed(1) spacer (unspaced=%d)", rowDims.Size.X, modalWidth, minUnspacedWidth)
+	}
+	if gap := rowDims.Size.X - minUnspacedWidth; gap < 12 {
+		t.Fatalf("verification code row horizontal gap = %dpx, want >= 12px (row=%d, led=%d, code=%d)", gap, rowDims.Size.X, ledDims.Size.X, codeDims.Size.X)
+	}
+}
+
+func TestUnlockFlowModalCopyActionConfirmVsEditUnlock(t *testing.T) {
+	shaper, err := NewShaper()
+	if err != nil {
+		t.Fatalf("NewShaper: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth/app/confirm/start" {
+			w.Header().Set("Content-Type", "application/json")
+			if encErr := json.NewEncoder(w).Encode(map[string]string{
+				"code":        "193 082",
+				"approve_url": "http://" + r.Host + "/auth/app/confirm/tok1234567890",
+				"poll":        "poll1234567890",
+			}); encErr != nil {
+				t.Errorf("encode confirm start: %v", encErr)
+			}
+			return
+		}
+		if r.URL.Path == "/auth/app/confirm/poll" {
+			w.Header().Set("Content-Type", "application/json")
+			if encErr := json.NewEncoder(w).Encode(map[string]any{"approved": false}); encErr != nil {
+				t.Errorf("encode confirm poll: %v", encErr)
+			}
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	hc, err := NewHubClient(srv.URL, "c1", nil)
+	if err != nil {
+		t.Fatalf("NewHubClient: %v", err)
+	}
+	defer hc.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	newApp := func() *DesktopApp {
+		return &DesktopApp{
+			cfg:            RunConfig{WindowMode: policy.ModeHub, HubOrigin: srv.URL},
+			lightTh:        NewTheme(shaper, false),
+			darkTh:         NewTheme(shaper, true),
+			hub:            hc,
+			renderer:       &ScreenRenderer{},
+			machine:        NewThisMachineView(nil, "", "", false, nil),
+			route:          "/settings",
+			screen:         buildTestNavScreen("/settings"),
+			hasScreen:      true,
+			themeMode:      ThemeDark,
+			openExternalFn: func(string) error { return nil },
+			ctx:            ctx,
+			cancel:         cancel,
+		}
+	}
+
+	// 1. Sensitive-action confirmation (confirmAction != "unlock_edit" or pending != nil)
+	//    must use "CONFIRM ACTION", dismiss "Cancel", and retry "Try again".
+	dAction := newApp()
+	dAction.startUnlockFlow("apply_updates", "Confirm installing the Hub update.", &pendingMutation{
+		act: coreui.Action{ID: "apply_updates"},
+	})
+	dAction.mu.RLock()
+	actTitle := dAction.modalTitle
+	actFlag := dAction.modalIsActionConfirm
+	dAction.mu.RUnlock()
+	dAction.closeAuthModal()
+
+	if actTitle != "CONFIRM ACTION" || !actFlag {
+		t.Fatalf("sensitive-action confirm: title=%q isActionConfirm=%v, want CONFIRM ACTION / true", actTitle, actFlag)
+	}
+	primWithURL, cancelAct, _ := authModalButtonLabels(authModalUnlock, true, srv.URL+"/auth/app/confirm/tok1234567890")
+	if primWithURL != "Open in browser" || cancelAct != "Cancel" {
+		t.Fatalf("action confirm with URL labels = (%q, %q), want (Open in browser, Cancel)", primWithURL, cancelAct)
+	}
+	primRetry, cancelRetry, _ := authModalButtonLabels(authModalUnlock, true, "")
+	if primRetry != "Try again" || cancelRetry != "Cancel" {
+		t.Fatalf("action confirm retry labels = (%q, %q), want (Try again, Cancel)", primRetry, cancelRetry)
+	}
+
+	// 2. Genuine read-only edit unlock (confirmAction == "unlock_edit" && pending == nil)
+	//    keeps "UNLOCK MIXTAPE", "Stay read-only", and "Unlock with passkey".
+	dUnlock := newApp()
+	dUnlock.startUnlockFlow("unlock_edit", "", nil)
+	dUnlock.mu.RLock()
+	unlockTitle := dUnlock.modalTitle
+	unlockFlag := dUnlock.modalIsActionConfirm
+	dUnlock.mu.RUnlock()
+	dUnlock.closeAuthModal()
+
+	if unlockTitle != "UNLOCK MIXTAPE" || unlockFlag {
+		t.Fatalf("edit unlock: title=%q isActionConfirm=%v, want UNLOCK MIXTAPE / false", unlockTitle, unlockFlag)
+	}
+	primUnlock, cancelUnlock, _ := authModalButtonLabels(authModalUnlock, false, "")
+	if primUnlock != "Unlock with passkey" || cancelUnlock != "Stay read-only" {
+		t.Fatalf("edit unlock labels = (%q, %q), want (Unlock with passkey, Stay read-only)", primUnlock, cancelUnlock)
+	}
+}
+
+func TestValidateSendReviewURLRejectsControlCharsAndOpenModalValidatesDefensively(t *testing.T) {
+	hc, err := NewHubClient("https://hub.example", "c1", nil)
+	if err != nil {
+		t.Fatalf("NewHubClient: %v", err)
+	}
+	defer hc.Close()
+
+	for _, bad := range []string{
+		"\nhttps://hub.example/settings#updates",
+		"https://hub.example/settings#updates\r",
+		"\thttps://hub.example/settings#updates",
+		"https://hub.example/settings\x00#updates",
+		"https://hub.example/settings#updates\x7f",
+		"https://evil.example/settings#updates",
+	} {
+		if got, vErr := hc.validateSameOriginSendReviewURL(bad); vErr == nil {
+			t.Fatalf("validateSameOriginSendReviewURL(%q) = %q, want error", bad, got)
+		}
+	}
+
+	if got, vErr := hc.validateSameOriginSendReviewURL("https://hub.example/settings#updates"); vErr != nil || got != "https://hub.example/settings#updates" {
+		t.Fatalf("validateSameOriginSendReviewURL(valid) = (%q, %v), want valid URL", got, vErr)
+	}
+
+	// Calling openSendReviewModal directly with an off-origin URL must fail closed.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	d := &DesktopApp{
+		hub:    hc,
+		ctx:    ctx,
+		cancel: cancel,
+	}
+	d.openSendReviewModal("Sign update", "https://evil.example/settings#updates")
+	d.mu.RLock()
+	mode := d.modalMode
+	toast := d.toastText
+	isErr := d.toastIsErr
+	d.mu.RUnlock()
+	if mode != authModalNone {
+		t.Fatalf("openSendReviewModal opened modal for off-origin URL: mode=%v", mode)
+	}
+	if !isErr || !strings.Contains(toast, "paired hub origin") {
+		t.Fatalf("openSendReviewModal off-origin toast = (%q, isErr=%v), want paired hub origin error", toast, isErr)
+	}
 }

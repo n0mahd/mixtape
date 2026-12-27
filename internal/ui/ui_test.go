@@ -1,9 +1,12 @@
 package ui_test
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -25,6 +28,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/ui"
+	"github.com/n0mahd/mixtape/internal/webauth"
 )
 
 func sampleCatalog() *catalog.StoreCatalog {
@@ -1674,4 +1678,267 @@ func TestMemoryDreamingSummaryShowsLastDreamed(t *testing.T) {
 	if !strings.Contains(dreamSub, "Last dreamed") || !strings.Contains(dreamSub, "workstation") || !strings.Contains(dreamSub, "Deep") {
 		t.Fatalf("dreaming summary subtitle = %q, want Last dreamed date, mode, and machine", dreamSub)
 	}
+}
+
+func TestSettingsUpdatesVersionComparisonAndSendUpdateParity(t *testing.T) {
+	root := t.TempDir()
+	knowledge := filepath.Join(root, "Knowledge")
+	repo, err := git.InitStarter(knowledge)
+	if err != nil {
+		t.Fatalf("InitStarter: %v", err)
+	}
+	if closeErr := repo.Close(); closeErr != nil {
+		t.Fatalf("close repo: %v", closeErr)
+	}
+	stateDir := filepath.Join(root, "state")
+	if mkErr := os.MkdirAll(stateDir, 0o700); mkErr != nil {
+		t.Fatalf("mkdir stateDir: %v", mkErr)
+	}
+	wr, err := hubapi.OpenWriter("https://hub.example.test", stateDir, 30*time.Minute)
+	if err != nil {
+		t.Fatalf("OpenWriter: %v", err)
+	}
+
+	sectionByID := func(sc coreui.Screen, id string) coreui.Section {
+		for _, sec := range sc.Sections {
+			if sec.ID == id {
+				return sec
+			}
+		}
+		t.Fatalf("section %q not found", id)
+		return coreui.Section{}
+	}
+	hasAction := func(acts []coreui.Action, id string) (coreui.Action, bool) {
+		for _, a := range acts {
+			if a.ID == id {
+				return a, true
+			}
+		}
+		return coreui.Action{}, false
+	}
+
+	// 1. Same or older available version must NEVER render "Update to ..." button,
+	//    and Sync & updates must NEVER duplicate Send update.
+	for _, tc := range []struct {
+		name       string
+		hubVer     string
+		availVer   string
+		wantButton bool
+		wantLabel  string
+	}{
+		{"equal-with-v-prefix", "v0.2.1", "0.2.1", false, ""},
+		{"equal-no-prefix", "0.2.1", "v0.2.1", false, ""},
+		{"equal-build-meta", "0.2.1+git1234", "0.2.1", false, ""},
+		{"older-downgrade", "v0.2.1", "0.2.0", false, ""},
+		{"strictly-newer", "v0.2.1", "0.2.2", true, "Update to v0.2.2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := hubapi.NewState(store.Sources{Home: root, Knowledge: knowledge}, "test-hub", []string{"workstation"}, wr)
+			st.HubUpdater = nil
+			t.Cleanup(st.Close)
+
+			auth := coreui.AuthState{
+				SignedIn:        true,
+				SyncState:       coreui.SyncSynced,
+				SyncLabel:       "Synced",
+				UpdateAvailable: true,
+				UpdateVersion:   tc.availVer,
+			}
+			sc, bErr := ui.BuildHubScreen(ui.HubSource{
+				State:      st,
+				Snapshot:   &hubapi.Snapshot{Catalog: sampleCatalog()},
+				Auth:       &auth,
+				HubVersion: tc.hubVer,
+				NowUnix:    1776254400,
+			}, "/settings", "")
+			if bErr != nil {
+				t.Fatalf("BuildHubScreen(/settings): %v", bErr)
+			}
+			syncSec := sectionByID(sc, "sync")
+			if _, dup := hasAction(syncSec.Actions, "send_update"); dup {
+				t.Fatalf("Sync & updates must not duplicate send_update action: %+v", syncSec.Actions)
+			}
+			updSec := sectionByID(sc, "updates")
+			// Delegation is not active in fresh writer, so Updates offers Send update once.
+			if _, okSend := hasAction(updSec.Actions, "send_update"); !okSend {
+				t.Fatalf("Updates should offer send_update when delegation is inactive: %+v", updSec.Actions)
+			}
+			gotAct, gotApply := hasAction(updSec.Actions, "apply_updates")
+			if gotApply != tc.wantButton {
+				t.Fatalf("apply_updates present = %v, want %v (actions=%+v)", gotApply, tc.wantButton, updSec.Actions)
+			}
+			if tc.wantButton && gotAct.Label != tc.wantLabel {
+				t.Fatalf("apply_updates label = %q, want %q", gotAct.Label, tc.wantLabel)
+			}
+			if !tc.wantButton && sc.Shell.Auth.UpdateAvailable {
+				t.Fatalf("Shell.Auth.UpdateAvailable should be false when already up to date")
+			}
+		})
+	}
+
+	// 2. Live HubUpdater with HubUpdateUpToDate must hide Update button even when
+	//    HubUpdater.Status().LatestVersion is populated (e.g., "0.2.1" == "v0.2.1").
+	t.Run("hub-updater-up-to-date-hides-button", func(t *testing.T) {
+		relSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/releases/latest" {
+				http.Redirect(w, r, "/releases/tag/v0.2.1", http.StatusFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer relSrv.Close()
+		src, pErr := webauth.ParseReleaseOverride(relSrv.URL+"/releases/latest", true)
+		if pErr != nil {
+			t.Fatalf("ParseReleaseOverride: %v", pErr)
+		}
+		upd := webauth.NewHubUpdater(webauth.HubUpdaterConfig{
+			CurrentVersion: "v0.2.1",
+			HostTarget:     "linux-amd64",
+			StateDir:       stateDir,
+			Source:         src,
+		})
+		ust := upd.CheckLatest(context.Background(), false)
+		if ust.State != webauth.HubUpdateUpToDate || ust.LatestVersion == nil || *ust.LatestVersion != "0.2.1" {
+			t.Fatalf("unexpected HubUpdater status: %+v", ust)
+		}
+
+		st := hubapi.NewState(store.Sources{Home: root, Knowledge: knowledge}, "test-hub", []string{"workstation"}, wr)
+		st.HubUpdater = upd
+		t.Cleanup(st.Close)
+
+		sc, bErr := ui.BuildHubScreen(ui.HubSource{
+			State:      st,
+			Snapshot:   &hubapi.Snapshot{Catalog: sampleCatalog()},
+			HubVersion: "v0.2.1",
+			NowUnix:    1776254400,
+		}, "/settings", "")
+		if bErr != nil {
+			t.Fatalf("BuildHubScreen(/settings): %v", bErr)
+		}
+		updSec := sectionByID(sc, "updates")
+		if _, gotApply := hasAction(updSec.Actions, "apply_updates"); gotApply {
+			t.Fatalf("apply_updates must be hidden when HubUpdater reports up_to_date: %+v", updSec.Actions)
+		}
+		if !strings.Contains(updSec.Description, "Up to date") {
+			t.Fatalf("Updates description = %q, want Up to date", updSec.Description)
+		}
+	})
+
+	// 3. Live HubUpdater with HubUpdateAvailable (v0.2.2 > v0.2.1) shows "Update to v0.2.2".
+	t.Run("hub-updater-available-shows-button", func(t *testing.T) {
+		relSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/releases/latest" {
+				http.Redirect(w, r, "/releases/tag/v0.2.2", http.StatusFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer relSrv.Close()
+		src, pErr := webauth.ParseReleaseOverride(relSrv.URL+"/releases/latest", true)
+		if pErr != nil {
+			t.Fatalf("ParseReleaseOverride: %v", pErr)
+		}
+		upd := webauth.NewHubUpdater(webauth.HubUpdaterConfig{
+			CurrentVersion: "v0.2.1",
+			HostTarget:     "linux-amd64",
+			StateDir:       stateDir,
+			Source:         src,
+		})
+		ust := upd.CheckLatest(context.Background(), false)
+		if ust.State != webauth.HubUpdateAvailable || ust.LatestVersion == nil || *ust.LatestVersion != "0.2.2" {
+			t.Fatalf("unexpected HubUpdater status: %+v", ust)
+		}
+
+		st := hubapi.NewState(store.Sources{Home: root, Knowledge: knowledge}, "test-hub", []string{"workstation"}, wr)
+		st.HubUpdater = upd
+		t.Cleanup(st.Close)
+
+		sc, bErr := ui.BuildHubScreen(ui.HubSource{
+			State:      st,
+			Snapshot:   &hubapi.Snapshot{Catalog: sampleCatalog()},
+			HubVersion: "v0.2.1",
+			NowUnix:    1776254400,
+		}, "/settings", "")
+		if bErr != nil {
+			t.Fatalf("BuildHubScreen(/settings): %v", bErr)
+		}
+		updSec := sectionByID(sc, "updates")
+		gotAct, gotApply := hasAction(updSec.Actions, "apply_updates")
+		if !gotApply || gotAct.Label != "Update to v0.2.2" {
+			t.Fatalf("apply_updates = (%v, %q), want (true, Update to v0.2.2)", gotApply, gotAct.Label)
+		}
+		if !strings.Contains(updSec.Description, "v0.2.2 available") {
+			t.Fatalf("Updates description = %q, want v0.2.2 available", updSec.Description)
+		}
+	})
+
+	// 4. Non-Settings screens (e.g. Home "/") must also clear stale Shell.Auth.UpdateAvailable
+	//    when Hub is already on the latest version or HubUpdater reports up_to_date.
+	t.Run("non-settings-clears-stale-shell-update-badge", func(t *testing.T) {
+		st := hubapi.NewState(store.Sources{Home: root, Knowledge: knowledge}, "test-hub", []string{"workstation"}, wr)
+		st.HubUpdater = nil
+		t.Cleanup(st.Close)
+
+		staleAuth := coreui.AuthState{
+			SignedIn:        true,
+			SyncState:       coreui.SyncSynced,
+			SyncLabel:       "Synced",
+			UpdateAvailable: true,
+			UpdateVersion:   "0.2.1",
+		}
+		for _, route := range []string{"/", "/skills"} {
+			sc, bErr := ui.BuildHubScreen(ui.HubSource{
+				State:      st,
+				Snapshot:   &hubapi.Snapshot{Catalog: sampleCatalog()},
+				Auth:       &staleAuth,
+				HubVersion: "v0.2.1",
+				NowUnix:    1776254400,
+			}, route, "")
+			if bErr != nil {
+				t.Fatalf("BuildHubScreen(%s): %v", route, bErr)
+			}
+			if sc.Shell.Auth.UpdateAvailable || sc.Shell.Auth.UpdateVersion != "" {
+				t.Fatalf("%s kept stale update badge: UpdateAvailable=%v UpdateVersion=%q", route, sc.Shell.Auth.UpdateAvailable, sc.Shell.Auth.UpdateVersion)
+			}
+		}
+
+		// Also verify BuildAuthState + BuildHubScreen("/") with live HubUpdater in up_to_date.
+		relSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/releases/latest" {
+				http.Redirect(w, r, "/releases/tag/v0.2.1", http.StatusFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer relSrv.Close()
+		src, pErr := webauth.ParseReleaseOverride(relSrv.URL+"/releases/latest", true)
+		if pErr != nil {
+			t.Fatalf("ParseReleaseOverride: %v", pErr)
+		}
+		upd := webauth.NewHubUpdater(webauth.HubUpdaterConfig{
+			CurrentVersion: "v0.2.1",
+			HostTarget:     "linux-amd64",
+			StateDir:       stateDir,
+			Source:         src,
+		})
+		upd.CheckLatest(context.Background(), false)
+		st.HubUpdater = upd
+
+		authState := ui.BuildAuthState(st, "", 1776254400)
+		if authState.UpdateAvailable || authState.UpdateVersion != "" {
+			t.Fatalf("BuildAuthState reported bogus update: %+v", authState)
+		}
+		home, bErr := ui.BuildHubScreen(ui.HubSource{
+			State:      st,
+			Snapshot:   &hubapi.Snapshot{Catalog: sampleCatalog()},
+			HubVersion: "v0.2.1",
+			NowUnix:    1776254400,
+		}, "/", "")
+		if bErr != nil {
+			t.Fatalf("BuildHubScreen(/): %v", bErr)
+		}
+		if home.Shell.Auth.UpdateAvailable || home.Shell.Auth.UpdateVersion != "" {
+			t.Fatalf("Home screen reported bogus update: %+v", home.Shell.Auth)
+		}
+	})
 }

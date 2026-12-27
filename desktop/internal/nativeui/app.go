@@ -57,6 +57,7 @@ const (
 	authModalSignIn
 	authModalUnlock
 	authModalConfirmAction
+	authModalSendReview
 )
 
 type pendingMutation struct {
@@ -85,38 +86,41 @@ type DesktopApp struct {
 	renderer *ScreenRenderer
 	machine  *ThisMachineView
 
-	mu            sync.RWMutex
-	route         string
-	screen        coreui.Screen
-	screenSeq     uint64
-	hasScreen     bool
-	offline       bool
-	lastSSEGen    int64
-	toastText     string
-	toastIsErr    bool
-	toastUntil    time.Time
-	modalMode     authModalMode
-	modalTitle    string
-	modalBody     string
-	modalCode     string
-	modalURL      string
-	modalPoll     string
-	modalBusy     bool
-	modalErr      string
-	pending       *pendingMutation
-	confirmAct    *coreui.Action
-	confirmSecF   string
-	confirmSecB   []byte
-	pollCancel    context.CancelFunc
-	themeMode     ThemeMode
-	systemDark    bool
-	dismissedTips map[string]bool
+	mu                   sync.RWMutex
+	route                string
+	screen               coreui.Screen
+	screenSeq            uint64
+	hasScreen            bool
+	offline              bool
+	lastSSEGen           int64
+	toastText            string
+	toastIsErr           bool
+	toastUntil           time.Time
+	modalMode            authModalMode
+	modalIsActionConfirm bool
+	modalConfirmAction   string
+	modalTitle           string
+	modalBody            string
+	modalCode            string
+	modalURL             string
+	modalPoll            string
+	modalBusy            bool
+	modalErr             string
+	pending              *pendingMutation
+	confirmAct           *coreui.Action
+	confirmSecF          string
+	confirmSecB          []byte
+	pollCancel           context.CancelFunc
+	themeMode            ThemeMode
+	systemDark           bool
+	dismissedTips        map[string]bool
 
 	chrome              ChromeState
 	unpairedThemeClicks [3]widget.Clickable
 	modalPrimaryBtn     widget.Clickable
 	modalCancelBtn      widget.Clickable
 	modalReopenBtn      widget.Clickable
+	openExternalFn      func(string) error
 	ctx                 context.Context
 	cancel              context.CancelFunc
 	freeMemMu           sync.Mutex
@@ -618,8 +622,11 @@ func (d *DesktopApp) fetchLiveScreen(route string) {
 			if errors.Is(err, ErrSignInRequired) {
 				d.mu.Lock()
 				d.offline = false
+				signInActive := d.modalMode == authModalSignIn && (d.modalBusy || d.modalPoll != "") && d.modalErr == ""
 				d.mu.Unlock()
-				d.startSignInFlow(route)
+				if !signInActive {
+					d.startSignInFlow(route)
+				}
 				return
 			}
 			// Network unreachable: stay smoothly on local cache with quiet Offline pill.
@@ -676,6 +683,8 @@ func (d *DesktopApp) startSignInFlow(nextRoute string) {
 	d.cancelPoll()
 	d.mu.Lock()
 	d.modalMode = authModalSignIn
+	d.modalIsActionConfirm = false
+	d.modalConfirmAction = ""
 	d.modalTitle = "SIGN IN WITH PASSKEY"
 	d.modalBody = "Approve this sign-in in your browser using your Mixtape passkey."
 	d.modalCode = ""
@@ -708,7 +717,12 @@ func (d *DesktopApp) startSignInFlow(nextRoute string) {
 		d.mu.Unlock()
 		d.invalidate()
 
-		_ = OpenExternalURL(handoff.ApproveURL)
+		if openErr := d.openExternalURL(handoff.ApproveURL); openErr != nil {
+			d.mu.Lock()
+			d.modalErr = openErr.Error()
+			d.mu.Unlock()
+			d.invalidate()
+		}
 
 		ticker := time.NewTicker(1200 * time.Millisecond)
 		defer ticker.Stop()
@@ -769,13 +783,21 @@ func (d *DesktopApp) startUnlockFlow(confirmAction, summary string, pending *pen
 		summary = "Confirm with your passkey to unlock editing on this machine."
 	}
 
+	isActionConfirm := confirmAction != "unlock_edit" || pending != nil
+	title := "UNLOCK MIXTAPE"
+	if isActionConfirm {
+		title = "CONFIRM ACTION"
+	}
+
 	d.mu.Lock()
 	if d.pending != nil {
 		d.pending.clearSecret()
 	}
 	d.pending = pending
 	d.modalMode = authModalUnlock
-	d.modalTitle = "UNLOCK MIXTAPE"
+	d.modalIsActionConfirm = isActionConfirm
+	d.modalConfirmAction = confirmAction
+	d.modalTitle = title
 	d.modalBody = summary
 	d.modalCode = ""
 	d.modalURL = ""
@@ -821,7 +843,12 @@ func (d *DesktopApp) startUnlockFlow(confirmAction, summary string, pending *pen
 		d.mu.Unlock()
 		d.invalidate()
 
-		_ = OpenExternalURL(started.ApproveURL)
+		if openErr := d.openExternalURL(started.ApproveURL); openErr != nil {
+			d.mu.Lock()
+			d.modalErr = openErr.Error()
+			d.mu.Unlock()
+			d.invalidate()
+		}
 
 		ticker := time.NewTicker(1200 * time.Millisecond)
 		defer ticker.Stop()
@@ -912,6 +939,52 @@ func (d *DesktopApp) lockEdits() {
 	}()
 }
 
+func (d *DesktopApp) openSendReviewModal(summary, reviewURL string) {
+	if d.hub == nil {
+		d.setToast("Connect to your Hub to review and sign updates.", true)
+		return
+	}
+	safeURL, err := d.hub.validateSameOriginSendReviewURL(reviewURL)
+	if err != nil {
+		d.setToast(err.Error(), true)
+		return
+	}
+	d.cancelPoll()
+	if strings.TrimSpace(summary) == "" {
+		summary = "Signing and sending this update requires your passkey. Review and sign it in your browser."
+	}
+	d.mu.Lock()
+	if d.pending != nil {
+		d.pending.clearSecret()
+		d.pending = nil
+	}
+	if len(d.confirmSecB) > 0 {
+		clear(d.confirmSecB)
+		d.confirmSecB = nil
+	}
+	d.confirmAct = nil
+	d.confirmSecF = ""
+	d.modalMode = authModalSendReview
+	d.modalIsActionConfirm = false
+	d.modalConfirmAction = ""
+	d.modalTitle = "SIGN UPDATE WITH PASSKEY"
+	d.modalBody = summary
+	d.modalCode = ""
+	d.modalURL = safeURL
+	d.modalPoll = ""
+	d.modalErr = ""
+	d.modalBusy = false
+	d.mu.Unlock()
+	d.invalidate()
+}
+
+func (d *DesktopApp) openExternalURL(raw string) error {
+	if d != nil && d.openExternalFn != nil {
+		return d.openExternalFn(raw)
+	}
+	return OpenExternalURL(raw)
+}
+
 func (d *DesktopApp) executeMutation(act coreui.Action, secretField string, secretBytes []byte, grant string) {
 	if d.hub == nil {
 		clear(secretBytes)
@@ -933,6 +1006,11 @@ func (d *DesktopApp) executeMutation(act coreui.Action, secretField string, secr
 		if err != nil {
 			var pkErr *PasskeyRequiredError
 			if errors.As(err, &pkErr) {
+				if pkErr.SendReviewURL != "" {
+					clear(secretBytes)
+					d.openSendReviewModal(pkErr.Error(), pkErr.SendReviewURL)
+					return
+				}
 				// Allow at most 1 automatic passkey-unlock retry. If a grant was already
 				// supplied (including a cached grant from StartAppConfirm), refuse re-entering
 				// startUnlockFlow so a rejected or mismatched grant never loops.
@@ -982,6 +1060,8 @@ func (d *DesktopApp) closeAuthModal() {
 	d.confirmAct = nil
 	d.confirmSecF = ""
 	d.modalMode = authModalNone
+	d.modalIsActionConfirm = false
+	d.modalConfirmAction = ""
 	d.modalTitle = ""
 	d.modalBody = ""
 	d.modalCode = ""
@@ -1146,7 +1226,7 @@ func (d *DesktopApp) layoutFrame(gtx layout.Context) {
 	layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 			return LayoutAppChrome(gtx, th, &d.chrome, navItems, chromeCB, func(gtx layout.Context) layout.Dimensions {
-				return layout.Stack{}.Layout(gtx,
+				return layout.Stack{Alignment: layout.SE}.Layout(gtx,
 					layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 						if curRoute == policy.ThisMachinePath || d.cfg.WindowMode == policy.ModeMain {
 							return d.machine.Layout(gtx, th)
@@ -1167,7 +1247,7 @@ func (d *DesktopApp) layoutFrame(gtx layout.Context) {
 								}
 							},
 							OnOpenExternal: func(raw string) {
-								if err := OpenExternalURL(raw); err != nil {
+								if err := d.openExternalURL(raw); err != nil {
 									d.setToast(err.Error(), true)
 								}
 							},
@@ -1220,15 +1300,13 @@ func (d *DesktopApp) layoutFrame(gtx layout.Context) {
 						if !toastActive {
 							return layout.Dimensions{}
 						}
-						return layout.SE.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return layout.Inset{Bottom: unit.Dp(16), Right: unit.Dp(20)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								tone := LEDLive
-								if toastErr {
-									tone = LEDProblem
-								}
-								return SectionCard{}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
-									return th.StatusLED(gtx, tone, toast)
-								})
+						return layout.Inset{Bottom: unit.Dp(20), Right: unit.Dp(20)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							tone := LEDLive
+							if toastErr {
+								tone = LEDProblem
+							}
+							return SectionCard{}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+								return th.StatusLED(gtx, tone, toast)
 							})
 						})
 					}),
@@ -1300,6 +1378,8 @@ func (d *DesktopApp) layoutUnpairedFrame(gtx layout.Context, th *Theme) layout.D
 func (d *DesktopApp) layoutAuthModal(gtx layout.Context, th *Theme) layout.Dimensions {
 	d.mu.RLock()
 	mode := d.modalMode
+	isActionConfirm := d.modalIsActionConfirm
+	confirmAction := d.modalConfirmAction
 	title := d.modalTitle
 	body := d.modalBody
 	code := d.modalCode
@@ -1314,22 +1394,54 @@ func (d *DesktopApp) layoutAuthModal(gtx layout.Context, th *Theme) layout.Dimen
 	}
 
 	if d.modalReopenBtn.Clicked(gtx) && approveURL != "" {
-		_ = OpenExternalURL(approveURL)
+		if openErr := d.openExternalURL(approveURL); openErr != nil {
+			d.mu.Lock()
+			d.modalErr = openErr.Error()
+			d.mu.Unlock()
+			d.invalidate()
+		}
 	}
 
 	if d.modalPrimaryBtn.Clicked(gtx) {
 		switch mode {
 		case authModalSignIn:
 			if approveURL != "" {
-				_ = OpenExternalURL(approveURL)
+				if openErr := d.openExternalURL(approveURL); openErr != nil {
+					d.mu.Lock()
+					d.modalErr = openErr.Error()
+					d.mu.Unlock()
+					d.invalidate()
+				}
 			} else {
 				d.startSignInFlow(d.currentRoute())
 			}
 		case authModalUnlock:
 			if approveURL != "" {
-				_ = OpenExternalURL(approveURL)
+				if openErr := d.openExternalURL(approveURL); openErr != nil {
+					d.mu.Lock()
+					d.modalErr = openErr.Error()
+					d.mu.Unlock()
+					d.invalidate()
+				}
 			} else {
-				d.startUnlockFlow("unlock_edit", body, nil)
+				retryAction := "unlock_edit"
+				if isActionConfirm && confirmAction != "" {
+					retryAction = confirmAction
+				}
+				d.startUnlockFlow(retryAction, body, nil)
+			}
+		case authModalSendReview:
+			if approveURL != "" {
+				if err := d.openExternalURL(approveURL); err != nil {
+					d.mu.Lock()
+					d.modalErr = err.Error()
+					d.mu.Unlock()
+					d.invalidate()
+				} else {
+					d.closeAuthModal()
+					d.setToast("Opened Send review in your browser.", false)
+					return layout.Dimensions{}
+				}
 			}
 		case authModalConfirmAction:
 			d.mu.Lock()
@@ -1349,23 +1461,7 @@ func (d *DesktopApp) layoutAuthModal(gtx layout.Context, th *Theme) layout.Dimen
 	}
 
 	return Modal(gtx, th, unit.Dp(430), func(gtx layout.Context) layout.Dimensions {
-		primaryLabel := "Open in browser"
-		cancelLabel := "Cancel"
-		primaryVariant := ButtonPrimary
-		if mode == authModalSignIn {
-			cancelLabel = "Continue offline"
-			if approveURL == "" {
-				primaryLabel = "Sign in with passkey"
-			}
-		} else if mode == authModalUnlock {
-			cancelLabel = "Stay read-only"
-			if approveURL == "" {
-				primaryLabel = "Unlock with passkey"
-			}
-		} else if mode == authModalConfirmAction {
-			primaryLabel = "Confirm"
-			primaryVariant = ButtonDanger
-		}
+		primaryLabel, cancelLabel, primaryVariant := authModalButtonLabels(mode, isActionConfirm, approveURL)
 
 		return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(4), Left: unit.Dp(4), Right: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 			var rows []layout.FlexChild
@@ -1395,25 +1491,10 @@ func (d *DesktopApp) layoutAuthModal(gtx layout.Context, th *Theme) layout.Dimen
 				)
 			}
 			if code != "" {
-				formatted := strings.ReplaceAll(code, " ", " · ")
 				rows = append(rows,
 					layout.Rigid(layout.Spacer{Height: unit.Dp(14)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return SectionCard{NoPad: true}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
-							return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10), Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										return th.StatusLED(gtx, LEDAccent, "Verification code")
-									}),
-									layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-										return layout.Dimensions{}
-									}),
-									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										return th.Text(gtx, FontMonoMedium(), unit.Sp(16), th.Palette.Ink, formatted)
-									}),
-								)
-							})
-						})
+						return layoutVerificationCodeRow(gtx, th, code)
 					}),
 				)
 			}
@@ -1448,6 +1529,60 @@ func (d *DesktopApp) layoutAuthModal(gtx layout.Context, th *Theme) layout.Dimen
 				}),
 			)
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+		})
+	})
+}
+
+func authModalButtonLabels(mode authModalMode, isActionConfirm bool, approveURL string) (primaryLabel, cancelLabel string, primaryVariant ButtonVariant) {
+	primaryLabel = "Open in browser"
+	cancelLabel = "Cancel"
+	primaryVariant = ButtonPrimary
+	switch mode {
+	case authModalNone:
+		// No modal open; return defaults.
+	case authModalSignIn:
+		cancelLabel = "Continue offline"
+		if approveURL == "" {
+			primaryLabel = "Sign in with passkey"
+		}
+	case authModalUnlock:
+		if isActionConfirm {
+			cancelLabel = "Cancel"
+			if approveURL == "" {
+				primaryLabel = "Try again"
+			}
+		} else {
+			cancelLabel = "Stay read-only"
+			if approveURL == "" {
+				primaryLabel = "Unlock with passkey"
+			}
+		}
+	case authModalSendReview:
+		primaryLabel = "Review & sign in browser"
+		cancelLabel = "Cancel"
+	case authModalConfirmAction:
+		primaryLabel = "Confirm"
+		primaryVariant = ButtonDanger
+	}
+	return primaryLabel, cancelLabel, primaryVariant
+}
+
+func layoutVerificationCodeRow(gtx layout.Context, th *Theme, code string) layout.Dimensions {
+	formatted := strings.ReplaceAll(code, " ", " · ")
+	return SectionCard{NoPad: true}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+		return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10), Left: unit.Dp(12), Right: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return th.StatusLED(gtx, LEDAccent, "Verification code")
+				}),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+				layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+					return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 0)}
+				}),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return th.Text(gtx, FontMonoMedium(), unit.Sp(16), th.Palette.Ink, formatted)
+				}),
+			)
 		})
 	})
 }
