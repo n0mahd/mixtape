@@ -2,8 +2,12 @@ package web_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"regexp"
 	"strings"
@@ -464,5 +468,143 @@ func TestRecoveryRedeemRateLimiting(t *testing.T) {
 	st, err := signer.RecoveryCodeStatus(env.stateDir)
 	if err != nil || st.Remaining != signer.RecoveryCodeCount {
 		t.Fatalf("rate-limited valid code must remain unconsumed: status=%+v err=%v", st, err)
+	}
+}
+
+func (e *testHubEnv) doFromIP(method, path, remoteAddr string, body io.Reader, headers map[string]string) (testResp, string) {
+	e.t.Helper()
+	req := httptest.NewRequestWithContext(context.Background(), method, e.origin+path, body)
+	req.RemoteAddr = remoteAddr
+	if e.cookie != "" {
+		req.Header.Set("Cookie", e.cookie)
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	e.server.Handler().ServeHTTP(rec, req)
+	resp := rec.Result()
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			e.t.Fatalf("close recorder body: %v", err)
+		}
+	}()
+	return testResp{StatusCode: resp.StatusCode, Header: resp.Header.Clone()}, rec.Body.String()
+}
+
+func TestRecoveryRateLimiterIsolation(t *testing.T) {
+	env := newTestHub(t)
+	codes, err := signer.GenerateRecoveryCodes(env.stateDir)
+	if err != nil {
+		t.Fatalf("GenerateRecoveryCodes: %v", err)
+	}
+	defer signer.WipeRecoveryCodes(codes)
+
+	const ipA = "198.51.100.1:41000"
+	const ipB = "198.51.100.2:41000"
+
+	// Record 4 failed redeem attempts from IP A (1 below per-IP cap of 5).
+	for i := range webauth.LimitRecoveryRedeemPerIP - 1 {
+		resp, _ := env.doFromIP(http.MethodPost, "/auth/recovery/redeem", ipA,
+			strings.NewReader(url.Values{"code": {"00000-00000-00000-00000-000000"}}.Encode()),
+			map[string]string{
+				"Content-Type": "application/x-www-form-urlencoded",
+				"Origin":       env.origin,
+			})
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("ipA attempt %d status = %d, want 403", i+1, resp.StatusCode)
+		}
+	}
+
+	// Exhaust pageLimiter's MaxRateBuckets (128) via GET /auth/recovery from distinct IPs.
+	for i := range webauth.MaxRateBuckets + 5 {
+		floodIP := fmt.Sprintf("203.0.113.%d:50000", i%250)
+		if i >= 250 {
+			floodIP = fmt.Sprintf("192.0.2.%d:50000", i-250)
+		}
+		resp, _ := env.doFromIP(http.MethodGet, "/auth/recovery", floodIP, nil, nil)
+		if i < webauth.MaxRateBuckets && resp.StatusCode != http.StatusOK {
+			t.Fatalf("page flood %d status = %d, want 200", i+1, resp.StatusCode)
+		}
+		if i >= webauth.MaxRateBuckets && resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("page flood overflow %d status = %d, want 429", i+1, resp.StatusCode)
+		}
+	}
+
+	// Legitimate redeem from a fresh IP B must NOT be blocked by saturated pageLimiter.
+	resp, _ := env.doFromIP(http.MethodPost, "/auth/recovery/redeem", ipB,
+		strings.NewReader(url.Values{"code": {string(codes[0])}}.Encode()),
+		map[string]string{
+			"Content-Type": "application/x-www-form-urlencoded",
+			"Origin":       env.origin,
+		})
+	if resp.StatusCode != http.StatusSeeOther || !setupLocationRE.MatchString(resp.Header.Get("Location")) {
+		t.Fatalf("ipB valid redeem after page flood = (%d, %q), want (303, /setup/<hex>)", resp.StatusCode, resp.Header.Get("Location"))
+	}
+
+	// IP A's earlier 4 attempts must remain intact in redeemLimiter (5th -> 403, 6th -> 429).
+	resp, _ = env.doFromIP(http.MethodPost, "/auth/recovery/redeem", ipA,
+		strings.NewReader(url.Values{"code": {"00000-00000-00000-00000-000000"}}.Encode()),
+		map[string]string{
+			"Content-Type": "application/x-www-form-urlencoded",
+			"Origin":       env.origin,
+		})
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("ipA 5th attempt status = %d, want 403", resp.StatusCode)
+	}
+	resp, _ = env.doFromIP(http.MethodPost, "/auth/recovery/redeem", ipA,
+		strings.NewReader(url.Values{"code": {string(codes[1])}}.Encode()),
+		map[string]string{
+			"Content-Type": "application/x-www-form-urlencoded",
+			"Origin":       env.origin,
+		})
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("ipA 6th attempt status = %d, want 429", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Retry-After"); got != "900" {
+		t.Fatalf("ipA 6th attempt Retry-After = %q, want 900", got)
+	}
+}
+
+func TestRecoveryRedeemGlobalRateLimitAcrossIPs(t *testing.T) {
+	env := newTestHub(t)
+	codes, err := signer.GenerateRecoveryCodes(env.stateDir)
+	if err != nil {
+		t.Fatalf("GenerateRecoveryCodes: %v", err)
+	}
+	defer signer.WipeRecoveryCodes(codes)
+
+	// Consume the global 20/15m cap with 1 attempt each from 20 distinct IPs.
+	for i := range webauth.LimitRecoveryRedeemGlobal {
+		ip := fmt.Sprintf("198.51.100.%d:51000", i+10)
+		resp, _ := env.doFromIP(http.MethodPost, "/auth/recovery/redeem", ip,
+			strings.NewReader(url.Values{"code": {"00000-00000-00000-00000-000000"}}.Encode()),
+			map[string]string{
+				"Content-Type": "application/x-www-form-urlencoded",
+				"Origin":       env.origin,
+			})
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("global attempt %d from %s status = %d, want 403", i+1, ip, resp.StatusCode)
+		}
+	}
+
+	// 21st attempt from a brand-new IP with a valid unused code MUST hit 429
+	// and MUST NOT consume the valid recovery code.
+	resp, _ := env.doFromIP(http.MethodPost, "/auth/recovery/redeem", "198.51.100.99:51000",
+		strings.NewReader(url.Values{"code": {string(codes[0])}}.Encode()),
+		map[string]string{
+			"Content-Type": "application/x-www-form-urlencoded",
+			"Origin":       env.origin,
+		})
+	if resp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("21st attempt from fresh IP status = %d, want 429", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Retry-After"); got != "900" {
+		t.Fatalf("global 429 Retry-After = %q, want 900", got)
+	}
+
+	st, err := signer.RecoveryCodeStatus(env.stateDir)
+	if err != nil || st.Remaining != signer.RecoveryCodeCount {
+		t.Fatalf("globally rate-limited valid code must remain unconsumed: status=%+v err=%v", st, err)
 	}
 }

@@ -22,12 +22,13 @@ const (
 )
 
 func (s *Server) registerRecoveryRoutes(mux *http.ServeMux) {
-	limiter := webauth.NewRateLimits()
+	pageLimiter := webauth.NewRateLimits()
+	redeemLimiter := webauth.NewRateLimits()
 	mux.HandleFunc("GET /auth/recovery", func(w http.ResponseWriter, r *http.Request) {
-		s.handleRecoveryPage(w, r, limiter)
+		s.handleRecoveryPage(w, r, pageLimiter)
 	})
 	mux.HandleFunc("POST /auth/recovery/redeem", func(w http.ResponseWriter, r *http.Request) {
-		s.handleRecoveryRedeem(w, r, limiter)
+		s.handleRecoveryRedeem(w, r, redeemLimiter)
 	})
 	mux.HandleFunc("POST /auth/recovery/generate", s.handleRecoveryGenerate)
 	mux.HandleFunc("POST /auth/recovery/revoke", s.handleRecoveryRevoke)
@@ -173,6 +174,11 @@ func (s *Server) handleRecoveryGenerate(w http.ResponseWriter, r *http.Request) 
 		s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Confirm with a fresh passkey tap to generate new recovery codes.")
 		return
 	}
+	frame, err := s.state.Frame()
+	if err != nil {
+		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
+		return
+	}
 	wr := s.state.Writer
 	codes, err := signer.GenerateRecoveryCodes(wr.StateDir)
 	if err != nil {
@@ -183,11 +189,6 @@ func (s *Server) handleRecoveryGenerate(w http.ResponseWriter, r *http.Request) 
 
 	if s.state.UIEvents != nil {
 		s.state.UIEvents.Bump()
-	}
-	frame, err := s.state.Frame()
-	if err != nil {
-		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
-		return
 	}
 	page := s.buildFramePage(r.Header, "/settings", "Recovery codes", frame)
 	page.BackHref = "/settings#passkeys"

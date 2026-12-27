@@ -348,6 +348,7 @@ func RecoveryCodeStatus(stateDir string) (RecoveryStatus, error) {
 		}
 		return RecoveryStatus{}, fmt.Errorf("%w: %w", ErrStore, err)
 	}
+	defer clear(raw)
 	var rf recoveryFile
 	if err := json.Unmarshal(raw, &rf); err != nil {
 		return RecoveryStatus{}, nil
@@ -408,6 +409,7 @@ func redeemRecoveryCodeAt(stateDir string, candidate []byte, now uint64) (bool, 
 		}
 		return false, fmt.Errorf("%w: %w", ErrStore, err)
 	}
+	defer clear(raw)
 
 	if !validShape {
 		return false, nil

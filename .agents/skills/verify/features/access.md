@@ -13,6 +13,10 @@
 - `POST /auth/signin/start`
 - `POST /auth/signin/finish`
 - `POST /auth/signout`
+- `GET /auth/recovery` (unauthenticated one-time passkey recovery code form; `no-store`, `NoCompress`, isolated `30/min` rate limit)
+- `POST /auth/recovery/redeem` (same-origin unauthenticated one-time code redemption; mints a 15-minute single-use `/setup/{token}` link and redirects `303`, never signs in directly; identical generic error on unconfigured/wrong/malformed/used; isolated `5/15m` per-IP + `20/15m` global rate limits)
+- `POST /auth/recovery/generate` (owner passkey session + CSRF + fresh-tap `recovery_generate` grant; generates 6 printable 128-bit Crockford Base32 one-time recovery codes, invalidating any prior set, rendered once with `no-store` and `NoCompress`)
+- `POST /auth/recovery/revoke` (owner passkey session + CSRF + fresh-tap `recovery_revoke` grant; revokes all stored recovery codes and redirects `303` to `/settings#passkeys`)
 - `POST /auth/app/start` (the desktop/iOS app's sign-in through the browser)
 - `POST /auth/app/poll`
 - `GET /auth/app/approve/{id}`
@@ -45,6 +49,7 @@
 - First run closed: the page points to `mxtp hub setup`; enrol/start is refused (403).
 - Setup link (`mxtp hub setup`): enrols a passkey on another device, works once (404
   after), lands on Settings signed in.
+- **Passkey recovery codes**: `/signin` links to `/auth/recovery` (`Lost your passkey? Use a recovery code`, alongside a collapsible `Advanced CLI` disclosure for `mxtp hub setup`). Signed-in owners generate 6 printable one-time 128-bit Crockford Base32 codes via `POST /auth/recovery/generate` (requires fresh passkey tap `recovery_generate`, stored as per-code salted SHA-256 hashes in `0600` `<state>/recovery-codes.json`, shown once with `Cache-Control: no-store` and `NoCompress`, Print + clipboard-gated Copy all) or revoke all codes via `POST /auth/recovery/revoke` (fresh passkey tap `recovery_revoke`). Redeeming a code at `POST /auth/recovery/redeem` verifies in constant time under an exclusive file lock, burns the code atomically before redirecting `303` to a single-use 15-minute `/setup/{token}` link (never minting a session cookie directly), returns identical generic errors across unconfigured/wrong/malformed/used inputs, and enforces isolated `5/15m` per-IP + `20/15m` global rate limits (`429`, `Retry-After: 900`).
 - **Standalone `Access::PasskeyOnly` mode**: hubs initialized with `auth = "passkey"`
   (`mxtp hub init`) run fail-closed without Tailscale headers, gating every route behind a
   passkey session (`GET`/`HEAD` redirects to `/signin?next=...`, `/ui/events` and non-GET return `401`, HTML 404 renders minimal fail-closed frame without store reads, `first_run_minutes` is ignored so `/signin` shows `SetupRequired`, signed-out rail reads **Sign in**, and `POST /auth/signout` redirects to `/signin`). Unauthenticated `/auth/*` and `/setup/*` endpoints enforce sliding-window rate limits (`429` + `Retry-After: 60`), and `privileged_flows` (`Enrol`/`Confirm`) are stored separately from `signin_flows`.
