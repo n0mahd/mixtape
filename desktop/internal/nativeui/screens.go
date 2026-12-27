@@ -84,6 +84,8 @@ type ScreenRenderer struct {
 	pageShown       map[string]int
 	rowExpanded     map[string]bool
 	pickerOpen      map[string]bool
+	selectMode      bool
+	selectedRows    map[string]bool
 }
 
 type diffViewState struct {
@@ -115,6 +117,7 @@ func (sr *ScreenRenderer) ensureMaps() {
 		sr.pageShown = make(map[string]int)
 		sr.rowExpanded = make(map[string]bool)
 		sr.pickerOpen = make(map[string]bool)
+		sr.selectedRows = make(map[string]bool)
 		sr.localDismissed = make(map[string]bool)
 		sr.routeStates = make(map[string]screenViewState)
 	}
@@ -263,6 +266,8 @@ func (sr *ScreenRenderer) ResetForScreen(scr coreui.Screen) {
 		clear(sr.pageShown)
 		clear(sr.rowExpanded)
 		clear(sr.pickerOpen)
+		sr.selectMode = false
+		clear(sr.selectedRows)
 
 		shouldRestore := (sr.pendingRestoreRoute != "" && sr.pendingRestoreRoute == scr.Route) || isPrimaryTabRoute(scr.Route)
 		sr.pendingRestoreRoute = ""
@@ -902,8 +907,8 @@ func (sr *ScreenRenderer) Layout(gtx layout.Context, th *Theme, scr coreui.Scree
 						}))
 					}
 
-					// Optional FilterChips & ToolbarActions row.
-					if len(scr.FilterChips) > 0 || len(scr.ToolbarActions) > 0 {
+					// Optional FilterChips & ToolbarActions row (plus BulkSelect toggle).
+					if len(scr.FilterChips) > 0 || len(scr.ToolbarActions) > 0 || scr.BulkSelect != nil {
 						children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							return layout.Inset{Bottom: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 								var ws []layout.Widget
@@ -925,6 +930,31 @@ func (sr *ScreenRenderer) Layout(gtx layout.Context, th *Theme, scr coreui.Scree
 										return HardwareButton{Label: lbl, Variant: variant, Compact: true}.Layout(gtx, th, clk)
 									})
 								}
+								if scr.BulkSelect != nil {
+									bs := scr.BulkSelect
+									selClk := sr.click("tb:bulk-select-toggle")
+									if selClk.Clicked(gtx) {
+										sr.selectMode = !sr.selectMode
+										if !sr.selectMode {
+											clear(sr.selectedRows)
+										}
+									}
+									lbl := bs.ToggleLabel
+									if lbl == "" {
+										lbl = "Select"
+									}
+									variant := ButtonSecondary
+									if sr.selectMode {
+										lbl = bs.DoneLabel
+										if lbl == "" {
+											lbl = "Done"
+										}
+										variant = ButtonPrimary
+									}
+									ws = append(ws, func(gtx layout.Context) layout.Dimensions {
+										return HardwareButton{Label: lbl, Variant: variant, Active: sr.selectMode, Compact: true}.Layout(gtx, th, selClk)
+									})
+								}
 								for i, act := range scr.ToolbarActions {
 									a := act
 									clk := sr.click("tb:" + strconv.Itoa(i) + ":" + a.ID)
@@ -936,6 +966,120 @@ func (sr *ScreenRenderer) Layout(gtx layout.Context, th *Theme, scr coreui.Scree
 									})
 								}
 								return WrapRow(gtx, unit.Dp(8), unit.Dp(8), ws)
+							})
+						}))
+					}
+
+					// Active multi-select bulk action bar.
+					if sr.selectMode && scr.BulkSelect != nil {
+						bs := scr.BulkSelect
+						visIDs := collectSelectableRowIDs(scr)
+						visSet := make(map[string]bool, len(visIDs))
+						for _, id := range visIDs {
+							visSet[id] = true
+						}
+						var selectedIDs []string
+						for _, id := range visIDs {
+							if sr.selectedRows[id] {
+								selectedIDs = append(selectedIDs, id)
+							}
+						}
+						allVisibleSelected := len(visIDs) > 0 && len(selectedIDs) == len(visIDs)
+
+						selAllClk := sr.click("bulk:select-all")
+						if selAllClk.Clicked(gtx) {
+							if allVisibleSelected {
+								for _, id := range visIDs {
+									delete(sr.selectedRows, id)
+								}
+							} else {
+								for _, id := range visIDs {
+									sr.selectedRows[id] = true
+								}
+							}
+							selectedIDs = selectedIDs[:0]
+							for _, id := range visIDs {
+								if sr.selectedRows[id] {
+									selectedIDs = append(selectedIDs, id)
+								}
+							}
+							allVisibleSelected = len(visIDs) > 0 && len(selectedIDs) == len(visIDs)
+						}
+
+						rmClk := sr.click("bulk:remove")
+						if rmClk.Clicked(gtx) && len(selectedIDs) > 0 {
+							rmLbl := bs.RemoveLabel
+							if rmLbl == "" {
+								rmLbl = "Remove selected"
+							}
+							sing := bs.ItemSingular
+							if sing == "" {
+								sing = "item"
+							}
+							plur := bs.ItemPlural
+							if plur == "" {
+								plur = "items"
+							}
+							noun := strconv.Itoa(len(selectedIDs)) + " " + plur
+							if len(selectedIDs) == 1 {
+								noun = "1 " + sing
+							}
+							sr.dispatchAction(coreui.Action{
+								ID:                 bs.RemoveAction,
+								Label:              rmLbl,
+								Kind:               coreui.ActionMutate,
+								Payload:            map[string]string{"skills": strings.Join(selectedIDs, ",")},
+								Tone:               coreui.ActionToneDanger,
+								RequiresEditUnlock: true,
+								ConfirmText:        "Remove " + noun + "?",
+							}, cb)
+						}
+
+						doneClk := sr.click("bulk:done")
+						if doneClk.Clicked(gtx) {
+							sr.selectMode = false
+							clear(sr.selectedRows)
+						}
+
+						selCountText := strconv.Itoa(len(selectedIDs)) + " selected"
+						selAllLbl := "Select all"
+						if allVisibleSelected {
+							selAllLbl = "Clear"
+						}
+						rmLbl := bs.RemoveLabel
+						if rmLbl == "" {
+							rmLbl = "Remove selected"
+						}
+						doneLbl := bs.DoneLabel
+						if doneLbl == "" {
+							doneLbl = "Done"
+						}
+						hasSelection := len(selectedIDs) > 0
+						_ = visSet
+
+						children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Bottom: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return SectionCard{BorderColor: withAlpha(th.Palette.Accent, 0x80)}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+									ws := []layout.Widget{
+										func(gtx layout.Context) layout.Dimensions {
+											return layout.Inset{Top: unit.Dp(5), Right: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+												return th.Text(gtx, FontMonoMedium(), unit.Sp(12), th.Palette.InkSoft, selCountText)
+											})
+										},
+										func(gtx layout.Context) layout.Dimensions {
+											return HardwareButton{Label: selAllLbl, Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, selAllClk)
+										},
+									}
+									if hasSelection {
+										ws = append(ws, func(gtx layout.Context) layout.Dimensions {
+											return HardwareButton{Label: rmLbl, Variant: ButtonDanger, Compact: true}.Layout(gtx, th, rmClk)
+										})
+									}
+									ws = append(ws, func(gtx layout.Context) layout.Dimensions {
+										return HardwareButton{Label: doneLbl, Variant: ButtonGhost, Compact: true}.Layout(gtx, th, doneClk)
+									})
+									return WrapRow(gtx, unit.Dp(8), unit.Dp(6), ws)
+								})
 							})
 						}))
 					}
@@ -1427,10 +1571,34 @@ func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, secKey st
 		collapsed = sr.sectionFolded[sec.ID]
 	}
 
+	var titleBadges layout.Widget
+	if len(sec.Badges) > 0 {
+		badges := sec.Badges
+		titleBadges = func(gtx layout.Context) layout.Dimensions {
+			ws := make([]layout.Widget, 0, len(badges))
+			for _, b := range badges {
+				badge := b
+				ws = append(ws, func(gtx layout.Context) layout.Dimensions {
+					if badge.Icon != "" && badge.Icon != "lock" {
+						return th.BadgeWithAgentIcon(gtx, badge.Label, badgeToneFromCore(badge.Tone), badge.Icon)
+					}
+					icon := IconNone
+					if badge.Icon == "lock" {
+						icon = IconLock
+					}
+					return th.BadgeWithIcon(gtx, badge.Label, badgeToneFromCore(badge.Tone), icon)
+				})
+			}
+			return WrapRow(gtx, unit.Dp(6), unit.Dp(4), ws)
+		}
+	}
+
 	hasOnlyRows := len(sec.Rows) > 0 && len(sec.ToggleChips) == 0 && sec.Form == nil && len(sec.Markdown) == 0 && len(sec.Diff) == 0 && sec.Description == ""
 	card := SectionCard{
 		Title:          sec.Title,
+		Icon:           sec.Icon,
 		Count:          posCountStr(sec.Count),
+		TitleBadges:    titleBadges,
 		TitleAccessory: titleAccessory,
 		HeaderExtra:    headerExtra,
 		Trailing:       trailing,
@@ -1661,6 +1829,15 @@ func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, secKey st
 
 	var outer []layout.FlexChild
 
+	if sec.GroupLabel != "" {
+		gl := strings.ToUpper(sec.GroupLabel)
+		outer = append(outer, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Top: unit.Dp(6), Bottom: unit.Dp(8), Left: unit.Dp(2)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return th.Text(gtx, FontMonoMedium(), unit.Sp(11), th.Palette.Muted, gl)
+			})
+		}))
+	}
+
 	// Optional section-attached inline toolbar (SearchPlaceholder + Tabs), matching Web Hub `.toolbar`.
 	if sec.SearchPlaceholder != "" || len(sec.Tabs) > 0 {
 		outer = append(outer, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -1795,6 +1972,9 @@ func (sr *ScreenRenderer) layoutListRow(gtx layout.Context, th *Theme, secKey, s
 			for _, b := range row.Badges {
 				badge := b
 				ws = append(ws, func(gtx layout.Context) layout.Dimensions {
+					if badge.Icon != "" && badge.Icon != "lock" {
+						return th.BadgeWithAgentIcon(gtx, badge.Label, badgeToneFromCore(badge.Tone), badge.Icon)
+					}
 					icon := IconNone
 					if badge.Icon == "lock" {
 						icon = IconLock
@@ -1958,11 +2138,28 @@ func (sr *ScreenRenderer) layoutListRow(gtx layout.Context, th *Theme, secKey, s
 		rowClick = navClick
 	}
 
+	var leading layout.Widget
+	if sr.selectMode && row.Selectable {
+		selClk := sr.click("selbox:" + secID + ":" + row.ID)
+		if selClk.Clicked(gtx) {
+			if sr.selectedRows[row.ID] {
+				delete(sr.selectedRows, row.ID)
+			} else {
+				sr.selectedRows[row.ID] = true
+			}
+		}
+		checked := sr.selectedRows[row.ID]
+		leading = func(gtx layout.Context) layout.Dimensions {
+			return drawSelectCheckbox(gtx, th, checked, selClk)
+		}
+	}
+
 	headerWidget := func(gtx layout.Context) layout.Dimensions {
 		return ListRow{
 			Title:          row.Title,
 			Subtitle:       row.Subtitle,
 			Meta:           row.Meta,
+			Leading:        leading,
 			TitleAccessory: titleAccessory,
 			Stripe:         StripeColor(row.Stripe),
 			StatusTone:     ledToneFromCore(row.StatusTone),
@@ -2440,4 +2637,48 @@ func formatClockUnix(ts int64) string {
 		return ""
 	}
 	return time.Unix(ts, 0).Local().Format("15:04")
+}
+
+func collectSelectableRowIDs(scr coreui.Screen) []string {
+	var ids []string
+	seen := make(map[string]struct{})
+	for _, sec := range scr.Sections {
+		for _, r := range sec.Rows {
+			if !r.Selectable || r.ID == "" {
+				continue
+			}
+			if _, dup := seen[r.ID]; dup {
+				continue
+			}
+			seen[r.ID] = struct{}{}
+			ids = append(ids, r.ID)
+		}
+	}
+	return ids
+}
+
+func drawSelectCheckbox(gtx layout.Context, th *Theme, checked bool, clk *widget.Clickable) layout.Dimensions {
+	draw := func(gtx layout.Context) layout.Dimensions {
+		return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(4), Left: unit.Dp(2), Right: unit.Dp(2)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			sz := gtx.Dp(unit.Dp(17))
+			rad := gtx.Dp(unit.Dp(4))
+			rect := image.Rect(0, 0, sz, sz)
+			if checked {
+				FillRoundedRect(gtx.Ops, rect, rad, th.Palette.Accent)
+				StrokeRoundedRect(gtx.Ops, rect, rad, 1, th.Palette.Accent)
+				pad := (sz - gtx.Dp(unit.Dp(11))) / 2
+				st := op.Offset(image.Pt(pad, pad)).Push(gtx.Ops)
+				DrawIcon(gtx, IconCheck, unit.Dp(11), th.Palette.BtnInkFg)
+				st.Pop()
+			} else {
+				FillRoundedRect(gtx.Ops, rect, rad, th.Palette.Surface)
+				StrokeRoundedRect(gtx.Ops, rect, rad, 1.25, th.Palette.HairStrong)
+			}
+			return layout.Dimensions{Size: image.Pt(sz, sz)}
+		})
+	}
+	if clk == nil {
+		return draw(gtx)
+	}
+	return clk.Layout(gtx, draw)
 }

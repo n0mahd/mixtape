@@ -231,20 +231,25 @@ const (
 
 // Badge draws a compact mono pill badge.
 func (th *Theme) Badge(gtx layout.Context, label string, tone BadgeTone) layout.Dimensions {
-	return th.badgeSized(gtx, label, tone, IconNone, unit.Sp(11), unit.Dp(2), unit.Dp(7), FontMonoMedium())
+	return th.badgeSized(gtx, label, tone, IconNone, "", unit.Sp(11), unit.Dp(2), unit.Dp(7), FontMonoMedium())
 }
 
 // BadgeWithIcon draws a compact mono pill badge with an optional leading icon.
 func (th *Theme) BadgeWithIcon(gtx layout.Context, label string, tone BadgeTone, icon IconKind) layout.Dimensions {
-	return th.badgeSized(gtx, label, tone, icon, unit.Sp(11), unit.Dp(2), unit.Dp(7), FontMonoMedium())
+	return th.badgeSized(gtx, label, tone, icon, "", unit.Sp(11), unit.Dp(2), unit.Dp(7), FontMonoMedium())
+}
+
+// BadgeWithAgentIcon draws a compact mono pill badge with a leading vector mark from DrawAgentIcon (e.g. "github").
+func (th *Theme) BadgeWithAgentIcon(gtx layout.Context, label string, tone BadgeTone, slug string) layout.Dimensions {
+	return th.badgeSized(gtx, label, tone, IconNone, slug, unit.Sp(11), unit.Dp(2), unit.Dp(7), FontMonoMedium())
 }
 
 // NavBadge draws the compact 10.5sp rail notification pill (matching .nav-badge).
 func (th *Theme) NavBadge(gtx layout.Context, label string, tone BadgeTone) layout.Dimensions {
-	return th.badgeSized(gtx, label, tone, IconNone, unit.Sp(10.5), unit.Dp(2), unit.Dp(5), FontMonoMedium())
+	return th.badgeSized(gtx, label, tone, IconNone, "", unit.Sp(10.5), unit.Dp(2), unit.Dp(5), FontMonoMedium())
 }
 
-func (th *Theme) badgeSized(gtx layout.Context, label string, tone BadgeTone, icon IconKind, fontSize unit.Sp, padY, padX unit.Dp, f font.Font) layout.Dimensions {
+func (th *Theme) badgeSized(gtx layout.Context, label string, tone BadgeTone, icon IconKind, agentSlug string, fontSize unit.Sp, padY, padX unit.Dp, f font.Font) layout.Dimensions {
 	var bg, border, fg color.NRGBA
 	switch tone {
 	case BadgeAccent:
@@ -278,12 +283,15 @@ func (th *Theme) badgeSized(gtx layout.Context, label string, tone BadgeTone, ic
 		Left:   padX,
 		Right:  padX,
 	}.Layout(inner, func(gtx layout.Context) layout.Dimensions {
-		if icon == IconNone {
+		if icon == IconNone && agentSlug == "" {
 			return th.TextAligned(gtx, f, fontSize, fg, text.Start, 1, label)
 		}
 		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Right: unit.Dp(5)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					if agentSlug != "" {
+						return DrawAgentIcon(gtx, agentSlug, unit.Dp(11), fg)
+					}
 					return DrawIcon(gtx, icon, unit.Dp(11), fg)
 				})
 			}),
@@ -360,7 +368,9 @@ func (th *Theme) StatusLED(gtx layout.Context, tone LEDTone, label string) layou
 // border, subtle drop shadow, optional SurfaceHead bar with recessed count pill).
 type SectionCard struct {
 	Title          string
+	Icon           string
 	Count          string
+	TitleBadges    layout.Widget
 	TitleAccessory layout.Widget
 	HeaderExtra    layout.Widget
 	Trailing       layout.Widget
@@ -385,6 +395,14 @@ func (c SectionCard) Layout(gtx layout.Context, th *Theme, body layout.Widget) l
 			titleAndCount := func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if c.Icon == "" {
+							return layout.Dimensions{}
+						}
+						return layout.Inset{Right: unit.Dp(7)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return DrawAgentIcon(gtx, c.Icon, unit.Dp(14), th.Palette.InkSoft)
+						})
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return th.Text(gtx, FontUISemiBold(), unit.Sp(14), th.Palette.Ink, c.Title)
 					}),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -394,6 +412,12 @@ func (c SectionCard) Layout(gtx layout.Context, th *Theme, body layout.Widget) l
 						return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 							return th.Badge(gtx, c.Count, BadgeNeutral)
 						})
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if c.TitleBadges == nil {
+							return layout.Dimensions{}
+						}
+						return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, c.TitleBadges)
 					}),
 				)
 			}
@@ -1061,6 +1085,7 @@ type ListRow struct {
 	Title          string
 	Subtitle       string
 	Meta           string
+	Leading        layout.Widget
 	TitleAccessory layout.Widget
 	Stripe         color.NRGBA
 	StatusTone     LEDTone
@@ -1192,12 +1217,19 @@ func (r ListRow) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 		Left:   unit.Dp(14),
 		Right:  unit.Dp(14),
 	}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		leadingBlock := func(gtx layout.Context) layout.Dimensions {
+			if r.Leading == nil {
+				return layout.Dimensions{}
+			}
+			return layout.Inset{Right: unit.Dp(10)}.Layout(gtx, r.Leading)
+		}
 		var rowBody layout.Widget
 		if narrow && r.Trailing != nil {
 			rowBody = func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(leadingBlock),
 							layout.Flexed(1, clickableMainBlock),
 							layout.Rigid(chevronBlock),
 						)
@@ -1209,6 +1241,7 @@ func (r ListRow) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 		} else {
 			rowBody = func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(leadingBlock),
 					layout.Flexed(1, clickableMainBlock),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						if r.Trailing == nil {

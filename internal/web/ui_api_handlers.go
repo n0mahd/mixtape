@@ -38,6 +38,7 @@ type uiActionRequest struct {
 	Action  string                     `json:"action"`
 	Target  string                     `json:"target,omitempty"`
 	Grant   string                     `json:"grant,omitempty"`
+	Skills  []string                   `json:"skills,omitempty"`
 	Payload map[string]json.RawMessage `json:"payload,omitempty"`
 }
 
@@ -148,8 +149,17 @@ func (s *Server) handleAPIScreen(w http.ResponseWriter, r *http.Request) {
 		unsentCount = s.unsentChangeCount()
 	}
 
+	var snap *hubapi.Snapshot
+	if s.state != nil {
+		if sn, snErr := s.state.Snapshot(); snErr == nil {
+			snap = sn
+		}
+	}
+	skillSources := s.resolveSkillSources(snap)
+
 	screen, err := ui.BuildHubScreen(ui.HubSource{
 		State:                 s.state,
+		Snapshot:              snap,
 		SessionKey:            sessKey,
 		Auth:                  &auth,
 		Tab:                   strings.TrimSpace(q.Get("tab")),
@@ -162,6 +172,7 @@ func (s *Server) handleAPIScreen(w http.ResponseWriter, r *http.Request) {
 		ArtifactPubLocked:     pubLocked,
 		SkillUpdatesCheckedAt: skillUpdatesCheckedAt,
 		SkillUpdateStatuses:   skillStatuses,
+		SkillSources:          skillSources,
 		UnsentCount:           unsentCount,
 	}, rawPath, fwdQ.Encode())
 	if err != nil {
@@ -622,6 +633,8 @@ func (s *Server) dispatchUnlockedUIAction(w http.ResponseWriter, r *http.Request
 		s.uiSaveSkill(w, r, sessKey, req)
 	case "delete_skill":
 		s.uiDeleteSkill(w, r, sessKey, req)
+	case "skills_bulk_delete":
+		s.uiSkillsBulkDelete(w, r, sessKey, req)
 	case "skill_agents":
 		s.uiSkillAgents(w, r, sessKey, req)
 	case "skill_machines":
@@ -899,8 +912,86 @@ func (s *Server) uiDeleteSkill(w http.ResponseWriter, r *http.Request, sessKey s
 		s.writeUIChangeError(w, delErr)
 		return
 	}
+	if home.Kind == catalog.SkillHomePrivate {
+		s.pruneGlobalLockFiles([]string{slug.String()})
+	}
 	hubapi.NudgeSync(s.state)
 	s.uiOK(w, sessKey, "Skill deleted.", "/skills", nil)
+}
+
+func (s *Server) uiSkillsBulkDelete(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
+	rawSkills := make([]string, 0, len(req.Skills))
+	rawSkills = append(rawSkills, req.Skills...)
+	if raw, ok := req.Payload["skills"]; ok && len(raw) > 0 {
+		var arr []string
+		if err := json.Unmarshal(raw, &arr); err == nil {
+			rawSkills = append(rawSkills, arr...)
+		} else {
+			var csv string
+			if err := json.Unmarshal(raw, &csv); err == nil && strings.TrimSpace(csv) != "" {
+				for _, part := range strings.Split(csv, ",") {
+					if p := strings.TrimSpace(part); p != "" {
+						rawSkills = append(rawSkills, p)
+					}
+				}
+			} else {
+				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid skills list."})
+				return
+			}
+		}
+	}
+	if len(rawSkills) == 0 {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Pick at least one skill first."})
+		return
+	}
+
+	seen := make(map[string]struct{}, len(rawSkills))
+	targets := make([]hubapi.SkillTarget, 0, len(rawSkills))
+	var deletedGlobal []string
+	for _, rawKey := range rawSkills {
+		key := strings.TrimSpace(rawKey)
+		homePart, namePart, hasSlash := strings.Cut(key, "/")
+		if !hasSlash || homePart == "" || namePart == "" || strings.Contains(namePart, "/") {
+			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid skill target."})
+			return
+		}
+		home, hErr := parseUISkillHome(homePart)
+		if hErr != nil || home.Kind == catalog.SkillHomePublic {
+			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid skill home."})
+			return
+		}
+		slug, sErr := kernel.NewSlug(namePart)
+		if sErr != nil {
+			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid skill name."})
+			return
+		}
+		canon := home.Key() + "/" + slug.String()
+		if _, dup := seen[canon]; dup {
+			continue
+		}
+		seen[canon] = struct{}{}
+		targets = append(targets, hubapi.SkillTarget{Home: home, Name: slug})
+		if home.Kind == catalog.SkillHomePrivate {
+			deletedGlobal = append(deletedGlobal, slug.String())
+		}
+	}
+	if len(targets) == 0 {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Pick at least one skill first."})
+		return
+	}
+
+	if _, delErr := hubapi.DeleteSkills(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), targets); delErr != nil {
+		s.writeUIChangeError(w, delErr)
+		return
+	}
+	s.pruneGlobalLockFiles(deletedGlobal)
+	hubapi.NudgeSync(s.state)
+
+	msg := fmt.Sprintf("Removed %d skills.", len(targets))
+	if len(targets) == 1 {
+		msg = "Removed 1 skill."
+	}
+	s.uiOK(w, sessKey, msg, "/skills", map[string]any{"removed": len(targets)})
 }
 
 func repoKindForSkillHome(home catalog.SkillHome) catalog.RepoKind {

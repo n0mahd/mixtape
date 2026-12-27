@@ -238,6 +238,42 @@ func DrawAgentIcon(gtx layout.Context, slug string, size unit.Dp, c color.NRGBA)
 			pt(0.56, 0.24), pt(0.88, 0.24), pt(0.66, 0.50), pt(0.88, 0.52), pt(0.88, 0.78), pt(0.56, 0.78),
 		)
 
+	case "github":
+		// Pure-vector GitHub Octocat silhouette (16x16 canonical path scaled to s).
+		g := func(x, y float32) f32.Point { return f32.Pt(s*(x/16.0), s*(y/16.0)) }
+		var p clip.Path
+		p.Begin(gtx.Ops)
+		p.MoveTo(g(8.0, 0.0))
+		p.CubeTo(g(3.58, 0.0), g(0.0, 3.58), g(0.0, 8.0))
+		p.CubeTo(g(0.0, 11.54), g(2.29, 14.53), g(5.47, 15.59))
+		p.CubeTo(g(5.87, 15.66), g(6.02, 15.42), g(6.02, 15.21))
+		p.CubeTo(g(6.02, 15.02), g(6.01, 14.39), g(6.01, 13.72))
+		p.CubeTo(g(4.00, 14.09), g(3.48, 13.23), g(3.32, 12.78))
+		p.CubeTo(g(3.23, 12.55), g(2.84, 11.84), g(2.50, 11.65))
+		p.CubeTo(g(2.22, 11.50), g(1.82, 11.13), g(2.49, 11.12))
+		p.CubeTo(g(3.12, 11.11), g(3.57, 11.70), g(3.72, 11.94))
+		p.CubeTo(g(4.44, 13.15), g(5.59, 12.81), g(6.05, 12.60))
+		p.CubeTo(g(6.12, 12.08), g(6.33, 11.73), g(6.56, 11.53))
+		p.CubeTo(g(4.78, 11.33), g(2.92, 10.64), g(2.92, 7.58))
+		p.CubeTo(g(2.92, 6.71), g(3.23, 5.99), g(3.74, 5.43))
+		p.CubeTo(g(3.66, 5.23), g(3.38, 4.41), g(3.82, 3.31))
+		p.CubeTo(g(3.82, 3.31), g(4.49, 3.10), g(6.02, 4.13))
+		p.CubeTo(g(6.66, 3.95), g(7.34, 3.86), g(8.02, 3.86))
+		p.CubeTo(g(8.70, 3.86), g(9.38, 3.95), g(10.02, 4.13))
+		p.CubeTo(g(11.55, 3.09), g(12.22, 3.31), g(12.22, 3.31))
+		p.CubeTo(g(12.66, 4.41), g(12.38, 5.23), g(12.30, 5.43))
+		p.CubeTo(g(12.81, 5.99), g(13.12, 6.70), g(13.12, 7.58))
+		p.CubeTo(g(13.12, 10.65), g(11.25, 11.33), g(9.47, 11.53))
+		p.CubeTo(g(9.76, 11.78), g(10.01, 12.26), g(10.01, 13.01))
+		p.CubeTo(g(10.01, 14.08), g(10.00, 14.94), g(10.00, 15.21))
+		p.CubeTo(g(10.00, 15.42), g(10.15, 15.67), g(10.55, 15.59))
+		p.CubeTo(g(13.71, 14.53), g(16.0, 11.53), g(16.0, 8.0))
+		p.CubeTo(g(16.0, 3.58), g(12.42, 0.0), g(8.0, 0.0))
+		p.Close()
+		st := clip.Outline{Path: p.End()}.Op().Push(gtx.Ops)
+		paint.Fill(gtx.Ops, c)
+		st.Pop()
+
 	default:
 		// Crisp geometric diamond fallback.
 		fillPoly(pt(0.50, 0.14), pt(0.86, 0.50), pt(0.50, 0.86), pt(0.14, 0.50))

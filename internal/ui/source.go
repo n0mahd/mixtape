@@ -45,6 +45,7 @@ type LocalSource struct {
 	Theme          coreui.ThemeMode
 	CookiesOn      bool
 	ArtifactsOn    bool
+	SkillSources   map[string]string
 	NowUnix        int64
 }
 
@@ -79,6 +80,7 @@ type HubSource struct {
 	PairDeepLink          string
 	SkillUpdatesCheckedAt int64
 	SkillUpdateStatuses   map[string]SkillUpdateStatus
+	SkillSources          map[string]string
 	UnsentCount           int
 }
 
@@ -182,6 +184,7 @@ type buildContext struct {
 	pairDeepLink          string
 	skillUpdatesCheckedAt int64
 	skillUpdateStatuses   map[string]SkillUpdateStatus
+	skillSources          map[string]string
 	unsentCount           int
 	params                url.Values
 	query                 string
@@ -244,29 +247,30 @@ func BuildLocalScreen(in LocalSource, route, query string) (coreui.Screen, error
 	}
 
 	ctx := &buildContext{
-		live:        false,
-		cat:         cat,
-		outside:     outside,
-		harnesses:   in.Harnesses,
-		projects:    in.Projects,
-		localArts:   in.Artifacts,
-		hubURL:      strings.TrimRight(in.HubURL, "/"),
-		hubName:     in.HubName,
-		machineName: in.MachineName,
-		auth:        auth,
-		theme:       theme,
-		cookiesOn:   in.CookiesOn,
-		artifactsOn: in.ArtifactsOn,
-		params:      qVals,
-		query:       strings.TrimSpace(qVals.Get("q")),
-		tab:         strings.TrimSpace(qVals.Get("tab")),
-		threadID:    strings.TrimSpace(qVals.Get("thread")),
-		show:        strings.TrimSpace(qVals.Get("show")),
-		project:     strings.TrimSpace(qVals.Get("project")),
-		machine:     strings.TrimSpace(qVals.Get("machine")),
-		scope:       strings.TrimSpace(qVals.Get("scope")),
-		host:        strings.TrimSpace(qVals.Get("host")),
-		nowUnix:     nowUnix,
+		live:         false,
+		cat:          cat,
+		outside:      outside,
+		harnesses:    in.Harnesses,
+		projects:     in.Projects,
+		localArts:    in.Artifacts,
+		hubURL:       strings.TrimRight(in.HubURL, "/"),
+		hubName:      in.HubName,
+		machineName:  in.MachineName,
+		auth:         auth,
+		theme:        theme,
+		cookiesOn:    in.CookiesOn,
+		artifactsOn:  in.ArtifactsOn,
+		skillSources: in.SkillSources,
+		params:       qVals,
+		query:        strings.TrimSpace(qVals.Get("q")),
+		tab:          strings.TrimSpace(qVals.Get("tab")),
+		threadID:     strings.TrimSpace(qVals.Get("thread")),
+		show:         strings.TrimSpace(qVals.Get("show")),
+		project:      strings.TrimSpace(qVals.Get("project")),
+		machine:      strings.TrimSpace(qVals.Get("machine")),
+		scope:        strings.TrimSpace(qVals.Get("scope")),
+		host:         strings.TrimSpace(qVals.Get("host")),
+		nowUnix:      nowUnix,
 	}
 	return ctx.dispatch(normPath, qVals)
 }
@@ -365,6 +369,7 @@ func BuildHubScreen(in HubSource, route, query string) (coreui.Screen, error) {
 		pairDeepLink:          in.PairDeepLink,
 		skillUpdatesCheckedAt: in.SkillUpdatesCheckedAt,
 		skillUpdateStatuses:   in.SkillUpdateStatuses,
+		skillSources:          in.SkillSources,
 		unsentCount:           in.UnsentCount,
 		params:                qVals,
 		query:                 strings.TrimSpace(qVals.Get("q")),

@@ -4175,4 +4175,101 @@
     }
   });
 })();
+
+(function () {
+  var activeDialog = null;
+  function openConfirmModal(title, message, confirmLabel, onConfirm) {
+    if (typeof HTMLDialogElement === "undefined") {
+      onConfirm();
+      return;
+    }
+    if (activeDialog && activeDialog.parentNode) {
+      activeDialog.parentNode.removeChild(activeDialog);
+      activeDialog = null;
+    }
+    var dlg = document.createElement("dialog");
+    dlg.className = "confirm-dialog";
+    var h = document.createElement("h3");
+    h.className = "confirm-dialog-title";
+    h.textContent = title || "Confirm";
+    var p = document.createElement("p");
+    p.className = "confirm-dialog-body";
+    p.textContent = message;
+    var acts = document.createElement("div");
+    acts.className = "confirm-dialog-actions";
+    var cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "button-plain";
+    cancelBtn.textContent = "Cancel";
+    var okBtn = document.createElement("button");
+    okBtn.type = "button";
+    okBtn.className = "button-plain danger";
+    okBtn.textContent = confirmLabel || "Confirm";
+    acts.appendChild(cancelBtn);
+    acts.appendChild(okBtn);
+    dlg.appendChild(h);
+    dlg.appendChild(p);
+    dlg.appendChild(acts);
+    document.body.appendChild(dlg);
+    activeDialog = dlg;
+
+    function cleanup() {
+      if (dlg.open) dlg.close();
+      if (dlg.parentNode) dlg.parentNode.removeChild(dlg);
+      if (activeDialog === dlg) activeDialog = null;
+    }
+    cancelBtn.addEventListener("click", cleanup);
+    dlg.addEventListener("cancel", function (e) {
+      e.preventDefault();
+      cleanup();
+    });
+    okBtn.addEventListener("click", function () {
+      cleanup();
+      onConfirm();
+    });
+    dlg.showModal();
+  }
+
+  document.addEventListener("submit", function (event) {
+    var form = event.target;
+    if (!form || form.tagName !== "FORM") return;
+    if (form.getAttribute("data-confirmed-submit") === "1") {
+      form.removeAttribute("data-confirmed-submit");
+      return;
+    }
+    var msg = form.getAttribute("data-confirm-modal");
+    var label = form.getAttribute("data-confirm-label") || "Remove";
+    var submitter = event.submitter;
+    if (!msg && submitter && submitter.hasAttribute("data-confirm-bulk-delete")) {
+      var checked = document.querySelectorAll('input.pick-box[form="' + form.id + '"]:checked').length;
+      if (checked <= 0) return;
+      msg = checked === 1 ? "Remove 1 selected skill?" : "Remove " + checked + " selected skills?";
+      label = "Remove selected";
+    }
+    if (!msg) return;
+    event.preventDefault();
+    openConfirmModal(label, msg, label, function () {
+      var hidden = form.querySelector('input[name="confirmed"]');
+      if (!hidden) {
+        hidden = document.createElement("input");
+        hidden.type = "hidden";
+        hidden.name = "confirmed";
+        form.appendChild(hidden);
+      }
+      hidden.value = "1";
+      if (submitter && submitter.name) {
+        var actIn = form.querySelector('input[type="hidden"][name="' + submitter.name + '"]');
+        if (!actIn) {
+          actIn = document.createElement("input");
+          actIn.type = "hidden";
+          actIn.name = submitter.name;
+          form.appendChild(actIn);
+        }
+        actIn.value = submitter.value;
+      }
+      form.setAttribute("data-confirmed-submit", "1");
+      form.submit();
+    });
+  });
+})();
 })();

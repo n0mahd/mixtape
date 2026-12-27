@@ -1396,17 +1396,34 @@ fieldset.choice-row > legend { float: left; padding: 0; margin-right: 12px; }
 }
 .mini:hover { color: var(--ink); background: var(--key-bg-hover); border-color: var(--key-border-hover); }
 .mini:disabled { opacity: 0.45; cursor: progress; }
+.mini.danger { color: var(--problem); background: var(--problem-soft); border-color: color-mix(in srgb, var(--problem) 45%, transparent); }
+.mini.danger:hover { color: var(--problem); background: color-mix(in srgb, var(--problem) 18%, var(--surface)); border-color: var(--problem); }
 .switches-error { font-family: var(--mono); font-size: 11px; }
 
 .group { margin: 0; }
 .group + .group { border-top: 1px solid var(--hair); }
 .group-head {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px;
-  padding: 8px 14px; background: var(--surface-head); border-bottom: 1px solid var(--hair);
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px;
+  padding: 9px 14px; background: var(--surface-head); border-bottom: 1px solid var(--hair);
 }
-.group-name { font-family: var(--mono); font-size: 11.5px; color: var(--ink-soft); }
+.group-title { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-width: 0; }
+.group-gh-icon { flex: none; width: 14px; height: 14px; color: var(--ink-soft); }
+.group-name { font-family: var(--mono); font-size: 12px; font-weight: 500; color: var(--ink); }
+.badge-live { color: light-dark(#1D7A4C, #4FD68E); background: light-dark(rgba(29, 122, 76, 0.10), rgba(79, 214, 142, 0.14)); border-color: light-dark(rgba(29, 122, 76, 0.35), rgba(79, 214, 142, 0.42)); }
+.badge-warn { color: var(--warn-ink, var(--problem)); background: var(--warn-bg, var(--problem-soft)); border-color: var(--warn-border, color-mix(in srgb, var(--problem) 45%, transparent)); }
 .group-head .switches { margin-left: auto; }
 .group-head .switches + .switches { margin-left: 0; }
+
+.confirm-dialog {
+  max-width: 420px; width: calc(100% - 32px); padding: 18px 20px;
+  background: var(--surface); color: var(--ink);
+  border: 1px solid var(--hair-strong); border-radius: var(--rad-md, 10px);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.28);
+}
+.confirm-dialog::backdrop { background: rgba(15, 16, 20, 0.48); }
+.confirm-dialog-title { margin: 0 0 8px; font-size: 15px; font-weight: 600; color: var(--ink); }
+.confirm-dialog-body { margin: 0 0 16px; font-size: 13.5px; line-height: 1.45; color: var(--ink-soft); }
+.confirm-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
 
 .rows > li.pick { display: flex; align-items: flex-start; gap: 0; }
 .rows > li.pick > .row { flex: 1 1 auto; min-width: 0; }

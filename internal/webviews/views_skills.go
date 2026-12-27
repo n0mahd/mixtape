@@ -87,9 +87,12 @@ func (r SkillRow) HasProvenance() bool {
 
 // SkillGroup groups skills installed from the same GitHub source inside a section.
 type SkillGroup struct {
-	ID     string
-	Source string
-	Rows   []SkillRow
+	ID           string
+	Source       string
+	AutoLabel    string
+	AutoLive     bool
+	UpdatesCount int
+	Rows         []SkillRow
 }
 
 // SkillSection is one collapsible section on the Skills list page.
@@ -132,7 +135,7 @@ func (s SkillSection) InMixtape() bool {
 
 // IsProject reports whether the section lists a project's own skills.
 func (s SkillSection) IsProject() bool {
-	return s.InMixtape() && s.ID != "global"
+	return s.InMixtape() && s.ID != "global" && s.ID != "github"
 }
 
 // SkillsList is the view model for the Skills list body.

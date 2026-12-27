@@ -458,7 +458,10 @@ func TestSkillsGroupedBySourceOmitRedundantSourceToolTag(t *testing.T) {
 	if !strings.Contains(html, `<span class="badge badge-muted tool-badge">cua-driver</span>`) {
 		t.Fatalf("grouped skill with binary requirement should still show binary ToolTag")
 	}
-	if !strings.Contains(html, `<span class="badge badge-muted tool-badge">solo/repo</span>`) {
-		t.Fatalf("ungrouped skill should still show source as ToolTag")
+	if !strings.Contains(html, "From solo/repo") {
+		t.Fatalf("expected 1-skill GitHub repo to also group under 'From solo/repo'")
+	}
+	if strings.Contains(html, `<span class="badge badge-muted tool-badge">solo/repo</span>`) {
+		t.Fatalf("1-skill GitHub repo grouped under From solo/repo should not repeat source as ToolTag")
 	}
 }

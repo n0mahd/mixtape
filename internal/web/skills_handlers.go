@@ -699,6 +699,15 @@ func (s *Server) buildSkillRow(sk catalog.Skill, snap *hubapi.Snapshot, globalLo
 			src = rec.Source
 		}
 	}
+	if src != "" {
+		src = normalizeGitHubSourceDisplay(src)
+	}
+	ghURL := ""
+	if src != "" {
+		if parts := strings.Split(src, "/"); len(parts) >= 2 {
+			ghURL = "https://github.com/" + url.PathEscape(parts[0]) + "/" + url.PathEscape(parts[1])
+		}
+	}
 	author := ""
 	if sk.Author != nil {
 		author = *sk.Author
@@ -778,6 +787,7 @@ func (s *Server) buildSkillRow(sk catalog.Skill, snap *hubapi.Snapshot, globalLo
 		ToolTag:        toolTag,
 		Source:         src,
 		DisplaySource:  src,
+		GitHubURL:      ghURL,
 		Author:         author,
 		Homepage:       homepage,
 		Path:           s.shortenHome(sk.Path),
@@ -906,55 +916,96 @@ func (s *Server) handleSkillsPageInner(w http.ResponseWriter, r *http.Request) {
 		secIdx++
 		return romanNum(secIdx)
 	}
-	// Group global rows by shared GitHub source ("From owner/repo") when 2+ skills share a source.
-	sourceCounts := make(map[string]int)
-	for _, e := range globalEntries {
-		if e.row.Source != "" {
-			sourceCounts[e.row.Source]++
+	// Separate personal global skills (src == "") from GitHub-imported skills (src != "").
+	// Group EVERY GitHub-imported skill under its repo ("From owner/repo"), including 1-skill repos.
+	var cachedStatuses map[string]skillUpdateEntry
+	if s.skillUpdates != nil {
+		s.skillUpdates.mu.Lock()
+		if len(s.skillUpdates.rows) > 0 {
+			cachedStatuses = make(map[string]skillUpdateEntry, len(s.skillUpdates.rows))
+			for k, v := range s.skillUpdates.rows {
+				cachedStatuses[k] = v
+			}
+		}
+		s.skillUpdates.mu.Unlock()
+	}
+	buildGroupMeta := func(src string, rows []webviews.SkillRow) webviews.SkillGroup {
+		autoOn := 0
+		updatesCount := 0
+		for _, r := range rows {
+			if au := autoRows[r.Key()]; au != nil && au.On {
+				autoOn++
+			}
+			if st, ok := cachedStatuses[r.Key()]; ok {
+				switch st.Status {
+				case "clean", "merged", "conflict", "flagged":
+					updatesCount++
+				}
+			}
+		}
+		autoLabel := "Manual"
+		autoLive := false
+		switch {
+		case len(rows) > 0 && autoOn == len(rows):
+			autoLabel = "Auto-updates"
+			autoLive = true
+		case autoOn > 0:
+			autoLabel = fmt.Sprintf("%d/%d auto", autoOn, len(rows))
+			autoLive = true
+		}
+		return webviews.SkillGroup{
+			ID:           "src-" + strings.ReplaceAll(src, "/", "-"),
+			Source:       src,
+			AutoLabel:    autoLabel,
+			AutoLive:     autoLive,
+			UpdatesCount: updatesCount,
+			Rows:         rows,
 		}
 	}
-	var ungroupedGlobal []webviews.SkillRow
+
+	var personalGlobal []webviews.SkillRow
 	groupedBySource := make(map[string][]webviews.SkillRow)
 	var groupOrder []string
 	for _, e := range globalEntries {
 		r := e.row
-		if r.Source != "" && sourceCounts[r.Source] >= 2 {
+		if r.Source != "" {
 			r.ToolTag = deriveSkillToolTag(snap.Catalog, e.sk, r.DisplaySource, true)
 			if _, exists := groupedBySource[r.Source]; !exists {
 				groupOrder = append(groupOrder, r.Source)
 			}
 			groupedBySource[r.Source] = append(groupedBySource[r.Source], r)
 		} else {
-			ungroupedGlobal = append(ungroupedGlobal, r)
+			personalGlobal = append(personalGlobal, r)
 		}
 	}
 	sort.Strings(groupOrder)
 	var globalGroups []webviews.SkillGroup
 	for _, src := range groupOrder {
-		globalGroups = append(globalGroups, webviews.SkillGroup{
-			ID:     "src-" + strings.ReplaceAll(src, "/", "-"),
-			Source: src,
-			Rows:   groupedBySource[src],
+		globalGroups = append(globalGroups, buildGroupMeta(src, groupedBySource[src]))
+	}
+
+	appendGlobalSections := func() {
+		sections = append(sections, webviews.SkillSection{
+			ID:    "global",
+			Num:   nextSecNum(),
+			Title: "Your skills",
+			Rows:  personalGlobal,
 		})
+		if len(globalGroups) > 0 {
+			sections = append(sections, webviews.SkillSection{
+				ID:     "github",
+				Num:    nextSecNum(),
+				Title:  "Imported from GitHub",
+				Groups: globalGroups,
+			})
+		}
 	}
 
 	switch activeScope {
 	case "global":
-		sections = append(sections, webviews.SkillSection{
-			ID:     "global",
-			Num:    nextSecNum(),
-			Title:  "Global",
-			Rows:   ungroupedGlobal,
-			Groups: globalGroups,
-		})
+		appendGlobalSections()
 	case "all":
-		sections = append(sections, webviews.SkillSection{
-			ID:     "global",
-			Num:    nextSecNum(),
-			Title:  "Global",
-			Rows:   ungroupedGlobal,
-			Groups: globalGroups,
-		})
+		appendGlobalSections()
 		projNames := make([]string, 0, len(projRows))
 		for name := range projRows {
 			projNames = append(projNames, name)
@@ -969,20 +1020,14 @@ func (s *Server) handleSkillsPageInner(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 	default:
-		// Specific project scope: project section first ("This project"), then Global ("II").
+		// Specific project scope: project section first ("This project"), then Your skills & Imported from GitHub.
 		sections = append(sections, webviews.SkillSection{
 			ID:    "project",
 			Num:   nextSecNum(),
 			Title: "This project",
 			Rows:  projRows[activeScope],
 		})
-		sections = append(sections, webviews.SkillSection{
-			ID:     "global",
-			Num:    nextSecNum(),
-			Title:  "Global",
-			Rows:   ungroupedGlobal,
-			Groups: globalGroups,
-		})
+		appendGlobalSections()
 	}
 
 	globalSkillByName := make(map[string]catalog.Skill)
@@ -1311,6 +1356,15 @@ func (s *Server) handleSkillDetail(w http.ResponseWriter, r *http.Request) {
 			src = rec.Source
 		}
 	}
+	if src != "" {
+		src = normalizeGitHubSourceDisplay(src)
+	}
+	ghURL := ""
+	if src != "" {
+		if parts := strings.Split(src, "/"); len(parts) >= 2 {
+			ghURL = "https://github.com/" + url.PathEscape(parts[0]) + "/" + url.PathEscape(parts[1])
+		}
+	}
 	author := ""
 	if sk.Author != nil {
 		author = *sk.Author
@@ -1358,6 +1412,7 @@ func (s *Server) handleSkillDetail(w http.ResponseWriter, r *http.Request) {
 			Source:       src,
 			Author:       author,
 			Homepage:     homepage,
+			GitHubURL:    ghURL,
 			Requires:     sk.Requires,
 			DeclaredName: declared,
 			Risk:         risk,
@@ -2452,8 +2507,12 @@ func (s *Server) handleSkillsBulk(w http.ResponseWriter, r *http.Request) {
 	switch action {
 	case "delete":
 		targets := make([]hubapi.SkillTarget, 0, len(chosen))
+		var deletedGlobal []string
 		for _, item := range chosen {
 			targets = append(targets, hubapi.SkillTarget{Home: item.home, Name: item.slug})
+			if item.home.Kind == catalog.SkillHomePrivate {
+				deletedGlobal = append(deletedGlobal, item.slug.String())
+			}
 		}
 		if _, cErr := hubapi.DeleteSkills(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), targets); cErr != nil {
 			var we *hubapi.WriteError
@@ -2464,6 +2523,8 @@ func (s *Server) handleSkillsBulk(w http.ResponseWriter, r *http.Request) {
 			hubapi.WriteChangeError(w, r, cErr)
 			return
 		}
+		s.pruneGlobalLockFiles(deletedGlobal)
+		s.state.Invalidate()
 	case "off", "on":
 		target, kErr := kernel.ParseHarnessKind(agentID)
 		if kErr != nil {
