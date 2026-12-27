@@ -60,6 +60,8 @@ type ScreenRenderer struct {
 	dirty           map[string]bool
 	sectionFolded   map[string]bool
 	sectionFoldInit map[string]bool
+	rowsFolded      map[string]bool
+	rowsFoldInit    map[string]bool
 	pageShown       map[string]int
 	rowExpanded     map[string]bool
 	pickerOpen      map[string]bool
@@ -80,6 +82,8 @@ func (sr *ScreenRenderer) ensureMaps() {
 		sr.dirty = make(map[string]bool)
 		sr.sectionFolded = make(map[string]bool)
 		sr.sectionFoldInit = make(map[string]bool)
+		sr.rowsFolded = make(map[string]bool)
+		sr.rowsFoldInit = make(map[string]bool)
 		sr.pageShown = make(map[string]int)
 		sr.rowExpanded = make(map[string]bool)
 		sr.pickerOpen = make(map[string]bool)
@@ -128,6 +132,8 @@ func (sr *ScreenRenderer) ResetForScreen(scr coreui.Screen) {
 		clear(sr.dirty)
 		clear(sr.sectionFolded)
 		clear(sr.sectionFoldInit)
+		clear(sr.rowsFolded)
+		clear(sr.rowsFoldInit)
 		clear(sr.pageShown)
 		clear(sr.rowExpanded)
 		clear(sr.pickerOpen)
@@ -151,6 +157,10 @@ func (sr *ScreenRenderer) syncSectionState(sec coreui.Section, routeChanged bool
 	if sec.Collapsible && !sr.sectionFoldInit[sec.ID] {
 		sr.sectionFoldInit[sec.ID] = true
 		sr.sectionFolded[sec.ID] = sec.Collapsed
+	}
+	if sec.RowsCollapsibleTitle != "" && !sr.rowsFoldInit[sec.ID] {
+		sr.rowsFoldInit[sec.ID] = true
+		sr.rowsFolded[sec.ID] = sec.RowsDefaultCollapsed
 	}
 	if sec.PageLimit > 0 {
 		if _, ok := sr.pageShown[sec.ID]; !ok {
@@ -1277,46 +1287,100 @@ func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, secKey st
 				}
 			}
 
-			// Rows list with optional PageLimit pagination.
+			// Rows list with optional collapsible disclosure and PageLimit pagination.
 			if len(sec.Rows) > 0 {
-				rowsToRender := sec.Rows
-				remaining := 0
-				if sec.PageLimit > 0 {
-					limit := sr.pageShown[sec.ID]
-					if limit <= 0 {
-						limit = sec.PageLimit
+				rowsVisible := true
+				if sec.RowsCollapsibleTitle != "" {
+					if !sr.rowsFoldInit[sec.ID] {
+						sr.rowsFoldInit[sec.ID] = true
+						sr.rowsFolded[sec.ID] = sec.RowsDefaultCollapsed
 					}
-					if len(sec.Rows) > limit {
-						rowsToRender = sec.Rows[:limit]
-						remaining = len(sec.Rows) - limit
+					rowsToggleClk := sr.click("secrows:" + secKey + ":" + sec.ID)
+					if rowsToggleClk.Clicked(gtx) {
+						sr.rowsFolded[sec.ID] = !sr.rowsFolded[sec.ID]
 					}
-				}
-				for i, r := range rowsToRender {
-					row := r
-					rIdx := i
-					divider := rIdx < len(rowsToRender)-1 || remaining > 0
-					body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return sr.layoutListRow(gtx, th, secKey, sec.ID, rIdx, row, divider, cb)
-					}))
-				}
-				if remaining > 0 {
-					moreClk := sr.click("secmore:" + secKey + ":" + sec.ID)
-					if moreClk.Clicked(gtx) {
-						step := sec.PageLimit
-						if step <= 0 {
-							step = 20
-						}
-						sr.pageShown[sec.ID] = len(rowsToRender) + step
+					rowsFolded := sr.rowsFolded[sec.ID]
+					rowsVisible = !rowsFolded
+					rowCountStr := strconv.Itoa(len(sec.Rows))
+					rowsTitle := sec.RowsCollapsibleTitle
+					toggleInset := layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8)}
+					if card.NoPad {
+						toggleInset = layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10), Left: unit.Dp(14), Right: unit.Dp(14)}
 					}
 					body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return HardwareButton{
-								Label:   "Show more (" + strconv.Itoa(remaining) + " remaining)",
-								Variant: ButtonSecondary,
-								Compact: true,
-							}.Layout(gtx, th, moreClk)
+						return rowsToggleClk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return toggleInset.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								icon := IconChevronDown
+								if rowsFolded {
+									icon = IconChevronRight
+								}
+								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return DrawIcon(gtx, icon, unit.Dp(12), th.Palette.Muted)
+									}),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return layout.Inset{Left: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											return th.Text(gtx, FontUIMedium(), unit.Sp(13), th.Palette.InkSoft, rowsTitle)
+										})
+									}),
+									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+										return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+											return th.Badge(gtx, rowCountStr, BadgeNeutral)
+										})
+									}),
+								)
+							})
 						})
 					}))
+					if rowsVisible {
+						body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							st := clip.Rect(image.Rect(0, 0, gtx.Constraints.Max.X, 1)).Push(gtx.Ops)
+							paint.Fill(gtx.Ops, th.Palette.Hair)
+							st.Pop()
+							return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 1)}
+						}))
+					}
+				}
+				if rowsVisible {
+					rowsToRender := sec.Rows
+					remaining := 0
+					if sec.PageLimit > 0 {
+						limit := sr.pageShown[sec.ID]
+						if limit <= 0 {
+							limit = sec.PageLimit
+						}
+						if len(sec.Rows) > limit {
+							rowsToRender = sec.Rows[:limit]
+							remaining = len(sec.Rows) - limit
+						}
+					}
+					for i, r := range rowsToRender {
+						row := r
+						rIdx := i
+						divider := rIdx < len(rowsToRender)-1 || remaining > 0
+						body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return sr.layoutListRow(gtx, th, secKey, sec.ID, rIdx, row, divider, cb)
+						}))
+					}
+					if remaining > 0 {
+						moreClk := sr.click("secmore:" + secKey + ":" + sec.ID)
+						if moreClk.Clicked(gtx) {
+							step := sec.PageLimit
+							if step <= 0 {
+								step = 20
+							}
+							sr.pageShown[sec.ID] = len(rowsToRender) + step
+						}
+						body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return HardwareButton{
+									Label:   "Show more (" + strconv.Itoa(remaining) + " remaining)",
+									Variant: ButtonSecondary,
+									Compact: true,
+								}.Layout(gtx, th, moreClk)
+							})
+						}))
+					}
 				}
 			} else if sec.Form == nil && len(sec.Markdown) == 0 && len(sec.Diff) == 0 && sec.EmptyText != "" {
 				emptyInset := layout.Inset{}

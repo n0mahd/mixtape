@@ -2214,3 +2214,82 @@ func TestBuildAuthStateSyncAttentionAndHomeUnsentCount(t *testing.T) {
 		t.Fatalf("BuildAuthState with active delegation + AutoReleaseFailed = %q, want %q", auth.SyncState, coreui.SyncAttention)
 	}
 }
+
+func TestSettingsDreamingControlsFirstAndCollapsiblePastDreams(t *testing.T) {
+	root := t.TempDir()
+	knowledge := filepath.Join(root, "Knowledge")
+	repo, err := git.InitStarter(knowledge)
+	if err != nil {
+		t.Fatalf("InitStarter: %v", err)
+	}
+	if closeErr := repo.Close(); closeErr != nil {
+		t.Fatalf("close repo: %v", closeErr)
+	}
+	dreamTOML := "enabled = true\n[scopes]\nmemory = \"on\"\ninstructions = \"on\"\nskills = \"suggest\"\n"
+	if wErr := store.WriteFile(knowledge, "mixtape/dream.toml", []byte(dreamTOML)); wErr != nil {
+		t.Fatalf("write dream.toml: %v", wErr)
+	}
+	stateDir := filepath.Join(root, "state")
+	if mkErr := os.MkdirAll(stateDir, 0o700); mkErr != nil {
+		t.Fatalf("mkdir stateDir: %v", mkErr)
+	}
+	wr, err := hubapi.OpenWriter("https://hub.example.test", stateDir, 30*time.Minute)
+	if err != nil {
+		t.Fatalf("OpenWriter: %v", err)
+	}
+	if rErr := wr.DreamRuns.Record(dream.RunReport{
+		At:      1776254400,
+		Agent:   dream.AgentClaudeCode,
+		Mode:    dream.ModeLight,
+		Machine: "workstation",
+		Summary: "- **Mode & scopes:** Light · Memory=On, __Instructions=On__ (machine `workstation`, UTC `2026-12-20`)",
+		OK:      true,
+	}); rErr != nil {
+		t.Fatalf("DreamRuns.Record: %v", rErr)
+	}
+
+	st := hubapi.NewState(store.Sources{Home: root, Knowledge: knowledge}, "test-hub", []string{"workstation"}, wr)
+	t.Cleanup(st.Close)
+
+	signedIn := coreui.AuthState{SignedIn: true, SyncState: coreui.SyncSynced, SyncLabel: "Synced"}
+	screen, err := ui.BuildHubScreen(ui.HubSource{
+		State:    st,
+		Snapshot: &hubapi.Snapshot{Catalog: sampleCatalog()},
+		Auth:     &signedIn,
+		NowUnix:  time.Now().Unix(),
+	}, "/settings", "")
+	if err != nil {
+		t.Fatalf("BuildHubScreen /settings: %v", err)
+	}
+
+	var dreamSec *coreui.Section
+	for i := range screen.Sections {
+		if screen.Sections[i].ID == "dreaming" {
+			dreamSec = &screen.Sections[i]
+			break
+		}
+	}
+	if dreamSec == nil {
+		t.Fatalf("dreaming section not found in /settings")
+	}
+	if !dreamSec.FormFirst {
+		t.Fatalf("dreaming section must set FormFirst=true so controls render before Past Dreams")
+	}
+	if dreamSec.RowsCollapsibleTitle != "Past Dreams" {
+		t.Fatalf("dreaming section RowsCollapsibleTitle = %q, want %q", dreamSec.RowsCollapsibleTitle, "Past Dreams")
+	}
+	if !dreamSec.RowsDefaultCollapsed {
+		t.Fatalf("dreaming section RowsDefaultCollapsed = false, want true")
+	}
+	if len(dreamSec.Rows) != 1 {
+		t.Fatalf("dreaming section rows = %d, want 1", len(dreamSec.Rows))
+	}
+	gotSub := dreamSec.Rows[0].Subtitle
+	wantSub := "Mode & scopes: Light · Memory=On, Instructions=On (machine workstation, UTC 2026-12-20)"
+	if gotSub != wantSub {
+		t.Fatalf("dreaming run subtitle = %q, want %q", gotSub, wantSub)
+	}
+	if strings.Contains(gotSub, "**") || strings.Contains(gotSub, "__") || strings.Contains(gotSub, "`") || strings.HasPrefix(gotSub, "- ") {
+		t.Fatalf("dreaming run subtitle still contains raw markdown: %q", gotSub)
+	}
+}

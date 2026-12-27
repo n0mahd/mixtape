@@ -1,5 +1,7 @@
 package ui
 
+import "strings"
+
 // SyncState represents the user-facing background sync LED status.
 type SyncState string
 
@@ -262,26 +264,28 @@ type DiffHunk struct {
 
 // Section is a Tactile Studio sheet containing tiles, rows, a form, markdown, or diffs.
 type Section struct {
-	ID                string          `json:"id"`
-	Title             string          `json:"title"`
-	Count             int             `json:"count,omitempty"`
-	Stripe            string          `json:"stripe,omitempty"`
-	Description       string          `json:"description,omitempty"`
-	InfoPopover       string          `json:"info_popover,omitempty"`
-	AdvancedCLI       string          `json:"advanced_cli,omitempty"`
-	SearchPlaceholder string          `json:"search_placeholder,omitempty"`
-	Tabs              []Tab           `json:"tabs,omitempty"`
-	FormFirst         bool            `json:"form_first,omitempty"`
-	Tiles             []Tile          `json:"tiles,omitempty"`
-	Rows              []ListRow       `json:"rows,omitempty"`
-	Form              *Form           `json:"form,omitempty"`
-	Markdown          []MarkdownBlock `json:"markdown,omitempty"`
-	Diff              []DiffHunk      `json:"diff,omitempty"`
-	Actions           []Action        `json:"actions,omitempty"`
-	EmptyText         string          `json:"empty_text,omitempty"`
-	PageLimit         int             `json:"page_limit,omitempty"`
-	Collapsible       bool            `json:"collapsible,omitempty"`
-	Collapsed         bool            `json:"collapsed,omitempty"`
+	ID                   string          `json:"id"`
+	Title                string          `json:"title"`
+	Count                int             `json:"count,omitempty"`
+	Stripe               string          `json:"stripe,omitempty"`
+	Description          string          `json:"description,omitempty"`
+	InfoPopover          string          `json:"info_popover,omitempty"`
+	AdvancedCLI          string          `json:"advanced_cli,omitempty"`
+	SearchPlaceholder    string          `json:"search_placeholder,omitempty"`
+	Tabs                 []Tab           `json:"tabs,omitempty"`
+	FormFirst            bool            `json:"form_first,omitempty"`
+	Tiles                []Tile          `json:"tiles,omitempty"`
+	Rows                 []ListRow       `json:"rows,omitempty"`
+	Form                 *Form           `json:"form,omitempty"`
+	Markdown             []MarkdownBlock `json:"markdown,omitempty"`
+	Diff                 []DiffHunk      `json:"diff,omitempty"`
+	Actions              []Action        `json:"actions,omitempty"`
+	EmptyText            string          `json:"empty_text,omitempty"`
+	PageLimit            int             `json:"page_limit,omitempty"`
+	RowsCollapsibleTitle string          `json:"rows_collapsible_title,omitempty"`
+	RowsDefaultCollapsed bool            `json:"rows_default_collapsed,omitempty"`
+	Collapsible          bool            `json:"collapsible,omitempty"`
+	Collapsed            bool            `json:"collapsed,omitempty"`
 }
 
 // Tab is a navigation or filter tab within a Screen or BoardScreen.
@@ -404,4 +408,74 @@ type Screen struct {
 	Board           *BoardScreen  `json:"board,omitempty"`
 	Shell           Shell         `json:"shell"`
 	GeneratedAtUnix int64         `json:"generated_at_unix,omitempty"`
+}
+
+// StripMarkdownSummary strips raw Markdown formatting (list prefixes, headings,
+// blockquotes, links, backticks, **bold**, and __bold__) from a multi-line or
+// single-line run summary so both Web Hub and Native Desktop render crisp plain text.
+func StripMarkdownSummary(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	rawLines := strings.Split(normalized, "\n")
+
+	cleaned := make([]string, 0, len(rawLines))
+	for _, line := range rawLines {
+		s := strings.TrimSpace(line)
+		if s == "" {
+			continue
+		}
+		// Strip leading heading markers (#, ##, ...).
+		if strings.HasPrefix(s, "#") {
+			trimmed := strings.TrimLeft(s, "#")
+			if trimmed == "" || trimmed[0] == ' ' || trimmed[0] == '\t' {
+				s = strings.TrimSpace(trimmed)
+			}
+		}
+		// Strip leading blockquote and unordered list markers (- , * , + ).
+		for {
+			switch {
+			case strings.HasPrefix(s, "> "):
+				s = strings.TrimSpace(s[2:])
+			case strings.HasPrefix(s, "- "), strings.HasPrefix(s, "* "), strings.HasPrefix(s, "+ "):
+				s = strings.TrimSpace(s[2:])
+			default:
+				goto strippedPrefix
+			}
+		}
+	strippedPrefix:
+		if s == "" {
+			continue
+		}
+		// Unwrap Markdown links [label](url) -> label.
+		for {
+			openBr := strings.IndexByte(s, '[')
+			if openBr < 0 {
+				break
+			}
+			mid := strings.Index(s[openBr+1:], "](")
+			if mid < 0 {
+				break
+			}
+			mid += openBr + 1
+			closeParen := strings.IndexByte(s[mid+2:], ')')
+			if closeParen < 0 {
+				break
+			}
+			closeParen += mid + 2
+			s = s[:openBr] + s[openBr+1:mid] + s[closeParen+1:]
+		}
+		// Strip backticks and bold markers (including any unmatched trailing markers from truncation).
+		s = strings.ReplaceAll(s, "```", "")
+		s = strings.ReplaceAll(s, "`", "")
+		s = strings.ReplaceAll(s, "**", "")
+		s = strings.ReplaceAll(s, "__", "")
+		s = strings.Join(strings.Fields(s), " ")
+		if s != "" {
+			cleaned = append(cleaned, s)
+		}
+	}
+	return strings.Join(cleaned, " · ")
 }
