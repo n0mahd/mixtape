@@ -45,6 +45,8 @@ type MachineStatusView struct {
 	HubHost            string `json:"hub_host"`
 	MachineName        string `json:"machine_name"`
 	AppliedUpdate      *int64 `json:"applied_update"`
+	LastOKAt           *int64 `json:"last_ok_at"`
+	LastChangeAt       *int64 `json:"last_change_at"`
 	MxtpVersion        string `json:"mxtp_version"`
 	MxtpFound          bool   `json:"mxtp_found"`
 	BoardRemoteActions bool   `json:"board_remote_actions"`
@@ -111,11 +113,12 @@ type ThisMachineView struct {
 
 	cookieSyncedRev int
 
-	ipc       DaemonIPC
-	ipcURL    string
-	updURL    string
-	onNotify  func()
-	onSignOut func()
+	ipc        DaemonIPC
+	ipcURL     string
+	updURL     string
+	onNotify   func()
+	onSignOut  func()
+	onNavigate func(string)
 
 	scroll              widget.List
 	syncBtn             widget.Clickable
@@ -126,6 +129,7 @@ type ThisMachineView struct {
 	t3ToggleBtn         widget.Clickable
 	herdrToggleBtn      widget.Clickable
 	boardToggleBtn      widget.Clickable
+	openBoardBtn        widget.Clickable
 	t3ThemeApplyBtn     widget.Clickable
 	t3ThemeRemoveBtn    widget.Clickable
 	herdrThemeApplyBtn  widget.Clickable
@@ -134,6 +138,7 @@ type ThisMachineView struct {
 	cookieSinkToggle    widget.Bool
 	cookieSyncBtn       widget.Clickable
 	cookieBrowserBtn    widget.Clickable
+	manageSitesBtn      widget.Clickable
 	passkeyHelperBtn    widget.Clickable
 	connectLocalBtn     widget.Clickable
 	checkUpdateBtn      widget.Clickable
@@ -174,6 +179,13 @@ func NewThisMachineView(ipcClient DaemonIPC, ipcURL, updURL string, unpaired boo
 func (v *ThisMachineView) SetOnSignOut(fn func()) {
 	v.mu.Lock()
 	v.onSignOut = fn
+	v.mu.Unlock()
+}
+
+// SetOnNavigate wires deep-link navigation (e.g. Manage sites -> /cookies, Open Board -> /board).
+func (v *ThisMachineView) SetOnNavigate(fn func(string)) {
+	v.mu.Lock()
+	v.onNavigate = fn
 	v.mu.Unlock()
 }
 
@@ -559,6 +571,7 @@ func (v *ThisMachineView) Layout(gtx layout.Context, th *Theme) layout.Dimension
 	unpaired := v.unpairedMode || (loaded && !st.Paired)
 	showRepair := v.showRepair
 	onSignOut := v.onSignOut
+	onNavigate := v.onNavigate
 	v.mu.RUnlock()
 
 	if unpaired {
@@ -640,6 +653,12 @@ func (v *ThisMachineView) Layout(gtx layout.Context, th *Theme) layout.Dimension
 	if v.cookieBrowserBtn.Clicked(gtx) {
 		v.runIPC("Opening synced browser…", "launch_cookie_browser", v.ipcURL, nil)
 	}
+	if v.manageSitesBtn.Clicked(gtx) && onNavigate != nil {
+		onNavigate("/cookies")
+	}
+	if v.openBoardBtn.Clicked(gtx) && onNavigate != nil {
+		onNavigate("/board")
+	}
 	if v.passkeyHelperBtn.Clicked(gtx) {
 		v.runIPC("Installing local passkey helper…", "install_linux_passkey_helper", v.ipcURL, nil)
 	}
@@ -684,15 +703,28 @@ func (v *ThisMachineView) Layout(gtx layout.Context, th *Theme) layout.Dimension
 	return layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 			return v.scroll.Layout(gtx, 1, func(gtx layout.Context, _ int) layout.Dimensions {
-				maxContentW := gtx.Dp(unit.Dp(1080))
-				padX := gtx.Dp(unit.Dp(24))
+				winWdp := float32(gtx.Constraints.Max.X) / gtx.Metric.PxPerDp
+				maxContentW := gtx.Dp(unit.Dp(1040))
+				padTop := unit.Dp(24)
+				padBot := unit.Dp(48)
+				basePadX := gtx.Dp(unit.Dp(28))
+				if winWdp <= 720 {
+					padTop = unit.Dp(14)
+					padBot = unit.Dp(40)
+					basePadX = gtx.Dp(unit.Dp(16))
+				} else if winWdp <= 1000 {
+					padTop = unit.Dp(20)
+					padBot = unit.Dp(44)
+					basePadX = gtx.Dp(unit.Dp(20))
+				}
+				padX := basePadX
 				availW := gtx.Constraints.Max.X - padX*2
 				if availW > maxContentW {
 					padX = (gtx.Constraints.Max.X - maxContentW) / 2
 				}
 				return layout.Inset{
-					Top:    unit.Dp(20),
-					Bottom: unit.Dp(24),
+					Top:    padTop,
+					Bottom: padBot,
 					Left:   unit.Dp(float32(padX) / gtx.Metric.PxPerDp),
 					Right:  unit.Dp(float32(padX) / gtx.Metric.PxPerDp),
 				}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -704,23 +736,22 @@ func (v *ThisMachineView) Layout(gtx layout.Context, th *Theme) layout.Dimension
 							Title: "This machine",
 							Count: st.MxtpVersion,
 							Actions: func(gtx layout.Context) layout.Dimensions {
-								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return WrapRow(gtx, unit.Dp(8), unit.Dp(6), []layout.Widget{
+									func(gtx layout.Context) layout.Dimensions {
 										return HardwareButton{
 											Label:   "Sync now",
 											Variant: ButtonPrimary,
 											Compact: true,
 										}.Layout(gtx, th, &v.syncBtn)
-									}),
-									layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									},
+									func(gtx layout.Context) layout.Dimensions {
 										return HardwareButton{
 											Label:   "Check status",
 											Variant: ButtonSecondary,
 											Compact: true,
 										}.Layout(gtx, th, &v.cliStatusBtn)
-									}),
-								)
+									},
+								})
 							},
 						}.Layout(gtx, th)
 					}))
@@ -741,6 +772,65 @@ func (v *ThisMachineView) Layout(gtx layout.Context, th *Theme) layout.Dimension
 							return layout.Inset{Bottom: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 								return SectionCard{}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
 									return th.StatusLED(gtx, tone, txt)
+								})
+							})
+						}))
+					}
+
+					// Attention card for machine problems / read errors.
+					if len(st.Problems) > 0 || strings.TrimSpace(st.ReadError) != "" {
+						hasFault := strings.TrimSpace(st.ReadError) != ""
+						for _, p := range st.Problems {
+							if p.Fault {
+								hasFault = true
+								break
+							}
+						}
+						borderCol := th.Palette.WarnBorder
+						if hasFault {
+							borderCol = th.Palette.Problem
+						}
+						probCount := len(st.Problems)
+						if strings.TrimSpace(st.ReadError) != "" {
+							probCount++
+						}
+						children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Bottom: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return SectionCard{
+									Title:       "Attention",
+									Count:       strconv.Itoa(probCount),
+									NoPad:       true,
+									BorderColor: borderCol,
+								}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+									var pRows []layout.FlexChild
+									if errTxt := strings.TrimSpace(st.ReadError); errTxt != "" {
+										pRows = append(pRows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return ListRow{
+												Title:        errTxt,
+												StatusTone:   LEDProblem,
+												HasStatusDot: true,
+												Divider:      len(st.Problems) > 0,
+											}.Layout(gtx, th)
+										}))
+									}
+									for i, prob := range st.Problems {
+										p := prob
+										div := i < len(st.Problems)-1
+										tone := LEDWarn
+										if p.Fault {
+											tone = LEDProblem
+										}
+										pRows = append(pRows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+											return ListRow{
+												Title:        p.Text,
+												StatusTone:   tone,
+												HasStatusDot: true,
+												Divider:      div,
+												WrapText:     true,
+											}.Layout(gtx, th)
+										}))
+									}
+									return layout.Flex{Axis: layout.Vertical}.Layout(gtx, pRows...)
 								})
 							})
 						}))
@@ -768,6 +858,24 @@ func (v *ThisMachineView) Layout(gtx layout.Context, th *Theme) layout.Dimension
 								if st.HubURL == "" {
 									hubStatus = "Not connected"
 								}
+								syncSub := bgLabel
+								formatAgo := func(ts int64) string {
+									rel := formatRelativeUnix(ts)
+									if rel == "" || rel == "now" {
+										return "just now"
+									}
+									return rel + " ago"
+								}
+								var tsParts []string
+								if st.LastOKAt != nil && *st.LastOKAt > 0 {
+									tsParts = append(tsParts, "Last checked "+formatAgo(*st.LastOKAt))
+								}
+								if st.LastChangeAt != nil && *st.LastChangeAt > 0 {
+									tsParts = append(tsParts, "Last change "+formatAgo(*st.LastChangeAt))
+								}
+								if len(tsParts) > 0 {
+									syncSub += " · " + strings.Join(tsParts, " · ")
+								}
 								return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 									layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 										return ListRow{
@@ -776,23 +884,20 @@ func (v *ThisMachineView) Layout(gtx layout.Context, th *Theme) layout.Dimension
 											Meta:     hubStatus,
 											Divider:  true,
 											Trailing: func(gtx layout.Context) layout.Dimensions {
-												var btns []layout.FlexChild
+												var btns []layout.Widget
 												if onSignOut != nil {
-													btns = append(btns,
-														layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-															return HardwareButton{Label: "Sign out", Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &v.signOutBtn)
-														}),
-														layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout),
-													)
+													btns = append(btns, func(gtx layout.Context) layout.Dimensions {
+														return HardwareButton{Label: "Sign out", Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &v.signOutBtn)
+													})
 												}
 												repairLbl := "Re-pair / Change Hub"
 												if showRepair {
 													repairLbl = "Hide re-pair"
 												}
-												btns = append(btns, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+												btns = append(btns, func(gtx layout.Context) layout.Dimensions {
 													return HardwareButton{Label: repairLbl, Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &v.repairHubBtn)
-												}))
-												return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, btns...)
+												})
+												return WrapRow(gtx, unit.Dp(6), unit.Dp(6), btns)
 											},
 										}.Layout(gtx, th)
 									}),
@@ -816,9 +921,10 @@ func (v *ThisMachineView) Layout(gtx layout.Context, th *Theme) layout.Dimension
 										}
 										return ListRow{
 											Title:    "Background sync",
-											Subtitle: bgLabel,
+											Subtitle: syncSub,
 											Meta:     updateStr,
 											Divider:  len(st.Agents) > 0,
+											WrapText: true,
 											Trailing: trailing,
 										}.Layout(gtx, th)
 									}),
@@ -947,34 +1053,69 @@ func (v *ThisMachineView) Layout(gtx layout.Context, th *Theme) layout.Dimension
 										Meta:     boardMeta,
 										Divider:  true,
 										Trailing: func(gtx layout.Context) layout.Dimensions {
-											return HardwareButton{Label: boardLbl, Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &v.boardToggleBtn)
+											var btns []layout.Widget
+											if onNavigate != nil {
+												btns = append(btns, func(gtx layout.Context) layout.Dimensions {
+													return HardwareButton{Label: "Open Board", Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &v.openBoardBtn)
+												})
+											}
+											btns = append(btns, func(gtx layout.Context) layout.Dimensions {
+												return HardwareButton{Label: boardLbl, Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &v.boardToggleBtn)
+											})
+											return WrapRow(gtx, unit.Dp(6), unit.Dp(6), btns)
 										},
 									}.Layout(gtx, th)
 								}))
 
-								// Plain-English Browser sign-ins with PillSwitches + Sync now.
+								// Plain-English Browser sign-ins with PillSwitches + Open synced browser + Manage sites + Sync now.
 								rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									narrowCookies := gtx.Constraints.Max.X < gtx.Dp(unit.Dp(640))
+									cookieActions := func(gtx layout.Context) layout.Dimensions {
+										var btns []layout.Widget
+										if st.Cookies.Sink || len(st.Cookies.Browsers) > 0 {
+											btns = append(btns, func(gtx layout.Context) layout.Dimensions {
+												return HardwareButton{Label: "Open synced browser", Variant: ButtonPrimary, Compact: true}.Layout(gtx, th, &v.cookieBrowserBtn)
+											})
+										}
+										if onNavigate != nil {
+											btns = append(btns, func(gtx layout.Context) layout.Dimensions {
+												return HardwareButton{Label: "Manage sites", Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &v.manageSitesBtn)
+											})
+										}
+										btns = append(btns, func(gtx layout.Context) layout.Dimensions {
+											return HardwareButton{Label: "Sync now", Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &v.cookieSyncBtn)
+										})
+										return WrapRow(gtx, unit.Dp(6), unit.Dp(6), btns)
+									}
+									cookieHead := func(gtx layout.Context) layout.Dimensions {
 										return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-												return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-													layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-														return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-															layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-																return th.Text(gtx, FontUISemiBold(), unit.Sp(13.5), th.Palette.Ink, "Browser sign-ins")
-															}),
-															layout.Rigid(layout.Spacer{Height: unit.Dp(2)}.Layout),
-															layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-																return th.Text(gtx, FontUI(), unit.Sp(12.5), th.Palette.Muted, "Choose whether this machine shares or receives allowlisted browser sessions.")
-															}),
-														)
-													}),
-													layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
-													layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-														return HardwareButton{Label: "Sync now", Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &v.cookieSyncBtn)
-													}),
-												)
+												return th.Text(gtx, FontUISemiBold(), unit.Sp(13.5), th.Palette.Ink, "Browser sign-ins")
 											}),
+											layout.Rigid(layout.Spacer{Height: unit.Dp(2)}.Layout),
+											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+												return th.Text(gtx, FontUI(), unit.Sp(12.5), th.Palette.Muted, "Choose whether this machine shares or receives allowlisted browser sessions.")
+											}),
+										)
+									}
+									return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+										var cRows []layout.FlexChild
+										if narrowCookies {
+											cRows = append(cRows,
+												layout.Rigid(cookieHead),
+												layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+												layout.Rigid(cookieActions),
+											)
+										} else {
+											cRows = append(cRows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+												return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+													layout.Flexed(1, cookieHead),
+													layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+													layout.Rigid(cookieActions),
+												)
+											}))
+										}
+										cRows = append(cRows,
 											layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
 											layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 												return PillSwitch{Label: "Share sign-ins from this machine"}.Layout(gtx, th, &v.cookieSrcToggle)
@@ -984,6 +1125,7 @@ func (v *ThisMachineView) Layout(gtx layout.Context, th *Theme) layout.Dimension
 												return PillSwitch{Label: "Receive sign-ins on this machine"}.Layout(gtx, th, &v.cookieSinkToggle)
 											}),
 										)
+										return layout.Flex{Axis: layout.Vertical}.Layout(gtx, cRows...)
 									})
 								}))
 

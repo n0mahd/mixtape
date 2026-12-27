@@ -278,6 +278,7 @@ type Config struct {
 	RuntimeDir        string
 	CookieDir         string
 	DarkMode          bool
+	LightMode         bool
 	AutoCloseTestMS   int
 	PendingPair       *policy.PairInput
 	PasskeyStore      *passkey.Store
@@ -1483,6 +1484,7 @@ func (d *Daemon) launchChild(mode policy.WindowMode, hubOrigin, mainOrigin, init
 		CredentialBackend: credBackend,
 		Title:             "Mixtape",
 		DarkMode:          d.cfg.DarkMode,
+		LightMode:         d.cfg.LightMode,
 		AutoCloseTestMS:   d.cfg.AutoCloseTestMS,
 		CookieDir:         cookieDir,
 	})
@@ -1648,6 +1650,7 @@ func (d *Daemon) newPromptPinProvider() passkey.PinProvider {
 				NonResizable: true,
 				AlwaysOnTop:  true,
 				DarkMode:     d.cfg.DarkMode,
+				LightMode:    d.cfg.LightMode,
 			})
 			if err != nil {
 				closeQuiet(ipcSrv)

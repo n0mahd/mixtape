@@ -87,7 +87,8 @@ func main() {
 	openPathFlag := flag.String("open-path", "/", "hub path to open on startup or forward to running instance")
 	noTrayFlag := flag.Bool("no-tray", false, "disable system tray registration (headless mode)")
 	startHiddenFlag := flag.Bool("start-hidden", false, "start resident daemon without opening UI immediately")
-	darkModeFlag := flag.Bool("dark-mode", false, "use dark window ground (#0D0C10)")
+	darkModeFlag := flag.Bool("dark-mode", false, "force dark theme (overrides system preference)")
+	lightModeFlag := flag.Bool("light-mode", false, "force light theme (overrides system preference)")
 	autoCloseTestMS := flag.Int("auto-close-test-ms", 0, "optional test timer (ms) to auto-close spawned UI child")
 	flag.Parse()
 
@@ -202,6 +203,7 @@ func main() {
 		IPCDir:            ipcDir,
 		SocketPath:        socketPath,
 		DarkMode:          *darkModeFlag,
+		LightMode:         *lightModeFlag,
 		AutoCloseTestMS:   *autoCloseTestMS,
 		PendingPair:       initialPendingPair,
 		OnQuit:            requestQuit,

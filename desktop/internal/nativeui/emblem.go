@@ -92,16 +92,27 @@ func DrawCassetteMark(gtx layout.Context, size unit.Dp) layout.Dimensions {
 	return layout.Dimensions{Size: image.Pt(px, px)}
 }
 
-// DrawStripeLamp draws a 12×4dp nav stripe lamp with optional active glow.
+// DrawStripeLamp draws a 12×4dp nav stripe lamp with optional active 7dp glow.
 func DrawStripeLamp(gtx layout.Context, c color.NRGBA, active bool) layout.Dimensions {
+	return DrawStripeLampState(gtx, c, active, false)
+}
+
+// DrawStripeLampState draws a 12×4dp nav stripe lamp with active glow or hover boost.
+func DrawStripeLampState(gtx layout.Context, c color.NRGBA, active, hovered bool) layout.Dimensions {
 	w := gtx.Dp(unit.Dp(12))
 	h := gtx.Dp(unit.Dp(4))
 	if active {
-		// Soft 2px halo around active lamp.
-		glow := image.Rect(-2, -2, w+2, h+2)
-		FillRoundedRect(gtx.Ops, glow, 3, withAlpha(c, 0x55))
+		// Soft layered 7dp glow halo matching CSS box-shadow: 0 0 7px var(--stripe-*).
+		g3 := gtx.Dp(unit.Dp(5))
+		g2 := gtx.Dp(unit.Dp(3))
+		g1 := gtx.Dp(unit.Dp(2))
+		FillRoundedRect(gtx.Ops, image.Rect(-g3, -g3, w+g3, h+g3), g3+2, withAlpha(c, 0x1A))
+		FillRoundedRect(gtx.Ops, image.Rect(-g2, -g2, w+g2, h+g2), g2+2, withAlpha(c, 0x30))
+		FillRoundedRect(gtx.Ops, image.Rect(-g1, -g1, w+g1, h+g1), g1+2, withAlpha(c, 0x52))
+	} else if hovered {
+		c = withAlpha(c, 0xEB) // 0.92 opacity
 	} else {
-		c = withAlpha(c, 0xC8)
+		c = withAlpha(c, 0xB8) // 0.72 opacity
 	}
 	FillRoundedRect(gtx.Ops, image.Rect(0, 0, w, h), 2, c)
 	return layout.Dimensions{Size: image.Pt(w, h)}
@@ -131,7 +142,6 @@ const (
 	IconBoard
 	IconMachines
 	IconAgents
-	IconRoutines
 	IconArtifacts
 	IconThisMachine
 	IconSettings
@@ -144,6 +154,13 @@ const (
 	IconExternal
 	IconInfo
 	IconUpdate
+	IconMonitor
+	IconSun
+	IconMoon
+	IconMenu
+	IconClose
+	IconCopy
+	IconCheck
 )
 
 // DrawIcon draws a crisp monochrome vector icon inside a square of size dp.
@@ -194,7 +211,7 @@ func DrawIcon(gtx layout.Context, kind IconKind, size unit.Dp, c color.NRGBA) la
 			return p.End()
 		})
 
-	case IconMachines, IconThisMachine:
+	case IconMachines, IconThisMachine, IconMonitor:
 		// Monitor + stand base.
 		mon := image.Rect(int(s*0.12), int(s*0.16), int(s*0.88), int(s*0.68))
 		StrokeRoundedRect(gtx.Ops, mon, 2, strokeW, c)
@@ -214,19 +231,6 @@ func DrawIcon(gtx layout.Context, kind IconKind, size unit.Dp, c color.NRGBA) la
 		StrokeRoundedRect(gtx.Ops, head, head.Dx()/2, strokeW, c)
 		body := image.Rect(int(s*0.18), int(s*0.56), int(s*0.82), int(s*0.86))
 		StrokeRoundedRect(gtx.Ops, body, int(s*0.14), strokeW, c)
-
-	case IconRoutines:
-		// Clock ring + hands.
-		ring := image.Rect(int(s*0.14), int(s*0.14), int(s*0.86), int(s*0.86))
-		StrokeRoundedRect(gtx.Ops, ring, ring.Dx()/2, strokeW, c)
-		strokeCached(func(ops *op.Ops) clip.PathSpec {
-			var p clip.Path
-			p.Begin(ops)
-			p.MoveTo(f32.Pt(s*0.50, s*0.30))
-			p.LineTo(f32.Pt(s*0.50, s*0.52))
-			p.LineTo(f32.Pt(s*0.68, s*0.60))
-			return p.End()
-		})
 
 	case IconArtifacts:
 		// Stacked document / card frame.
@@ -341,6 +345,115 @@ func DrawIcon(gtx layout.Context, kind IconKind, size unit.Dp, c color.NRGBA) la
 			p.MoveTo(f32.Pt(s*0.28, s*0.44))
 			p.LineTo(f32.Pt(s*0.50, s*0.22))
 			p.LineTo(f32.Pt(s*0.72, s*0.44))
+			return p.End()
+		})
+
+	case IconSun:
+		// Center circle + 8 radial rays matching base.html theme switch.
+		core := image.Rect(int(s*0.33), int(s*0.33), int(s*0.67), int(s*0.67))
+		StrokeRoundedRect(gtx.Ops, core, core.Dx()/2, strokeW, c)
+		strokeCached(func(ops *op.Ops) clip.PathSpec {
+			var p clip.Path
+			p.Begin(ops)
+			p.MoveTo(f32.Pt(s*0.50, s*0.09))
+			p.LineTo(f32.Pt(s*0.50, s*0.20))
+			p.MoveTo(f32.Pt(s*0.50, s*0.80))
+			p.LineTo(f32.Pt(s*0.50, s*0.91))
+			p.MoveTo(f32.Pt(s*0.09, s*0.50))
+			p.LineTo(f32.Pt(s*0.20, s*0.50))
+			p.MoveTo(f32.Pt(s*0.80, s*0.50))
+			p.LineTo(f32.Pt(s*0.91, s*0.50))
+			p.MoveTo(f32.Pt(s*0.21, s*0.21))
+			p.LineTo(f32.Pt(s*0.29, s*0.29))
+			p.MoveTo(f32.Pt(s*0.71, s*0.71))
+			p.LineTo(f32.Pt(s*0.79, s*0.79))
+			p.MoveTo(f32.Pt(s*0.21, s*0.79))
+			p.LineTo(f32.Pt(s*0.29, s*0.71))
+			p.MoveTo(f32.Pt(s*0.71, s*0.29))
+			p.LineTo(f32.Pt(s*0.79, s*0.21))
+			return p.End()
+		})
+
+	case IconMoon:
+		// Crisp crescent moon matching base.html theme switch.
+		strokeCached(func(ops *op.Ops) clip.PathSpec {
+			var p clip.Path
+			p.Begin(ops)
+			// Outer arc from top (12 o'clock) counter-clockwise to right (3 o'clock),
+			// then inner concave arc back to top.
+			cx, cy, r := s*0.50, s*0.50, s*0.36
+			const steps = 16
+			startA := -math.Pi / 2
+			endA := 0.0
+			for i := 0; i <= steps; i++ {
+				a := startA - (math.Pi*1.5)*float64(i)/float64(steps)
+				pt := f32.Pt(cx+r*float32(math.Cos(a)), cy+r*float32(math.Sin(a)))
+				if i == 0 {
+					p.MoveTo(pt)
+				} else {
+					p.LineTo(pt)
+				}
+			}
+			_ = endA
+			// Inner concave curve back from 3 o'clock to 12 o'clock.
+			icx, icy, ir := s*0.64, s*0.36, s*0.24
+			for i := 0; i <= 10; i++ {
+				a := math.Pi*0.42 + (math.Pi*0.66)*float64(i)/10.0
+				pt := f32.Pt(icx+ir*float32(math.Cos(a)), icy+ir*float32(math.Sin(a)))
+				p.LineTo(pt)
+			}
+			p.Close()
+			return p.End()
+		})
+
+	case IconMenu:
+		// Three crisp horizontal bars (hamburger toggle).
+		strokeCached(func(ops *op.Ops) clip.PathSpec {
+			var p clip.Path
+			p.Begin(ops)
+			p.MoveTo(f32.Pt(s*0.16, s*0.26))
+			p.LineTo(f32.Pt(s*0.84, s*0.26))
+			p.MoveTo(f32.Pt(s*0.16, s*0.50))
+			p.LineTo(f32.Pt(s*0.84, s*0.50))
+			p.MoveTo(f32.Pt(s*0.16, s*0.74))
+			p.LineTo(f32.Pt(s*0.84, s*0.74))
+			return p.End()
+		})
+
+	case IconClose:
+		// Crisp X close mark.
+		strokeCached(func(ops *op.Ops) clip.PathSpec {
+			var p clip.Path
+			p.Begin(ops)
+			p.MoveTo(f32.Pt(s*0.24, s*0.24))
+			p.LineTo(f32.Pt(s*0.76, s*0.76))
+			p.MoveTo(f32.Pt(s*0.76, s*0.24))
+			p.LineTo(f32.Pt(s*0.24, s*0.76))
+			return p.End()
+		})
+
+	case IconCopy:
+		// Two overlapping rounded rectangles.
+		front := image.Rect(int(s*0.36), int(s*0.36), int(s*0.86), int(s*0.86))
+		StrokeRoundedRect(gtx.Ops, front, 2, strokeW, c)
+		strokeCached(func(ops *op.Ops) clip.PathSpec {
+			var p clip.Path
+			p.Begin(ops)
+			p.MoveTo(f32.Pt(s*0.64, s*0.36))
+			p.LineTo(f32.Pt(s*0.64, s*0.16))
+			p.LineTo(f32.Pt(s*0.16, s*0.16))
+			p.LineTo(f32.Pt(s*0.16, s*0.64))
+			p.LineTo(f32.Pt(s*0.36, s*0.64))
+			return p.End()
+		})
+
+	case IconCheck:
+		strokeCached(func(ops *op.Ops) clip.PathSpec {
+			var p clip.Path
+			p.Begin(ops)
+			p.MoveTo(f32.Pt(s*0.20, s*0.52))
+			p.LineTo(f32.Pt(s*0.42, s*0.74))
+			p.LineTo(f32.Pt(s*0.80, s*0.28))
 			return p.End()
 		})
 	}

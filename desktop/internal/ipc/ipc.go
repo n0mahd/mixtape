@@ -78,6 +78,7 @@ type Bootstrap struct {
 	NonResizable      bool              `json:"nonResizable,omitempty"`
 	AlwaysOnTop       bool              `json:"alwaysOnTop,omitempty"`
 	DarkMode          bool              `json:"darkMode,omitempty"`
+	LightMode         bool              `json:"lightMode,omitempty"`
 	AutoCloseTestMS   int               `json:"autoCloseTestMs,omitempty"`
 	CookieDir         string            `json:"cookieDir,omitempty"`
 }
