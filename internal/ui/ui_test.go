@@ -14,6 +14,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/board"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
+	"github.com/n0mahd/mixtape/internal/core/dream"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	coreroutines "github.com/n0mahd/mixtape/internal/core/routines"
 	"github.com/n0mahd/mixtape/internal/core/scan"
@@ -1371,5 +1372,306 @@ func TestREV303HookProposalDiffPathPinning(t *testing.T) {
 	}
 	if !strings.Contains(rendered, "hook-prop-diff-p-valid") || !strings.Contains(rendered, "echo old-hook") || !strings.Contains(rendered, "echo new-hook") {
 		t.Fatalf("expected legitimate live hook diff for p-valid")
+	}
+}
+
+func TestHookProposalEditDetectedFromLiveHookManifest(t *testing.T) {
+	root := t.TempDir()
+	knowledge := filepath.Join(root, "Knowledge")
+	repo, err := git.InitStarter(knowledge)
+	if err != nil {
+		t.Fatalf("InitStarter: %v", err)
+	}
+	if closeErr := repo.Close(); closeErr != nil {
+		t.Fatalf("close repo: %v", closeErr)
+	}
+
+	// Seed an existing hook with hook.toml + run.sh.
+	if wErr := store.WriteFile(knowledge, "hooks/existing-hook/hook.toml", []byte("description = \"Old\"\nevent = \"PreToolUse\"\nenabled = true\n")); wErr != nil {
+		t.Fatalf("write existing hook.toml: %v", wErr)
+	}
+	if wErr := store.WriteFile(knowledge, "hooks/existing-hook/run.sh", []byte("#!/bin/sh\necho before\n")); wErr != nil {
+		t.Fatalf("write existing run.sh: %v", wErr)
+	}
+
+	// Seed a symlinked hook dir that must NOT be treated as an existing hook.
+	outsideDir := filepath.Join(root, "outside-hook")
+	if mkErr := os.MkdirAll(outsideDir, 0o750); mkErr != nil {
+		t.Fatalf("mkdir outside-hook: %v", mkErr)
+	}
+	if wErr := os.WriteFile(filepath.Join(outsideDir, "hook.toml"), []byte("description = \"Secret\"\nevent = \"PreToolUse\"\n"), 0o600); wErr != nil {
+		t.Fatalf("write outside hook.toml: %v", wErr)
+	}
+	if sErr := os.Symlink(outsideDir, filepath.Join(knowledge, "hooks", "sym-existing")); sErr != nil {
+		t.Fatalf("symlink sym-existing: %v", sErr)
+	}
+
+	stateDir := filepath.Join(root, "state")
+	if mkErr := os.MkdirAll(stateDir, 0o700); mkErr != nil {
+		t.Fatalf("mkdir stateDir: %v", mkErr)
+	}
+	b64 := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+	proposals := []hubapi.StoredProposal{
+		{
+			ID:         "p-edit-implicit",
+			Machine:    "workstation",
+			State:      catalog.ProposalWaiting,
+			ReceivedAt: 1700000100,
+			// EditTarget intentionally nil — must still detect Edit via hooks/existing-hook/hook.toml.
+			Proposal: catalog.NewProposal{
+				Key:  "11111111111111111111111111111111",
+				Kind: catalog.ProposalHook,
+				Name: "existing-hook",
+				Files: []catalog.ProposalFile{
+					{Path: "hook.toml", Content: b64("description = \"New\"\nevent = \"PreToolUse\"\nenabled = true\n")},
+					{Path: "run.sh", Content: b64("#!/bin/sh\necho after\n")},
+				},
+			},
+		},
+		{
+			ID:         "p-new-hook",
+			Machine:    "workstation",
+			State:      catalog.ProposalWaiting,
+			ReceivedAt: 1700000101,
+			Proposal: catalog.NewProposal{
+				Key:  "22222222222222222222222222222222",
+				Kind: catalog.ProposalHook,
+				Name: "brand-new-hook",
+				Files: []catalog.ProposalFile{
+					{Path: "hook.toml", Content: b64("description = \"Fresh\"\nevent = \"PreToolUse\"\nenabled = true\n")},
+				},
+			},
+		},
+		{
+			ID:         "p-sym-hook",
+			Machine:    "workstation",
+			State:      catalog.ProposalWaiting,
+			ReceivedAt: 1700000102,
+			Proposal: catalog.NewProposal{
+				Key:  "33333333333333333333333333333333",
+				Kind: catalog.ProposalHook,
+				Name: "sym-existing",
+				Files: []catalog.ProposalFile{
+					{Path: "hook.toml", Content: b64("description = \"Attempt\"\nevent = \"PreToolUse\"\n")},
+				},
+			},
+		},
+	}
+	rawProps, err := json.Marshal(proposals)
+	if err != nil {
+		t.Fatalf("marshal proposals: %v", err)
+	}
+	if wErr := os.WriteFile(filepath.Join(stateDir, hubapi.ProposalsFile), rawProps, 0o600); wErr != nil {
+		t.Fatalf("write proposals.json: %v", wErr)
+	}
+
+	wr, err := hubapi.OpenWriter("https://hub.example.test", stateDir, 30*time.Minute)
+	if err != nil {
+		t.Fatalf("OpenWriter: %v", err)
+	}
+	st := hubapi.NewState(store.Sources{Home: root, Knowledge: knowledge}, "test-hub", []string{"workstation"}, wr)
+	t.Cleanup(st.Close)
+
+	signedIn := coreui.AuthState{SignedIn: true, SyncState: coreui.SyncSynced, SyncLabel: "Synced"}
+	screen, err := ui.BuildHubScreen(ui.HubSource{
+		State:    st,
+		Snapshot: &hubapi.Snapshot{Catalog: sampleCatalog()},
+		Auth:     &signedIn,
+		NowUnix:  1700000200,
+	}, "/hooks", "")
+	if err != nil {
+		t.Fatalf("BuildHubScreen /hooks: %v", err)
+	}
+
+	findRow := func(id string) *coreui.ListRow {
+		for _, sec := range screen.Sections {
+			if sec.ID != "hook-proposals" {
+				continue
+			}
+			for i := range sec.Rows {
+				if sec.Rows[i].ID == id {
+					return &sec.Rows[i]
+				}
+			}
+		}
+		return nil
+	}
+
+	editRow := findRow("hook-proposal-p-edit-implicit")
+	if editRow == nil {
+		t.Fatal("missing row hook-proposal-p-edit-implicit")
+	}
+	if len(editRow.Badges) == 0 || editRow.Badges[0].Label != "Edit" || editRow.Badges[0].Tone != coreui.ToneWarn {
+		t.Fatalf("editRow first badge = %+v, want {Label:Edit Tone:warn}", editRow.Badges)
+	}
+	if editRow.Details == nil {
+		t.Fatal("editRow missing Details")
+	}
+	hasEditFact := false
+	for _, f := range editRow.Details.Facts {
+		if f.Key == "Change" && f.Value == "Edit existing hook" {
+			hasEditFact = true
+		}
+	}
+	if !hasEditFact {
+		t.Fatalf("editRow facts = %+v, want Change=Edit existing hook", editRow.Details.Facts)
+	}
+	hasDiff := false
+	for _, ds := range editRow.Details.Sections {
+		if ds.ID == "hook-prop-diff-p-edit-implicit" && len(ds.Diff) > 0 {
+			hasDiff = true
+		}
+	}
+	if !hasDiff {
+		t.Fatal("editRow missing diff section against live hook")
+	}
+
+	newRow := findRow("hook-proposal-p-new-hook")
+	if newRow == nil || len(newRow.Badges) == 0 || newRow.Badges[0].Label != "New" || newRow.Badges[0].Tone != coreui.ToneLive {
+		t.Fatalf("newRow = %+v, want New badge with ToneLive", newRow)
+	}
+
+	symRow := findRow("hook-proposal-p-sym-hook")
+	if symRow == nil || len(symRow.Badges) == 0 || symRow.Badges[0].Label != "New" {
+		t.Fatalf("symlink hook dir must not be treated as Edit; got %+v", symRow)
+	}
+}
+
+func TestMachinesUpToDatePillCalmWithFaults(t *testing.T) {
+	root := t.TempDir()
+	knowledge := filepath.Join(root, "Knowledge")
+	repo, err := git.InitStarter(knowledge)
+	if err != nil {
+		t.Fatalf("InitStarter: %v", err)
+	}
+	if closeErr := repo.Close(); closeErr != nil {
+		t.Fatalf("close repo: %v", closeErr)
+	}
+
+	stateDir := filepath.Join(root, "state")
+	relDir := filepath.Join(stateDir, "releases")
+	if mkErr := os.MkdirAll(relDir, 0o700); mkErr != nil {
+		t.Fatalf("mkdir releases: %v", mkErr)
+	}
+	if wErr := os.WriteFile(filepath.Join(relDir, "5.json"), []byte(`{"manifest":"","signature":""}`), 0o600); wErr != nil {
+		t.Fatalf("write release 5.json: %v", wErr)
+	}
+
+	wr, err := hubapi.OpenWriter("https://hub.example.test", stateDir, 30*time.Minute)
+	if err != nil {
+		t.Fatalf("OpenWriter: %v", err)
+	}
+	paired, err := wr.Clients.Pair("workstation", "alice", "")
+	if err != nil {
+		t.Fatalf("Pair: %v", err)
+	}
+	relNum := uint64(5)
+	if _, recErr := wr.Clients.Record(paired.ID, &catalog.Report{
+		Release:      &relNum,
+		ProblemItems: catalog.LenientProblems{{Kind: catalog.ProblemOther{}, Text: "disk full"}},
+	}, hubapi.ClientBuild{}); recErr != nil {
+		t.Fatalf("Record: %v", recErr)
+	}
+
+	st := hubapi.NewState(store.Sources{Home: root, Knowledge: knowledge}, "test-hub", []string{"workstation"}, wr)
+	t.Cleanup(st.Close)
+
+	signedIn := coreui.AuthState{SignedIn: true, SyncState: coreui.SyncSynced, SyncLabel: "Synced"}
+	screen, err := ui.BuildHubScreen(ui.HubSource{
+		State:    st,
+		Snapshot: &hubapi.Snapshot{Catalog: sampleCatalog()},
+		Auth:     &signedIn,
+		NowUnix:  time.Now().Unix(),
+	}, "/machines", "")
+	if err != nil {
+		t.Fatalf("BuildHubScreen /machines: %v", err)
+	}
+
+	var clientRow *coreui.ListRow
+	for _, sec := range screen.Sections {
+		for i := range sec.Rows {
+			if sec.Rows[i].ID == paired.ID {
+				clientRow = &sec.Rows[i]
+			}
+		}
+	}
+	if clientRow == nil {
+		t.Fatalf("missing client row for %s", paired.ID)
+	}
+	if clientRow.StatusTone != coreui.ToneProblem {
+		t.Fatalf("clientRow.StatusTone = %q, want %q", clientRow.StatusTone, coreui.ToneProblem)
+	}
+	if len(clientRow.Badges) < 2 {
+		t.Fatalf("clientRow.Badges = %+v, want status + faults badges", clientRow.Badges)
+	}
+	if !strings.Contains(clientRow.Badges[0].Label, "up to date") {
+		t.Fatalf("first badge = %+v, want up to date", clientRow.Badges[0])
+	}
+	if clientRow.Badges[0].Tone == coreui.ToneProblem {
+		t.Fatalf("up to date badge must not be ToneProblem when faults > 0; got %+v", clientRow.Badges[0])
+	}
+	if clientRow.Badges[1].Label != "1 fault" || clientRow.Badges[1].Tone != coreui.ToneProblem {
+		t.Fatalf("second badge = %+v, want {Label:1 fault Tone:problem}", clientRow.Badges[1])
+	}
+}
+
+func TestMemoryDreamingSummaryShowsLastDreamed(t *testing.T) {
+	root := t.TempDir()
+	knowledge := filepath.Join(root, "Knowledge")
+	repo, err := git.InitStarter(knowledge)
+	if err != nil {
+		t.Fatalf("InitStarter: %v", err)
+	}
+	if closeErr := repo.Close(); closeErr != nil {
+		t.Fatalf("close repo: %v", closeErr)
+	}
+
+	dreamTOML := "enabled = true\n[scopes]\nmemory = \"on\"\ninstructions = \"suggest\"\nskills = \"off\"\n"
+	if wErr := store.WriteFile(knowledge, "mixtape/dream.toml", []byte(dreamTOML)); wErr != nil {
+		t.Fatalf("write dream.toml: %v", wErr)
+	}
+
+	stateDir := filepath.Join(root, "state")
+	if mkErr := os.MkdirAll(stateDir, 0o700); mkErr != nil {
+		t.Fatalf("mkdir stateDir: %v", mkErr)
+	}
+	wr, err := hubapi.OpenWriter("https://hub.example.test", stateDir, 30*time.Minute)
+	if err != nil {
+		t.Fatalf("OpenWriter: %v", err)
+	}
+	const runAt uint64 = 1776254400 // 2026-04-15T12:00:00Z
+	if rErr := wr.DreamRuns.Record(dream.RunReport{
+		At:      runAt,
+		Agent:   dream.AgentClaudeCode,
+		Mode:    dream.ModeDeep,
+		Machine: "workstation",
+		Summary: "Consolidated 2 notes",
+		OK:      true,
+	}); rErr != nil {
+		t.Fatalf("DreamRuns.Record: %v", rErr)
+	}
+
+	st := hubapi.NewState(store.Sources{Home: root, Knowledge: knowledge}, "test-hub", []string{"workstation"}, wr)
+	t.Cleanup(st.Close)
+
+	signedIn := coreui.AuthState{SignedIn: true, SyncState: coreui.SyncSynced, SyncLabel: "Synced"}
+	screen, err := ui.BuildHubScreen(ui.HubSource{
+		State:    st,
+		Snapshot: &hubapi.Snapshot{Catalog: sampleCatalog()},
+		Auth:     &signedIn,
+		NowUnix:  time.Now().Unix(),
+	}, "/memory", "")
+	if err != nil {
+		t.Fatalf("BuildHubScreen /memory: %v", err)
+	}
+
+	var dreamSub string
+	for _, sec := range screen.Sections {
+		if sec.ID == "dreaming" && len(sec.Rows) > 0 {
+			dreamSub = sec.Rows[0].Subtitle
+		}
+	}
+	if !strings.Contains(dreamSub, "Last dreamed") || !strings.Contains(dreamSub, "workstation") || !strings.Contains(dreamSub, "Deep") {
+		t.Fatalf("dreaming summary subtitle = %q, want Last dreamed date, mode, and machine", dreamSub)
 	}
 }

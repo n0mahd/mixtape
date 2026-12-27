@@ -1108,3 +1108,54 @@ func TestThisMachineCookiePillSwitchDispatchesIPC(t *testing.T) {
 		t.Fatal("cookieSinkToggle snapped back after refresh")
 	}
 }
+
+func TestStripInlineMarkdownEmphasis(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "bold",
+			in:   "**Status:** Ready for review",
+			want: "Status: Ready for review",
+		},
+		{
+			name: "italic",
+			in:   "Run *quick* check now",
+			want: "Run quick check now",
+		},
+		{
+			name: "bold_italic",
+			in:   "***Important*** update",
+			want: "Important update",
+		},
+		{
+			name: "nested_bold_and_italic",
+			in:   "**bold and *italic* text**",
+			want: "bold and italic text",
+		},
+		{
+			name: "preserve_code_spans",
+			in:   "Use `a * b` and `**not bold**` with **real bold**",
+			want: "Use `a * b` and `**not bold**` with real bold",
+		},
+		{
+			name: "bold_wrapped_code_span",
+			in:   "**`hooks/lint/hook.toml`**",
+			want: "`hooks/lint/hook.toml`",
+		},
+		{
+			name: "preserve_math_and_unclosed",
+			in:   "Compute 2 * 3 * 4 and unclosed **marker",
+			want: "Compute 2 * 3 * 4 and unclosed **marker",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := stripInlineMarkdownEmphasis(tc.in); got != tc.want {
+				t.Fatalf("stripInlineMarkdownEmphasis(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
