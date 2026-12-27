@@ -492,7 +492,7 @@ func TestSendReviewInAppRealCryptoNeedsLookRoundTrip(t *testing.T) {
 		t.Fatalf("GET /api/ui/send/review calls = %d, want 1", reviewCalls.Load())
 	}
 
-	// Trigger Sign & send with Passkey PIN -> StartSend(pending) -> passkey_get -> FinishSend -> VerifyRelease!
+	// Trigger Sign & Send -> StartSend(pending) -> passkey_get -> FinishSend -> VerifyRelease!
 	d.startSendReviewSign(sr.gen)
 
 	waitUntil(t, 5*time.Second, "signed update completed and modal closed", func() bool {
@@ -1076,7 +1076,7 @@ func TestSendReviewModalGioRenderAndInteractions(t *testing.T) {
 		}
 	}
 	if signPt == (f32.Point{}) {
-		t.Fatal("primary Sign & send button was not hoverable")
+		t.Fatal("primary Sign & Send button was not hoverable")
 	}
 	router.Queue(
 		pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: signPt},
@@ -1717,5 +1717,68 @@ func TestSendReviewModalShortViewportFooterNotClipped(t *testing.T) {
 	}
 	if !cancelHover {
 		t.Fatal("Cancel footer button was clipped outside short 600x360 viewport")
+	}
+}
+
+func TestSendReviewPrimaryLabel(t *testing.T) {
+	cases := []struct {
+		name         string
+		sr           sendReviewState
+		canLocalSign bool
+		canEnroll    bool
+		want         string
+	}{
+		{
+			name:         "local-sign-touch-id",
+			sr:           sendReviewState{backendLabel: "Touch ID"},
+			canLocalSign: true,
+			want:         "Sign & Send",
+		},
+		{
+			name:         "local-sign-fingerprint",
+			sr:           sendReviewState{backendLabel: "Fingerprint"},
+			canLocalSign: true,
+			want:         "Sign & Send",
+		},
+		{
+			name:         "local-sign-passkey-pin",
+			sr:           sendReviewState{backendLabel: "Passkey PIN"},
+			canLocalSign: true,
+			want:         "Sign & Send",
+		},
+		{
+			name:         "local-sign-empty-backend",
+			sr:           sendReviewState{},
+			canLocalSign: true,
+			want:         "Sign & Send",
+		},
+		{
+			name:         "local-sign-in-flight",
+			sr:           sendReviewState{signing: true, backendLabel: "Fingerprint"},
+			canLocalSign: true,
+			want:         "Signing…",
+		},
+		{
+			name:         "local-sign-needs-refresh",
+			sr:           sendReviewState{needsRefreshAfterFinishErr: true, backendLabel: "Fingerprint"},
+			canLocalSign: true,
+			want:         "Refresh & sign again",
+		},
+		{
+			name:      "can-enroll",
+			canEnroll: true,
+			want:      "Enroll this device",
+		},
+		{
+			name: "browser-fallback",
+			want: "Review & sign in browser",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := sendReviewPrimaryLabel(tc.sr, tc.canLocalSign, tc.canEnroll); got != tc.want {
+				t.Errorf("sendReviewPrimaryLabel() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

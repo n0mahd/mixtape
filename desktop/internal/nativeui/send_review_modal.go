@@ -893,6 +893,23 @@ func layoutSendCheckCodePill(gtx layout.Context, th *Theme, formattedCode string
 	return layout.Dimensions{Size: rect.Max}
 }
 
+func sendReviewPrimaryLabel(sr sendReviewState, canLocalSign, canEnroll bool) string {
+	switch {
+	case canLocalSign:
+		if sr.signing {
+			return "Signing…"
+		}
+		if sr.needsRefreshAfterFinishErr {
+			return "Refresh & sign again"
+		}
+		return "Sign & Send"
+	case canEnroll:
+		return "Enroll this device"
+	default:
+		return "Review & sign in browser"
+	}
+}
+
 func (d *DesktopApp) layoutSendReviewFooter(gtx layout.Context, th *Theme, sr sendReviewState, canLocalSign, canEnroll, hasBrowserURL bool) layout.Dimensions {
 	if sr.loading {
 		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
@@ -908,33 +925,19 @@ func (d *DesktopApp) layoutSendReviewFooter(gtx layout.Context, th *Theme, sr se
 		)
 	}
 
-	var primaryLabel string
+	primaryLabel := sendReviewPrimaryLabel(sr, canLocalSign, canEnroll)
 	var secondaryLabel string
 	secondaryVariant := ButtonGhost
 	switch {
 	case canLocalSign:
-		if sr.signing {
-			primaryLabel = "Signing…"
-		} else if sr.needsRefreshAfterFinishErr {
-			primaryLabel = "Refresh & sign again"
-		} else {
-			label := sr.backendLabel
-			if label == "" {
-				label = "Passkey"
-			}
-			primaryLabel = "Sign & send with " + label
-		}
 		if hasBrowserURL {
 			secondaryLabel = "Open in browser"
 		}
 	case canEnroll:
-		primaryLabel = "Enroll this device"
 		if hasBrowserURL {
 			secondaryLabel = "Review & sign in browser"
 			secondaryVariant = ButtonSecondary
 		}
-	default:
-		primaryLabel = "Review & sign in browser"
 	}
 
 	var primaryClick *widget.Clickable
