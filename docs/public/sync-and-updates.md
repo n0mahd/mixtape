@@ -38,8 +38,9 @@ When you sign in to the hub with your passkey (or complete first-run setup), tha
 When you place newer `mxtp` builds in `<state_dir>/dist/` on the hub and send an owner-signed update (**Settings → Updates → Send update**):
 
 1. The signed manifest records the SHA-256 digest of each platform's build (`client_builds`). Background sync carries those digests forward untouched and machines refuse any delegated update that attempts to change them.
-2. On its next pass, `mxtp` downloads the matching binary, verifies its SHA-256 digest before making it executable, installs it under `~/.local/lib/mixtape/versions/`, swaps `~/.local/bin/mxtp`, and runs the new build's first pass.
-3. If the new build fails its first pass, `mxtp` automatically rolls back to the previous version.
+2. **In-app review & signing in Mixtape Desktop:** After enrolling your machine in one click under **Settings → Passkeys → Enroll this device**, pressing **Send update** opens a native review and signing modal right inside Mixtape Desktop showing the update number, spaced 4-byte verification code, client builds, passkey changes, hook diffs, MCP servers, and scanner flags — letting you sign directly with macOS Touch ID / Secure Enclave, the Linux Polkit fingerprint/password helper, or your encrypted Passkey PIN (with a one-click **Open in browser** fallback anytime for hardware security keys or phone passkeys).
+3. On its next pass, `mxtp` downloads the matching binary, verifies its SHA-256 digest before making it executable, installs it under `~/.local/lib/mixtape/versions/`, swaps `~/.local/bin/mxtp`, and runs the new build's first pass.
+4. If the new build fails its first pass, `mxtp` automatically rolls back to the previous version.
 
 > [!NOTE]
 > Self-update applies to machines where `~/.local/bin/mxtp` was installed by Mixtape's installer. Machines installed from a system package or build folder are upgraded manually.
