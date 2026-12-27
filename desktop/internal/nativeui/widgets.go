@@ -1640,7 +1640,6 @@ func (ce *CodeEditor) SetContent(filename, content string) {
 // Layout draws the code editor card and processes Cmd/Ctrl+S save shortcuts.
 func (ce *CodeEditor) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 	// Register Cmd/Ctrl+S shortcut on this editor.
-	event.Op(gtx.Ops, ce)
 	for {
 		ev, ok := gtx.Event(key.Filter{Name: "S", Required: key.ModShortcut})
 		if !ok {

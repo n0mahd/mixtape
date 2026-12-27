@@ -4,7 +4,6 @@ import (
 	"strings"
 	"sync"
 
-	"gioui.org/io/event"
 	"gioui.org/io/key"
 	"gioui.org/layout"
 	"gioui.org/unit"
@@ -128,7 +127,6 @@ func (w *PasskeyPromptWidget) Layout(gtx layout.Context, th *Theme) layout.Dimen
 	}
 
 	// Esc cancels when not busy.
-	event.Op(gtx.Ops, w)
 	for {
 		ev, ok := gtx.Event(key.Filter{Name: key.NameEscape})
 		if !ok {

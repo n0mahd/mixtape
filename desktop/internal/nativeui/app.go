@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"gioui.org/app"
-	"gioui.org/io/event"
 	"gioui.org/io/key"
 	"gioui.org/io/system"
 	"gioui.org/layout"
@@ -1051,13 +1050,11 @@ func (d *DesktopApp) eventLoop(w *app.Window) error {
 func (d *DesktopApp) layoutFrame(gtx layout.Context) {
 	th := d.activeTheme()
 
-	// Global keyboard shortcuts: Cmd/Ctrl+K (search), Cmd/Ctrl+R (reload), Esc (dismiss modal).
-	event.Op(gtx.Ops, d)
+	// Global keyboard shortcuts: Cmd/Ctrl+K (search), Cmd/Ctrl+R (reload).
 	for {
 		ev, ok := gtx.Event(
 			key.Filter{Name: "K", Required: key.ModShortcut},
 			key.Filter{Name: "R", Required: key.ModShortcut},
-			key.Filter{Name: key.NameEscape},
 		)
 		if !ok {
 			break
@@ -1076,13 +1073,6 @@ func (d *DesktopApp) layoutFrame(gtx layout.Context) {
 			} else {
 				d.fetchLiveScreen(cur)
 			}
-		case key.NameEscape:
-			d.mu.RLock()
-			hasModal := d.modalMode != authModalNone
-			d.mu.RUnlock()
-			if hasModal {
-				d.closeAuthModal()
-			}
 		}
 	}
 
@@ -1097,6 +1087,19 @@ func (d *DesktopApp) layoutFrame(gtx layout.Context) {
 	toastErr := d.toastIsErr
 	toastActive := toast != "" && time.Now().Before(d.toastUntil)
 	d.mu.RUnlock()
+
+	if modalMode != authModalNone {
+		for {
+			ev, ok := gtx.Event(key.Filter{Name: key.NameEscape})
+			if !ok {
+				break
+			}
+			if ke, isKey := ev.(key.Event); isKey && ke.State == key.Press {
+				d.closeAuthModal()
+				modalMode = authModalNone
+			}
+		}
+	}
 
 	// Dedicated rail-free Tactile Studio pairing frame for ModeMain / unpaired onboarding.
 	if d.cfg.WindowMode == policy.ModeMain {

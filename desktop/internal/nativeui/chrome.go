@@ -227,7 +227,6 @@ func LayoutAppChrome(
 
 	// Close slide-over drawer on Escape.
 	if isMobile && state.DrawerOpen {
-		event.Op(gtx.Ops, &state.DrawerOpen)
 		for {
 			ev, ok := gtx.Event(key.Filter{Name: key.NameEscape})
 			if !ok {
@@ -303,8 +302,11 @@ func LayoutAppChrome(
 						return layoutRail(gtx, th, state, items, cb, railDp, false)
 					}),
 					layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+						cl := clip.Rect(image.Rectangle{Max: gtx.Constraints.Max}).Push(gtx.Ops)
 						th.DrawGroundWithGrain(gtx, gtx.Constraints.Max)
-						return content(gtx)
+						dims := content(gtx)
+						cl.Pop()
+						return dims
 					}),
 				)
 			}
@@ -317,8 +319,11 @@ func LayoutAppChrome(
 							return layoutMobileBar(gtx, th, state)
 						}),
 						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+							cl := clip.Rect(image.Rectangle{Max: gtx.Constraints.Max}).Push(gtx.Ops)
 							th.DrawGroundWithGrain(gtx, gtx.Constraints.Max)
-							return content(gtx)
+							dims := content(gtx)
+							cl.Pop()
+							return dims
 						}),
 					)
 				}),
