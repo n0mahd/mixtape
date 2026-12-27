@@ -1641,7 +1641,7 @@ func (mv *MarkdownView) Layout(gtx layout.Context, th *Theme) layout.Dimensions 
 				size = unit.Sp(13.5)
 			}
 			children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return th.Text(gtx, FontUIBold(), size, th.Palette.Ink, stripInlineMarkdownEmphasis(b.Text))
+				return th.Text(gtx, FontUIBold(), size, th.Palette.Ink, formatInlineMarkdownText(b.Text))
 			}))
 		case coreui.MarkdownList:
 			for idx, item := range b.Items {
@@ -1649,7 +1649,7 @@ func (mv *MarkdownView) Layout(gtx layout.Context, th *Theme) layout.Dimensions 
 				if b.Ordered {
 					prefix = strconv.Itoa(idx+1) + "."
 				}
-				it := stripInlineMarkdownEmphasis(item)
+				it := formatInlineMarkdownText(item)
 				pref := prefix
 				if idx > 0 {
 					children = append(children, layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout))
@@ -1741,7 +1741,7 @@ func (mv *MarkdownView) Layout(gtx layout.Context, th *Theme) layout.Dimensions 
 					Left:   unit.Dp(12),
 					Right:  unit.Dp(8),
 				}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return th.Text(gtx, FontUI(), unit.Sp(13), th.Palette.Muted, stripInlineMarkdownEmphasis(b.Text))
+					return th.Text(gtx, FontUI(), unit.Sp(13), th.Palette.Muted, formatInlineMarkdownText(b.Text))
 				})
 				call := m.Stop()
 				bar := clip.Rect(image.Rect(0, 0, gtx.Dp(unit.Dp(3)), dims.Size.Y)).Push(gtx.Ops)
@@ -1769,14 +1769,14 @@ func (mv *MarkdownView) Layout(gtx layout.Context, th *Theme) layout.Dimensions 
 				}
 				children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return th.Text(gtx, FontUIMedium(), unit.Sp(13.5), th.Palette.Accent, stripInlineMarkdownEmphasis(sp.Text))
+						return th.Text(gtx, FontUIMedium(), unit.Sp(13.5), th.Palette.Accent, formatInlineMarkdownText(sp.Text))
 					})
 				}))
 				continue
 			}
 			// Render paragraph text, plus clickable link pills for any inline external links.
 			children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return th.Text(gtx, FontUI(), unit.Sp(13.5), th.Palette.InkSoft, stripInlineMarkdownEmphasis(b.Text))
+				return th.Text(gtx, FontUI(), unit.Sp(13.5), th.Palette.InkSoft, formatInlineMarkdownText(b.Text))
 			}))
 			for _, sp := range b.Spans {
 				if sp.Href == "" {
@@ -1800,6 +1800,87 @@ func (mv *MarkdownView) Layout(gtx layout.Context, th *Theme) layout.Dimensions 
 		}
 	}
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
+}
+
+// formatInlineMarkdownText formats inline Markdown for plain-text display in
+// headings, paragraphs, quotes, and bullet/numbered list items (never used for
+// fenced MarkdownCode blocks): strips matched emphasis markers, replaces
+// [label](target) links with their formatted label, and unwraps inline `code`
+// backticks.
+func formatInlineMarkdownText(s string) string {
+	s = stripInlineMarkdownEmphasis(s)
+	if !strings.ContainsAny(s, "`[") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == '`' {
+			if end := strings.IndexByte(s[i+1:], '`'); end > 0 && !strings.ContainsRune(s[i+1:i+1+end], '\n') {
+				b.WriteString(s[i+1 : i+1+end])
+				i += end + 2
+				continue
+			}
+		}
+		if s[i] == '[' {
+			if label, nextIdx, ok := parseInlineMarkdownLink(s, i); ok {
+				b.WriteString(formatInlineMarkdownText(label))
+				i = nextIdx
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+func parseInlineMarkdownLink(s string, start int) (label string, nextIdx int, ok bool) {
+	if start >= len(s) || s[start] != '[' {
+		return "", 0, false
+	}
+	closeBracket := -1
+	depth := 0
+	for i := start + 1; i < len(s); i++ {
+		switch s[i] {
+		case '\n':
+			return "", 0, false
+		case '[':
+			depth++
+		case ']':
+			if depth == 0 {
+				closeBracket = i
+				goto foundBracket
+			}
+			depth--
+		}
+	}
+foundBracket:
+	if closeBracket <= start+1 || closeBracket+1 >= len(s) || s[closeBracket+1] != '(' {
+		return "", 0, false
+	}
+	targetStart := closeBracket + 2
+	closeParen := -1
+	parenDepth := 0
+	for i := targetStart; i < len(s); i++ {
+		switch s[i] {
+		case '\n', ' ', '\t':
+			return "", 0, false
+		case '(':
+			parenDepth++
+		case ')':
+			if parenDepth == 0 {
+				closeParen = i
+				goto foundParen
+			}
+			parenDepth--
+		}
+	}
+foundParen:
+	if closeParen <= targetStart {
+		return "", 0, false
+	}
+	return s[start+1 : closeBracket], closeParen + 1, true
 }
 
 // stripInlineMarkdownEmphasis removes matched inline **bold**, *italic*, and

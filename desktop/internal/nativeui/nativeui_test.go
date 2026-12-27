@@ -2853,3 +2853,260 @@ func TestVirtualizedDiffAndCodePerfAndSizing(t *testing.T) {
 		}
 	}
 }
+
+func TestScreenRendererRouteStatePersistenceAndScrollReset(t *testing.T) {
+	shaper, err := NewShaper()
+	if err != nil {
+		t.Fatalf("NewShaper: %v", err)
+	}
+	th := NewTheme(shaper, true)
+
+	skillsScreen := func() coreui.Screen {
+		rows := make([]coreui.ListRow, 0, 35)
+		for i := 0; i < 35; i++ {
+			id := "skill-" + strconv.Itoa(i)
+			title := "skill-" + strconv.Itoa(i)
+			if i == 10 {
+				id = "ux-designer"
+				title = "ux-designer"
+			}
+			rows = append(rows, coreui.ListRow{
+				ID:       id,
+				Title:    title,
+				Subtitle: "Skill description for " + title,
+				Route:    "/skills/" + id,
+				Details: &coreui.RowDetails{
+					Summary: "Details for " + title,
+				},
+			})
+		}
+		return coreui.Screen{
+			Route: "/skills",
+			Kind:  "list",
+			Title: "Skills",
+			Sections: []coreui.Section{
+				{
+					ID:        "global-skills",
+					Title:     "Global skills",
+					PageLimit: 35,
+					Rows:      rows,
+				},
+				{
+					ID:                   "extra-skills",
+					Title:                "Extra skills",
+					Collapsible:          true,
+					Collapsed:            false,
+					RowsCollapsibleTitle: "Archived skills",
+					RowsDefaultCollapsed: false,
+					PageLimit:            5,
+					Rows: []coreui.ListRow{
+						{ID: "e1", Title: "extra-1", Subtitle: "Extra skill 1"},
+						{ID: "e2", Title: "extra-2", Subtitle: "Extra skill 2"},
+					},
+				},
+			},
+		}
+	}
+
+	detailScreen := func() coreui.Screen {
+		return coreui.Screen{
+			Route:         "/skills/ux-designer",
+			BackRoute:     "/skills",
+			Kind:          "detail",
+			Title:         "ux-designer",
+			IsDetailTitle: true,
+			Sections: []coreui.Section{
+				{
+					ID:    "skill-body",
+					Title: "SKILL.md",
+					Markdown: []coreui.MarkdownBlock{
+						{Kind: coreui.MarkdownHeading, Level: 2, Text: "UX Designer"},
+						{Kind: coreui.MarkdownList, Items: []string{
+							"See [references/interaction-craft.md](references/interaction-craft.md) for `focus-visible` rules.",
+						}},
+					},
+				},
+			},
+		}
+	}
+
+	hooksScreen := coreui.Screen{
+		Route: "/hooks",
+		Kind:  "list",
+		Title: "Hooks",
+		Sections: []coreui.Section{
+			{
+				ID:    "hooks-list",
+				Title: "Hooks",
+				Rows:  []coreui.ListRow{{ID: "h1", Title: "pre-commit", Subtitle: "Active"}},
+			},
+		},
+	}
+
+	var sr ScreenRenderer
+	var navigated []string
+	cb := ScreenCallbacks{
+		OnNavigate: func(route string) {
+			navigated = append(navigated, route)
+		},
+	}
+
+	var router input.Router
+	var ops op.Ops
+	render := func(scr coreui.Screen) {
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Now:         time.Now(),
+			Source:      router.Source(),
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Constraints: layout.Exact(image.Pt(1040, 760)),
+		}
+		sr.Layout(gtx, th, scr, cb)
+		router.Frame(&ops)
+	}
+
+	// 1. Render /skills, scroll down (Offset = 900), expand ux-designer, tweak section state & filter.
+	sr.ScreenSeq = 1
+	render(skillsScreen())
+
+	const expandKey = "main:0:rowexp:10:ux-designer"
+	sr.scroll.Position = layout.Position{First: 0, Offset: 900}
+	sr.rowExpanded[expandKey] = true
+	sr.sectionFolded["extra-skills"] = true
+	sr.rowsFolded["extra-skills"] = true
+	sr.pageShown["extra-skills"] = 10
+	sr.search.Editor.SetText("ux-des")
+
+	// 2. Same-route live refresh on /skills preserves scroll, expanded rows, section state, and filter.
+	sr.ScreenSeq = 2
+	render(skillsScreen())
+	if sr.scroll.Position.Offset != 900 {
+		t.Fatalf("same-route refresh lost scroll offset: got %d, want 900", sr.scroll.Position.Offset)
+	}
+	if !sr.rowExpanded[expandKey] {
+		t.Fatalf("same-route refresh lost rowExpanded[%q]", expandKey)
+	}
+	if sr.search.Editor.Text() != "ux-des" {
+		t.Fatalf("same-route refresh lost search text: got %q, want %q", sr.search.Editor.Text(), "ux-des")
+	}
+
+	// 3. Navigate forward to /skills/ux-designer -> starts cleanly at top ({0, 0}) with clean state.
+	sr.ScreenSeq = 3
+	render(detailScreen())
+	if sr.scroll.Position.First != 0 || sr.scroll.Position.Offset != 0 {
+		t.Fatalf("forward detail nav scroll = %+v, want {First:0 Offset:0}", sr.scroll.Position)
+	}
+	if sr.rowExpanded[expandKey] {
+		t.Fatalf("forward detail nav leaked rowExpanded[%q]", expandKey)
+	}
+	if sr.search.Editor.Text() != "" {
+		t.Fatalf("forward detail nav leaked search text %q", sr.search.Editor.Text())
+	}
+
+	// 4. Scroll down on /skills/ux-designer, then press Alt+Left to navigate Back to /skills.
+	sr.scroll.Position = layout.Position{First: 0, Offset: 420}
+	router.Queue(key.Event{Name: key.NameLeftArrow, Modifiers: key.ModAlt, State: key.Press})
+	render(detailScreen())
+	if len(navigated) != 1 || navigated[0] != "/skills" {
+		t.Fatalf("Alt+Left navigated = %v, want [/skills]", navigated)
+	}
+
+	// Render /skills after Back -> restores scroll=900, expanded ux-designer, folds, pagination, and filter!
+	sr.ScreenSeq = 4
+	render(skillsScreen())
+	if sr.scroll.Position.First != 0 || sr.scroll.Position.Offset != 900 {
+		t.Fatalf("Back to /skills scroll = %+v, want {First:0 Offset:900}", sr.scroll.Position)
+	}
+	if !sr.rowExpanded[expandKey] {
+		t.Fatalf("Back to /skills lost rowExpanded[%q]", expandKey)
+	}
+	if !sr.sectionFolded["extra-skills"] || !sr.rowsFolded["extra-skills"] {
+		t.Fatalf("Back to /skills lost fold state: sectionFolded=%v rowsFolded=%v", sr.sectionFolded["extra-skills"], sr.rowsFolded["extra-skills"])
+	}
+	if sr.pageShown["extra-skills"] != 10 {
+		t.Fatalf("Back to /skills pageShown = %d, want 10", sr.pageShown["extra-skills"])
+	}
+	if sr.search.Editor.Text() != "ux-des" {
+		t.Fatalf("Back to /skills search text = %q, want %q", sr.search.Editor.Text(), "ux-des")
+	}
+
+	// 5. Navigate forward a SECOND time to /skills/ux-designer -> must start cleanly at top ({0, 0}),
+	//    NOT stuck at the old 420 offset!
+	sr.ScreenSeq = 5
+	render(detailScreen())
+	if sr.scroll.Position.First != 0 || sr.scroll.Position.Offset != 0 {
+		t.Fatalf("second forward nav to /skills/ux-designer scroll = %+v, want {First:0 Offset:0}", sr.scroll.Position)
+	}
+
+	// 6. Test Cmd+[ keyboard Back shortcut too.
+	router.Queue(key.Event{Name: "[", Modifiers: key.ModCommand, State: key.Press})
+	render(detailScreen())
+	if len(navigated) != 2 || navigated[1] != "/skills" {
+		t.Fatalf("Cmd+[ navigated = %v, want [/skills /skills]", navigated)
+	}
+
+	// 7. Switching sidebar tabs (/skills -> /hooks -> /skills) restores /skills saved state.
+	sr.ScreenSeq = 6
+	render(skillsScreen())
+	sr.ScreenSeq = 7
+	render(hooksScreen)
+	if sr.scroll.Position.Offset != 0 {
+		t.Fatalf("first visit to /hooks scroll = %+v, want Offset 0", sr.scroll.Position)
+	}
+	sr.ScreenSeq = 8
+	render(skillsScreen())
+	if sr.scroll.Position.Offset != 900 || !sr.rowExpanded[expandKey] || sr.search.Editor.Text() != "ux-des" {
+		t.Fatalf("sidebar tab return to /skills lost state: scroll=%+v expanded=%v search=%q",
+			sr.scroll.Position, sr.rowExpanded[expandKey], sr.search.Editor.Text())
+	}
+
+	// 8. LRU cache stays bounded to maxSavedRouteStates (32).
+	for i := 0; i < maxSavedRouteStates+10; i++ {
+		sr.ScreenSeq++
+		sr.ResetForScreen(coreui.Screen{
+			Route: "/skills/item-" + strconv.Itoa(i),
+			Kind:  "detail",
+			Title: "Item " + strconv.Itoa(i),
+		})
+	}
+	if len(sr.routeStates) > maxSavedRouteStates {
+		t.Fatalf("routeStates len = %d, want <= %d", len(sr.routeStates), maxSavedRouteStates)
+	}
+}
+
+func TestFormatInlineMarkdownText(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "relative_link_and_inline_code",
+			in:   "See [references/interaction-craft.md](references/interaction-craft.md) for `focus-visible` rules.",
+			want: "See references/interaction-craft.md for focus-visible rules.",
+		},
+		{
+			name: "bold_code_and_external_link",
+			in:   "**`hooks/lint/hook.toml`** — read [Docs](https://docs.mxtp.dev/hooks) and run `mxtp status`",
+			want: "hooks/lint/hook.toml — read Docs and run mxtp status",
+		},
+		{
+			name: "code_wrapped_link_label",
+			in:   "[`references/motion.md`](references/motion.md) (*spring* timings)",
+			want: "references/motion.md (spring timings)",
+		},
+		{
+			name: "preserve_unmatched_brackets_and_backticks",
+			in:   "Array [0] and unmatched `backtick stay intact",
+			want: "Array [0] and unmatched `backtick stay intact",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formatInlineMarkdownText(tc.in); got != tc.want {
+				t.Fatalf("formatInlineMarkdownText(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
