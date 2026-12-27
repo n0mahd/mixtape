@@ -19,6 +19,7 @@ import (
 	coreui "github.com/n0mahd/mixtape/internal/core/ui"
 	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/hubapi"
+	"github.com/n0mahd/mixtape/internal/signer"
 	"github.com/n0mahd/mixtape/internal/webauth"
 )
 
@@ -3336,6 +3337,199 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 			PageLimit:   10,
 			Actions:     passkeyActions,
 			EmptyText:   "No passkeys enrolled.",
+		})
+	}
+
+	// 4b. Recovery codes (secret-free status summary; generate/rotate opens browser
+	// printable one-time sheet so Desktop never drops one-time codes; revoke runs in-app).
+	recSummary := "Not set up yet"
+	recConfigured := false
+	recSub := "Generate 6 one-time codes in case you lose access to all of your passkeys."
+	if recSt, rErr := signer.RecoveryCodeStatus(wr.StateDir); rErr == nil && recSt.Configured {
+		recConfigured = true
+		recSummary = fmt.Sprintf("%d of %d codes remaining", recSt.Remaining, recSt.Total)
+		recSub = recSummary + " · Store your printed sheet somewhere safe offline."
+	}
+	genLabel := "Generate recovery codes"
+	if recConfigured {
+		genLabel = "Rotate recovery codes"
+	}
+	var recActions []coreui.Action
+	if c.hubURL != "" {
+		recActions = append(recActions, coreui.Action{
+			ID:     "recovery-codes-open",
+			Label:  genLabel,
+			Kind:   coreui.ActionOpenExternal,
+			Target: c.hubURL + "/settings#recovery-codes",
+		})
+	}
+	if recConfigured {
+		recActions = append(recActions, coreui.Action{
+			ID:                 "recovery_revoke",
+			Label:              "Revoke codes",
+			Kind:               coreui.ActionMutate,
+			Tone:               coreui.ActionToneDanger,
+			RequiresEditUnlock: true,
+			ConfirmText:        "Revoke all recovery codes? You won't be able to use them to recover access.",
+		})
+	}
+	s.Sections = append(s.Sections, coreui.Section{
+		ID:          "recovery-codes",
+		Title:       "Recovery codes",
+		Description: recSummary,
+		InfoPopover: "Generate 6 printable one-time codes so you can add a replacement passkey if you lose all of your devices. Codes are shown once and stored only as salted SHA-256 hashes. A recovery code never signs you in directly.",
+		Rows: []coreui.ListRow{{
+			ID:       "recovery-codes-status",
+			Title:    "One-time passkey recovery",
+			Subtitle: recSub,
+			Meta:     recSummary,
+		}},
+		Actions: recActions,
+	})
+
+	// 4c. Remote access (calm Tailscale note on Tailscale hubs; Cloudflare Named Tunnel & self-hosted Mixtape Relay on passkey hubs).
+	if !c.state.PasskeyOnly {
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "tunnel",
+			Title:       "Remote access",
+			Description: "Tailscale",
+			Rows: []coreui.ListRow{{
+				ID:         "remote-access-tailscale",
+				Title:      "Connected via Tailscale",
+				Subtitle:   "This hub is reached privately over your tailnet. Outbound tunnels are only used in standalone passkey mode.",
+				StatusTone: coreui.ToneLive,
+				Badges:     []coreui.Badge{{Label: "Tailscale", Tone: coreui.ToneLive}},
+			}},
+		})
+	} else {
+		tst := c.state.TunnelStatus()
+		tWord := "Stopped"
+		tTone := coreui.ToneNeutral
+		switch strings.ToLower(strings.TrimSpace(tst.State)) {
+		case "connected":
+			tWord = "Connected"
+			tTone = coreui.ToneLive
+		case "connecting":
+			tWord = "Connecting"
+			tTone = coreui.ToneWarn
+		case "reconnecting":
+			tWord = "Reconnecting"
+			tTone = coreui.ToneWarn
+		case "error":
+			tWord = "Error"
+			tTone = coreui.ToneProblem
+		}
+		pubURL := strings.TrimSpace(tst.PublicURL)
+		if pubURL == "" && strings.HasPrefix(c.hubURL, "https://") {
+			pubURL = c.hubURL
+		}
+		statusSub := "Local only — configure a stable HTTPS tunnel to reach this hub from other devices."
+		if pubURL != "" {
+			statusSub = pubURL
+		}
+		if tst.LastError != "" {
+			statusSub = statusSub + " · " + tst.LastError
+		}
+		tunnelRows := []coreui.ListRow{{
+			ID:         "remote-access-status",
+			Title:      tWord,
+			Subtitle:   statusSub,
+			StatusTone: tTone,
+			Badges:     []coreui.Badge{{Label: tWord, Tone: tTone}},
+		}}
+		if !tst.CloudflaredFound {
+			tunnelRows = append(tunnelRows, coreui.ListRow{
+				ID:       "remote-access-cloudflared-hint",
+				Title:    "cloudflared not found",
+				Subtitle: "Install cloudflared for Cloudflare Named Tunnels (macOS: brew install cloudflared; Linux: Cloudflare package repo), or choose Self-hosted Mixtape Relay.",
+			})
+		}
+		var tunnelActions []coreui.Action
+		needsBrowserMigration := !strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.hubURL)), "https://")
+		if needsBrowserMigration {
+			tunnelRows = append(tunnelRows, coreui.ListRow{
+				ID:       "remote-access-migration-note",
+				Title:    "Browser setup required for localhost migration",
+				Subtitle: "Migrating from localhost to HTTPS requires enrolling a passkey on your new domain in your browser.",
+			})
+			if c.hubURL != "" {
+				tunnelActions = append(tunnelActions, coreui.Action{
+					ID:     "tunnel-migrate-browser",
+					Label:  "Configure & migrate in browser",
+					Kind:   coreui.ActionOpenExternal,
+					Tone:   coreui.ActionTonePrimary,
+					Target: c.hubURL + "/settings#remote-access",
+				})
+			}
+		}
+		if strings.HasPrefix(pubURL, "https://") && (tst.State == "connected" || tst.Enabled || strings.HasPrefix(c.hubURL, "https://")) {
+			tunnelActions = append(tunnelActions, coreui.Action{
+				ID:                 "pair_code_create",
+				Label:              "Pair iOS / Desktop",
+				Kind:               coreui.ActionMutate,
+				RequiresEditUnlock: true,
+			})
+		}
+		if tst.Enabled || (tst.State != "" && tst.State != "stopped") {
+			tunnelActions = append(tunnelActions, coreui.Action{
+				ID:    "tunnel_disconnect",
+				Label: "Disconnect",
+				Kind:  coreui.ActionMutate,
+				Tone:  coreui.ActionToneDanger,
+			})
+		}
+		var tunnelForm *coreui.Form
+		if !needsBrowserMigration {
+			providerVal := tst.Provider
+			if providerVal != "relay" {
+				providerVal = "cloudflared"
+			}
+			tokPlaceholder := "Paste tunnel token"
+			if tst.HasToken {
+				tokPlaceholder = "Leave blank to keep existing token"
+			}
+			submitLbl := "Enable tunnel"
+			if tst.Enabled {
+				submitLbl = "Update tunnel"
+			}
+			tunnelForm = &coreui.Form{
+				ID:                 "tunnel-config",
+				SubmitLabel:        submitLbl,
+				RequiresEditUnlock: true,
+				Action: coreui.Action{
+					ID:                 "tunnel_apply",
+					Label:              submitLbl,
+					Kind:               coreui.ActionMutate,
+					Tone:               coreui.ActionTonePrimary,
+					RequiresEditUnlock: true,
+				},
+				Fields: []coreui.Field{
+					{
+						Name:  "provider",
+						Label: "Provider",
+						Kind:  coreui.FieldSelect,
+						Value: providerVal,
+						Options: []coreui.FieldOption{
+							{Value: "cloudflared", Label: "Cloudflare Named Tunnel"},
+							{Value: "relay", Label: "Self-hosted Mixtape Relay"},
+						},
+					},
+					{Name: "public_url", Label: "Public HTTPS URL", Kind: coreui.FieldText, Value: pubURL, Placeholder: "https://hub.example.com", Required: true},
+					{Name: "relay_url", Label: "Relay URL (self-hosted relay)", Kind: coreui.FieldText, Value: tst.RelayURL, Placeholder: "https://relay.example.com"},
+					{Name: "subdomain", Label: "Subdomain (self-hosted relay)", Kind: coreui.FieldText, Value: tst.Subdomain, Placeholder: "alice"},
+					{Name: "token", Label: "Tunnel token (write-only)", Kind: coreui.FieldSecret, Value: "", Placeholder: tokPlaceholder},
+				},
+			}
+		}
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "tunnel",
+			Title:       "Remote access",
+			Description: tWord,
+			InfoPopover: "Connect this standalone hub to a stable HTTPS hostname using a Cloudflare Named Tunnel or your own self-hosted Mixtape Relay. Tunnel tokens are write-only and never echoed back.",
+			AdvancedCLI: "mxtp hub init --public-url https://hub.example.com --tunnel-cloudflare-token-file ~/.config/mixtape/tunnel.token",
+			Rows:        tunnelRows,
+			Actions:     tunnelActions,
+			Form:        tunnelForm,
 		})
 	}
 

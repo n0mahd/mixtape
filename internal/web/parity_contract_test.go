@@ -26,6 +26,8 @@ import (
 	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/git"
 	"github.com/n0mahd/mixtape/internal/hubapi"
+	"github.com/n0mahd/mixtape/internal/relay"
+	"github.com/n0mahd/mixtape/internal/signer"
 	"github.com/n0mahd/mixtape/internal/webauth"
 )
 
@@ -1263,4 +1265,260 @@ func assertPausedSyncAndAttentionParity(t *testing.T, env *testHubEnv) {
 	if !foundJSONHeld {
 		t.Fatalf("held JSON / missing sync-notice-needs-tap with %q, got %+v", wantHeld, attScr.Sections)
 	}
+}
+
+func TestParitySettingsRemoteAccessAndRecovery(t *testing.T) {
+	t.Run("tailscale-mode", func(t *testing.T) {
+		env := newPopulatedParityHub(t)
+		env.state.PasskeyOnly = false
+
+		htmlResp, htmlBody := env.do(http.MethodGet, "/settings", nil, map[string]string{"Accept": "text/html"})
+		if htmlResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /settings HTML = %d", htmlResp.StatusCode)
+		}
+		apiResp, apiBody := env.do(http.MethodGet, "/api/ui/screen?path="+url.QueryEscape("/settings"), nil, map[string]string{"Accept": "application/json"})
+		if apiResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/ui/screen?path=/settings = %d", apiResp.StatusCode)
+		}
+		var scr coreui.Screen
+		if err := json.Unmarshal([]byte(apiBody), &scr); err != nil {
+			t.Fatalf("unmarshal settings screen: %v", err)
+		}
+
+		// Remote access: calm Tailscale status note on both HTML and JSON, zero tunnel form.
+		if !strings.Contains(htmlBody, "Connected via Tailscale") {
+			t.Fatalf("Tailscale HTML /settings missing 'Connected via Tailscale'")
+		}
+		if strings.Contains(htmlBody, `action="/settings/tunnel"`) {
+			t.Fatalf("Tailscale HTML /settings must not render tunnel config form")
+		}
+		var tunnelSec, recSec *coreui.Section
+		for i := range scr.Sections {
+			switch scr.Sections[i].ID {
+			case "tunnel":
+				tunnelSec = &scr.Sections[i]
+			case "recovery-codes":
+				recSec = &scr.Sections[i]
+			}
+		}
+		if tunnelSec == nil {
+			t.Fatalf("Tailscale JSON /settings missing tunnel section")
+		}
+		if tunnelSec.Form != nil {
+			t.Fatalf("Tailscale JSON /settings tunnel section must not include a form")
+		}
+		if len(tunnelSec.Rows) == 0 || tunnelSec.Rows[0].Title != "Connected via Tailscale" {
+			t.Fatalf("Tailscale JSON /settings tunnel rows = %+v, want 'Connected via Tailscale'", tunnelSec.Rows)
+		}
+
+		// Recovery codes: Not set up yet on both HTML and JSON.
+		if !strings.Contains(htmlBody, "Not set up yet") || !strings.Contains(htmlBody, "Generate recovery codes") {
+			t.Fatalf("Tailscale HTML /settings missing unconfigured recovery codes UI")
+		}
+		if recSec == nil || recSec.Description != "Not set up yet" {
+			t.Fatalf("Tailscale JSON /settings recovery-codes = %+v, want 'Not set up yet'", recSec)
+		}
+		if len(recSec.Actions) != 1 || recSec.Actions[0].Kind != coreui.ActionOpenExternal || recSec.Actions[0].Label != "Generate recovery codes" || recSec.Actions[0].Target != env.origin+"/settings#recovery-codes" {
+			t.Fatalf("Tailscale JSON /settings recovery actions = %+v, want ActionOpenExternal to %s/settings#recovery-codes", recSec.Actions, env.origin)
+		}
+
+		// Generate recovery codes and verify 6 of 6 remaining matches 1:1 on HTML and JSON.
+		codes, err := signer.GenerateRecoveryCodes(env.stateDir)
+		if err != nil {
+			t.Fatalf("GenerateRecoveryCodes: %v", err)
+		}
+		defer signer.WipeRecoveryCodes(codes)
+		env.state.Invalidate()
+
+		htmlResp2, htmlBody2 := env.do(http.MethodGet, "/settings", nil, map[string]string{"Accept": "text/html"})
+		if htmlResp2.StatusCode != http.StatusOK {
+			t.Fatalf("GET /settings HTML after recovery gen = %d", htmlResp2.StatusCode)
+		}
+		apiResp2, apiBody2 := env.do(http.MethodGet, "/api/ui/screen?path="+url.QueryEscape("/settings"), nil, map[string]string{"Accept": "application/json"})
+		if apiResp2.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/ui/screen after recovery gen = %d", apiResp2.StatusCode)
+		}
+		var scr2 coreui.Screen
+		if err := json.Unmarshal([]byte(apiBody2), &scr2); err != nil {
+			t.Fatalf("unmarshal settings screen 2: %v", err)
+		}
+		if !strings.Contains(htmlBody2, "6 of 6 codes remaining") || !strings.Contains(htmlBody2, "Rotate recovery codes") || !strings.Contains(htmlBody2, "Revoke codes") {
+			t.Fatalf("HTML /settings missing configured recovery codes UI")
+		}
+		for _, c := range codes {
+			if strings.Contains(htmlBody2, string(c)) || strings.Contains(apiBody2, string(c)) {
+				t.Fatalf("Settings must never echo recovery code plaintext")
+			}
+		}
+		var recSec2 *coreui.Section
+		for i := range scr2.Sections {
+			if scr2.Sections[i].ID == "recovery-codes" {
+				recSec2 = &scr2.Sections[i]
+				break
+			}
+		}
+		if recSec2 == nil || recSec2.Description != "6 of 6 codes remaining" || len(recSec2.Actions) != 2 {
+			t.Fatalf("JSON /settings configured recovery-codes = %+v", recSec2)
+		}
+		if recSec2.Actions[0].Kind != coreui.ActionOpenExternal || recSec2.Actions[0].Label != "Rotate recovery codes" || recSec2.Actions[0].Target != env.origin+"/settings#recovery-codes" {
+			t.Fatalf("JSON /settings configured recovery-codes[0] = %+v, want ActionOpenExternal rotate", recSec2.Actions[0])
+		}
+		if recSec2.Actions[1].ID != "recovery_revoke" || recSec2.Actions[1].Kind != coreui.ActionMutate || !recSec2.Actions[1].RequiresEditUnlock {
+			t.Fatalf("JSON /settings configured recovery-codes[1] = %+v, want in-app recovery_revoke", recSec2.Actions[1])
+		}
+	})
+
+	t.Run("passkey-mode", func(t *testing.T) {
+		env := newPopulatedParityHub(t)
+		env.state.PasskeyOnly = true
+		env.state.Writer.Origin = "https://hub.example.test"
+		env.origin = "https://hub.example.test"
+		stub := &stubTunnelManager{
+			status: hubapi.TunnelStatus{
+				Enabled:          true,
+				Provider:         "cloudflared",
+				State:            string(relay.TunnelStateConnected),
+				PublicURL:        "https://hub.example.test",
+				HasToken:         true,
+				CloudflaredFound: false,
+				LastError:        "previous reconnect recovered",
+			},
+		}
+		env.state.WithTunnelManager(stub)
+		env.state.Invalidate()
+
+		htmlResp, htmlBody := env.do(http.MethodGet, "/settings", nil, map[string]string{"Accept": "text/html"})
+		if htmlResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /settings passkey HTML = %d", htmlResp.StatusCode)
+		}
+		apiResp, apiBody := env.do(http.MethodGet, "/api/ui/screen?path="+url.QueryEscape("/settings"), nil, map[string]string{"Accept": "application/json"})
+		if apiResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/ui/screen passkey = %d", apiResp.StatusCode)
+		}
+		var scr coreui.Screen
+		if err := json.Unmarshal([]byte(apiBody), &scr); err != nil {
+			t.Fatalf("unmarshal passkey settings screen: %v", err)
+		}
+
+		for _, want := range []string{
+			"Remote access",
+			"Connected",
+			"https://hub.example.test",
+			`action="/machines/pair"`,
+			"Pair iOS / Desktop",
+			"Disconnect",
+			"Cloudflare Named Tunnel",
+			"Self-hosted Mixtape Relay",
+			"cloudflared not found",
+			"previous reconnect recovered",
+			`data-confirm="tunnel_config"`,
+			`data-confirm="recovery_generate"`,
+		} {
+			if !strings.Contains(htmlBody, want) {
+				t.Fatalf("Passkey HTML /settings missing %q", want)
+			}
+		}
+		if strings.Contains(htmlBody, `action="/machines/pair-code"`) {
+			t.Fatalf("Passkey HTML /settings must not reference 404 route /machines/pair-code")
+		}
+		// Assert the Settings Pair button form target (/machines/pair) returns 200 OK (non-404).
+		pairForm := url.Values{"csrf": {env.csrf}}.Encode()
+		pairResp, pairBody := env.do(http.MethodPost, "/machines/pair", strings.NewReader(pairForm), map[string]string{
+			"Content-Type": "application/x-www-form-urlencoded",
+			"Origin":       env.origin,
+		})
+		if pairResp.StatusCode != http.StatusOK || !strings.Contains(pairBody, "mixtape://pair") {
+			t.Fatalf("POST /machines/pair from Settings = (%d), want 200 with mixtape://pair", pairResp.StatusCode)
+		}
+		if strings.Contains(htmlBody, "hub.mxtp.dev") || strings.Contains(apiBody, "hub.mxtp.dev") {
+			t.Fatalf("Settings must never advertise any Mixtape-hosted relay domain")
+		}
+
+		var tunnelSec *coreui.Section
+		for i := range scr.Sections {
+			if scr.Sections[i].ID == "tunnel" {
+				tunnelSec = &scr.Sections[i]
+				break
+			}
+		}
+		if tunnelSec == nil || tunnelSec.Form == nil {
+			t.Fatalf("Passkey JSON /settings missing tunnel section or form: %+v", tunnelSec)
+		}
+		if tunnelSec.Description != "Connected" {
+			t.Fatalf("Passkey JSON tunnel Description = %q, want Connected", tunnelSec.Description)
+		}
+		if tunnelSec.Form.Action.ID != "tunnel_apply" {
+			t.Fatalf("Passkey JSON tunnel form action = %q, want tunnel_apply", tunnelSec.Form.Action.ID)
+		}
+		var hasPair, hasDisconnect bool
+		for _, a := range tunnelSec.Actions {
+			if a.ID == "pair_code_create" {
+				if !a.RequiresEditUnlock {
+					t.Fatalf("Passkey JSON pair_code_create must set RequiresEditUnlock=true: %+v", a)
+				}
+				hasPair = true
+			}
+			if a.ID == "tunnel_disconnect" {
+				hasDisconnect = true
+			}
+		}
+		if !hasPair || !hasDisconnect {
+			t.Fatalf("Passkey JSON tunnel actions = %+v, want pair_code_create and tunnel_disconnect", tunnelSec.Actions)
+		}
+		for _, f := range tunnelSec.Form.Fields {
+			if f.Name == "token" && (f.Kind != coreui.FieldSecret || f.Value != "") {
+				t.Fatalf("Passkey JSON tunnel token field = %+v, want FieldSecret with empty Value", f)
+			}
+		}
+	})
+
+	t.Run("passkey-mode-localhost-browser-handoff", func(t *testing.T) {
+		env := newPopulatedParityHub(t)
+		env.state.PasskeyOnly = true
+		// newPopulatedParityHub starts on http://localhost:<port>; verify Desktop
+		// hands off tunnel migration to the browser instead of dropping setup_link.
+		env.state.WithTunnelManager(&stubTunnelManager{
+			status: hubapi.TunnelStatus{
+				Enabled:          false,
+				State:            string(relay.TunnelStateStopped),
+				CloudflaredFound: true,
+			},
+		})
+		env.state.Invalidate()
+
+		apiResp, apiBody := env.do(http.MethodGet, "/api/ui/screen?path="+url.QueryEscape("/settings"), nil, map[string]string{"Accept": "application/json"})
+		if apiResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/ui/screen localhost passkey = %d", apiResp.StatusCode)
+		}
+		var scr coreui.Screen
+		if err := json.Unmarshal([]byte(apiBody), &scr); err != nil {
+			t.Fatalf("unmarshal localhost passkey settings screen: %v", err)
+		}
+		var tunnelSec *coreui.Section
+		for i := range scr.Sections {
+			if scr.Sections[i].ID == "tunnel" {
+				tunnelSec = &scr.Sections[i]
+				break
+			}
+		}
+		if tunnelSec == nil {
+			t.Fatalf("localhost passkey JSON /settings missing tunnel section")
+		}
+		if tunnelSec.Form != nil {
+			t.Fatalf("localhost passkey Desktop /settings must NOT expose in-app tunnel_apply form (would drop one-time setup_link): %+v", tunnelSec.Form)
+		}
+		wantTarget := env.origin + "/settings#remote-access"
+		var hasMigrateExternal bool
+		for _, a := range tunnelSec.Actions {
+			if a.Kind == coreui.ActionOpenExternal && a.Label == "Configure & migrate in browser" && a.Target == wantTarget {
+				hasMigrateExternal = true
+			}
+		}
+		if !hasMigrateExternal {
+			t.Fatalf("localhost passkey Desktop tunnel actions = %+v, want ActionOpenExternal 'Configure & migrate in browser' -> %s", tunnelSec.Actions, wantTarget)
+		}
+		if !strings.Contains(apiBody, "Migrating from localhost to HTTPS requires enrolling a passkey on your new domain in your browser") {
+			t.Fatalf("localhost passkey Desktop tunnel missing plain-English migration note")
+		}
+	})
 }

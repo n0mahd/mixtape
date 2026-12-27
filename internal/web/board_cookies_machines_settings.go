@@ -19,6 +19,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/hubapi"
+	"github.com/n0mahd/mixtape/internal/signer"
 	"github.com/n0mahd/mixtape/internal/ui"
 	"github.com/n0mahd/mixtape/internal/webauth"
 	"github.com/n0mahd/mixtape/internal/webviews"
@@ -1628,6 +1629,12 @@ func settingsFlashMessage(code string) (flash, tokenErr string) {
 		return "CLI token revoked.", ""
 	case "app_revoked":
 		return "Connected app revoked.", ""
+	case "tunnel_saved":
+		return "Remote access tunnel updated.", ""
+	case "tunnel_disconnected":
+		return "Remote access tunnel disconnected.", ""
+	case "recovery_revoked":
+		return "Recovery codes revoked.", ""
 	case "token_name":
 		return "", "Name the token first, such as laptop."
 	case "token_failed":
@@ -1660,6 +1667,8 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, flash st
 		oauthPRURL    string
 		oauthASURL    string
 		pvView        webviews.PasskeyVerificationView
+		recoveryView  webviews.SettingsRecoveryCodesView
+		remoteView    webviews.SettingsRemoteAccessView
 		artView       *webviews.SettingsArtifactsView
 		gwSummary     webviews.GatewayUseSummary
 		buildsWaiting string
@@ -1741,7 +1750,24 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, flash st
 			Options:      opts,
 			UnlockedLeft: unlockedLeft,
 		}
+		if recSt, rErr := signer.RecoveryCodeStatus(wr.StateDir); rErr == nil && recSt.Configured {
+			recoveryView = webviews.SettingsRecoveryCodesView{
+				Configured: true,
+				Remaining:  recSt.Remaining,
+				Total:      recSt.Total,
+				Summary:    fmt.Sprintf("%d of %d codes remaining", recSt.Remaining, recSt.Total),
+			}
+		} else {
+			recoveryView = webviews.SettingsRecoveryCodesView{
+				Summary: "Not set up yet",
+			}
+		}
+	} else {
+		recoveryView = webviews.SettingsRecoveryCodesView{
+			Summary: "Not set up yet",
+		}
 	}
+	remoteView = buildSettingsRemoteAccessView(s.state)
 
 	if s.state.Artifacts != nil {
 		cfg := s.artifacts.Config()
@@ -1863,6 +1889,8 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, flash st
 		Updates:                   updates,
 		Keys:                      keys,
 		PasskeyVerification:       pvView,
+		RecoveryCodes:             recoveryView,
+		RemoteAccess:              remoteView,
 		NewToken:                  newTok,
 		TokenError:                tokErr,
 		Tokens:                    tokens,
@@ -1885,6 +1913,55 @@ func (s *Server) buildsWaitingLine() string {
 
 func (s *Server) passkeysDifferFromLatestRelease() bool {
 	return ui.PasskeysDifferFromLatestRelease(s.state)
+}
+
+func tunnelStateDisplay(state string) (word, led string) {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "connected":
+		return "Connected", "live"
+	case "connecting":
+		return "Connecting", "syncing"
+	case "reconnecting":
+		return "Reconnecting", "syncing"
+	case "error":
+		return "Error", "attention"
+	default:
+		return "Stopped", "locked"
+	}
+}
+
+func buildSettingsRemoteAccessView(st *hubapi.State) webviews.SettingsRemoteAccessView {
+	if st == nil || !st.PasskeyOnly {
+		return webviews.SettingsRemoteAccessView{
+			PasskeyOnly: false,
+			StateWord:   "Tailscale",
+			StateLED:    "live",
+		}
+	}
+	tst := st.TunnelStatus()
+	word, led := tunnelStateDisplay(tst.State)
+	pubURL := strings.TrimSpace(tst.PublicURL)
+	if pubURL == "" && st.Writer != nil {
+		if orig := strings.TrimSpace(st.Writer.CurrentOrigin()); strings.HasPrefix(orig, "https://") {
+			pubURL = orig
+		}
+	}
+	canPairHTTPS := strings.HasPrefix(pubURL, "https://") && (tst.State == "connected" || tst.Enabled || (st.Writer != nil && strings.HasPrefix(st.Writer.CurrentOrigin(), "https://")))
+	return webviews.SettingsRemoteAccessView{
+		PasskeyOnly:      true,
+		Enabled:          tst.Enabled,
+		Provider:         tst.Provider,
+		State:            tst.State,
+		StateWord:        word,
+		StateLED:         led,
+		PublicURL:        pubURL,
+		RelayURL:         tst.RelayURL,
+		Subdomain:        tst.Subdomain,
+		LastError:        tst.LastError,
+		HasToken:         tst.HasToken,
+		CloudflaredFound: tst.CloudflaredFound,
+		CanPairHTTPS:     canPairHTTPS,
+	}
 }
 
 func (s *Server) handleSettingsPage(w http.ResponseWriter, r *http.Request) {

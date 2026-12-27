@@ -100,6 +100,32 @@ func (g GatewayUseSummary) Headline() string {
 	return Plural(g.Total, "recent call", "recent calls") + " · all allowed"
 }
 
+// SettingsRemoteAccessView holds the Remote access section state on settings.html.
+// Never contains raw tunnel tokens.
+type SettingsRemoteAccessView struct {
+	PasskeyOnly      bool
+	Enabled          bool
+	Provider         string
+	State            string
+	StateWord        string
+	StateLED         string
+	PublicURL        string
+	RelayURL         string
+	Subdomain        string
+	LastError        string
+	HasToken         bool
+	CloudflaredFound bool
+	CanPairHTTPS     bool
+}
+
+// SettingsRecoveryCodesView holds the secret-free passkey recovery codes summary on settings.html.
+type SettingsRecoveryCodesView struct {
+	Configured bool
+	Remaining  int
+	Total      int
+	Summary    string
+}
+
 // SettingsPage is the view model for settings.html.
 type SettingsPage struct {
 	Page                      Page
@@ -117,6 +143,8 @@ type SettingsPage struct {
 	Updates                   []UpdateHistoryRow
 	Keys                      []SettingsKeyRow
 	PasskeyVerification       PasskeyVerificationView
+	RecoveryCodes             SettingsRecoveryCodesView
+	RemoteAccess              SettingsRemoteAccessView
 	NewToken                  *NewCLITokenView
 	TokenError                string
 	Tokens                    []CLITokenRow

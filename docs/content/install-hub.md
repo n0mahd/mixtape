@@ -106,7 +106,11 @@ public_url = "https://hub.example.ts.net:7443"   # passkeys are bound to this or
 
 ### Standalone passkey mode (without Tailscale)
 
-Set up a non-Tailscale hub in one command with `mxtp hub init` (zero hand-edited TOML — it creates `~/.config/mixtape/hub.toml` mode `0600` and initializes a starter `~/Knowledge` git repo on `main` if missing):
+Mixtape is **100% self-hosted** and works without Tailscale.
+
+- **Zero-terminal Desktop setup:** Open **Mixtape Desktop**, choose **Set up a Hub on this machine**, and enroll your first passkey in the browser. To reach your hub from other devices or iOS, open **Settings → Remote access**, choose **Cloudflare Named Tunnel** or your own **Self-hosted Mixtape Relay**, paste your write-only tunnel token, and confirm with a fresh passkey tap. Once your HTTPS address is live, use **Pair iOS / Desktop** right from the Remote access card to generate a pairing QR code and `mixtape://pair` deep link.
+- **Passkey recovery codes:** Open **Settings → Recovery codes** and click **Generate recovery codes** (confirmed with a fresh passkey tap) to print or save 6 one-time recovery codes offline. If you lose all of your passkeys, redeem one code at `/auth/recovery` to mint a one-time setup link for a replacement passkey.
+- **CLI setup (`mxtp hub init`):** Set up a non-Tailscale hub in one command with `mxtp hub init` (zero hand-edited TOML — it creates `~/.config/mixtape/hub.toml` mode `0600` and initializes a starter `~/Knowledge` git repo on `main` if missing):
 
 ```sh
 # Local-only testing (http://localhost:7443):

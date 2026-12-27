@@ -216,8 +216,8 @@ func TestRecoveryGenerateAndRevokeFreshTapAndNoStore(t *testing.T) {
 		"Content-Type": "application/x-www-form-urlencoded",
 		"Origin":       env.origin,
 	})
-	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/settings#passkeys" {
-		t.Fatalf("POST /auth/recovery/revoke = (%d, %q), want (303, /settings#passkeys)", resp.StatusCode, resp.Header.Get("Location"))
+	if resp.StatusCode != http.StatusSeeOther || resp.Header.Get("Location") != "/settings?flash=recovery_revoked#recovery-codes" {
+		t.Fatalf("POST /auth/recovery/revoke = (%d, %q), want (303, /settings?flash=recovery_revoked#recovery-codes)", resp.StatusCode, resp.Header.Get("Location"))
 	}
 	st, err = signer.RecoveryCodeStatus(env.stateDir)
 	if err != nil || st.Configured || st.Remaining != 0 || st.Total != 0 {

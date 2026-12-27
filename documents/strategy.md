@@ -125,6 +125,17 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   allowlisted `client.toml` parser that never copies `token` into a Go `string`, and unified
   passkey auth signs in once and unlocks edits via `/api/ui/action` without any Local-vs-Live
   origin split.
+- Remote access stays 100% self-hosted (Tailscale, Cloudflare Named Tunnel, or the user's
+  own `mxtp relay` — never a Mixtape-hosted multi-tenant relay). Outbound tunnel tokens are
+  write-only, held strictly in wiped `[]byte` buffers and `0600` files, and never echoed in
+  HTML, JSON, or logs; changing tunnel settings requires a fresh passkey tap
+  (`ConfirmTunnelConfig`) while 1-click Disconnect requires only a signed-in session + CSRF.
+  One-time passkey recovery codes are stored only as salted SHA-256 hashes in
+  `<stateDir>/recovery-codes.json` (`0600`), shown once over `no-store` uncompressed
+  responses, fresh-tap gated for generate/rotate/revoke (`ConfirmRecoveryGenerate` /
+  `ConfirmRecoveryRevoke`), and never sign in directly (`internal/hub/tunnel_manager.go`,
+  `internal/signer/recovery.go`, `internal/web/settings_tunnel_handlers.go`,
+  `internal/web/recovery_handlers.go`).
 
 ## Direction
 Build order: (1) read-only hub, (2) editing, (3) client service and local app, (4) MCP
