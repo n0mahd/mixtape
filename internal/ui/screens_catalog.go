@@ -937,12 +937,23 @@ func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
 			attentionCount++
 		}
 	}
-	attRoute := "/skills?attention=1"
+	attQ := url.Values{}
+	if c.scope != "" && c.scope != "global" {
+		attQ.Set("scope", c.scope)
+	}
+	if c.machine != "" {
+		attQ.Set("machine", c.machine)
+	}
+	if c.query != "" {
+		attQ.Set("q", c.query)
+	}
 	attTone := coreui.ActionToneDefault
 	if attention {
-		attRoute = "/skills"
 		attTone = coreui.ActionTonePrimary
+	} else {
+		attQ.Set("attention", "1")
 	}
+	attRoute := routeWithParams("/skills", attQ)
 	newRoute := "/skills/new"
 	if c.scope != "" && c.scope != "global" {
 		newRoute += "?scope=" + url.QueryEscape(c.scope)
@@ -2614,7 +2625,9 @@ func (c *buildContext) memoryHostPicker(route string) *coreui.SelectPicker {
 		extra = append(extra, h)
 	}
 	for _, p := range c.cat.Memory {
-		add(p.Host)
+		if p.Scope.IsGlobal() {
+			add(p.Host)
+		}
 	}
 	for _, m := range c.allMachineNames() {
 		add(m)
@@ -2627,24 +2640,31 @@ func (c *buildContext) memoryHostPicker(route string) *coreui.SelectPicker {
 	if sel == "" {
 		sel = "all"
 	}
+	q := url.Values{}
+	if kind := strings.ToLower(c.param("kind")); kind != "" && kind != "all" {
+		q.Set("kind", kind)
+	}
+	if c.query != "" {
+		q.Set("q", c.query)
+	}
 	return &coreui.SelectPicker{
 		Name:     "host",
 		Label:    "Host",
 		Selected: sel,
 		Options:  opts,
-		Route:    route,
+		Route:    routeWithParams(route, q),
 	}
 }
 
 func (c *buildContext) buildMemoryList(normPath string) coreui.Screen {
 	s := c.baseScreen(normPath, "list", "Memory", "memory")
-	s.CountLabel = countLabel(len(c.cat.Memory), "note", "notes")
 	s.ScopePicker = c.scopePicker("/memory", true)
 
 	// Read-only agent workspace memory view (agent:<slug>).
 	if strings.HasPrefix(c.scope, "agent:") {
 		slug := strings.TrimPrefix(c.scope, "agent:")
 		if ws, ok := c.findWorkspace(slug); ok {
+			s.CountLabel = countLabel(len(ws.Memory), "note", "notes")
 			title := ws.Config.EffectiveDisplayName()
 			s.Banners = append(s.Banners, coreui.Banner{
 				Tone:  coreui.ToneNeutral,
@@ -2702,8 +2722,7 @@ func (c *buildContext) buildMemoryList(normPath string) coreui.Screen {
 		q := url.Values{}
 		if c.scope != "" && c.scope != "global" {
 			q.Set("scope", c.scope)
-		}
-		if c.host != "" && c.host != "all" {
+		} else if c.host != "" && c.host != "all" {
 			q.Set("host", c.host)
 		}
 		if c.query != "" {
@@ -2712,10 +2731,7 @@ func (c *buildContext) buildMemoryList(normPath string) coreui.Screen {
 		if k != "" && k != "all" {
 			q.Set("kind", k)
 		}
-		if enc := q.Encode(); enc != "" {
-			return "/memory?" + enc
-		}
-		return "/memory"
+		return routeWithParams("/memory", q)
 	}
 	s.FilterChips = []coreui.Tab{
 		{ID: "all", Label: "All", Route: buildKindRoute("all"), Active: kindFilter == "" || kindFilter == "all"},
@@ -2819,16 +2835,25 @@ func (c *buildContext) buildMemoryList(normPath string) coreui.Screen {
 
 	hostFilter := strings.ToLower(c.host)
 	scopeFilter := strings.ToLower(c.scope)
-	isFiltered := c.query != "" || (hostFilter != "" && hostFilter != "all") || (kindFilter != "" && kindFilter != "all") || (scopeFilter != "" && scopeFilter != "global")
+	isProjectScope := scopeFilter != "" && scopeFilter != "global"
+	isFiltered := c.query != "" || (!isProjectScope && hostFilter != "" && hostFilter != "all") || (kindFilter != "" && kindFilter != "all") || isProjectScope
 
-	var rows []coreui.ListRow
+	var scopedNotes []catalog.MemoryPage
 	for _, p := range c.cat.Memory {
-		if scopeFilter != "" && scopeFilter != "global" {
+		if isProjectScope {
 			if p.Scope.IsGlobal() || !strings.EqualFold(p.Scope.Project.String(), scopeFilter) {
 				continue
 			}
+		} else if !p.Scope.IsGlobal() {
+			continue
 		}
-		if hostFilter != "" && hostFilter != "all" {
+		scopedNotes = append(scopedNotes, p)
+	}
+	s.CountLabel = countLabel(len(scopedNotes), "note", "notes")
+
+	var rows []coreui.ListRow
+	for _, p := range scopedNotes {
+		if !isProjectScope && hostFilter != "" && hostFilter != "all" {
 			if hostFilter == "shared" {
 				if p.Host != "" && !strings.EqualFold(p.Host, "all") && !strings.EqualFold(p.Host, "shared") {
 					continue

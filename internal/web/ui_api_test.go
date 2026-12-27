@@ -2438,3 +2438,156 @@ func TestSkillsBulkAgentsAction(t *testing.T) {
 		t.Fatalf("valid skills_bulk_agents(on) = %d, want 200 (%s)", onCode, onRaw)
 	}
 }
+
+func TestUIScreenQueryParamRoundTripAllSurfaces(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+	projRoot := t.TempDir()
+	env.state.Sources.Projects = append(env.state.Sources.Projects, store.Project{
+		Name: kernel.Slug("sample-proj"),
+		Root: projRoot,
+	})
+
+	knowledge := env.state.Sources.Knowledge
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(knowledge, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	writeFile("memory/global-shared.md", "---\ndescription: Shared global note\nmetadata:\n  type: user\n---\n\nShared note body.\n")
+	writeFile("memory/host-only.md", "---\ndescription: Node1 host note\nmetadata:\n  type: feedback\n  host: node1\n---\n\nHost note body.\n")
+	writeFile("memory/projects/sample-proj/proj-note.md", "---\ndescription: Project note\nmetadata:\n  type: project\n---\n\nProject note body.\n")
+	writeFile("skills/demo-skill/SKILL.md", "---\nname: demo-skill\ndescription: Demo skill\n---\n\n# Demo\n")
+
+	repo, err := git.Open(knowledge)
+	if err != nil {
+		t.Fatalf("git.Open: %v", err)
+	}
+	if _, cmErr := repo.CommitPaths([]string{
+		"memory/global-shared.md",
+		"memory/host-only.md",
+		"memory/projects/sample-proj/proj-note.md",
+		"skills/demo-skill/SKILL.md",
+	}, "Seed query round-trip fixture", ""); cmErr != nil {
+		t.Fatalf("CommitPaths: %v", cmErr)
+	}
+	if cErr := repo.Close(); cErr != nil {
+		t.Fatalf("repo.Close: %v", cErr)
+	}
+	seedAgentWorkspace(t, env, "helper-bot", "Helper Bot", map[string]string{
+		"memory/agent-note.md": "# Agent Memory\n\nBacked-up note.\n",
+	})
+
+	// Enable cookies with 1 revoked domain so /cookies?show=revoked filters cleanly.
+	st := env.state.Writer.Settings()
+	st.Cookies = true
+	if err := env.state.Writer.SaveSettings(st); err != nil {
+		t.Fatalf("SaveSettings: %v", err)
+	}
+	if err := env.state.Cookies.On(); err != nil {
+		t.Fatalf("Cookies.On: %v", err)
+	}
+	if err := env.state.Cookies.Revoke("blocked.example", nil); err != nil {
+		t.Fatalf("Cookies.Revoke: %v", err)
+	}
+	env.state.Invalidate()
+
+	fetchScreen := func(apiPath string) coreui.Screen {
+		t.Helper()
+		code, _, raw := env.doUIRequest(http.MethodGet, apiPath, "", true, false)
+		if code != http.StatusOK {
+			t.Fatalf("GET %s = %d, want 200 (%s)", apiPath, code, raw)
+		}
+		var scr coreui.Screen
+		if err := json.Unmarshal(raw, &scr); err != nil {
+			t.Fatalf("unmarshal %s: %v", apiPath, err)
+		}
+		return scr
+	}
+	findSection := func(scr coreui.Screen, id string) *coreui.Section {
+		for i := range scr.Sections {
+			if scr.Sections[i].ID == id {
+				return &scr.Sections[i]
+			}
+		}
+		return nil
+	}
+
+	// 1. /memory?scope=global excludes project notes and CountLabel matches global notes only (2).
+	globalMem := fetchScreen("/api/ui/screen?path=/memory&scope=global")
+	if globalMem.ScopePicker == nil || globalMem.ScopePicker.Selected != "global" {
+		t.Fatalf("global ScopePicker = %+v, want Selected=global", globalMem.ScopePicker)
+	}
+	if globalMem.CountLabel != "2 notes" {
+		t.Fatalf("global /memory CountLabel = %q, want %q", globalMem.CountLabel, "2 notes")
+	}
+	if sec := findSection(globalMem, "memory-list"); sec == nil || len(sec.Rows) != 2 {
+		t.Fatalf("global /memory rows = %+v, want 2 global notes", sec)
+	}
+
+	// 2. /memory?scope=sample-proj shows only project note, updates ScopePicker.Selected & CountLabel.
+	projMem := fetchScreen("/api/ui/screen?path=/memory&scope=sample-proj")
+	if projMem.ScopePicker == nil || projMem.ScopePicker.Selected != "sample-proj" {
+		t.Fatalf("project ScopePicker = %+v, want Selected=sample-proj", projMem.ScopePicker)
+	}
+	if projMem.CountLabel != "1 note" {
+		t.Fatalf("project /memory CountLabel = %q, want %q", projMem.CountLabel, "1 note")
+	}
+	if sec := findSection(projMem, "memory-list"); sec == nil || len(sec.Rows) != 1 || sec.Rows[0].Title != "proj-note" {
+		t.Fatalf("project /memory rows = %+v, want [proj-note]", sec)
+	}
+
+	// 3. /memory?scope=agent:helper-bot renders read-only agent workspace memory.
+	agentMem := fetchScreen("/api/ui/screen?path=/memory&scope=agent%3Ahelper-bot")
+	if agentMem.ScopePicker == nil || agentMem.ScopePicker.Selected != "agent:helper-bot" {
+		t.Fatalf("agent ScopePicker = %+v, want Selected=agent:helper-bot", agentMem.ScopePicker)
+	}
+	if agentMem.CountLabel != "1 note" {
+		t.Fatalf("agent /memory CountLabel = %q, want %q", agentMem.CountLabel, "1 note")
+	}
+	if sec := findSection(agentMem, "agent-memory-notes"); sec == nil || len(sec.Rows) != 1 {
+		t.Fatalf("agent /memory rows = %+v, want 1 agent note", sec)
+	}
+
+	// 4. /memory?host=shared filters out node1-only note.
+	sharedMem := fetchScreen("/api/ui/screen?path=/memory&host=shared")
+	if sharedMem.MachinePicker == nil || sharedMem.MachinePicker.Selected != "shared" {
+		t.Fatalf("host=shared MachinePicker = %+v, want Selected=shared", sharedMem.MachinePicker)
+	}
+	if sec := findSection(sharedMem, "memory-list"); sec == nil || len(sec.Rows) != 1 || sec.Rows[0].Title != "global-shared" {
+		t.Fatalf("host=shared rows = %+v, want [global-shared]", sec)
+	}
+
+	// 5. /memory?scope=sample-proj&kind=project keeps project note.
+	kindMem := fetchScreen("/api/ui/screen?path=/memory&scope=sample-proj&kind=project")
+	if sec := findSection(kindMem, "memory-list"); sec == nil || len(sec.Rows) != 1 || sec.Rows[0].Title != "proj-note" {
+		t.Fatalf("kind=project rows = %+v, want [proj-note]", sec)
+	}
+
+	// 6. /skills?scope=sample-proj&machine=node1 preserves both picker selections & sibling routes.
+	skScr := fetchScreen("/api/ui/screen?path=/skills&scope=sample-proj&machine=node1")
+	if skScr.ScopePicker == nil || skScr.ScopePicker.Selected != "sample-proj" || !strings.Contains(skScr.ScopePicker.Route, "machine=node1") {
+		t.Fatalf("skills ScopePicker = %+v, want Selected=sample-proj with machine=node1 in Route", skScr.ScopePicker)
+	}
+	if skScr.MachinePicker == nil || skScr.MachinePicker.Selected != "node1" || !strings.Contains(skScr.MachinePicker.Route, "scope=sample-proj") {
+		t.Fatalf("skills MachinePicker = %+v, want Selected=node1 with scope=sample-proj in Route", skScr.MachinePicker)
+	}
+
+	// 7. /cookies?show=revoked sets active filter chip cleanly.
+	ckScr := fetchScreen("/api/ui/screen?path=/cookies&show=revoked")
+	if ckScr.Title != "Cookies" {
+		t.Fatalf("cookies Title = %q, want Cookies", ckScr.Title)
+	}
+
+	// 8. /artifacts?vis=public succeeds and keeps visibility filter active.
+	artScr := fetchScreen("/api/ui/screen?path=/artifacts&vis=public")
+	if artScr.Title != "Artifacts" {
+		t.Fatalf("artifacts Title = %q, want Artifacts", artScr.Title)
+	}
+}

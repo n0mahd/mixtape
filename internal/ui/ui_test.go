@@ -2532,3 +2532,136 @@ func TestBuildSettingsRemoteAccessAndRecovery(t *testing.T) {
 		t.Fatalf("localhost tunnel actions = %+v, want ActionOpenExternal -> http://localhost:8787/settings#remote-access", localTun.Actions)
 	}
 }
+
+func TestMemoryGlobalScopeFilteringCountLabelAndPickerSiblingPreservation(t *testing.T) {
+	projSlug := kernel.Slug("sample-proj")
+	cat := &catalog.StoreCatalog{
+		Memory: []catalog.MemoryPage{
+			{
+				Name:        "global-shared",
+				File:        "memory/global-shared.md",
+				Description: "Global shared note",
+				Scope:       kernel.GlobalScope(),
+				Kind:        catalog.MemoryKindUser{},
+			},
+			{
+				Name:        "global-host",
+				File:        "memory/global-host.md",
+				Description: "Host-specific global note",
+				Scope:       kernel.GlobalScope(),
+				Host:        "node1",
+				Kind:        catalog.MemoryKindFeedback{},
+			},
+			{
+				Name:        "proj-only",
+				File:        "memory/projects/sample-proj/proj-only.md",
+				Description: "Project-scoped note",
+				Scope:       kernel.ProjectScope(projSlug),
+				Kind:        catalog.MemoryKindProject{},
+			},
+		},
+		Workspaces: []coreagents.WorkspaceView{
+			{
+				Config: coreagents.WorkspaceConfig{
+					Slug:        kernel.Slug("helper"),
+					DisplayName: "Helper",
+				},
+				Memory: []coreagents.WorkspaceFile{
+					{Name: "notes.md", RelPath: "memory/notes.md", Body: kernel.NewUntrusted(kernel.Markdown("# Helper Note"))},
+				},
+			},
+		},
+	}
+	src := ui.LocalSource{
+		Catalog:     cat,
+		MachineName: "node1",
+		Projects:    []catalog.ProjectView{{Project: projSlug}},
+		NowUnix:     1700000000,
+	}
+
+	// 1. Global scope excludes project-scoped notes and CountLabel reflects only global notes (2, not 3).
+	globalScr, err := ui.BuildLocalScreen(src, "/memory", "")
+	if err != nil {
+		t.Fatalf("BuildLocalScreen(/memory): %v", err)
+	}
+	if globalScr.CountLabel != "2 notes" {
+		t.Fatalf("global /memory CountLabel = %q, want %q", globalScr.CountLabel, "2 notes")
+	}
+	var memSec *coreui.Section
+	for i := range globalScr.Sections {
+		if globalScr.Sections[i].ID == "memory-list" {
+			memSec = &globalScr.Sections[i]
+			break
+		}
+	}
+	if memSec == nil || len(memSec.Rows) != 2 {
+		t.Fatalf("global /memory rows = %+v, want 2 global notes only", memSec)
+	}
+	for _, r := range memSec.Rows {
+		if r.Title == "proj-only" {
+			t.Fatalf("project-scoped note leaked into global /memory")
+		}
+	}
+
+	// 2. Project scope shows only project notes, hides Host picker, and updates CountLabel.
+	projScr, err := ui.BuildLocalScreen(src, "/memory?scope=sample-proj&kind=project&q=proj", "")
+	if err != nil {
+		t.Fatalf("BuildLocalScreen(/memory?scope=sample-proj): %v", err)
+	}
+	if projScr.CountLabel != "1 note" {
+		t.Fatalf("project /memory CountLabel = %q, want %q", projScr.CountLabel, "1 note")
+	}
+	if projScr.ScopePicker == nil || projScr.ScopePicker.Selected != "sample-proj" {
+		t.Fatalf("project ScopePicker = %+v, want Selected=sample-proj", projScr.ScopePicker)
+	}
+	if projScr.MachinePicker != nil {
+		t.Fatalf("project /memory must omit Host picker, got %+v", projScr.MachinePicker)
+	}
+	if projScr.ScopePicker.Route != "/memory?kind=project&q=proj" {
+		t.Fatalf("project ScopePicker.Route = %q, want /memory?kind=project&q=proj", projScr.ScopePicker.Route)
+	}
+
+	// 3. Global Memory pickers preserve kind/q on Host picker while ScopePicker omits host.
+	hostScr, err := ui.BuildLocalScreen(src, "/memory?host=shared&kind=user&q=global", "")
+	if err != nil {
+		t.Fatalf("BuildLocalScreen(/memory?host=shared&kind=user&q=global): %v", err)
+	}
+	if hostScr.ScopePicker == nil || hostScr.ScopePicker.Route != "/memory?kind=user&q=global" {
+		t.Fatalf("memory ScopePicker.Route = %+v, want /memory?kind=user&q=global (host omitted)", hostScr.ScopePicker)
+	}
+	if hostScr.MachinePicker == nil || hostScr.MachinePicker.Route != "/memory?kind=user&q=global" {
+		t.Fatalf("memory Host picker Route = %+v, want /memory?kind=user&q=global", hostScr.MachinePicker)
+	}
+
+	// 4. Agent scope updates CountLabel to workspace memory count (1 note).
+	agentScr, err := ui.BuildLocalScreen(src, "/memory?scope=agent%3Ahelper", "")
+	if err != nil {
+		t.Fatalf("BuildLocalScreen(/memory?scope=agent:helper): %v", err)
+	}
+	if agentScr.CountLabel != "1 note" {
+		t.Fatalf("agent /memory CountLabel = %q, want %q", agentScr.CountLabel, "1 note")
+	}
+
+	// 5. Skills & Instructions pickers preserve sibling query params (machine <-> scope, q, attention).
+	skScr, err := ui.BuildLocalScreen(src, "/skills?scope=sample-proj&machine=node1&q=foo&attention=1", "")
+	if err != nil {
+		t.Fatalf("BuildLocalScreen(/skills): %v", err)
+	}
+	if skScr.ScopePicker == nil || skScr.ScopePicker.Route != "/skills?attention=1&machine=node1&q=foo" {
+		t.Fatalf("skills ScopePicker.Route = %+v, want /skills?attention=1&machine=node1&q=foo", skScr.ScopePicker)
+	}
+	if skScr.MachinePicker == nil || skScr.MachinePicker.Route != "/skills?attention=1&q=foo&scope=sample-proj" {
+		t.Fatalf("skills MachinePicker.Route = %+v, want /skills?attention=1&q=foo&scope=sample-proj", skScr.MachinePicker)
+	}
+
+	instScr, err := ui.BuildLocalScreen(src, "/instructions?scope=sample-proj&machine=node1&q=bar", "")
+	if err != nil {
+		t.Fatalf("BuildLocalScreen(/instructions): %v", err)
+	}
+	if instScr.ScopePicker == nil || instScr.ScopePicker.Route != "/instructions?machine=node1&q=bar" {
+		t.Fatalf("instructions ScopePicker.Route = %+v, want /instructions?machine=node1&q=bar", instScr.ScopePicker)
+	}
+	if instScr.MachinePicker == nil || instScr.MachinePicker.Route != "/instructions?q=bar&scope=sample-proj" {
+		t.Fatalf("instructions MachinePicker.Route = %+v, want /instructions?q=bar&scope=sample-proj", instScr.MachinePicker)
+	}
+}

@@ -488,12 +488,17 @@ func (c *HubClient) FetchScreen(ctx context.Context, route string) (coreui.Scree
 	}
 
 	q := url.Values{}
-	q.Set("path", pathPart)
-	for _, k := range []string{"q", "tab", "thread"} {
-		if v := strings.TrimSpace(extraQ.Get(k)); v != "" {
-			q.Set(k, v)
+	for k, vals := range extraQ {
+		if k == "" || strings.EqualFold(k, "path") {
+			continue
+		}
+		for _, v := range vals {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				q.Add(k, trimmed)
+			}
 		}
 	}
+	q.Set("path", pathPart)
 
 	endpoint := c.origin + "/api/ui/screen?" + q.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
