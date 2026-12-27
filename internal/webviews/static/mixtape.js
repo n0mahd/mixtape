@@ -1008,10 +1008,16 @@
       rootEl.querySelectorAll("[data-home-tip-copy]").forEach(function (b) { b.hidden = true; });
       return;
     }
-    rootEl.querySelectorAll("button[data-copy], button[data-copy-href]").forEach(function (b) { b.hidden = false; });
+    rootEl.querySelectorAll("button[data-copy], button[data-copy-from], button[data-copy-href]").forEach(function (b) { b.hidden = false; });
   }
   document.addEventListener("DOMContentLoaded", function () { syncCopyButtons(document); });
   document.addEventListener("mixtape:pjax", function () { syncCopyButtons(document.getElementById("main") || document); });
+  document.addEventListener("click", function (event) {
+    var printBtn = event.target.closest("[data-print]");
+    if (printBtn && typeof window.print === "function") {
+      window.print();
+    }
+  });
   if (!canCopy) return;
   var saved = typeof WeakMap === "function" ? new WeakMap() : null;
   document.addEventListener("click", function (event) {

@@ -277,6 +277,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /auth/app/confirm/poll", s.handleAppConfirmPoll)
 	mux.HandleFunc("GET /auth/app/confirm/{id}", s.handleAppConfirmPage)
 	mux.HandleFunc("POST /auth/app/confirm/{id}", s.handleAppConfirmPost)
+	s.registerRecoveryRoutes(mux)
 
 	// Friendly alias routes for passkeys, confirm, and app-signin
 	mux.HandleFunc("GET /passkeys", s.handlePasskeysRedirect)

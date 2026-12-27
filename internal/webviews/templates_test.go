@@ -1382,6 +1382,10 @@ func allTemplateFixtures() map[string]any {
 			RoutinesCount:             1,
 			GatewaySummary:            GatewayUseSummary{Total: 10, Allowed: 9, Denied: 1, LatestServer: "brave-search", LatestTool: "search", LatestWhen: "1m ago", LatestAllowed: true},
 		},
+		"recovery.html": RecoveryPage{
+			Page: samplePage("/auth/recovery", "Recover access"),
+			Mode: RecoveryModeRedeem,
+		},
 		"signin.html": SignInPage{
 			Page:     samplePage("/signin", "Sign in"),
 			Mode:     SignInModeSignIn,
@@ -1537,8 +1541,8 @@ func TestAllTemplatesCompileAndRender(t *testing.T) {
 		t.Fatalf("ValidateAllTemplates() should not retain cached pages, got %d", cachedAfterValidate)
 	}
 	goNames := eng.TemplateNames()
-	if len(diskNames) != 74 {
-		t.Fatalf("expected 74 HTML templates on disk, found %d", len(diskNames))
+	if len(diskNames) != 75 {
+		t.Fatalf("expected 75 HTML templates on disk, found %d", len(diskNames))
 	}
 	if len(goNames) != len(diskNames) {
 		t.Fatalf("template count mismatch: disk=%d embedded=%d", len(diskNames), len(goNames))
@@ -1549,10 +1553,10 @@ func TestAllTemplatesCompileAndRender(t *testing.T) {
 		}
 	}
 
-	// 2. Render EVERY SINGLE ONE of the 74 templates with realistic non-empty structs.
+	// 2. Render EVERY SINGLE ONE of the 75 templates with realistic non-empty structs.
 	fixtures := allTemplateFixtures()
-	if len(fixtures) != 74 {
-		t.Fatalf("expected 74 test fixtures, have %d", len(fixtures))
+	if len(fixtures) != 75 {
+		t.Fatalf("expected 75 test fixtures, have %d", len(fixtures))
 	}
 
 	inlineStyleOrHandler := regexp.MustCompile(`(?i)\s(?:style|onclick|onerror|onload|onmouseover)\s*=`)
