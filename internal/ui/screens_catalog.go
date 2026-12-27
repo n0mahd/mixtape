@@ -1657,19 +1657,41 @@ func (c *buildContext) buildMemoryNewForm(normPath string) coreui.Screen {
 	return s
 }
 
+func memoryScopeParam(c *buildContext, p catalog.MemoryPage) string {
+	if !p.Scope.IsGlobal() {
+		return p.Scope.Project.String()
+	}
+	sc := strings.TrimSpace(c.scope)
+	if sc != "" && sc != "global" {
+		return sc
+	}
+	return ""
+}
+
 func (c *buildContext) buildMemoryDetail(normPath string, p catalog.MemoryPage) coreui.Screen {
+	scope := memoryScopeParam(c, p)
+	scopeQuery := ""
+	if scope != "" {
+		scopeQuery = "?scope=" + url.QueryEscape(scope)
+	}
 	s := c.baseScreen(normPath, "detail", p.Name, "memory")
 	s.IsDetailTitle = true
-	s.BackRoute = "/memory"
+	s.BackRoute = "/memory" + scopeQuery
 	if c.live && p.KeptBy == nil {
+		dupPayload := map[string]string{"name": p.Name}
+		delPayload := map[string]string{"name": p.Name}
+		if scope != "" {
+			dupPayload["scope"] = scope
+			delPayload["scope"] = scope
+		}
 		s.HeaderActions = []coreui.Action{
-			{ID: "edit-memory", Label: "Edit", Kind: coreui.ActionNavigate, Route: "/memory/" + url.PathEscape(p.Name) + "/edit", Tone: coreui.ActionTonePrimary},
+			{ID: "edit-memory", Label: "Edit", Kind: coreui.ActionNavigate, Route: "/memory/" + url.PathEscape(p.Name) + "/edit" + scopeQuery, Tone: coreui.ActionTonePrimary},
 			{
 				ID:                 "duplicate_memory",
 				Label:              "Duplicate",
 				Kind:               coreui.ActionMutate,
 				Target:             p.Name,
-				Payload:            map[string]string{"name": p.Name},
+				Payload:            dupPayload,
 				RequiresEditUnlock: true,
 			},
 			{
@@ -1677,7 +1699,7 @@ func (c *buildContext) buildMemoryDetail(normPath string, p catalog.MemoryPage) 
 				Label:              "Delete",
 				Kind:               coreui.ActionMutate,
 				Target:             p.Name,
-				Payload:            map[string]string{"name": p.Name},
+				Payload:            delPayload,
 				Tone:               coreui.ActionToneDanger,
 				RequiresEditUnlock: true,
 				ConfirmText:        fmt.Sprintf("Delete memory note %q?", p.Name),
@@ -1695,9 +1717,20 @@ func (c *buildContext) buildMemoryDetail(normPath string, p catalog.MemoryPage) 
 }
 
 func (c *buildContext) buildMemoryEdit(normPath string, p catalog.MemoryPage) coreui.Screen {
+	scope := memoryScopeParam(c, p)
+	scopeQuery := ""
+	if scope != "" {
+		scopeQuery = "?scope=" + url.QueryEscape(scope)
+	}
 	s := c.baseScreen(normPath, "form", "Edit "+p.Name, "memory")
 	s.IsDetailTitle = true
-	s.BackRoute = "/memory/" + url.PathEscape(p.Name)
+	s.BackRoute = "/memory/" + url.PathEscape(p.Name) + scopeQuery
+	var savePayload map[string]string
+	delPayload := map[string]string{"name": p.Name}
+	if scope != "" {
+		savePayload = map[string]string{"scope": scope}
+		delPayload["scope"] = scope
+	}
 	s.Sections = append(s.Sections, coreui.Section{
 		ID:     "memory-edit-form",
 		Title:  p.Name,
@@ -1711,6 +1744,7 @@ func (c *buildContext) buildMemoryEdit(normPath string, p catalog.MemoryPage) co
 				Label:              "Save",
 				Kind:               coreui.ActionMutate,
 				Target:             p.Name,
+				Payload:            savePayload,
 				Tone:               coreui.ActionTonePrimary,
 				RequiresEditUnlock: true,
 			},
@@ -1724,7 +1758,7 @@ func (c *buildContext) buildMemoryEdit(normPath string, p catalog.MemoryPage) co
 					Label:              "Delete",
 					Kind:               coreui.ActionMutate,
 					Target:             p.Name,
-					Payload:            map[string]string{"name": p.Name},
+					Payload:            delPayload,
 					Tone:               coreui.ActionToneDanger,
 					RequiresEditUnlock: true,
 					ConfirmText:        fmt.Sprintf("Delete memory note %q?", p.Name),

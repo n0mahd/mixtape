@@ -822,4 +822,47 @@ func TestT190aWebHubParity(t *testing.T) {
 	if len(actSc.FilterChips) < 5 || len(actSc.Sections[0].Rows) != 1 || !strings.Contains(actSc.Sections[0].Rows[0].Meta, "42 ms") {
 		t.Fatalf("unexpected /mcp/activity screen: %+v", actSc)
 	}
+
+	// 6. Nit #3: buildMemoryDetail / buildMemoryEdit preserve ?scope= on routes and mutation payloads.
+	cat.Memory = append(cat.Memory, catalog.MemoryPage{
+		Name:        "arch-notes",
+		Scope:       kernel.ProjectScope(kernel.Slug("demo-app")),
+		Description: "Project architecture",
+		File:        "memory/arch-notes.md",
+		Body:        kernel.NewUntrusted(kernel.Markdown("# Arch\n")),
+	})
+	memDet, err := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: snap, Auth: &signedIn, NowUnix: 1700000000}, "/memory/arch-notes", "scope=demo-app")
+	if err != nil {
+		t.Fatalf("BuildHubScreen(/memory/arch-notes?scope=demo-app): %v", err)
+	}
+	if memDet.BackRoute != "/memory?scope=demo-app" {
+		t.Fatalf("memory detail BackRoute = %q, want /memory?scope=demo-app", memDet.BackRoute)
+	}
+	if len(memDet.HeaderActions) < 3 {
+		t.Fatalf("expected 3 header actions on project memory detail, got %+v", memDet.HeaderActions)
+	}
+	if memDet.HeaderActions[0].Route != "/memory/arch-notes/edit?scope=demo-app" {
+		t.Fatalf("edit route = %q, want /memory/arch-notes/edit?scope=demo-app", memDet.HeaderActions[0].Route)
+	}
+	if memDet.HeaderActions[1].Payload["scope"] != "demo-app" || memDet.HeaderActions[2].Payload["scope"] != "demo-app" {
+		t.Fatalf("expected scope=demo-app in duplicate/delete payloads, got dup=%+v del=%+v", memDet.HeaderActions[1].Payload, memDet.HeaderActions[2].Payload)
+	}
+
+	memEdit, err := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: snap, Auth: &signedIn, NowUnix: 1700000000}, "/memory/arch-notes/edit", "scope=demo-app")
+	if err != nil {
+		t.Fatalf("BuildHubScreen(/memory/arch-notes/edit?scope=demo-app): %v", err)
+	}
+	if memEdit.BackRoute != "/memory/arch-notes?scope=demo-app" {
+		t.Fatalf("memory edit BackRoute = %q, want /memory/arch-notes?scope=demo-app", memEdit.BackRoute)
+	}
+	if len(memEdit.Sections) == 0 || memEdit.Sections[0].Form == nil {
+		t.Fatalf("expected memory edit form")
+	}
+	form := memEdit.Sections[0].Form
+	if form.Action.Payload["scope"] != "demo-app" {
+		t.Fatalf("expected scope=demo-app in save_memory Action.Payload, got %+v", form.Action.Payload)
+	}
+	if len(form.SecondaryActions) == 0 || form.SecondaryActions[0].Payload["scope"] != "demo-app" {
+		t.Fatalf("expected scope=demo-app in edit delete_memory payload, got %+v", form.SecondaryActions)
+	}
 }

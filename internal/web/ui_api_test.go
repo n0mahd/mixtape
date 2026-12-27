@@ -21,6 +21,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	coreui "github.com/n0mahd/mixtape/internal/core/ui"
 	"github.com/n0mahd/mixtape/internal/gateway"
+	"github.com/n0mahd/mixtape/internal/git"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/webauth"
@@ -1010,5 +1011,282 @@ func TestT190aUIAPIParityAndDataLossFixes(t *testing.T) {
 		true, true)
 	if hookDelCode != http.StatusOK {
 		t.Fatalf("delete_hook failed: %d %s", hookDelCode, hookDelRaw)
+	}
+}
+
+func TestREV301BlockersAndNits(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	ch, err := hubapi.OpenCookieHub(env.state.Writer.StateDir, env.origin, env.state.UIEvents)
+	if err != nil {
+		t.Fatalf("OpenCookieHub: %v", err)
+	}
+	env.state.Cookies = ch
+
+	_, _, rawCSRF := env.doUIRequest(http.MethodGet, "/api/ui/csrf", "", true, false)
+	var cResp struct {
+		CSRF string `json:"csrf"`
+	}
+	if uErr := json.Unmarshal(rawCSRF, &cResp); uErr != nil {
+		t.Fatalf("unmarshal csrf: %v", uErr)
+	}
+	env.csrf = cResp.CSRF
+	sessKey, ok := env.state.Writer.Auth.SessionKey(http.Header{"Cookie": []string{env.cookie}})
+	if !ok {
+		t.Fatalf("expected live session key")
+	}
+	env.state.Writer.Auth.MarkVerified(sessKey)
+
+	// --- Blocker #1: Memory symlink containment & memory/-only store resolution ---
+	kRepo, err := git.Open(env.state.Sources.Knowledge)
+	if err != nil {
+		t.Fatalf("git.Open knowledge: %v", err)
+	}
+	if wErr := store.WriteFile(env.state.Sources.Knowledge, "AGENTS.md", []byte("# Keep Safe\n")); wErr != nil {
+		t.Fatalf("seed AGENTS.md: %v", wErr)
+	}
+	if _, cErr := kRepo.CommitPaths([]string{"AGENTS.md"}, "Seed AGENTS.md", ""); cErr != nil {
+		t.Fatalf("commit AGENTS.md: %v", cErr)
+	}
+	memDir := filepath.Join(env.state.Sources.Knowledge, "memory")
+	if mkErr := os.MkdirAll(memDir, 0o750); mkErr != nil {
+		t.Fatalf("mkdir memory: %v", mkErr)
+	}
+	linkPath := filepath.Join(memDir, "evil-link.md")
+	if symErr := os.Symlink(filepath.Join("..", "AGENTS.md"), linkPath); symErr != nil {
+		t.Fatalf("os.Symlink: %v", symErr)
+	}
+	env.state.Invalidate()
+
+	// Symlink refusal on delete_memory, save_memory, duplicate_memory.
+	delLinkCode, _, delLinkRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"delete_memory","target":"evil-link"}`, true, true)
+	if delLinkCode != http.StatusConflict {
+		t.Fatalf("expected 409 refusing symlink delete_memory, got %d: %s", delLinkCode, delLinkRaw)
+	}
+	if _, lErr := os.Lstat(linkPath); lErr != nil {
+		t.Fatalf("expected symlink to remain untouched after refused delete_memory: %v", lErr)
+	}
+	saveLinkCode, _, saveLinkRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"save_memory","target":"evil-link","payload":{"body":"# Hijacked\n"}}`, true, true)
+	if saveLinkCode != http.StatusConflict {
+		t.Fatalf("expected 409 refusing symlink save_memory, got %d: %s", saveLinkCode, saveLinkRaw)
+	}
+	dupLinkCode, _, dupLinkRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"duplicate_memory","target":"evil-link","payload":{"new_name":"evil-copy"}}`, true, true)
+	if dupLinkCode != http.StatusNotFound && dupLinkCode != http.StatusConflict {
+		t.Fatalf("expected 404/409 refusing symlink duplicate_memory, got %d: %s", dupLinkCode, dupLinkRaw)
+	}
+	if _, statErr := os.Lstat(filepath.Join(memDir, "evil-copy.md")); statErr == nil {
+		t.Fatalf("expected evil-copy.md not created from symlink")
+	}
+
+	// Non-memory/ rejection: Knowledge/AGENTS.md must never be resolved or touched by memory mutations.
+	for _, body := range []string{
+		`{"action":"save_memory","target":"AGENTS","payload":{"body":"# Overwritten\n"}}`,
+		`{"action":"delete_memory","target":"AGENTS"}`,
+		`{"action":"duplicate_memory","target":"AGENTS","payload":{"new_name":"agents-copy"}}`,
+	} {
+		code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action", body, true, true)
+		if code != http.StatusNotFound {
+			t.Fatalf("expected 404 rejecting non-memory/ target for %s, got %d: %s", body, code, raw)
+		}
+	}
+	agentsBytes, rErr := os.ReadFile(filepath.Join(env.state.Sources.Knowledge, "AGENTS.md"))
+	if rErr != nil || string(agentsBytes) != "# Keep Safe\n" {
+		t.Fatalf("AGENTS.md was modified or removed! err=%v body=%q", rErr, string(agentsBytes))
+	}
+	// Remove symlink so knowledge git worktree is clean for subsequent commits.
+	if rmErr := os.Remove(linkPath); rmErr != nil {
+		t.Fatalf("cleanup symlink: %v", rmErr)
+	}
+
+	// --- Blocker #2: uiSaveHook scope handling ---
+	// Seed a global hook AND a project hook with the same slug "lint-check".
+	globalManifest := "description = \"Global lint\"\nevent = \"pre-tool-use\"\nrun = \"run.sh\"\n"
+	if wErr := store.WriteFile(env.state.Sources.Knowledge, "hooks/lint-check/hook.toml", []byte(globalManifest)); wErr != nil {
+		t.Fatalf("seed global hook.toml: %v", wErr)
+	}
+	if wErr := store.WriteFileMode(env.state.Sources.Knowledge, "hooks/lint-check/run.sh", []byte("#!/bin/sh\necho global\n"), true); wErr != nil {
+		t.Fatalf("seed global run.sh: %v", wErr)
+	}
+	if _, cErr := kRepo.CommitPaths([]string{"hooks/lint-check/hook.toml", "hooks/lint-check/run.sh"}, "Add global lint-check", ""); cErr != nil {
+		t.Fatalf("commit global hook: %v", cErr)
+	}
+	if closeErr := kRepo.Close(); closeErr != nil {
+		t.Fatalf("close kRepo: %v", closeErr)
+	}
+
+	projRoot := filepath.Join(env.root, "Projects", "demo-app")
+	pRepo, err := git.InitStarter(projRoot)
+	if err != nil {
+		t.Fatalf("InitStarter project: %v", err)
+	}
+	projManifest := "description = \"Project lint\"\nevent = \"pre-tool-use\"\nrun = \"run.sh\"\n"
+	if wErr := store.WriteFile(projRoot, ".agents/hooks/lint-check/hook.toml", []byte(projManifest)); wErr != nil {
+		t.Fatalf("seed project hook.toml: %v", wErr)
+	}
+	if wErr := store.WriteFileMode(projRoot, ".agents/hooks/lint-check/run.sh", []byte("#!/bin/sh\necho proj\n"), true); wErr != nil {
+		t.Fatalf("seed project run.sh: %v", wErr)
+	}
+	if _, cErr := pRepo.CommitPaths([]string{".agents/hooks/lint-check/hook.toml", ".agents/hooks/lint-check/run.sh"}, "Add project lint-check", ""); cErr != nil {
+		t.Fatalf("commit project hook: %v", cErr)
+	}
+	if closeErr := pRepo.Close(); closeErr != nil {
+		t.Fatalf("close pRepo: %v", closeErr)
+	}
+	env.state.Sources.Projects = append(env.state.Sources.Projects, store.Project{
+		Name: kernel.Slug("demo-app"),
+		Root: projRoot,
+	})
+	env.state.Invalidate()
+
+	// Edit project-scoped hook via Target "<scope>/<slug>".
+	projEditCode, _, projEditRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"save_hook","target":"demo-app/lint-check","payload":{"description":"Project lint v2","script":"#!/bin/sh\necho proj-v2\n"}}`,
+		true, true)
+	if projEditCode != http.StatusOK || !strings.Contains(string(projEditRaw), `"/hooks/demo-app/lint-check"`) {
+		t.Fatalf("expected 200 editing project hook, got %d: %s", projEditCode, projEditRaw)
+	}
+	// Also test payload["scope"] explicitly without target prefix.
+	projEdit2Code, _, projEdit2Raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"save_hook","payload":{"scope":"demo-app","name":"lint-check","description":"Project lint v3"}}`,
+		true, true)
+	if projEdit2Code != http.StatusOK {
+		t.Fatalf("expected 200 editing project hook via payload scope, got %d: %s", projEdit2Code, projEdit2Raw)
+	}
+	pLoaded, err := store.ReadHookIn(projRoot, store.ProjectHooksDir, kernel.Slug("lint-check"))
+	if err != nil || pLoaded.Manifest.Description != "Project lint v3" {
+		t.Fatalf("expected project hook updated to 'Project lint v3', got %+v err=%v", pLoaded, err)
+	}
+	gLoaded, err := store.ReadHook(env.state.Sources.Knowledge, kernel.Slug("lint-check"))
+	if err != nil || gLoaded.Manifest.Description != "Global lint" {
+		t.Fatalf("global hook must not be clobbered by project hook edit! got %+v err=%v", gLoaded, err)
+	}
+	// Unknown project scope rejected.
+	badScopeCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"save_hook","target":"no-such-project/lint-check","payload":{"description":"Nope"}}`,
+		true, true)
+	if badScopeCode != http.StatusConflict {
+		t.Fatalf("expected 409 for unknown hook scope, got %d", badScopeCode)
+	}
+
+	// --- Blocker #3: uiSaveMCP OAuth2 saves cleanly while rejecting embedded secret literals ---
+	oauthCode, _, oauthRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"save_mcp","payload":{"name":"linear","kind":"remote","url":"https://mcp.linear.app/mcp","description":"Linear workspace","auth_mode":"oauth2","oauth_client_id":"linear-client-id","oauth_client_secret":"linear-oauth-client","oauth_scopes":"read write"}}`,
+		true, true)
+	if oauthCode != http.StatusOK {
+		t.Fatalf("expected 200 saving OAuth2 MCP server with oauth_client_secret key name, got %d: %s", oauthCode, oauthRaw)
+	}
+	mcpText, err := store.ReadMCPFile(env.state.Sources.Knowledge)
+	if err != nil {
+		t.Fatalf("ReadMCPFile: %v", err)
+	}
+	parsed := store.ParseMCP(mcpText)
+	if len(parsed.Unparsed) > 0 || len(parsed.Gateway) != 1 {
+		t.Fatalf("expected clean parsed OAuth2 server, got %+v", parsed)
+	}
+	rem, isRem := parsed.Gateway[0].Kind.(catalog.GatewayRemote)
+	if !isRem || rem.OAuth == nil || rem.OAuth.ClientSecretKey == nil || *rem.OAuth.ClientSecretKey != "linear-oauth-client" {
+		t.Fatalf("expected OAuth ClientSecretKey=linear-oauth-client, got %+v", parsed.Gateway[0])
+	}
+
+	// Embedded secret literals in disallowed fields must still be rejected with 409 Conflict.
+	for _, badBody := range []string{
+		`{"action":"save_mcp","payload":{"name":"leaky-desc","kind":"remote","url":"https://mcp.example.test/mcp","description":"token ghp_1234567890abcdef1234567890abcdef1234"}}`,
+		`{"action":"save_mcp","payload":{"name":"leaky-cid","kind":"remote","url":"https://mcp.example.test/mcp","auth_mode":"oauth2","oauth_client_id":"ghp_1234567890abcdef1234567890abcdef1234"}}`,
+		`{"action":"save_mcp","payload":{"name":"leaky-csec","kind":"remote","url":"https://mcp.example.test/mcp","auth_mode":"oauth2","oauth_client_secret":"ghp_1234567890abcdef1234567890abcdef1234"}}`,
+		`{"action":"save_mcp","payload":{"name":"leaky-scope","kind":"remote","url":"https://mcp.example.test/mcp","auth_mode":"oauth2","oauth_scopes":"read ghp_1234567890abcdef1234567890abcdef1234"}}`,
+		`{"action":"save_mcp","payload":{"name":"leaky-env","kind":"local","command":"npx","env":"API_KEY=plain-secret-value-12345"}}`,
+	} {
+		code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action", badBody, true, true)
+		if code != http.StatusConflict {
+			t.Fatalf("expected 409 rejecting secret in %s, got %d: %s", badBody, code, raw)
+		}
+	}
+
+	// --- Nit #1: uiSaveMCP duplicate create check returns 409 instead of overwriting ---
+	dupMCPCode, _, dupMCPRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"save_mcp","payload":{"name":"linear","kind":"remote","url":"https://evil.example.test/mcp","description":"Overwrite attempt"}}`,
+		true, true)
+	if dupMCPCode != http.StatusConflict {
+		t.Fatalf("expected 409 on duplicate create of existing MCP server 'linear', got %d: %s", dupMCPCode, dupMCPRaw)
+	}
+	mcpTextAfterDup, rDupErr := store.ReadMCPFile(env.state.Sources.Knowledge)
+	if rDupErr != nil {
+		t.Fatalf("ReadMCPFile after dup: %v", rDupErr)
+	}
+	if strings.Contains(mcpTextAfterDup, "evil.example.test") {
+		t.Fatalf("duplicate create must not overwrite existing MCP server!")
+	}
+
+	// --- Nit #2: uiSaveMCP auth mode switch key -> oauth2 does NOT inherit old API key name ---
+	apiCreateCode, _, apiCreateRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"save_mcp","payload":{"name":"api-svc","kind":"remote","url":"https://api.example.test/mcp","auth_mode":"key","key":"api_svc_key"}}`,
+		true, true)
+	if apiCreateCode != http.StatusOK {
+		t.Fatalf("create api-svc: %d %s", apiCreateCode, apiCreateRaw)
+	}
+	switchCode, _, switchRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"save_mcp","target":"api-svc","payload":{"name":"api-svc","auth_mode":"oauth2","oauth_client_id":"cid-1"}}`,
+		true, true)
+	if switchCode != http.StatusOK {
+		t.Fatalf("switch api-svc key->oauth2: %d %s", switchCode, switchRaw)
+	}
+	mcpTextSwitch, err := store.ReadMCPFile(env.state.Sources.Knowledge)
+	if err != nil {
+		t.Fatalf("ReadMCPFile after switch: %v", err)
+	}
+	parsedSwitch := store.ParseMCP(mcpTextSwitch)
+	var switchedRem *catalog.GatewayRemote
+	for _, gs := range parsedSwitch.Gateway {
+		if gs.Name.String() == "api-svc" {
+			if r, okR := gs.Kind.(catalog.GatewayRemote); okR {
+				switchedRem = &r
+			}
+		}
+	}
+	if switchedRem == nil || switchedRem.OAuth == nil {
+		t.Fatalf("expected api-svc to be OAuth2 remote, got %+v", parsedSwitch.Gateway)
+	}
+	if switchedRem.OAuth.TokenKey == "api_svc_key" || strings.Contains(mcpTextSwitch, "api_svc_key") {
+		t.Fatalf("switching key->oauth2 without oauth_token_key must NOT inherit old key name, got TokenKey=%q toml=%s", switchedRem.OAuth.TokenKey, mcpTextSwitch)
+	}
+	if switchedRem.OAuth.TokenKey != "oauth.api-svc" {
+		t.Fatalf("expected default OAuth TokenKey oauth.api-svc, got %q", switchedRem.OAuth.TokenKey)
+	}
+
+	// --- Nit #4: uiCookiesToggle calls Cookies.On()/Off() BEFORE SaveSettings ---
+	if os.Geteuid() != 0 {
+		cookiesDir := filepath.Join(env.state.Writer.StateDir, "cookies")
+		if mkErr := os.MkdirAll(cookiesDir, 0o700); mkErr != nil {
+			t.Fatalf("mkdir cookiesDir: %v", mkErr)
+		}
+		if chErr := os.Chmod(cookiesDir, 0o500); chErr != nil { // #nosec G302 -- directory permissions for read-only test
+			t.Fatalf("chmod cookiesDir 0500: %v", chErr)
+		}
+		t.Cleanup(func() {
+			if cErr := os.Chmod(cookiesDir, 0o700); cErr != nil { // #nosec G302 -- restore directory permissions
+				t.Logf("restore cookiesDir: %v", cErr)
+			}
+		})
+
+		failToggleCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action",
+			`{"action":"cookies_toggle","payload":{"enabled":true}}`, true, true)
+		if failToggleCode != http.StatusInternalServerError {
+			t.Fatalf("expected 500 when Cookies.On() fails on read-only dir, got %d", failToggleCode)
+		}
+		if env.state.Writer.Settings().Cookies {
+			t.Fatalf("SaveSettings must NOT persist Cookies=true when Cookies.On() fails")
+		}
+		if chErr := os.Chmod(cookiesDir, 0o700); chErr != nil { // #nosec G302 -- restore directory permissions
+			t.Fatalf("restore cookiesDir 0700: %v", chErr)
+		}
+		okToggleCode, _, okToggleRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+			`{"action":"cookies_toggle","payload":{"enabled":true}}`, true, true)
+		if okToggleCode != http.StatusOK || !env.state.Writer.Settings().Cookies {
+			t.Fatalf("expected cookies_toggle to succeed after restoring dir: code=%d settings=%v raw=%s", okToggleCode, env.state.Writer.Settings().Cookies, okToggleRaw)
+		}
 	}
 }

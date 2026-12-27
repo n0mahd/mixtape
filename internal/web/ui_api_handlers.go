@@ -997,6 +997,29 @@ func (s *Server) uiCreateMemory(w http.ResponseWriter, r *http.Request, sessKey 
 	s.uiOK(w, sessKey, "Memory note created.", "/memory/"+string(slug), nil)
 }
 
+func (s *Server) resolveStoreMemoryRelPath(name string) (string, string, bool) {
+	if strings.Contains(name, "..") || strings.Contains(name, "/") || strings.Contains(name, "\\") || name == "" {
+		return "", "", false
+	}
+	if cat, err := s.state.Catalog(); err == nil && cat != nil {
+		for _, n := range cat.Memory {
+			if n.Name != name || n.File == "" || !n.InStore() {
+				continue
+			}
+			rel := filepath.ToSlash(filepath.Clean(n.File))
+			if strings.HasPrefix(rel, "memory/") && !strings.HasPrefix(rel, "..") {
+				return rel, filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel)), true
+			}
+		}
+	}
+	rel := "memory/" + name + ".md"
+	full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel))
+	if _, err := os.Lstat(full); err == nil { // #nosec G703 -- name validated under Knowledge/memory
+		return rel, full, true
+	}
+	return "", "", false
+}
+
 func (s *Server) uiSaveMemory(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
 	name := strings.TrimSpace(payloadString(req.Payload, "name"))
 	if name == "" {
@@ -1016,7 +1039,7 @@ func (s *Server) uiSaveMemory(w http.ResponseWriter, r *http.Request, sessKey st
 		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
 	}
-	rel, _, ok := s.resolveMemoryRelPath(name)
+	rel, _, ok := s.resolveStoreMemoryRelPath(name)
 	if !ok {
 		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Memory note not found."})
 		return
@@ -1034,7 +1057,11 @@ func (s *Server) uiSaveMemory(w http.ResponseWriter, r *http.Request, sessKey st
 		return
 	}
 	hubapi.NudgeSync(s.state)
-	s.uiOK(w, sessKey, "Memory note saved.", "/memory/"+url.PathEscape(name), nil)
+	redirect := "/memory/" + url.PathEscape(name)
+	if scopeParam != "" && scopeParam != "global" {
+		redirect += "?scope=" + url.QueryEscape(scopeParam)
+	}
+	s.uiOK(w, sessKey, "Memory note saved.", redirect, nil)
 }
 
 func (s *Server) uiDeleteMemory(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
@@ -1047,7 +1074,7 @@ func (s *Server) uiDeleteMemory(w http.ResponseWriter, r *http.Request, sessKey 
 		s.writeUINoStoreJSON(w, http.StatusForbidden, map[string]string{"error": "Agent workspace memory notes are read-only."})
 		return
 	}
-	rel, full, ok := s.resolveMemoryRelPath(name)
+	rel, _, ok := s.resolveStoreMemoryRelPath(name)
 	if !ok {
 		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Memory note not found."})
 		return
@@ -1058,14 +1085,18 @@ func (s *Server) uiDeleteMemory(w http.ResponseWriter, r *http.Request, sessKey 
 		Paths:   []string{rel},
 		Message: "Delete memory " + name,
 	}}, func() error {
-		return os.Remove(full) // #nosec G703 -- rel validated under Knowledge by resolveMemoryRelPath
+		return store.RemoveFile(s.state.Sources.Knowledge, rel)
 	})
 	if err != nil {
 		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
 	}
 	hubapi.NudgeSync(s.state)
-	s.uiOK(w, sessKey, "Memory note deleted.", "/memory", nil)
+	redirect := "/memory"
+	if scopeParam != "" && scopeParam != "global" {
+		redirect += "?scope=" + url.QueryEscape(scopeParam)
+	}
+	s.uiOK(w, sessKey, "Memory note deleted.", redirect, nil)
 }
 
 func (s *Server) uiDuplicateMemory(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
@@ -1078,7 +1109,7 @@ func (s *Server) uiDuplicateMemory(w http.ResponseWriter, r *http.Request, sessK
 		s.writeUINoStoreJSON(w, http.StatusForbidden, map[string]string{"error": "Agent workspace memory notes are read-only."})
 		return
 	}
-	rel, src, ok := s.resolveMemoryRelPath(name)
+	rel, src, ok := s.resolveStoreMemoryRelPath(name)
 	if !ok {
 		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Memory note not found."})
 		return
@@ -1099,9 +1130,13 @@ func (s *Server) uiDuplicateMemory(w http.ResponseWriter, r *http.Request, sessK
 	}
 	dstName = dstSlug.String()
 	dstDir := filepath.ToSlash(filepath.Dir(filepath.FromSlash(rel)))
-	dstRel := dstDir + "/" + dstName + ".md"
+	dstRel := filepath.ToSlash(filepath.Clean(dstDir + "/" + dstName + ".md"))
+	if !strings.HasPrefix(dstRel, "memory/") {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid memory note path."})
+		return
+	}
 	dstFull := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(dstRel))
-	if _, statErr := os.Stat(dstFull); statErr == nil { // #nosec G703 -- dstName validated as slug under Knowledge
+	if _, statErr := os.Lstat(dstFull); statErr == nil { // #nosec G703 -- dstName validated as slug under Knowledge/memory
 		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": "A memory note with that name already exists."})
 		return
 	}
@@ -1137,24 +1172,44 @@ func (s *Server) uiDuplicateMemory(w http.ResponseWriter, r *http.Request, sessK
 		return
 	}
 	hubapi.NudgeSync(s.state)
-	s.uiOK(w, sessKey, "Memory note duplicated.", "/memory/"+url.PathEscape(dstName), map[string]any{"name": dstName})
+	redirect := "/memory/" + url.PathEscape(dstName)
+	if scopeParam != "" && scopeParam != "global" {
+		redirect += "?scope=" + url.QueryEscape(scopeParam)
+	}
+	s.uiOK(w, sessKey, "Memory note duplicated.", redirect, map[string]any{"name": dstName})
 }
 
 func (s *Server) uiSaveHook(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
+	scope := strings.TrimSpace(payloadString(req.Payload, "scope"))
 	nameRaw := strings.TrimSpace(payloadString(req.Payload, "name"))
-	if nameRaw == "" && strings.Contains(req.Target, "/") {
+	if strings.Contains(req.Target, "/") {
 		parts := strings.SplitN(req.Target, "/", 2)
-		nameRaw = parts[1]
+		if scope == "" {
+			scope = strings.TrimSpace(parts[0])
+		}
+		if nameRaw == "" {
+			nameRaw = strings.TrimSpace(parts[1])
+		}
+	} else if scope == "" && strings.TrimSpace(req.Target) != "" {
+		scope = strings.TrimSpace(req.Target)
+	}
+	if scope == "" {
+		scope = "global"
 	}
 	slug, err := kernel.NewSlug(nameRaw)
 	if err != nil {
 		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid hook name."})
 		return
 	}
+	repoKind, repoRoot, hooksDir, scopeErrMsg := s.resolveHookRepoScope(scope)
+	if scopeErrMsg != "" {
+		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": scopeErrMsg})
+		return
+	}
 
 	// Preserve existing hook manifest fields when editing if not explicitly overridden.
 	var existing *store.LoadedHook
-	if loaded, rErr := store.ReadHook(s.state.Sources.Knowledge, slug); rErr == nil {
+	if loaded, rErr := store.ReadHookIn(repoRoot, hooksDir, slug); rErr == nil {
 		existing = &loaded
 	}
 
@@ -1275,9 +1330,10 @@ func (s *Server) uiSaveHook(w http.ResponseWriter, r *http.Request, sessKey stri
 		fields.Enabled = b
 	}
 
+	folder := store.HookFolderRelIn(hooksDir, slug)
 	script := payloadString(req.Payload, "script")
 	if !payloadHas(req.Payload, "script") && existing != nil {
-		scriptFull := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(store.HookFolderRel(slug)), fields.Run)
+		scriptFull := filepath.Join(repoRoot, filepath.FromSlash(folder), fields.Run)
 		if rawScript, sErr := safefs.ReadBoundedRegular(scriptFull, store.MaxHookBytes); sErr == nil {
 			script = string(rawScript)
 		}
@@ -1314,26 +1370,25 @@ func (s *Server) uiSaveHook(w http.ResponseWriter, r *http.Request, sessKey stri
 		}
 	}
 
-	folder := store.HookFolderRel(slug)
 	manifestRel := folder + "/hook.toml"
 	scriptRel := folder + "/" + fields.Run
 	_, err = hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
+		Kind:    repoKind,
+		Root:    repoRoot,
 		Paths:   []string{manifestRel, scriptRel},
 		Message: "Save hook " + string(slug),
 	}}, func() error {
-		if wErr := store.WriteFile(s.state.Sources.Knowledge, manifestRel, []byte(manifestText)); wErr != nil {
+		if wErr := store.WriteFile(repoRoot, manifestRel, []byte(manifestText)); wErr != nil {
 			return wErr
 		}
-		return store.WriteFileMode(s.state.Sources.Knowledge, scriptRel, []byte(script), true)
+		return store.WriteFileMode(repoRoot, scriptRel, []byte(script), true)
 	})
 	if err != nil {
 		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
 	}
 	hubapi.NudgeSync(s.state)
-	s.uiOK(w, sessKey, "Hook saved.", "/hooks/global/"+string(slug), nil)
+	s.uiOK(w, sessKey, "Hook saved.", "/hooks/"+url.PathEscape(scope)+"/"+string(slug), nil)
 }
 
 func (s *Server) uiToggleHook(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
@@ -1578,7 +1633,121 @@ func parseUIArgs(m map[string]json.RawMessage) []string {
 	return strings.Fields(rawStr)
 }
 
+func mcpPayloadHasSecret(m map[string]json.RawMessage, target string) bool {
+	hasSecretText := func(v string) bool {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return false
+		}
+		return secret.LooksLikeSecret(v) || hubapi.NoSecret(catalog.MCPFile, v) != nil
+	}
+	if hasSecretText(target) {
+		return true
+	}
+	for _, field := range []string{
+		"name",
+		"old",
+		"description",
+		"url",
+		"key",
+		"key_select",
+		"key_custom",
+		"header_name",
+		"oauth_token_key",
+		"oauth_client_id",
+		"oauth_client_secret",
+		"oauth_authorize_url",
+		"oauth_token_url",
+		"machines_extra",
+	} {
+		if hasSecretText(payloadString(m, field)) {
+			return true
+		}
+	}
+	for _, field := range []string{"machines", "machine"} {
+		for _, item := range payloadStringSlice(m, field) {
+			if hasSecretText(item) {
+				return true
+			}
+		}
+	}
+	for _, part := range strings.FieldsFunc(payloadString(m, "machines_extra"), func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r'
+	}) {
+		if hasSecretText(part) {
+			return true
+		}
+	}
+	cmd := strings.TrimSpace(payloadString(m, "command"))
+	args := parseUIArgs(m)
+	if hasSecretText(cmd) {
+		return true
+	}
+	checkCmd := cmd
+	if checkCmd == "" {
+		checkCmd = "mcp"
+	}
+	if secret.InCommand(checkCmd, args) {
+		return true
+	}
+	for _, a := range args {
+		if hasSecretText(a) {
+			return true
+		}
+	}
+	for _, line := range strings.Split(payloadString(m, "env"), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if k, v, ok := strings.Cut(line, "="); ok {
+			k = strings.TrimSpace(k)
+			if secret.KeyLikeName(k) || secret.LooksLikeSecret(k) {
+				return true
+			}
+			if ref, isRef := catalog.SecretRef(v); isRef {
+				if secret.LooksLikeSecret(ref) {
+					return true
+				}
+				continue
+			}
+			if secret.InEnv(k, v) || hasSecretText(v) {
+				return true
+			}
+		} else if hasSecretText(line) {
+			return true
+		}
+	}
+	for _, field := range []string{"requires", "tools", "approve_tools"} {
+		for _, item := range parseLineList(payloadString(m, field)) {
+			if hasSecretText(item) {
+				return true
+			}
+		}
+		for _, item := range payloadStringSlice(m, field) {
+			if hasSecretText(item) {
+				return true
+			}
+		}
+	}
+	for _, scope := range parseOAuthScopes(payloadString(m, "oauth_scopes")) {
+		if hasSecretText(scope) {
+			return true
+		}
+	}
+	for _, scope := range payloadStringSlice(m, "oauth_scopes") {
+		if hasSecretText(scope) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) uiSaveMCP(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
+	if mcpPayloadHasSecret(req.Payload, req.Target) {
+		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": mcpSecretRefusalMsg})
+		return
+	}
 	nameRaw := strings.TrimSpace(payloadString(req.Payload, "name"))
 	if nameRaw == "" {
 		nameRaw = strings.TrimSpace(req.Target)
@@ -1598,15 +1767,21 @@ func (s *Server) uiSaveMCP(w http.ResponseWriter, r *http.Request, sessKey strin
 		current = ""
 	}
 	parsedCurrent := store.ParseMCP(current)
-	lookupName := oldName
-	if lookupName == "" {
-		lookupName = slug.String()
-	}
-	in, existed := serverInputFromExisting(parsedCurrent, lookupName)
-	in.Name = slug.String()
-	if !existed {
+	var in store.ServerInput
+	var existed bool
+	if oldName == "" {
+		if mcpServerExistsInText(current, slug.String()) {
+			s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("server named %s is already in Mixtape", slug.String())})
+			return
+		}
 		in.Kind = catalog.MCPKindLocal
+	} else {
+		in, existed = serverInputFromExisting(parsedCurrent, oldName)
+		if !existed {
+			in.Kind = catalog.MCPKindLocal
+		}
 	}
+	in.Name = slug.String()
 
 	if payloadHas(req.Payload, "kind") {
 		if kRaw := strings.TrimSpace(payloadString(req.Payload, "kind")); kRaw != "" {
@@ -1677,7 +1852,9 @@ func (s *Server) uiSaveMCP(w http.ResponseWriter, r *http.Request, sessKey strin
 				}
 			}
 			if keyName == "" && !payloadHas(req.Payload, "key") && !payloadHas(req.Payload, "key_select") && !payloadHas(req.Payload, "key_custom") {
-				keyName = in.Auth.Key
+				if !in.Auth.OAuth {
+					keyName = in.Auth.Key
+				}
 			}
 			if keyName == "" {
 				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Specify a secret key name or choose None for Remote auth."})
@@ -1695,7 +1872,10 @@ func (s *Server) uiSaveMCP(w http.ResponseWriter, r *http.Request, sessKey strin
 			}
 			in.Auth = store.RemoteAuth{Key: keyName, Header: headerName}
 		case "oauth2":
-			auth := in.Auth
+			var auth store.RemoteAuth
+			if in.Auth.OAuth {
+				auth = in.Auth
+			}
 			auth.OAuth = true
 			auth.Header = ""
 			if payloadHas(req.Payload, "oauth_token_key") {
@@ -1817,6 +1997,15 @@ func (s *Server) uiSaveMCP(w http.ResponseWriter, r *http.Request, sessKey strin
 		in.Network = nil
 	}
 
+	for _, v := range in.Env {
+		if _, isRef := catalog.SecretRef(v); isRef {
+			continue
+		}
+		if sErr := hubapi.NoSecret(catalog.MCPFile, v); sErr != nil {
+			s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": mcpSecretRefusalMsg})
+			return
+		}
+	}
 	if valErr := validateMCPServerInput(in); valErr != nil {
 		status := http.StatusBadRequest
 		if isMCPSecretErr(valErr) {
@@ -1827,15 +2016,11 @@ func (s *Server) uiSaveMCP(w http.ResponseWriter, r *http.Request, sessKey strin
 	}
 	saveOld := ""
 	if existed {
-		saveOld = lookupName
+		saveOld = oldName
 	}
 	updated, err := applyMCPServerSave(current, saveOld, in)
 	if err != nil {
 		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
-		return
-	}
-	if secErr := hubapi.NoSecret(catalog.MCPFile, updated); secErr != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
 		return
 	}
 	_, err = hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
@@ -2132,12 +2317,6 @@ func (s *Server) uiCookiesToggle(w http.ResponseWriter, sessKey string, req uiAc
 	if !ok {
 		enabled = !s.state.Writer.Settings().Cookies
 	}
-	st := s.state.Writer.Settings()
-	st.Cookies = enabled
-	if err := s.state.Writer.SaveSettings(st); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
 	if s.state.Cookies != nil {
 		var cErr error
 		if enabled {
@@ -2149,6 +2328,12 @@ func (s *Server) uiCookiesToggle(w http.ResponseWriter, sessKey string, req uiAc
 			s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": cErr.Error()})
 			return
 		}
+	}
+	st := s.state.Writer.Settings()
+	st.Cookies = enabled
+	if err := s.state.Writer.SaveSettings(st); err != nil {
+		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
 	}
 	s.uiOK(w, sessKey, "Browser sign-ins updated.", "/cookies", nil)
 }
