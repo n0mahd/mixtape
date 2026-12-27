@@ -2359,3 +2359,108 @@ func TestLayoutUnpairedLocalHubSetupCardAndIPCDispatch(t *testing.T) {
 	waitForMethod("open_hub_first_run")
 	waitIdle()
 }
+
+func TestSectionFormFirstWithCollapsibleRowsToggle(t *testing.T) {
+	shaper, err := NewShaper()
+	if err != nil {
+		t.Fatalf("NewShaper: %v", err)
+	}
+	th := NewTheme(shaper, false)
+	sr := &ScreenRenderer{}
+
+	var dispatched []coreui.Action
+	cb := ScreenCallbacks{
+		OnAction: func(act coreui.Action, _ string, _ []byte) {
+			dispatched = append(dispatched, act)
+		},
+	}
+
+	scr := coreui.Screen{
+		Route: "/settings",
+		Kind:  "settings",
+		Title: "Settings",
+		Sections: []coreui.Section{
+			{
+				ID:                   "dreaming",
+				Title:                "Dreaming",
+				FormFirst:            true,
+				RowsCollapsibleTitle: "Past Dreams",
+				RowsDefaultCollapsed: true,
+				PageLimit:            1,
+				Form: &coreui.Form{
+					ID:          "dream-settings",
+					SubmitLabel: "Save dreaming",
+					Action:      coreui.Action{ID: "dream_save", Label: "Save dreaming", Kind: coreui.ActionMutate},
+					Fields: []coreui.Field{
+						{Name: "enabled", Label: "Dreaming enabled", Kind: coreui.FieldToggle, Value: "true"},
+					},
+				},
+				Rows: []coreui.ListRow{
+					{ID: "dream-run-0", Title: "2026-12-20 (Light, box)", Subtitle: "Mode & scopes: Light"},
+					{ID: "dream-run-1", Title: "2026-12-19 (Deep, box)", Subtitle: "Merged 2 notes"},
+				},
+			},
+		},
+	}
+
+	var router input.Router
+	var ops op.Ops
+	renderFrame := func() layout.Dimensions {
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Source:      router.Source(),
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Constraints: layout.Exact(image.Pt(1040, 760)),
+		}
+		d := sr.Layout(gtx, th, scr, cb)
+		router.Frame(&ops)
+		return d
+	}
+
+	// Frame 1: collapsed by default -> rows and Show more button are hidden.
+	renderFrame()
+	if !sr.rowsFolded["dreaming"] {
+		t.Fatalf("expected dreaming rows to start collapsed")
+	}
+	if _, exists := sr.clicks["secmore:main:0:dreaming"]; exists {
+		t.Fatalf("expected Show more clickable not to be materialized while rows are collapsed")
+	}
+
+	// Form submit button above collapsed Past Dreams still works without click-swallowing.
+	submitClk := sr.clicks["formsubmit:dream-settings"]
+	if submitClk == nil {
+		t.Fatalf("expected form submit clickable above collapsed rows")
+	}
+	submitClk.Click()
+	renderFrame()
+	if len(dispatched) != 1 || dispatched[0].ID != "dream_save" {
+		t.Fatalf("expected dream_save action from form above collapsed rows, got %+v", dispatched)
+	}
+
+	// Click "Past Dreams" disclosure header -> expands rows and reveals Show more pagination.
+	toggleClk := sr.clicks["secrows:main:0:dreaming"]
+	if toggleClk == nil {
+		t.Fatalf("expected secrows toggle clickable for Past Dreams")
+	}
+	toggleClk.Click()
+	renderFrame()
+	if sr.rowsFolded["dreaming"] {
+		t.Fatalf("expected dreaming rows to expand after clicking Past Dreams")
+	}
+	// Render once more so expanded rows & Show more button materialize cleanly.
+	renderFrame()
+	moreClk := sr.clicks["secmore:main:0:dreaming"]
+	if moreClk == nil {
+		t.Fatalf("expected Show more clickable after expanding Past Dreams with PageLimit=1")
+	}
+	// Click Show more -> increases pageShown without collapsing Past Dreams.
+	moreClk.Click()
+	renderFrame()
+	if sr.rowsFolded["dreaming"] {
+		t.Fatalf("clicking Show more must not collapse Past Dreams")
+	}
+	if sr.pageShown["dreaming"] < 2 {
+		t.Fatalf("pageShown[dreaming] = %d, want >= 2 after Show more click", sr.pageShown["dreaming"])
+	}
+}

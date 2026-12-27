@@ -52,6 +52,15 @@ const (
 	// MaxRateBuckets bounds distinct bucket keys in RateLimits.
 	MaxRateBuckets = 128
 
+	// RecoveryRateWindow is the sliding window for unauthenticated recovery-code attempts (15 minutes).
+	RecoveryRateWindow = 15 * time.Minute
+	// LimitRecoveryRedeemPerIP caps /auth/recovery/redeem per client IP per 15 minutes.
+	LimitRecoveryRedeemPerIP = 5
+	// LimitRecoveryRedeemGlobal caps total /auth/recovery/redeem attempts across all IPs per 15 minutes.
+	LimitRecoveryRedeemGlobal = 20
+	// LimitRecoveryPage caps unauthenticated GET /auth/recovery per minute.
+	LimitRecoveryPage = 30
+
 	// ConfirmEnrol confirms enrolling an additional passkey.
 	ConfirmEnrol = "enrol"
 	// ConfirmCreateToken confirms creating a CLI admin token.
@@ -66,6 +75,10 @@ const (
 	ConfirmImportAllSkills = "import_all_skills"
 	// ConfirmHubUpdate confirms applying a Mixtape Hub binary self-update.
 	ConfirmHubUpdate = "hub_update"
+	// ConfirmRecoveryGenerate confirms generating a new set of one-time passkey recovery codes.
+	ConfirmRecoveryGenerate = "recovery_generate"
+	// ConfirmRecoveryRevoke confirms revoking all one-time passkey recovery codes.
+	ConfirmRecoveryRevoke = "recovery_revoke"
 	// ConfirmUnlockEdit confirms unlocking editing for the session's passkey verification window.
 	ConfirmUnlockEdit = "unlock_edit"
 )

@@ -21,6 +21,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/board"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/cookies"
+	"github.com/n0mahd/mixtape/internal/core/dream"
 	coreui "github.com/n0mahd/mixtape/internal/core/ui"
 	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/git"
@@ -559,6 +560,119 @@ func assertSettingsUpdatesParity(t *testing.T, doc *html.Node, scr coreui.Screen
 	}) != nil
 	if htmlHasSend != jsonHasSend {
 		t.Fatalf("Settings Send update gating mismatch: HTML=%v JSON=%v", htmlHasSend, jsonHasSend)
+	}
+}
+
+func TestParitySettingsDreamingPastDreams(t *testing.T) {
+	env := newPopulatedParityHub(t)
+
+	dreamTOML := "enabled = true\n[scopes]\nmemory = \"on\"\ninstructions = \"on\"\nskills = \"on\"\n"
+	if err := os.MkdirAll(filepath.Join(env.state.Sources.Knowledge, "mixtape"), 0o700); err != nil {
+		t.Fatalf("mkdir mixtape dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(env.state.Sources.Knowledge, "mixtape", "dream.toml"), []byte(dreamTOML), 0o600); err != nil {
+		t.Fatalf("write dream.toml: %v", err)
+	}
+	if err := env.state.Writer.DreamRuns.Record(dream.RunReport{
+		At:      1776254400,
+		Agent:   dream.AgentClaudeCode,
+		Mode:    dream.ModeLight,
+		Machine: "laptop-a",
+		Summary: "- **Mode & scopes:** Light · Memory=On, __Skills=On__ (machine `laptop-a`, UTC `2026-12-20`)",
+		OK:      true,
+	}); err != nil {
+		t.Fatalf("DreamRuns.Record 1: %v", err)
+	}
+	if err := env.state.Writer.DreamRuns.Record(dream.RunReport{
+		At:      1776168000,
+		Agent:   dream.AgentClaudeCode,
+		Mode:    dream.ModeDeep,
+		Machine: "laptop-a",
+		Summary: "- **Deep pass:** Pruned 1 stale note",
+		OK:      true,
+	}); err != nil {
+		t.Fatalf("DreamRuns.Record 2: %v", err)
+	}
+	env.state.Invalidate()
+
+	htmlResp, htmlBody := env.do(http.MethodGet, "/settings", nil, map[string]string{"Accept": "text/html"})
+	if htmlResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /settings HTML status = %d", htmlResp.StatusCode)
+	}
+	doc, err := html.Parse(strings.NewReader(htmlBody))
+	if err != nil {
+		t.Fatalf("parse /settings HTML: %v", err)
+	}
+
+	apiResp, apiBody := env.do(http.MethodGet, "/api/ui/screen?path=%2Fsettings", nil, map[string]string{"Accept": "application/json"})
+	if apiResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/ui/screen?path=/settings status = %d", apiResp.StatusCode)
+	}
+	var scr coreui.Screen
+	if err := json.Unmarshal([]byte(apiBody), &scr); err != nil {
+		t.Fatalf("unmarshal /settings screen: %v", err)
+	}
+
+	// 1. HTML: #dreaming renders controls form BEFORE collapsed <details class="panel-toggle"> Past Dreams.
+	dreamHTML := findFirst(doc, func(n *html.Node) bool {
+		return n.Type == html.ElementNode && n.Data == "section" && attrVal(n, "id") == "dreaming"
+	})
+	if dreamHTML == nil {
+		t.Fatalf("HTML /settings missing #dreaming section")
+	}
+	dreamFormIdx := strings.Index(htmlBody, `class="dream-form"`)
+	pastDreamsIdx := strings.Index(htmlBody, "Past Dreams")
+	if dreamFormIdx < 0 || pastDreamsIdx < 0 || dreamFormIdx >= pastDreamsIdx {
+		t.Fatalf("HTML /settings must render .dream-form before Past Dreams (formIdx=%d, pastIdx=%d)", dreamFormIdx, pastDreamsIdx)
+	}
+	pastDetails := findFirst(dreamHTML, func(n *html.Node) bool {
+		return n.Type == html.ElementNode && n.Data == "details" && hasClass(n, "panel-toggle")
+	})
+	if pastDetails == nil {
+		t.Fatalf("HTML #dreaming missing <details class=\"panel-toggle\"> for Past Dreams")
+	}
+	if hasAttr(pastDetails, "open") {
+		t.Fatalf("HTML #dreaming Past Dreams <details> must be collapsed by default")
+	}
+	summaryNode := findFirst(pastDetails, func(n *html.Node) bool {
+		return n.Type == html.ElementNode && n.Data == "summary"
+	})
+	if summaryNode == nil || !strings.Contains(collapseText(summaryNode), "Past Dreams") {
+		t.Fatalf("HTML #dreaming Past Dreams summary = %q, want Past Dreams", collapseText(summaryNode))
+	}
+	detailsText := collapseText(pastDetails)
+	if !strings.Contains(detailsText, "Mode & scopes: Light · Memory=On, Skills=On (machine laptop-a, UTC 2026-12-20)") {
+		t.Fatalf("HTML Past Dreams missing cleaned run summary: %q", detailsText)
+	}
+	if strings.Contains(detailsText, "**") || strings.Contains(detailsText, "__") || strings.Contains(detailsText, "`") {
+		t.Fatalf("HTML Past Dreams still contains raw markdown syntax: %q", detailsText)
+	}
+
+	// 2. JSON: dreaming section sets FormFirst=true, RowsCollapsibleTitle="Past Dreams", RowsDefaultCollapsed=true, cleaned summaries.
+	var dreamSec *coreui.Section
+	for i := range scr.Sections {
+		if scr.Sections[i].ID == "dreaming" {
+			dreamSec = &scr.Sections[i]
+			break
+		}
+	}
+	if dreamSec == nil {
+		t.Fatalf("JSON /settings missing dreaming section")
+	}
+	if !dreamSec.FormFirst || dreamSec.Form == nil {
+		t.Fatalf("JSON dreaming section must set FormFirst=true with Form")
+	}
+	if dreamSec.RowsCollapsibleTitle != "Past Dreams" || !dreamSec.RowsDefaultCollapsed {
+		t.Fatalf("JSON dreaming collapsible rows = (%q, defaultCollapsed=%v), want (\"Past Dreams\", true)",
+			dreamSec.RowsCollapsibleTitle, dreamSec.RowsDefaultCollapsed)
+	}
+	if len(dreamSec.Rows) != 2 {
+		t.Fatalf("JSON dreaming rows = %d, want 2", len(dreamSec.Rows))
+	}
+	for i, r := range dreamSec.Rows {
+		if strings.Contains(r.Subtitle, "**") || strings.Contains(r.Subtitle, "__") || strings.Contains(r.Subtitle, "`") || strings.HasPrefix(r.Subtitle, "- ") {
+			t.Fatalf("JSON dreaming row[%d] subtitle still has raw markdown: %q", i, r.Subtitle)
+		}
 	}
 }
 

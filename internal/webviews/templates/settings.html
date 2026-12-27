@@ -325,23 +325,18 @@
     {{with .Dream.LastRun}}
     <div class="setting-row dream-history-row">
       <span class="row-main">
-        <span class="row-desc">Last dreamed: {{.Date}} ({{.Mode}}, {{.Machine}}){{if not .OK}} · failed{{end}}{{if .NotesDelta}} · {{.NotesDelta}}{{end}}</span>
-        {{if .Summary}}
-        <details class="others">
-          <summary>Latest run summary</summary>
-          <p class="row-desc">{{.Summary}}</p>
-        </details>
-        {{end}}
-        {{if $.Dream.RecentRuns}}
-        <details class="others">
-          <summary>Earlier runs ({{len $.Dream.RecentRuns}})</summary>
-          <ul class="dream-runs-list">
-            {{range $.Dream.RecentRuns}}
-            <li class="row-desc">{{.Date}} ({{.Mode}}, {{.Machine}}){{if not .OK}} · failed{{end}}{{if .NotesDelta}} · {{.NotesDelta}}{{end}}{{if .Summary}} — {{.Summary}}{{end}}</li>
+        <details class="panel-toggle dream-past-runs">
+          <summary class="button-plain button-small">Past Dreams <span class="count">{{add 1 (len $.Dream.RecentRuns)}}</span></summary>
+          <ul class="rows" data-capped="5">
+            <li><div class="row static"><span class="row-main"><span class="row-name wrap">{{.Date}} ({{.Mode}}, {{.Machine}}){{if not .OK}} · <span class="refused">Failed</span>{{else}} · <span class="ok">OK</span>{{end}}{{if .NotesDelta}} · {{.NotesDelta}}{{end}}</span>{{if .Summary}}<span class="row-desc wrap">{{.Summary}}</span>{{end}}</span></div></li>
+            {{range $idx, $r := $.Dream.RecentRuns}}
+            <li{{if ge $idx 4}} hidden{{end}}><div class="row static"><span class="row-main"><span class="row-name wrap">{{$r.Date}} ({{$r.Mode}}, {{$r.Machine}}){{if not $r.OK}} · <span class="refused">Failed</span>{{else}} · <span class="ok">OK</span>{{end}}{{if $r.NotesDelta}} · {{$r.NotesDelta}}{{end}}</span>{{if $r.Summary}}<span class="row-desc wrap">{{$r.Summary}}</span>{{end}}</span></div></li>
             {{end}}
           </ul>
+          {{if gt (len $.Dream.RecentRuns) 4}}
+          <div class="rows-more"><button type="button" class="button-plain button-small" data-show-more="5">Show more ({{sub (len $.Dream.RecentRuns) 4}} remaining)</button></div>
+          {{end}}
         </details>
-        {{end}}
       </span>
     </div>
     {{end}}

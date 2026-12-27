@@ -1523,7 +1523,7 @@ func dreamRunViewFromReport(run dream.RunReport) webviews.DreamRunView {
 		Date:       formatDay(run.At),
 		Mode:       mode,
 		Machine:    run.Machine,
-		Summary:    run.Summary,
+		Summary:    coreui.StripMarkdownSummary(run.Summary),
 		NotesDelta: notesDelta,
 		OK:         run.OK,
 	}
