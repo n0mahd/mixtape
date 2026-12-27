@@ -2445,6 +2445,32 @@ func (s *Server) uiMCPApprove(w http.ResponseWriter, sessKey string, req uiActio
 	s.uiOK(w, sessKey, msg, "/mcp", map[string]any{"id": id, "approved": approve})
 }
 
+func safeProposalBackRoute(raw string) string {
+	const fallback = "/memory/proposals"
+	if raw == "" || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") || strings.Contains(raw, "\\") {
+		return fallback
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return fallback
+		}
+	}
+	norm, ok := coreui.NormalizeRoute(raw)
+	if !ok {
+		return fallback
+	}
+	rm, okRoute := coreui.RouteByPath(norm)
+	if !okRoute {
+		return fallback
+	}
+	switch rm.Path {
+	case "/", "/skills", "/instructions", "/memory", "/hooks", "/board", "/mcp", "/cookies", "/machines", "/agents", "/artifacts", "/settings":
+		return norm
+	default:
+		return fallback
+	}
+}
+
 func (s *Server) uiDecideProposal(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest, state catalog.ProposalState) {
 	if s.state.Writer.Proposals == nil {
 		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Proposals unavailable."})
@@ -2454,6 +2480,7 @@ func (s *Server) uiDecideProposal(w http.ResponseWriter, r *http.Request, sessKe
 	if id == "" {
 		id = strings.TrimSpace(payloadString(req.Payload, "id"))
 	}
+	back := safeProposalBackRoute(payloadString(req.Payload, "back"))
 	actor := hubapi.OwnerActor(r.Header, csrfHeader(r.Header))
 	if state == catalog.ProposalApproved {
 		var mode hubapi.HookApproveMode
@@ -2471,14 +2498,14 @@ func (s *Server) uiDecideProposal(w http.ResponseWriter, r *http.Request, sessKe
 			return
 		}
 		hubapi.NudgeSync(s.state)
-		s.uiOK(w, sessKey, "Proposal approved.", "/memory/proposals", nil)
+		s.uiOK(w, sessKey, "Proposal approved.", back, nil)
 		return
 	}
 	if err := hubapi.DeclineProposal(s.state, actor, id, payloadString(req.Payload, "note")); err != nil {
 		s.writeUIChangeError(w, err)
 		return
 	}
-	s.uiOK(w, sessKey, "Proposal declined.", "/memory/proposals", nil)
+	s.uiOK(w, sessKey, "Proposal declined.", back, nil)
 }
 
 func (s *Server) writeUIChangeError(w http.ResponseWriter, err error) {
@@ -3413,11 +3440,13 @@ func (s *Server) uiSkillUpdatesCheck(w http.ResponseWriter, r *http.Request, ses
 		}
 	}
 	sort.Strings(order)
-	s.skillUpdates.mu.Lock()
-	s.skillUpdates.checked = time.Unix(int64(nowUnix()), 0).UTC() // #nosec G115 -- unix timestamp in range
-	s.skillUpdates.rows = results
-	s.skillUpdates.order = order
-	s.skillUpdates.mu.Unlock()
+	if s.skillUpdates != nil {
+		s.skillUpdates.mu.Lock()
+		s.skillUpdates.checked = time.Unix(int64(nowUnix()), 0).UTC() // #nosec G115 -- unix timestamp in range
+		s.skillUpdates.rows = results
+		s.skillUpdates.order = order
+		s.skillUpdates.mu.Unlock()
+	}
 	s.uiOK(w, sessKey, "Checked for skill updates.", "/skills/updates", map[string]any{
 		"checked":   len(results),
 		"updatable": updatable,
@@ -3434,20 +3463,22 @@ func (s *Server) uiSkillUpdatesApply(w http.ResponseWriter, r *http.Request, ses
 		applyAll = true
 	}
 
-	s.skillUpdates.mu.Lock()
 	var targets []skillUpdateEntry
-	if applyAll {
-		for _, k := range s.skillUpdates.order {
-			if e, ok := s.skillUpdates.rows[k]; ok && (e.Status == "clean" || e.Status == "merged") {
+	if s.skillUpdates != nil {
+		s.skillUpdates.mu.Lock()
+		if applyAll {
+			for _, k := range s.skillUpdates.order {
+				if e, ok := s.skillUpdates.rows[k]; ok && (e.Status == "clean" || e.Status == "merged") {
+					targets = append(targets, e)
+				}
+			}
+		} else if key != "" {
+			if e, ok := s.skillUpdates.rows[key]; ok {
 				targets = append(targets, e)
 			}
 		}
-	} else if key != "" {
-		if e, ok := s.skillUpdates.rows[key]; ok {
-			targets = append(targets, e)
-		}
+		s.skillUpdates.mu.Unlock()
 	}
-	s.skillUpdates.mu.Unlock()
 
 	if len(targets) == 0 {
 		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": "Run Check for updates first, or no clean updates available."})
@@ -3535,12 +3566,14 @@ func (s *Server) uiSkillUpdatesApply(w http.ResponseWriter, r *http.Request, ses
 				}
 			}
 		}
-		s.skillUpdates.mu.Lock()
-		entry.Status = "up_to_date"
-		entry.Short = "Up to date"
-		entry.LocalPin = entry.UpstreamPin
-		s.skillUpdates.rows[entry.Key] = entry
-		s.skillUpdates.mu.Unlock()
+		if s.skillUpdates != nil {
+			s.skillUpdates.mu.Lock()
+			entry.Status = "up_to_date"
+			entry.Short = "Up to date"
+			entry.LocalPin = entry.UpstreamPin
+			s.skillUpdates.rows[entry.Key] = entry
+			s.skillUpdates.mu.Unlock()
+		}
 		updatedCount++
 	}
 	hubapi.NudgeSync(s.state)
@@ -3612,18 +3645,15 @@ func (s *Server) uiSkillAddGitHub(w http.ResponseWriter, r *http.Request, sessKe
 
 	var totalBytes int64
 	added := []string{}
+	addedSlugs := map[string]struct{}{}
+	addedPins := make(map[string]string)
+	addedFolders := make(map[string]string)
 	type fileToWrite struct {
 		rel  string
 		data []byte
 	}
 	var allFiles []fileToWrite
 	var allPaths []string
-	type lockUpdate struct {
-		slug    string
-		folder  string
-		treeSHA string
-	}
-	var lockUpdates []lockUpdate
 
 	for _, folder := range folders {
 		if len(wantSet) > 0 && !wantSet[folder] && !wantSet[path.Base(folder)] {
@@ -3635,6 +3665,9 @@ func (s *Server) uiSkillAddGitHub(w http.ResponseWriter, r *http.Request, sessKe
 		}
 		slug, sErr := kernel.NewSlug(strings.ToLower(rawName))
 		if sErr != nil {
+			continue
+		}
+		if _, dup := addedSlugs[slug.String()]; dup {
 			continue
 		}
 		dstFolderRel := skillFolderRel(home, slug)
@@ -3652,7 +3685,7 @@ func (s *Server) uiSkillAddGitHub(w http.ResponseWriter, r *http.Request, sessKe
 		var skillFiles []fileToWrite
 		flagged := false
 		for _, b := range blobs {
-			if b.Mode == "100755" {
+			if b.Mode != "100644" {
 				flagged = true
 				break
 			}
@@ -3670,7 +3703,7 @@ func (s *Server) uiSkillAddGitHub(w http.ResponseWriter, r *http.Request, sessKe
 				s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
 				return
 			}
-			if len(scan.Scan(string(raw), scan.FormatOf(rel))) > 0 && len(wantSet) == 0 {
+			if len(scan.Scan(string(raw), scan.FormatOf(rel))) > 0 {
 				flagged = true
 				break
 			}
@@ -3679,12 +3712,14 @@ func (s *Server) uiSkillAddGitHub(w http.ResponseWriter, r *http.Request, sessKe
 		if flagged || len(skillFiles) == 0 {
 			continue
 		}
+		addedSlugs[slug.String()] = struct{}{}
 		for _, sf := range skillFiles {
 			allFiles = append(allFiles, sf)
 			allPaths = append(allPaths, sf.rel)
 		}
 		added = append(added, slug.String())
-		lockUpdates = append(lockUpdates, lockUpdate{slug: slug.String(), folder: folder, treeSHA: upSHA})
+		addedPins[slug.String()] = upSHA
+		addedFolders[slug.String()] = folder
 	}
 	if len(added) == 0 {
 		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": "No clean new skills to add from that repository."})
@@ -3707,17 +3742,13 @@ func (s *Server) uiSkillAddGitHub(w http.ResponseWriter, r *http.Request, sessKe
 		return
 	}
 	if home.Kind == catalog.SkillHomePrivate {
-		globalLock, globalLockPath := s.loadGlobalLock()
-		if globalLock != nil && globalLockPath != "" {
+		_, lfPath := s.loadGlobalLock()
+		if lfPath == "" {
+			lfPath = store.GlobalLockPath(s.state.Sources.Home)
+		}
+		if lfPath != "" {
 			nowRFC := time.Unix(int64(nowUnix()), 0).UTC().Format(time.RFC3339) // #nosec G115 -- unix timestamp
-			for _, lu := range lockUpdates {
-				if txt, okW := globalLock.WithBaseline(lu.slug, owner+"/"+repo, store.LockBaseline{
-					Kind:  store.BaselineTree,
-					Value: lu.treeSHA,
-				}, nowRFC); okW {
-					ignoreErr(store.WriteGlobalLock(globalLockPath, txt))
-				}
-			}
+			upsertGlobalLockRecords(lfPath, owner+"/"+repo, gitRef, added, addedPins, addedFolders, nowRFC)
 		}
 	}
 	hubapi.NudgeSync(s.state)
@@ -3767,13 +3798,31 @@ func (s *Server) uiRiskAck(w http.ResponseWriter, sessKey string, req uiActionRe
 	s.uiOK(w, sessKey, "Flag dismissed.", back, nil)
 }
 
-func (s *Server) uiImportKeep(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
-	key := strings.TrimSpace(payloadString(req.Payload, "key"))
-	if key == "" {
-		key = strings.TrimSpace(req.Target)
+func hasControlRune(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return true
+		}
 	}
+	return false
+}
+
+func (s *Server) uiImportKeep(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
+	rawKey := payloadString(req.Payload, "key")
+	if rawKey == "" {
+		rawKey = req.Target
+	}
+	if hasControlRune(rawKey) {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Keep key cannot contain control characters."})
+		return
+	}
+	key := strings.TrimSpace(rawKey)
 	if key == "" {
 		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Keep key is required."})
+		return
+	}
+	if len(key) > 256 {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Keep key exceeds 256 bytes."})
 		return
 	}
 	if _, cErr := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), "Leave item outside Mixtape", func(pl *catalog.Placements) error {
@@ -3837,8 +3886,13 @@ func (s *Server) uiInstructionAgents(w http.ResponseWriter, r *http.Request, ses
 		s.uiOK(w, sessKey, "Instruction agents updated.", "/instructions", nil)
 		return
 	}
-	if _, cErr := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, csrf), fmt.Sprintf("Update %s/%s for %s", scopeStr, file, webviews.ShortHarnessName(target)), func(pl *catalog.Placements) error {
-		pl.Instructions.SetProjectInstructionOff(scopeStr, file, target, !wantOn)
+	projSlug, sErr := kernel.NewSlug(scopeStr)
+	if sErr != nil || !isKnownProjectInstructionFile(file) {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid project scope or instruction file."})
+		return
+	}
+	if _, cErr := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, csrf), fmt.Sprintf("Update %s/%s for %s", projSlug.String(), file, webviews.ShortHarnessName(target)), func(pl *catalog.Placements) error {
+		pl.Instructions.SetProjectInstructionOff(projSlug.String(), file, target, !wantOn)
 		return nil
 	}); cErr != nil {
 		s.writeUIChangeError(w, cErr)
@@ -4171,7 +4225,7 @@ func (s *Server) uiSendUpdate(w http.ResponseWriter, sessKey string) {
 		s.writeUINoStoreJSON(w, http.StatusForbidden, map[string]any{
 			"error":           "passkey_required",
 			"message":         "Confirm with your passkey in Send review to sign this update.",
-			"send_review_url": strings.TrimRight(wr.Origin, "/") + "/send/review",
+			"send_review_url": strings.TrimRight(wr.Origin, "/") + "/settings#updates",
 		})
 		return
 	}
@@ -4707,6 +4761,10 @@ func (s *Server) uiArtifactShareRevoke(w http.ResponseWriter, sessKey string, re
 }
 
 func (s *Server) uiPasskeyRemove(w http.ResponseWriter, sessKey string, req uiActionRequest) {
+	if s.state == nil || s.state.Writer == nil || s.state.Writer.Signer == nil {
+		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Passkeys unavailable."})
+		return
+	}
 	keyID := strings.TrimSpace(payloadString(req.Payload, "id"))
 	if keyID == "" {
 		keyID = strings.TrimSpace(req.Target)
@@ -4719,7 +4777,9 @@ func (s *Server) uiPasskeyRemove(w http.ResponseWriter, sessKey string, req uiAc
 		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
-	s.state.Writer.Auth.EndSessionsOf(keyID)
+	if s.state.Writer.Auth != nil {
+		s.state.Writer.Auth.EndSessionsOf(keyID)
+	}
 	s.state.UIEvents.Bump()
 	s.uiOK(w, sessKey, "Passkey removed.", "/settings", nil)
 }
@@ -4733,6 +4793,10 @@ func (s *Server) uiSignOutEverywhere(w http.ResponseWriter, sessKey string) {
 }
 
 func (s *Server) uiCLITokenCreate(w http.ResponseWriter, sessKey string, req uiActionRequest) {
+	if s.state == nil || s.state.Writer == nil || s.state.Writer.Tokens == nil {
+		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "CLI tokens unavailable."})
+		return
+	}
 	name := strings.TrimSpace(payloadString(req.Payload, "name"))
 	if name == "" {
 		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Name the CLI token first."})
@@ -4754,6 +4818,10 @@ func (s *Server) uiCLITokenCreate(w http.ResponseWriter, sessKey string, req uiA
 }
 
 func (s *Server) uiCLITokenRevoke(w http.ResponseWriter, sessKey string, req uiActionRequest) {
+	if s.state == nil || s.state.Writer == nil || s.state.Writer.Tokens == nil {
+		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "CLI tokens unavailable."})
+		return
+	}
 	id := strings.TrimSpace(payloadString(req.Payload, "id"))
 	if id == "" {
 		id = strings.TrimSpace(req.Target)
@@ -4771,6 +4839,10 @@ func (s *Server) uiCLITokenRevoke(w http.ResponseWriter, sessKey string, req uiA
 }
 
 func (s *Server) uiConnectedAppRevoke(w http.ResponseWriter, sessKey string, req uiActionRequest) {
+	if s.state == nil || s.state.Writer == nil || s.state.Writer.OAuth == nil {
+		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Connected apps unavailable."})
+		return
+	}
 	id := strings.TrimSpace(payloadString(req.Payload, "id"))
 	if id == "" {
 		id = strings.TrimSpace(req.Target)
@@ -4818,6 +4890,10 @@ func (s *Server) uiArtifactsPublicSave(w http.ResponseWriter, r *http.Request, s
 		nextAddr = nil
 	case "", "enable", "save":
 		if bindLocked {
+			if rawBind := strings.TrimSpace(payloadString(req.Payload, "bind")); rawBind != "" && rawBind != prevCfg.Bind {
+				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "The public listener address is set in hub.toml and cannot be changed from the UI."})
+				return
+			}
 			nextAddr = prevAddr
 		} else {
 			ap, vMsg := validateUIArtifactBind(payloadString(req.Payload, "bind"))
@@ -4828,7 +4904,14 @@ func (s *Server) uiArtifactsPublicSave(w http.ResponseWriter, r *http.Request, s
 			nextCfg.Bind = ap.String()
 			nextAddr = &ap
 		}
-		if !pubLocked {
+		if pubLocked {
+			rawPub := strings.TrimRight(strings.TrimSpace(payloadString(req.Payload, "public_url")), "/")
+			curPub := strings.TrimRight(strings.TrimSpace(prevCfg.PublicURL), "/")
+			if rawPub != "" && rawPub != curPub {
+				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "The share-link address is set in hub.toml and cannot be changed from the UI."})
+				return
+			}
+		} else {
 			var hubHost string
 			if s.state.Writer != nil {
 				if u, uErr := url.Parse(strings.TrimSpace(s.state.Writer.Origin)); uErr == nil {

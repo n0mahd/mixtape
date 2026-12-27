@@ -2,8 +2,10 @@ package ui
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -3690,17 +3692,35 @@ func (c *buildContext) buildHooksList(normPath string) coreui.Screen {
 			if files, dErr := p.DecodeFiles(); dErr == nil {
 				var diffs []coreui.DiffHunk
 				var codeBlocks []string
+				var liveRoot *safefs.Root
+				if isEdit && c.live && c.state != nil && c.state.Sources.Knowledge != "" {
+					if slug, slugErr := kernel.NewSlug(title); slugErr == nil {
+						hooksRoot := filepath.Join(c.state.Sources.Knowledge, store.HooksDir)
+						candDir := filepath.Join(hooksRoot, string(slug))
+						if store.IsRealDir(hooksRoot) && store.IsRealDir(candDir) {
+							if root, rErr := safefs.OpenRootNoSymlinkAncestors(candDir); rErr == nil {
+								liveRoot = root
+							}
+						}
+					}
+				}
 				for _, f := range files {
 					codeBlocks = append(codeBlocks, fmt.Sprintf("**`%s`**\n\n```\n%s\n```", f.Path, string(f.Data)))
-					if isEdit && c.live && c.state != nil && c.state.Sources.Knowledge != "" {
-						livePath := filepath.Join(c.state.Sources.Knowledge, "hooks", title, filepath.FromSlash(f.Path))
+					if liveRoot != nil && catalog.CheckProposalPath(f.Path) == nil {
 						prev := ""
-						if rawPrev, rErr := safefs.ReadBoundedRegularUnder(c.state.Sources.Knowledge, livePath, store.MaxHookBytes); rErr == nil {
+						if rawPrev, rErr := liveRoot.ReadFileCapped(f.Path, store.MaxHookBytes); rErr == nil {
 							prev = string(rawPrev)
+						} else if !errors.Is(rErr, os.ErrNotExist) {
+							continue
 						}
 						if prev != string(f.Data) {
 							diffs = append(diffs, simpleLineDiffHunk(f.Path, prev, string(f.Data)))
 						}
+					}
+				}
+				if liveRoot != nil {
+					if closeErr := liveRoot.Close(); closeErr != nil {
+						_ = closeErr
 					}
 				}
 				if len(diffs) > 0 {

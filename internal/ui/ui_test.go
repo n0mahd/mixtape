@@ -1,8 +1,10 @@
 package ui_test
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1205,5 +1207,169 @@ func TestT190bRemainingScreenParity(t *testing.T) {
 		if !seen {
 			t.Fatalf("missing required Settings section %q", id)
 		}
+	}
+}
+
+func TestREV303HookProposalDiffPathPinning(t *testing.T) {
+	root := t.TempDir()
+	knowledge := filepath.Join(root, "Knowledge")
+	repo, err := git.InitStarter(knowledge)
+	if err != nil {
+		t.Fatalf("InitStarter: %v", err)
+	}
+	if closeErr := repo.Close(); closeErr != nil {
+		t.Fatalf("close repo: %v", closeErr)
+	}
+
+	// Seed files outside the hook directory and a legitimate live hook.
+	if wErr := store.WriteFile(knowledge, "memory/sentinel.md", []byte("TOP_SECRET_SENTINEL_LINE\n")); wErr != nil {
+		t.Fatalf("write sentinel.md: %v", wErr)
+	}
+	outsideFile := filepath.Join(root, "outside.txt")
+	if wErr := os.WriteFile(outsideFile, []byte("OUTSIDE_SYMLINK_SENTINEL\n"), 0o600); wErr != nil {
+		t.Fatalf("write outside.txt: %v", wErr)
+	}
+	outsideDir := filepath.Join(root, "outside-dir")
+	if mkErr := os.MkdirAll(outsideDir, 0o750); mkErr != nil {
+		t.Fatalf("mkdir outside-dir: %v", mkErr)
+	}
+	if wErr := os.WriteFile(filepath.Join(outsideDir, "run.sh"), []byte("OUTSIDE_DIR_SENTINEL\n"), 0o600); wErr != nil {
+		t.Fatalf("write outside-dir/run.sh: %v", wErr)
+	}
+	if wErr := store.WriteFile(knowledge, "hooks/real-hook/run.sh", []byte("#!/bin/sh\necho old-hook\n")); wErr != nil {
+		t.Fatalf("write real-hook/run.sh: %v", wErr)
+	}
+	if sErr := os.Symlink(outsideFile, filepath.Join(knowledge, "hooks", "real-hook", "escape.sh")); sErr != nil {
+		t.Fatalf("symlink escape.sh: %v", sErr)
+	}
+	if sErr := os.Symlink(outsideDir, filepath.Join(knowledge, "hooks", "sym-hook")); sErr != nil {
+		t.Fatalf("symlink sym-hook: %v", sErr)
+	}
+
+	stateDir := filepath.Join(root, "state")
+	if mkErr := os.MkdirAll(stateDir, 0o700); mkErr != nil {
+		t.Fatalf("mkdir stateDir: %v", mkErr)
+	}
+	b64 := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+	editTarget := hubapi.KnowledgeEditTarget()
+	proposals := []hubapi.StoredProposal{
+		{
+			ID:         "p-bad-slug",
+			Machine:    "workstation",
+			State:      catalog.ProposalWaiting,
+			ReceivedAt: 1700000100,
+			EditTarget: &editTarget,
+			Proposal: catalog.NewProposal{
+				Key:  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				Kind: catalog.ProposalHook,
+				Name: "../memory",
+				Files: []catalog.ProposalFile{
+					{Path: "sentinel.md", Content: b64("replaced\n")},
+				},
+			},
+		},
+		{
+			ID:         "p-dotdot",
+			Machine:    "workstation",
+			State:      catalog.ProposalWaiting,
+			ReceivedAt: 1700000101,
+			EditTarget: &editTarget,
+			Proposal: catalog.NewProposal{
+				Key:  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+				Kind: catalog.ProposalHook,
+				Name: "real-hook",
+				Files: []catalog.ProposalFile{
+					{Path: "../../memory/sentinel.md", Content: b64("replaced\n")},
+				},
+			},
+		},
+		{
+			ID:         "p-sym-file",
+			Machine:    "workstation",
+			State:      catalog.ProposalWaiting,
+			ReceivedAt: 1700000102,
+			EditTarget: &editTarget,
+			Proposal: catalog.NewProposal{
+				Key:  "cccccccccccccccccccccccccccccccc",
+				Kind: catalog.ProposalHook,
+				Name: "real-hook",
+				Files: []catalog.ProposalFile{
+					{Path: "escape.sh", Content: b64("replaced\n")},
+				},
+			},
+		},
+		{
+			ID:         "p-sym-dir",
+			Machine:    "workstation",
+			State:      catalog.ProposalWaiting,
+			ReceivedAt: 1700000103,
+			EditTarget: &editTarget,
+			Proposal: catalog.NewProposal{
+				Key:  "dddddddddddddddddddddddddddddddd",
+				Kind: catalog.ProposalHook,
+				Name: "sym-hook",
+				Files: []catalog.ProposalFile{
+					{Path: "run.sh", Content: b64("replaced\n")},
+				},
+			},
+		},
+		{
+			ID:         "p-valid",
+			Machine:    "workstation",
+			State:      catalog.ProposalWaiting,
+			ReceivedAt: 1700000104,
+			EditTarget: &editTarget,
+			Proposal: catalog.NewProposal{
+				Key:  "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+				Kind: catalog.ProposalHook,
+				Name: "real-hook",
+				Files: []catalog.ProposalFile{
+					{Path: "run.sh", Content: b64("#!/bin/sh\necho new-hook\n")},
+				},
+			},
+		},
+	}
+	rawProps, mErr := json.Marshal(proposals)
+	if mErr != nil {
+		t.Fatalf("marshal proposals: %v", mErr)
+	}
+	if wErr := os.WriteFile(filepath.Join(stateDir, hubapi.ProposalsFile), rawProps, 0o600); wErr != nil {
+		t.Fatalf("write proposals.json: %v", wErr)
+	}
+
+	wr, err := hubapi.OpenWriter("https://hub.example.test", stateDir, 30*time.Minute)
+	if err != nil {
+		t.Fatalf("OpenWriter: %v", err)
+	}
+	st := hubapi.NewState(store.Sources{Home: root, Knowledge: knowledge}, "test-hub", []string{"workstation"}, wr)
+	t.Cleanup(st.Close)
+
+	signedIn := coreui.AuthState{SignedIn: true, SyncState: coreui.SyncSynced, SyncLabel: "Synced"}
+	screen, err := ui.BuildHubScreen(ui.HubSource{
+		State:    st,
+		Snapshot: &hubapi.Snapshot{Catalog: sampleCatalog()},
+		Auth:     &signedIn,
+		NowUnix:  1700000200,
+	}, "/hooks", "")
+	if err != nil {
+		t.Fatalf("BuildHubScreen /hooks: %v", err)
+	}
+	screenJSON, jErr := json.Marshal(screen)
+	if jErr != nil {
+		t.Fatalf("marshal screen: %v", jErr)
+	}
+	rendered := string(screenJSON)
+	for _, secretLine := range []string{"TOP_SECRET_SENTINEL_LINE", "OUTSIDE_SYMLINK_SENTINEL", "OUTSIDE_DIR_SENTINEL"} {
+		if strings.Contains(rendered, secretLine) {
+			t.Fatalf("hook proposal diff leaked outside file content %q", secretLine)
+		}
+	}
+	for _, badDiffID := range []string{"hook-prop-diff-p-bad-slug", "hook-prop-diff-p-dotdot", "hook-prop-diff-p-sym-file", "hook-prop-diff-p-sym-dir"} {
+		if strings.Contains(rendered, badDiffID) {
+			t.Fatalf("unexpected diff section %q rendered for rejected path/slug/symlink", badDiffID)
+		}
+	}
+	if !strings.Contains(rendered, "hook-prop-diff-p-valid") || !strings.Contains(rendered, "echo old-hook") || !strings.Contains(rendered, "echo new-hook") {
+		t.Fatalf("expected legitimate live hook diff for p-valid")
 	}
 }
