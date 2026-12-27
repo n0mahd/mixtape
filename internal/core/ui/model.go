@@ -296,6 +296,7 @@ type Section struct {
 	Markdown             []MarkdownBlock `json:"markdown,omitempty"`
 	Diff                 []DiffHunk      `json:"diff,omitempty"`
 	Actions              []Action        `json:"actions,omitempty"`
+	OverflowActions      []Action        `json:"overflow_actions,omitempty"`
 	EmptyText            string          `json:"empty_text,omitempty"`
 	PageLimit            int             `json:"page_limit,omitempty"`
 	RowsCollapsibleTitle string          `json:"rows_collapsible_title,omitempty"`

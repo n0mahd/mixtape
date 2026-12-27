@@ -367,25 +367,27 @@ func (th *Theme) StatusLED(gtx layout.Context, tone LEDTone, label string) layou
 // SectionCard draws a beveled Tactile Studio sheet (8px radius, 1px hair
 // border, subtle drop shadow, optional SurfaceHead bar with recessed count pill).
 type SectionCard struct {
-	Title          string
-	Icon           string
-	Count          string
-	TitleBadges    layout.Widget
-	TitleAccessory layout.Widget
-	HeaderExtra    layout.Widget
-	Trailing       layout.Widget
-	NoPad          bool
-	BorderColor    color.NRGBA
-	Collapsible    bool
-	Collapsed      bool
-	CollapseClick  *widget.Clickable
-	ChevronClick   *widget.Clickable
+	Title           string
+	Icon            string
+	Count           string
+	TitleBadges     layout.Widget
+	TitleAccessory  layout.Widget
+	HeaderExtra     layout.Widget
+	Trailing        layout.Widget
+	TrailingOverlay layout.Widget
+	NoPad           bool
+	BorderColor     color.NRGBA
+	Collapsible     bool
+	Collapsed       bool
+	CollapseClick   *widget.Clickable
+	ChevronClick    *widget.Clickable
 }
 
 // Layout renders the section card wrapping body.
 func (c SectionCard) Layout(gtx layout.Context, th *Theme, body layout.Widget) layout.Dimensions {
 	rad := gtx.Dp(unit.Dp(8))
 	m := op.Record(gtx.Ops)
+	var headHeight int
 
 	dims := layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
@@ -531,6 +533,7 @@ func (c SectionCard) Layout(gtx layout.Context, th *Theme, body layout.Widget) l
 				}
 
 				hCall.Add(gtx.Ops)
+				headHeight = headRect.Max.Y
 				return layout.Dimensions{Size: headRect.Max}
 			}
 			if c.Collapsible && c.CollapseClick != nil && !isolateControls {
@@ -573,6 +576,25 @@ func (c SectionCard) Layout(gtx layout.Context, th *Theme, body layout.Widget) l
 	contentCall.Add(gtx.Ops)
 	cl.Pop()
 	// Top 1px bevel highlight + perimeter border.
+	if c.TrailingOverlay != nil {
+		om := op.Record(gtx.Ops)
+		// Position overlay anchored right below the header bar, right-aligned to the card edge.
+		ogtx := gtx
+		ogtx.Constraints.Min = image.Point{}
+		omBody := op.Record(ogtx.Ops)
+		oDims := c.TrailingOverlay(ogtx)
+		oCall := omBody.Stop()
+		rightPad := gtx.Dp(unit.Dp(14))
+		anchorX := cardRect.Max.X - rightPad - oDims.Size.X
+		if anchorX < 0 {
+			anchorX = 0
+		}
+		anchorY := headHeight + gtx.Dp(unit.Dp(4))
+		tr := op.Offset(image.Pt(anchorX, anchorY)).Push(gtx.Ops)
+		oCall.Add(gtx.Ops)
+		tr.Pop()
+		op.Defer(gtx.Ops, om.Stop())
+	}
 	DrawTopBevel(gtx.Ops, cardRect, rad, th.Palette.Bevel)
 	borderCol := th.Palette.Hair
 	if c.BorderColor.A > 0 {

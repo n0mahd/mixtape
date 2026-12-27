@@ -943,6 +943,36 @@ func (s *Server) handleSkillsPageInner(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		packDefaultAuto := autoOn > len(rows)-autoOn ||
+			(autoOn == len(rows)-autoOn && snap.Catalog.Placements.Updates.AutoUpdateAll)
+		annotated := make([]webviews.SkillRow, len(rows))
+		for i, r := range rows {
+			hasUpdate := false
+			if st, ok := cachedStatuses[r.Key()]; ok {
+				switch st.Status {
+				case "clean", "merged", "conflict", "flagged":
+					hasUpdate = true
+				}
+			}
+			rowAutoOn := false
+			if au := autoRows[r.Key()]; au != nil {
+				rowAutoOn = au.On
+			}
+			switch {
+			case hasUpdate:
+				r.UpdateBadge = "Update"
+				r.UpdateBadgeTone = "warn"
+			case rowAutoOn != packDefaultAuto:
+				if rowAutoOn {
+					r.UpdateBadge = "Auto"
+					r.UpdateBadgeTone = "live"
+				} else {
+					r.UpdateBadge = "Manual"
+					r.UpdateBadgeTone = "muted"
+				}
+			}
+			annotated[i] = r
+		}
 		autoLabel := "Manual"
 		autoLive := false
 		switch {
@@ -959,7 +989,7 @@ func (s *Server) handleSkillsPageInner(w http.ResponseWriter, r *http.Request) {
 			AutoLabel:    autoLabel,
 			AutoLive:     autoLive,
 			UpdatesCount: updatesCount,
-			Rows:         rows,
+			Rows:         annotated,
 		}
 	}
 

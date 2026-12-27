@@ -4271,5 +4271,32 @@
       form.submit();
     });
   });
+
+  // Section header "More" overflow menus: one open at a time, close on Escape,
+  // outside click, or menu item click; never bubble into parent collapsible headers.
+  function openMoreMenus() {
+    return Array.prototype.slice.call(document.querySelectorAll("details[data-more-menu][open]"));
+  }
+  document.addEventListener("click", function (event) {
+    var menu = event.target.closest ? event.target.closest("details[data-more-menu]") : null;
+    if (menu) {
+      event.stopPropagation();
+      if (event.target.closest(".more-menu-item")) {
+        menu.removeAttribute("open");
+      }
+    }
+    openMoreMenus().forEach(function (other) {
+      if (other !== menu) other.removeAttribute("open");
+    });
+  });
+  document.addEventListener("keydown", function (event) {
+    if (event.key !== "Escape") return;
+    var open = openMoreMenus();
+    if (open.length === 0) return;
+    event.preventDefault();
+    open.forEach(function (m) { m.removeAttribute("open"); });
+    var sum = open[0].querySelector("summary");
+    if (sum) sum.focus();
+  });
 })();
 })();

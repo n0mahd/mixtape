@@ -41,29 +41,31 @@ type SkillMachines struct {
 
 // SkillRow is one skill entry on the Skills list page.
 type SkillRow struct {
-	Name           string
-	Home           string
-	Href           string
-	Description    string
-	ScopeLabel     string
-	ToolTag        string
-	Source         string
-	DisplaySource  string
-	Author         string
-	Homepage       string
-	GitHubURL      string
-	Path           string
-	Files          int
-	AlsoGlobal     bool
-	Conflict       bool
-	Flag           string
-	Reasons        []string
-	Risk           Risk
-	All            bool
-	Marks          []AgentMark
-	Agents         []AgentState
-	MachineMeta    *SkillMachineMeta
-	DrawerMachines *SkillDrawerMachines
+	Name            string
+	Home            string
+	Href            string
+	Description     string
+	ScopeLabel      string
+	ToolTag         string
+	UpdateBadge     string
+	UpdateBadgeTone string
+	Source          string
+	DisplaySource   string
+	Author          string
+	Homepage        string
+	GitHubURL       string
+	Path            string
+	Files           int
+	AlsoGlobal      bool
+	Conflict        bool
+	Flag            string
+	Reasons         []string
+	Risk            Risk
+	All             bool
+	Marks           []AgentMark
+	Agents          []AgentState
+	MachineMeta     *SkillMachineMeta
+	DrawerMachines  *SkillDrawerMachines
 }
 
 // Key returns the checkbox/hidden-field identifier `home/name`.
