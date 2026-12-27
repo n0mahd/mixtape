@@ -31,15 +31,20 @@ var ErrHandoffExpired = errors.New("passkey hand-off expired")
 
 // PasskeyRequiredError indicates POST /api/ui/action returned 403 passkey_required.
 type PasskeyRequiredError struct {
-	Action   string `json:"action"`
-	Summary  string `json:"summary"`
-	FreshTap bool   `json:"fresh_tap"`
+	Action        string `json:"action"`
+	Summary       string `json:"summary"`
+	Message       string `json:"message,omitempty"`
+	FreshTap      bool   `json:"fresh_tap"`
+	SendReviewURL string `json:"send_review_url,omitempty"`
 }
 
 // Error implements error.
 func (e *PasskeyRequiredError) Error() string {
 	if e.Summary != "" {
 		return e.Summary
+	}
+	if e.Message != "" {
+		return e.Message
 	}
 	return "Passkey confirmation required."
 }
@@ -439,20 +444,32 @@ func (c *HubClient) postActionOnce(ctx context.Context, act ActionRequest) (Acti
 	}
 	if resp.StatusCode == http.StatusForbidden {
 		var errBody struct {
-			Error    string `json:"error"`
-			Action   string `json:"action"`
-			Summary  string `json:"summary"`
-			FreshTap bool   `json:"fresh_tap"`
+			Error         string `json:"error"`
+			Action        string `json:"action"`
+			Summary       string `json:"summary"`
+			Message       string `json:"message"`
+			FreshTap      bool   `json:"fresh_tap"`
+			SendReviewURL string `json:"send_review_url"`
 		}
 		if json.Unmarshal(raw, &errBody) == nil {
 			switch errBody.Error {
 			case "invalid_csrf":
 				return ActionResult{}, true, errors.New("invalid_csrf")
 			case "passkey_required":
+				var safeReviewURL string
+				if strings.TrimSpace(errBody.SendReviewURL) != "" {
+					validated, vErr := c.validateSameOriginSendReviewURL(errBody.SendReviewURL)
+					if vErr != nil {
+						return ActionResult{}, false, vErr
+					}
+					safeReviewURL = validated
+				}
 				return ActionResult{}, false, &PasskeyRequiredError{
-					Action:   errBody.Action,
-					Summary:  errBody.Summary,
-					FreshTap: errBody.FreshTap,
+					Action:        errBody.Action,
+					Summary:       errBody.Summary,
+					Message:       errBody.Message,
+					FreshTap:      errBody.FreshTap,
+					SendReviewURL: safeReviewURL,
 				}
 			}
 		}
@@ -766,6 +783,55 @@ func (c *HubClient) validateSameOriginApproveURL(raw, requiredPrefix string) (st
 		return "", fmt.Errorf("hub approve URL token is invalid")
 	}
 	return safe, nil
+}
+
+func (c *HubClient) validateSameOriginSendReviewURL(raw string) (string, error) {
+	rawTrimmed := strings.TrimSpace(raw)
+	safe, ok := ValidateExternalURL(rawTrimmed)
+	if !ok {
+		return "", fmt.Errorf("hub returned unsafe send review URL")
+	}
+	if strings.Contains(rawTrimmed, "%") {
+		return "", fmt.Errorf("hub send review URL contains disallowed encoding")
+	}
+	u, err := url.Parse(safe)
+	if err != nil || !policy.OnHub(u, c.origin) {
+		return "", fmt.Errorf("hub send review URL does not match paired hub origin")
+	}
+	if u.RawPath != "" || u.RawQuery != "" || u.ForceQuery {
+		return "", fmt.Errorf("hub send review URL contains disallowed path encoding or query")
+	}
+	if policy.IsUntrustedArtifactPath(u.Path) {
+		return "", fmt.Errorf("hub send review URL targets untrusted artifact path")
+	}
+	switch {
+	case u.Path == "/settings":
+		if u.Fragment != "" && !isSafeFragmentToken(u.Fragment) {
+			return "", fmt.Errorf("hub send review URL fragment is invalid")
+		}
+	case strings.HasPrefix(u.Path, "/send/review/"):
+		suffix := strings.TrimPrefix(u.Path, "/send/review/")
+		if !isSafeApproveToken(suffix) || u.Fragment != "" {
+			return "", fmt.Errorf("hub send review URL token is invalid")
+		}
+	default:
+		return "", fmt.Errorf("hub send review URL path is not allowlisted")
+	}
+	return safe, nil
+}
+
+func isSafeFragmentToken(s string) bool {
+	if len(s) == 0 || len(s) > 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+		isAlphaNum := (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+		if !isAlphaNum && b != '-' && b != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 func isSafeApproveToken(s string) bool {

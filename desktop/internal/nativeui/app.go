@@ -57,6 +57,7 @@ const (
 	authModalSignIn
 	authModalUnlock
 	authModalConfirmAction
+	authModalSendReview
 )
 
 type pendingMutation struct {
@@ -117,6 +118,7 @@ type DesktopApp struct {
 	modalPrimaryBtn     widget.Clickable
 	modalCancelBtn      widget.Clickable
 	modalReopenBtn      widget.Clickable
+	openExternalFn      func(string) error
 	ctx                 context.Context
 	cancel              context.CancelFunc
 	freeMemMu           sync.Mutex
@@ -618,8 +620,11 @@ func (d *DesktopApp) fetchLiveScreen(route string) {
 			if errors.Is(err, ErrSignInRequired) {
 				d.mu.Lock()
 				d.offline = false
+				signInActive := d.modalMode == authModalSignIn && (d.modalBusy || d.modalPoll != "") && d.modalErr == ""
 				d.mu.Unlock()
-				d.startSignInFlow(route)
+				if !signInActive {
+					d.startSignInFlow(route)
+				}
 				return
 			}
 			// Network unreachable: stay smoothly on local cache with quiet Offline pill.
@@ -708,7 +713,12 @@ func (d *DesktopApp) startSignInFlow(nextRoute string) {
 		d.mu.Unlock()
 		d.invalidate()
 
-		_ = OpenExternalURL(handoff.ApproveURL)
+		if openErr := d.openExternalURL(handoff.ApproveURL); openErr != nil {
+			d.mu.Lock()
+			d.modalErr = openErr.Error()
+			d.mu.Unlock()
+			d.invalidate()
+		}
 
 		ticker := time.NewTicker(1200 * time.Millisecond)
 		defer ticker.Stop()
@@ -821,7 +831,12 @@ func (d *DesktopApp) startUnlockFlow(confirmAction, summary string, pending *pen
 		d.mu.Unlock()
 		d.invalidate()
 
-		_ = OpenExternalURL(started.ApproveURL)
+		if openErr := d.openExternalURL(started.ApproveURL); openErr != nil {
+			d.mu.Lock()
+			d.modalErr = openErr.Error()
+			d.mu.Unlock()
+			d.invalidate()
+		}
 
 		ticker := time.NewTicker(1200 * time.Millisecond)
 		defer ticker.Stop()
@@ -912,6 +927,41 @@ func (d *DesktopApp) lockEdits() {
 	}()
 }
 
+func (d *DesktopApp) openSendReviewModal(summary, reviewURL string) {
+	d.cancelPoll()
+	if strings.TrimSpace(summary) == "" {
+		summary = "Signing and sending this update requires your passkey. Review and sign it in your browser."
+	}
+	d.mu.Lock()
+	if d.pending != nil {
+		d.pending.clearSecret()
+		d.pending = nil
+	}
+	if len(d.confirmSecB) > 0 {
+		clear(d.confirmSecB)
+		d.confirmSecB = nil
+	}
+	d.confirmAct = nil
+	d.confirmSecF = ""
+	d.modalMode = authModalSendReview
+	d.modalTitle = "SIGN UPDATE WITH PASSKEY"
+	d.modalBody = summary
+	d.modalCode = ""
+	d.modalURL = reviewURL
+	d.modalPoll = ""
+	d.modalErr = ""
+	d.modalBusy = false
+	d.mu.Unlock()
+	d.invalidate()
+}
+
+func (d *DesktopApp) openExternalURL(raw string) error {
+	if d != nil && d.openExternalFn != nil {
+		return d.openExternalFn(raw)
+	}
+	return OpenExternalURL(raw)
+}
+
 func (d *DesktopApp) executeMutation(act coreui.Action, secretField string, secretBytes []byte, grant string) {
 	if d.hub == nil {
 		clear(secretBytes)
@@ -933,6 +983,11 @@ func (d *DesktopApp) executeMutation(act coreui.Action, secretField string, secr
 		if err != nil {
 			var pkErr *PasskeyRequiredError
 			if errors.As(err, &pkErr) {
+				if pkErr.SendReviewURL != "" {
+					clear(secretBytes)
+					d.openSendReviewModal(pkErr.Error(), pkErr.SendReviewURL)
+					return
+				}
 				// Allow at most 1 automatic passkey-unlock retry. If a grant was already
 				// supplied (including a cached grant from StartAppConfirm), refuse re-entering
 				// startUnlockFlow so a rejected or mismatched grant never loops.
@@ -1146,7 +1201,7 @@ func (d *DesktopApp) layoutFrame(gtx layout.Context) {
 	layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 			return LayoutAppChrome(gtx, th, &d.chrome, navItems, chromeCB, func(gtx layout.Context) layout.Dimensions {
-				return layout.Stack{}.Layout(gtx,
+				return layout.Stack{Alignment: layout.SE}.Layout(gtx,
 					layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 						if curRoute == policy.ThisMachinePath || d.cfg.WindowMode == policy.ModeMain {
 							return d.machine.Layout(gtx, th)
@@ -1167,7 +1222,7 @@ func (d *DesktopApp) layoutFrame(gtx layout.Context) {
 								}
 							},
 							OnOpenExternal: func(raw string) {
-								if err := OpenExternalURL(raw); err != nil {
+								if err := d.openExternalURL(raw); err != nil {
 									d.setToast(err.Error(), true)
 								}
 							},
@@ -1220,15 +1275,13 @@ func (d *DesktopApp) layoutFrame(gtx layout.Context) {
 						if !toastActive {
 							return layout.Dimensions{}
 						}
-						return layout.SE.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return layout.Inset{Bottom: unit.Dp(16), Right: unit.Dp(20)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								tone := LEDLive
-								if toastErr {
-									tone = LEDProblem
-								}
-								return SectionCard{}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
-									return th.StatusLED(gtx, tone, toast)
-								})
+						return layout.Inset{Bottom: unit.Dp(20), Right: unit.Dp(20)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							tone := LEDLive
+							if toastErr {
+								tone = LEDProblem
+							}
+							return SectionCard{}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+								return th.StatusLED(gtx, tone, toast)
 							})
 						})
 					}),
@@ -1314,22 +1367,50 @@ func (d *DesktopApp) layoutAuthModal(gtx layout.Context, th *Theme) layout.Dimen
 	}
 
 	if d.modalReopenBtn.Clicked(gtx) && approveURL != "" {
-		_ = OpenExternalURL(approveURL)
+		if openErr := d.openExternalURL(approveURL); openErr != nil {
+			d.mu.Lock()
+			d.modalErr = openErr.Error()
+			d.mu.Unlock()
+			d.invalidate()
+		}
 	}
 
 	if d.modalPrimaryBtn.Clicked(gtx) {
 		switch mode {
 		case authModalSignIn:
 			if approveURL != "" {
-				_ = OpenExternalURL(approveURL)
+				if openErr := d.openExternalURL(approveURL); openErr != nil {
+					d.mu.Lock()
+					d.modalErr = openErr.Error()
+					d.mu.Unlock()
+					d.invalidate()
+				}
 			} else {
 				d.startSignInFlow(d.currentRoute())
 			}
 		case authModalUnlock:
 			if approveURL != "" {
-				_ = OpenExternalURL(approveURL)
+				if openErr := d.openExternalURL(approveURL); openErr != nil {
+					d.mu.Lock()
+					d.modalErr = openErr.Error()
+					d.mu.Unlock()
+					d.invalidate()
+				}
 			} else {
 				d.startUnlockFlow("unlock_edit", body, nil)
+			}
+		case authModalSendReview:
+			if approveURL != "" {
+				if err := d.openExternalURL(approveURL); err != nil {
+					d.mu.Lock()
+					d.modalErr = err.Error()
+					d.mu.Unlock()
+					d.invalidate()
+				} else {
+					d.closeAuthModal()
+					d.setToast("Opened Send review in your browser.", false)
+					return layout.Dimensions{}
+				}
 			}
 		case authModalConfirmAction:
 			d.mu.Lock()
@@ -1362,6 +1443,9 @@ func (d *DesktopApp) layoutAuthModal(gtx layout.Context, th *Theme) layout.Dimen
 			if approveURL == "" {
 				primaryLabel = "Unlock with passkey"
 			}
+		} else if mode == authModalSendReview {
+			primaryLabel = "Review & sign in browser"
+			cancelLabel = "Cancel"
 		} else if mode == authModalConfirmAction {
 			primaryLabel = "Confirm"
 			primaryVariant = ButtonDanger

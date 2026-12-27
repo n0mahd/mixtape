@@ -536,16 +536,16 @@ func layoutRail(
 	paint.Fill(gtx.Ops, th.Palette.NavBezel)
 	bz.Pop()
 
-	keyH := unit.Dp(34)
-	themeH := unit.Dp(32)
+	keyH := unit.Dp(32)
+	themeH := unit.Dp(30)
 	if drawerMode {
-		keyH = unit.Dp(36)
-		themeH = unit.Dp(34)
+		keyH = unit.Dp(34)
+		themeH = unit.Dp(32)
 	}
 
 	return layout.Inset{
-		Top:    unit.Dp(12),
-		Bottom: unit.Dp(10),
+		Top:    unit.Dp(10),
+		Bottom: unit.Dp(8),
 		Left:   unit.Dp(11),
 		Right:  unit.Dp(12),
 	}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -554,7 +554,7 @@ func layoutRail(
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return layout.Inset{Top: unit.Dp(2), Bottom: unit.Dp(10), Left: unit.Dp(2)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Top: unit.Dp(2), Bottom: unit.Dp(8), Left: unit.Dp(2)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									return state.brandClick.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -589,7 +589,7 @@ func layoutRail(
 						d.Pop()
 						return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 1)}
 					}),
-					layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(7)}.Layout),
 				)
 			}),
 			// Scrollable primary & secondary hardware nav keys (Flexed(1) so pinned footer NEVER clips at 520-760dp!).
@@ -600,23 +600,23 @@ func layoutRail(
 					var children []layout.FlexChild
 					if it.Divider {
 						children = append(children,
-							layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+							layout.Rigid(layout.Spacer{Height: unit.Dp(5)}.Layout),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 								d := clip.Rect(image.Rect(0, 0, gtx.Constraints.Max.X, 1)).Push(gtx.Ops)
 								paint.Fill(gtx.Ops, th.Palette.NavBezel)
 								d.Pop()
 								return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 1)}
 							}),
-							layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+							layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
 						)
 					} else if i > 0 {
-						children = append(children, layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout))
+						children = append(children, layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout))
 					}
 					children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return layoutNavKey(gtx, th, it, state.ActiveSection == it.ID, state.clickFor(it.ID), keyH)
 					}))
 					if i == len(items)-1 {
-						children = append(children, layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout))
+						children = append(children, layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout))
 					}
 					return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
 				})
@@ -631,7 +631,7 @@ func layoutRail(
 						d.Pop()
 						return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 1)}
 					}),
-					layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
 				)
 				if state.UpdateAvailable != "" {
 					foot = append(foot,
@@ -648,7 +648,7 @@ func layoutRail(
 								)
 							})
 						}),
-						layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+						layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
 					)
 				}
 				foot = append(foot,
@@ -661,7 +661,7 @@ func layoutRail(
 							return th.StatusLED(gtx, state.Sync.Tone, lbl)
 						})
 					}),
-					layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						active := state.ActiveSection == NavThisMachine
 						return layoutFooterKey(gtx, th, &state.thisMachineClick, active, keyH, func(gtx layout.Context) layout.Dimensions {
@@ -680,7 +680,7 @@ func layoutRail(
 							)
 						})
 					}),
-					layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						active := state.ActiveSection == NavSettings
 						return layoutFooterKey(gtx, th, &state.settingsClick, active, keyH, func(gtx layout.Context) layout.Dimensions {
@@ -702,7 +702,7 @@ func layoutRail(
 				)
 				if cb.OnSignOut != nil {
 					foot = append(foot,
-						layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+						layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							return layoutFooterKey(gtx, th, &state.signOutClick, false, keyH, func(gtx layout.Context) layout.Dimensions {
 								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
@@ -719,7 +719,7 @@ func layoutRail(
 					)
 				}
 				foot = append(foot,
-					layout.Rigid(layout.Spacer{Height: unit.Dp(6)}.Layout),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return layoutThemeIconSwitch(gtx, th, state.ThemeMode, &state.themeClicks, themeH)
 					}),

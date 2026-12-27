@@ -4217,14 +4217,23 @@ func (s *Server) uiMachinesGatewayRevoke(w http.ResponseWriter, sessKey string, 
 
 func (s *Server) uiSendUpdate(w http.ResponseWriter, sessKey string) {
 	wr := s.state.Writer
-	needsPasskeySign := s.buildsWaitingLine() != "" || s.passkeysDifferFromLatestRelease()
+	buildsWaiting := s.buildsWaitingLine() != ""
+	passkeysChanged := s.passkeysDifferFromLatestRelease()
+	needsPasskeySign := buildsWaiting || passkeysChanged
 	if wr.Delegation == nil || wr.Delegation.IsPaused() || !wr.Delegation.IsActive(nowUnix()) {
 		needsPasskeySign = true
 	}
 	if needsPasskeySign {
+		msg := "Signing and sending this update requires your passkey. Review and sign it in your browser."
+		if buildsWaiting {
+			msg = "A new mxtp build is ready and must be signed with your passkey. Review and sign this update in your browser."
+		} else if passkeysChanged {
+			msg = "Passkeys changed since the last release and must be signed with your passkey. Review and sign this update in your browser."
+		}
 		s.writeUINoStoreJSON(w, http.StatusForbidden, map[string]any{
 			"error":           "passkey_required",
-			"message":         "Confirm with your passkey in Send review to sign this update.",
+			"summary":         msg,
+			"message":         msg,
 			"send_review_url": strings.TrimRight(wr.Origin, "/") + "/settings#updates",
 		})
 		return

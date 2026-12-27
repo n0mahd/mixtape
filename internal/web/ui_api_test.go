@@ -1448,10 +1448,13 @@ func TestT190bUIAPIActionsAndSecurity(t *testing.T) {
 		t.Fatalf("expected 403 passkey_required on send_update when delegation paused, got %d", code)
 	} else {
 		var sr struct {
+			Error         string `json:"error"`
+			Summary       string `json:"summary"`
+			Message       string `json:"message"`
 			SendReviewURL string `json:"send_review_url"`
 		}
-		if uErr := json.Unmarshal(sendRaw, &sr); uErr != nil || sr.SendReviewURL != env.origin+"/settings#updates" {
-			t.Fatalf("expected send_review_url %q, got %q (raw=%s)", env.origin+"/settings#updates", sr.SendReviewURL, sendRaw)
+		if uErr := json.Unmarshal(sendRaw, &sr); uErr != nil || sr.Error != "passkey_required" || sr.Summary == "" || sr.Message == "" || sr.SendReviewURL != env.origin+"/settings#updates" {
+			t.Fatalf("expected passkey_required with summary/message/send_review_url %q, got %+v (raw=%s)", env.origin+"/settings#updates", sr, sendRaw)
 		}
 	}
 	if code, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action",
