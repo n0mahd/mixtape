@@ -3074,36 +3074,416 @@ func (c *buildContext) findHook(scopeKey, name string) (catalog.HookDef, bool) {
 	return catalog.HookDef{}, false
 }
 
-func simpleLineDiffHunk(header, before, after string) coreui.DiffHunk {
-	oldLines := strings.Split(strings.TrimRight(before, "\n"), "\n")
-	newLines := strings.Split(strings.TrimRight(after, "\n"), "\n")
-	if before == "" {
-		oldLines = nil
+const (
+	diffContextLines       = 3
+	maxMyersEditDistance   = 512
+	maxMyersInputLines     = 100_000
+	maxDiffLinesPerFile    = 200
+	maxTotalDiffLines      = 400
+	maxPreviewLinesPerFile = 120
+)
+
+type diffOp struct {
+	kind      coreui.DiffLineKind
+	text      string
+	oldN      int // 1-based line number in oldLines (0 for add)
+	newN      int // 1-based line number in newLines (0 for del)
+	oldBefore int // last 1-based old line number before this op
+	newBefore int // last 1-based new line number before this op
+}
+
+func splitDiffLines(s string) []string {
+	if s == "" {
+		return nil
 	}
-	if after == "" {
-		newLines = nil
+	return strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+}
+
+// myersDiff computes a minimal edit script between a and b using Myers' O((N+M)D)
+// algorithm, returning ok=false when the edit distance exceeds maxMyersEditDistance
+// or the inputs exceed maxMyersInputLines.
+func myersDiff(a, b []string) ([]coreui.DiffLine, bool) {
+	n, m := len(a), len(b)
+	if n == 0 && m == 0 {
+		return nil, true
 	}
-	var lines []coreui.DiffLine
-	i, j := 0, 0
-	for i < len(oldLines) && j < len(newLines) {
-		if oldLines[i] == newLines[j] {
-			lines = append(lines, coreui.DiffLine{Kind: coreui.DiffLineContext, Text: oldLines[i]})
-			i++
-			j++
-			continue
+	if n+m > maxMyersInputLines {
+		return nil, false
+	}
+	maxD := min(maxMyersEditDistance, n+m)
+	offset := maxD
+	v := make([]int, 2*maxD+1)
+	trace := make([][]int, 0, maxD+1)
+
+	for d := 0; d <= maxD; d++ {
+		snap := make([]int, 2*d+1)
+		copy(snap, v[offset-d:offset+d+1])
+		trace = append(trace, snap)
+
+		for k := -d; k <= d; k += 2 {
+			var x int
+			if k == -d || (k != d && v[offset+k-1] < v[offset+k+1]) {
+				x = v[offset+k+1]
+			} else {
+				x = v[offset+k-1] + 1
+			}
+			y := x - k
+			for x < n && y < m && a[x] == b[y] {
+				x++
+				y++
+			}
+			v[offset+k] = x
+			if x >= n && y >= m {
+				return backtrackMyers(a, b, trace, d), true
+			}
 		}
-		lines = append(lines, coreui.DiffLine{Kind: coreui.DiffLineDel, Text: oldLines[i]})
-		lines = append(lines, coreui.DiffLine{Kind: coreui.DiffLineAdd, Text: newLines[j]})
-		i++
-		j++
 	}
-	for ; i < len(oldLines); i++ {
-		lines = append(lines, coreui.DiffLine{Kind: coreui.DiffLineDel, Text: oldLines[i]})
+	return nil, false
+}
+
+func backtrackMyers(a, b []string, trace [][]int, finalD int) []coreui.DiffLine {
+	x, y := len(a), len(b)
+	rev := make([]coreui.DiffLine, 0, x+y)
+	for d := finalD; d > 0; d-- {
+		prevV := trace[d]
+		k := x - y
+		var prevK int
+		if k == -d || (k != d && prevV[k-1+d] < prevV[k+1+d]) {
+			prevK = k + 1
+		} else {
+			prevK = k - 1
+		}
+		prevX := prevV[prevK+d]
+		prevY := prevX - prevK
+
+		for x > prevX && y > prevY {
+			x--
+			y--
+			rev = append(rev, coreui.DiffLine{Kind: coreui.DiffLineContext, Text: a[x]})
+		}
+		if x == prevX {
+			y--
+			rev = append(rev, coreui.DiffLine{Kind: coreui.DiffLineAdd, Text: b[y]})
+		} else {
+			x--
+			rev = append(rev, coreui.DiffLine{Kind: coreui.DiffLineDel, Text: a[x]})
+		}
 	}
-	for ; j < len(newLines); j++ {
-		lines = append(lines, coreui.DiffLine{Kind: coreui.DiffLineAdd, Text: newLines[j]})
+	for x > 0 && y > 0 {
+		x--
+		y--
+		rev = append(rev, coreui.DiffLine{Kind: coreui.DiffLineContext, Text: a[x]})
+	}
+	for i, j := 0, len(rev)-1; i < j; i, j = i+1, j-1 {
+		rev[i], rev[j] = rev[j], rev[i]
+	}
+	return rev
+}
+
+func boundedFallbackDiffHunk(header string, oldLines, newLines []string, prefix, oldEnd, newEnd int) coreui.DiffHunk {
+	prefixStart := max(0, prefix-diffContextLines)
+	suffixOldEnd := min(len(oldLines), oldEnd+diffContextLines)
+	suffixLen := suffixOldEnd - oldEnd
+
+	oldCount := (oldEnd - prefixStart) + suffixLen
+	newCount := (newEnd - prefixStart) + suffixLen
+	oldStart := prefixStart + 1
+	if oldCount == 0 {
+		oldStart = prefixStart
+	}
+	newStart := prefixStart + 1
+	if newCount == 0 {
+		newStart = prefixStart
+	}
+
+	totalLines := 1 + (prefix - prefixStart) + (oldEnd - prefix) + (newEnd - prefix) + suffixLen
+	capLimit := maxDiffLinesPerFile
+	if totalLines > maxDiffLinesPerFile {
+		capLimit = maxDiffLinesPerFile - 1
+	}
+
+	lines := make([]coreui.DiffLine, 0, min(totalLines, maxDiffLinesPerFile))
+	lines = append(lines, coreui.DiffLine{
+		Kind: coreui.DiffLineContext,
+		Text: fmt.Sprintf("@@ -%d,%d +%d,%d @@", oldStart, oldCount, newStart, newCount),
+	})
+	appendLine := func(kind coreui.DiffLineKind, text string) bool {
+		if len(lines) >= capLimit {
+			return false
+		}
+		lines = append(lines, coreui.DiffLine{Kind: kind, Text: text})
+		return true
+	}
+
+	for i := prefixStart; i < prefix; i++ {
+		if !appendLine(coreui.DiffLineContext, oldLines[i]) {
+			break
+		}
+	}
+	for i := prefix; i < oldEnd; i++ {
+		if !appendLine(coreui.DiffLineDel, oldLines[i]) {
+			break
+		}
+	}
+	for i := prefix; i < newEnd; i++ {
+		if !appendLine(coreui.DiffLineAdd, newLines[i]) {
+			break
+		}
+	}
+	for i := oldEnd; i < suffixOldEnd; i++ {
+		if !appendLine(coreui.DiffLineContext, oldLines[i]) {
+			break
+		}
+	}
+	if totalLines > maxDiffLinesPerFile {
+		omitted := totalLines - len(lines)
+		lines = append(lines, coreui.DiffLine{
+			Kind: coreui.DiffLineContext,
+			Text: fmt.Sprintf("... %d more diff lines omitted", omitted),
+		})
 	}
 	return coreui.DiffHunk{Header: header, Lines: lines}
+}
+
+func simpleLineDiffHunk(header, before, after string) coreui.DiffHunk {
+	if before == after {
+		return coreui.DiffHunk{Header: header}
+	}
+	oldLines := splitDiffLines(before)
+	newLines := splitDiffLines(after)
+
+	prefix := 0
+	for prefix < len(oldLines) && prefix < len(newLines) && oldLines[prefix] == newLines[prefix] {
+		prefix++
+	}
+	oldEnd := len(oldLines)
+	newEnd := len(newLines)
+	for oldEnd > prefix && newEnd > prefix && oldLines[oldEnd-1] == newLines[newEnd-1] {
+		oldEnd--
+		newEnd--
+	}
+
+	midOld := oldLines[prefix:oldEnd]
+	midNew := newLines[prefix:newEnd]
+	if len(midOld) == 0 && len(midNew) == 0 {
+		return coreui.DiffHunk{Header: header}
+	}
+
+	var midDiff []coreui.DiffLine
+	switch {
+	case len(midOld) == 0:
+		midDiff = make([]coreui.DiffLine, len(midNew))
+		for i, s := range midNew {
+			midDiff[i] = coreui.DiffLine{Kind: coreui.DiffLineAdd, Text: s}
+		}
+	case len(midNew) == 0:
+		midDiff = make([]coreui.DiffLine, len(midOld))
+		for i, s := range midOld {
+			midDiff[i] = coreui.DiffLine{Kind: coreui.DiffLineDel, Text: s}
+		}
+	default:
+		var ok bool
+		midDiff, ok = myersDiff(midOld, midNew)
+		if !ok {
+			return boundedFallbackDiffHunk(header, oldLines, newLines, prefix, oldEnd, newEnd)
+		}
+	}
+
+	prefixStart := max(0, prefix-diffContextLines)
+	suffixOldEnd := min(len(oldLines), oldEnd+diffContextLines)
+
+	ops := make([]diffOp, 0, (prefix-prefixStart)+len(midDiff)+(suffixOldEnd-oldEnd))
+	oldPos := prefixStart
+	newPos := prefixStart
+	for i := prefixStart; i < prefix; i++ {
+		oldPos++
+		newPos++
+		ops = append(ops, diffOp{
+			kind:      coreui.DiffLineContext,
+			text:      oldLines[i],
+			oldN:      oldPos,
+			newN:      newPos,
+			oldBefore: oldPos - 1,
+			newBefore: newPos - 1,
+		})
+	}
+	for _, dl := range midDiff {
+		switch dl.Kind {
+		case coreui.DiffLineContext:
+			oldPos++
+			newPos++
+			ops = append(ops, diffOp{
+				kind:      dl.Kind,
+				text:      dl.Text,
+				oldN:      oldPos,
+				newN:      newPos,
+				oldBefore: oldPos - 1,
+				newBefore: newPos - 1,
+			})
+		case coreui.DiffLineDel:
+			oldPos++
+			ops = append(ops, diffOp{
+				kind:      dl.Kind,
+				text:      dl.Text,
+				oldN:      oldPos,
+				oldBefore: oldPos - 1,
+				newBefore: newPos,
+			})
+		case coreui.DiffLineAdd:
+			newPos++
+			ops = append(ops, diffOp{
+				kind:      dl.Kind,
+				text:      dl.Text,
+				newN:      newPos,
+				oldBefore: oldPos,
+				newBefore: newPos - 1,
+			})
+		}
+	}
+	for i := oldEnd; i < suffixOldEnd; i++ {
+		oldPos++
+		newPos++
+		ops = append(ops, diffOp{
+			kind:      coreui.DiffLineContext,
+			text:      oldLines[i],
+			oldN:      oldPos,
+			newN:      newPos,
+			oldBefore: oldPos - 1,
+			newBefore: newPos - 1,
+		})
+	}
+
+	type hunkSpan struct{ start, end int }
+	var spans []hunkSpan
+	for i, op := range ops {
+		if op.kind == coreui.DiffLineContext {
+			continue
+		}
+		s := max(0, i-diffContextLines)
+		e := min(len(ops), i+1+diffContextLines)
+		if len(spans) > 0 && s <= spans[len(spans)-1].end {
+			spans[len(spans)-1].end = e
+		} else {
+			spans = append(spans, hunkSpan{start: s, end: e})
+		}
+	}
+	if len(spans) == 0 {
+		return coreui.DiffHunk{Header: header}
+	}
+
+	var lines []coreui.DiffLine
+	for _, sp := range spans {
+		oldStart, oldCount := 0, 0
+		newStart, newCount := 0, 0
+		for _, op := range ops[sp.start:sp.end] {
+			if op.kind != coreui.DiffLineAdd {
+				if oldCount == 0 {
+					oldStart = op.oldN
+				}
+				oldCount++
+			}
+			if op.kind != coreui.DiffLineDel {
+				if newCount == 0 {
+					newStart = op.newN
+				}
+				newCount++
+			}
+		}
+		if oldCount == 0 {
+			oldStart = ops[sp.start].oldBefore
+		}
+		if newCount == 0 {
+			newStart = ops[sp.start].newBefore
+		}
+		lines = append(lines, coreui.DiffLine{
+			Kind: coreui.DiffLineContext,
+			Text: fmt.Sprintf("@@ -%d,%d +%d,%d @@", oldStart, oldCount, newStart, newCount),
+		})
+		for _, op := range ops[sp.start:sp.end] {
+			lines = append(lines, coreui.DiffLine{Kind: op.kind, Text: op.text})
+		}
+	}
+
+	if len(lines) > maxDiffLinesPerFile {
+		omitted := len(lines) - (maxDiffLinesPerFile - 1)
+		lines = append(lines[:maxDiffLinesPerFile-1], coreui.DiffLine{
+			Kind: coreui.DiffLineContext,
+			Text: fmt.Sprintf("... %d more diff lines omitted", omitted),
+		})
+	}
+	return coreui.DiffHunk{Header: header, Lines: lines}
+}
+
+// capDiffHunks bounds the total emitted DiffLine count across all file hunks
+// to maxTotal, appending a clear truncation notice when lines are omitted.
+func capDiffHunks(hunks []coreui.DiffHunk, maxTotal int) []coreui.DiffHunk {
+	if maxTotal <= 0 || len(hunks) == 0 {
+		return nil
+	}
+	var out []coreui.DiffHunk
+	used := 0
+	for i, h := range hunks {
+		if len(h.Lines) == 0 {
+			continue
+		}
+		if used+len(h.Lines) <= maxTotal {
+			out = append(out, h)
+			used += len(h.Lines)
+			continue
+		}
+		remaining := maxTotal - used
+		omitted := 0
+		for j := i + 1; j < len(hunks); j++ {
+			omitted += len(hunks[j].Lines)
+		}
+		if remaining >= 2 {
+			kept := make([]coreui.DiffLine, remaining)
+			copy(kept, h.Lines[:remaining-1])
+			omitted += len(h.Lines) - (remaining - 1)
+			kept[remaining-1] = coreui.DiffLine{
+				Kind: coreui.DiffLineContext,
+				Text: fmt.Sprintf("... %d more diff lines omitted", omitted),
+			}
+			out = append(out, coreui.DiffHunk{Header: h.Header, Lines: kept})
+		} else if remaining == 1 {
+			omitted += len(h.Lines)
+			out = append(out, coreui.DiffHunk{
+				Header: h.Header,
+				Lines: []coreui.DiffLine{{
+					Kind: coreui.DiffLineContext,
+					Text: fmt.Sprintf("... %d more diff lines omitted", omitted),
+				}},
+			})
+		} else if len(out) > 0 {
+			omitted += len(h.Lines) + 1
+			last := &out[len(out)-1]
+			cp := make([]coreui.DiffLine, len(last.Lines))
+			copy(cp, last.Lines)
+			cp[len(cp)-1] = coreui.DiffLine{
+				Kind: coreui.DiffLineContext,
+				Text: fmt.Sprintf("... %d more diff lines omitted", omitted),
+			}
+			last.Lines = cp
+		}
+		break
+	}
+	return out
+}
+
+func capPreviewLines(raw string, maxLines int) string {
+	if maxLines <= 0 || raw == "" {
+		return raw
+	}
+	trimmed := strings.TrimSuffix(raw, "\n")
+	lines := strings.Split(trimmed, "\n")
+	if len(lines) <= maxLines {
+		return raw
+	}
+	omitted := len(lines) - maxLines
+	kept := make([]string, maxLines+1)
+	copy(kept, lines[:maxLines])
+	kept[maxLines] = fmt.Sprintf("... %d more lines", omitted)
+	return strings.Join(kept, "\n")
 }
 
 func (c *buildContext) buildHooksList(normPath string) coreui.Screen {
@@ -3140,22 +3520,26 @@ func (c *buildContext) buildHooksList(normPath string) coreui.Screen {
 				facts = append(facts, coreui.Fact{Key: "Change", Value: "New hook"})
 			}
 			var detailSections []coreui.Section
-			if len(hp.Diffs) > 0 {
+			cappedDiffs := capDiffHunks(hp.Diffs, maxTotalDiffLines)
+			if len(cappedDiffs) > 0 {
 				detailSections = append(detailSections, coreui.Section{
 					ID:    "hook-prop-diff-" + p.ID,
 					Title: "Changes against live hook",
-					Diff:  hp.Diffs,
+					Diff:  cappedDiffs,
 				})
 			}
 			if len(hp.Files) > 0 {
 				codeBlocks := make([]string, 0, len(hp.Files))
 				for _, f := range hp.Files {
-					codeBlocks = append(codeBlocks, fmt.Sprintf("**`%s`**\n\n```\n%s\n```", f.Path, string(f.Data)))
+					preview := capPreviewLines(string(f.Data), maxPreviewLinesPerFile)
+					codeBlocks = append(codeBlocks, fmt.Sprintf("**`%s`**\n\n```\n%s\n```", f.Path, preview))
 				}
 				detailSections = append(detailSections, coreui.Section{
-					ID:       "hook-prop-code-" + p.ID,
-					Title:    "Proposed files",
-					Markdown: coreui.ParseMarkdown(strings.Join(codeBlocks, "\n\n")),
+					ID:          "hook-prop-code-" + p.ID,
+					Title:       "Proposed files",
+					Markdown:    coreui.ParseMarkdown(strings.Join(codeBlocks, "\n\n")),
+					Collapsible: true,
+					Collapsed:   hp.IsEdit && len(cappedDiffs) > 0,
 				})
 			}
 			var acts []coreui.Action
