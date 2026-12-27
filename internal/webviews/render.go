@@ -436,6 +436,7 @@ func templateFuncs() template.FuncMap {
 		},
 		"route":                Route,
 		"hubURL":               HubURL,
+		"iconAllAgents":        func() template.HTML { return IconAllAgents },
 		"safeArtifactHref":     SafeArtifactHref,
 		"safeArtifactFrameSrc": SafeArtifactFrameSrc,
 		"skillFilesWithBase": func(base string, f SkillFilesView) SkillFilesView {

@@ -456,9 +456,45 @@ func (c *buildContext) skillUseForm(sk catalog.Skill, backRoute string) *coreui.
 	}
 }
 
-func (c *buildContext) skillAgentSwitchRows(sk catalog.Skill, backRoute string) (bool, []coreui.ListRow) {
+func harnessChipIcon(k kernel.HarnessKind) string {
+	switch k {
+	case kernel.HarnessClaudeCode:
+		return "claude"
+	case kernel.HarnessClaudeDesktop:
+		return "claude-desktop"
+	case kernel.HarnessCodex:
+		return "codex"
+	case kernel.HarnessOpenCode:
+		return "opencode"
+	case kernel.HarnessPi:
+		return "pi"
+	case kernel.HarnessAntigravity:
+		return "antigravity"
+	case kernel.HarnessAmp:
+		return "amp"
+	case kernel.HarnessMuse:
+		return "muse"
+	case kernel.HarnessGrok:
+		return "grok"
+	case kernel.HarnessCursor:
+		return "cursor"
+	case kernel.HarnessCopilot:
+		return "copilot"
+	case kernel.HarnessKiro:
+		return "kiro"
+	case kernel.HarnessT3:
+		return "t3"
+	case kernel.HarnessHerdr:
+		return "herdr"
+	default:
+		return "all-agents"
+	}
+}
+
+func (c *buildContext) skillAgentToggleChips(sk catalog.Skill, backRoute string) (bool, []coreui.ToggleChip) {
 	homeKey := sk.Home.Key()
 	nameStr := sk.Name.String()
+	key := homeKey + "/" + nameStr
 	rule := c.cat.Placements.Of(sk.Home, sk.Name)
 	offSet := make(map[kernel.HarnessKind]bool, len(rule.Off))
 	for _, k := range rule.Off {
@@ -466,38 +502,62 @@ func (c *buildContext) skillAgentSwitchRows(sk catalog.Skill, backRoute string) 
 	}
 	harnesses := skillHarnessesList()
 	allOn := true
-	rows := make([]coreui.ListRow, 0, len(harnesses))
+	for _, k := range harnesses {
+		if offSet[k] {
+			allOn = false
+			break
+		}
+	}
+	chips := make([]coreui.ToggleChip, 0, len(harnesses)+1)
+	var allAction *coreui.Action
+	if c.live {
+		nextAll := "1"
+		if allOn {
+			nextAll = "0"
+		}
+		allAction = &coreui.Action{
+			ID:                 "skill_agents",
+			Label:              "All Agents",
+			Kind:               coreui.ActionMutate,
+			Target:             key,
+			Payload:            map[string]string{"home": homeKey, "name": nameStr, "agent": "all", "on": nextAll, "back": backRoute},
+			RequiresEditUnlock: true,
+		}
+	}
+	chips = append(chips, coreui.ToggleChip{
+		ID:     "agent-" + homeKey + "-" + nameStr + "-all",
+		Icon:   "all-agents",
+		Label:  "All Agents",
+		Active: allOn,
+		Accent: true,
+		Action: allAction,
+	})
 	for _, k := range harnesses {
 		on := !offSet[k]
-		if !on {
-			allOn = false
-		}
 		nextOn := "1"
 		if on {
 			nextOn = "0"
 		}
-		var toggle *coreui.RowToggle
+		var act *coreui.Action
 		if c.live {
-			toggle = &coreui.RowToggle{
-				Checked: on,
-				Action: coreui.Action{
-					ID:                 "skill_agents",
-					Label:              k.DisplayName(),
-					Kind:               coreui.ActionMutate,
-					Target:             homeKey + "/" + nameStr,
-					Payload:            map[string]string{"home": homeKey, "name": nameStr, "agent": k.ID(), "on": nextOn, "back": backRoute},
-					RequiresEditUnlock: true,
-				},
+			act = &coreui.Action{
+				ID:                 "skill_agents",
+				Label:              k.DisplayName(),
+				Kind:               coreui.ActionMutate,
+				Target:             key,
+				Payload:            map[string]string{"home": homeKey, "name": nameStr, "agent": k.ID(), "on": nextOn, "back": backRoute},
+				RequiresEditUnlock: true,
 			}
 		}
-		rows = append(rows, coreui.ListRow{
+		chips = append(chips, coreui.ToggleChip{
 			ID:     "agent-" + homeKey + "-" + nameStr + "-" + k.ID(),
-			Title:  k.DisplayName(),
-			Toggle: toggle,
-			Muted:  !on,
+			Icon:   harnessChipIcon(k),
+			Label:  k.DisplayName(),
+			Active: on,
+			Action: act,
 		})
 	}
-	return allOn, rows
+	return allOn, chips
 }
 
 func (c *buildContext) buildSkillListRow(sk catalog.Skill, backRoute string) coreui.ListRow {
@@ -526,7 +586,7 @@ func (c *buildContext) buildSkillListRow(sk catalog.Skill, backRoute string) cor
 		badges = append(badges, coreui.Badge{Label: "Skipped", Tone: coreui.ToneNeutral})
 	}
 
-	allOn, agentRows := c.skillAgentSwitchRows(sk, backRoute)
+	allOn, agentChips := c.skillAgentToggleChips(sk, backRoute)
 	var rowToggle *coreui.RowToggle
 	if c.live {
 		nextAll := "1"
@@ -570,9 +630,9 @@ func (c *buildContext) buildSkillListRow(sk catalog.Skill, backRoute string) cor
 
 	detailSections := []coreui.Section{
 		{
-			ID:    "who-" + homeKey + "-" + nameStr,
-			Title: "Who gets it",
-			Rows:  agentRows,
+			ID:          "who-" + homeKey + "-" + nameStr,
+			Title:       "Who gets it",
+			ToggleChips: agentChips,
 		},
 	}
 	if c.live {
@@ -1374,39 +1434,16 @@ func (c *buildContext) buildSkillDetail(normPath string, sk catalog.Skill) coreu
 		Form:    dupForm,
 	})
 
-	allOn, agentRows := c.skillAgentSwitchRows(sk, normPath)
-	whoRows := make([]coreui.ListRow, 0, len(agentRows)+1)
-	if c.live {
-		nextAll := "1"
-		if allOn {
-			nextAll = "0"
-		}
-		whoRows = append(whoRows, coreui.ListRow{
-			ID:    "skill-all-agents",
-			Title: "All agents",
-			Toggle: &coreui.RowToggle{
-				Checked: allOn,
-				Action: coreui.Action{
-					ID:                 "skill_agents",
-					Label:              "All agents",
-					Kind:               coreui.ActionMutate,
-					Target:             key,
-					Payload:            map[string]string{"home": homeKey, "name": nameStr, "agent": "all", "on": nextAll, "back": normPath},
-					RequiresEditUnlock: true,
-				},
-			},
-		})
-	}
-	whoRows = append(whoRows, agentRows...)
+	_, agentChips := c.skillAgentToggleChips(sk, normPath)
 	var useForm *coreui.Form
 	if c.live {
 		useForm = c.skillUseForm(sk, normPath)
 	}
 	s.Aside = append(s.Aside, coreui.Section{
-		ID:    "skill-who-gets-it",
-		Title: "Who gets it",
-		Rows:  whoRows,
-		Form:  useForm,
+		ID:          "skill-who-gets-it",
+		Title:       "Who gets it",
+		ToggleChips: agentChips,
+		Form:        useForm,
 	})
 
 	machines := c.allMachineNames()
@@ -1606,9 +1643,9 @@ func instructionSizeInfo(text string) (label string, detail string, warn bool) {
 	return label, detail, warn
 }
 
-func (c *buildContext) instructionAgentSwitchRows(inst catalog.InstructionFile, scKey, backRoute string) []coreui.ListRow {
+func (c *buildContext) instructionAgentToggleChips(inst catalog.InstructionFile, scKey, backRoute string) []coreui.ToggleChip {
 	harnesses := skillHarnessesList()
-	rows := make([]coreui.ListRow, 0, len(harnesses))
+	chips := make([]coreui.ToggleChip, 0, len(harnesses))
 	for _, k := range harnesses {
 		var on bool
 		if inst.Scope.IsGlobal() {
@@ -1623,28 +1660,26 @@ func (c *buildContext) instructionAgentSwitchRows(inst catalog.InstructionFile, 
 		if on {
 			nextMode = "off"
 		}
-		var toggle *coreui.RowToggle
+		var act *coreui.Action
 		if c.live {
-			toggle = &coreui.RowToggle{
-				Checked: on,
-				Action: coreui.Action{
-					ID:                 "instruction_agents",
-					Label:              k.DisplayName(),
-					Kind:               coreui.ActionMutate,
-					Target:             scKey + "/" + inst.FileName,
-					Payload:            map[string]string{"scope": scKey, "file": inst.FileName, "agent": k.ID(), "mode": nextMode, "back": backRoute},
-					RequiresEditUnlock: true,
-				},
+			act = &coreui.Action{
+				ID:                 "instruction_agents",
+				Label:              k.DisplayName(),
+				Kind:               coreui.ActionMutate,
+				Target:             scKey + "/" + inst.FileName,
+				Payload:            map[string]string{"scope": scKey, "file": inst.FileName, "agent": k.ID(), "mode": nextMode, "back": backRoute},
+				RequiresEditUnlock: true,
 			}
 		}
-		rows = append(rows, coreui.ListRow{
+		chips = append(chips, coreui.ToggleChip{
 			ID:     "inst-agent-" + scKey + "-" + inst.FileName + "-" + k.ID(),
-			Title:  k.DisplayName(),
-			Toggle: toggle,
-			Muted:  !on,
+			Icon:   harnessChipIcon(k),
+			Label:  k.DisplayName(),
+			Active: on,
+			Action: act,
 		})
 	}
-	return rows
+	return chips
 }
 
 func (c *buildContext) claudeAgentsMDForm(backRoute string) *coreui.Form {
@@ -1692,7 +1727,7 @@ func (c *buildContext) buildInstructionListRow(inst catalog.InstructionFile, scK
 		badges = append(badges, coreui.Badge{Label: riskSummary(inst.Flags), Tone: coreui.ToneWarn})
 		statusTone = coreui.ToneWarn
 	}
-	agentRows := c.instructionAgentSwitchRows(inst, scKey, backRoute)
+	agentChips := c.instructionAgentToggleChips(inst, scKey, backRoute)
 	facts := []coreui.Fact{
 		{Key: "File", Value: inst.Path, Mono: true},
 		{Key: "Size", Value: sizeDetail, Mono: true},
@@ -1751,9 +1786,9 @@ func (c *buildContext) buildInstructionListRow(inst catalog.InstructionFile, scK
 		Details: &coreui.RowDetails{
 			Facts: facts,
 			Sections: []coreui.Section{{
-				ID:    "inst-who-" + scKey + "-" + inst.FileName,
-				Title: "Who reads it",
-				Rows:  agentRows,
+				ID:          "inst-who-" + scKey + "-" + inst.FileName,
+				Title:       "Who reads it",
+				ToggleChips: agentChips,
 			}},
 			Actions: detailActs,
 		},
@@ -2118,9 +2153,9 @@ func (c *buildContext) buildInstructionDetail(normPath string, inst catalog.Inst
 		},
 	})
 	s.Aside = append(s.Aside, coreui.Section{
-		ID:    "instruction-who-reads",
-		Title: "Who reads it",
-		Rows:  c.instructionAgentSwitchRows(inst, scKey, normPath),
+		ID:          "instruction-who-reads",
+		Title:       "Who reads it",
+		ToggleChips: c.instructionAgentToggleChips(inst, scKey, normPath),
 	})
 	if c.live && !inst.Scope.IsGlobal() && (inst.FileName == "AGENTS.md" || inst.FileName == "CLAUDE.md") {
 		s.Aside = append(s.Aside, coreui.Section{

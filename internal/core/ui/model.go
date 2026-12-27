@@ -135,6 +135,17 @@ type RowToggle struct {
 	Action  Action `json:"action"`
 }
 
+// ToggleChip is a compact clickable icon+label toggle pill (e.g. "All Agents"
+// and per-harness chips in "Who gets it" / "Who reads it").
+type ToggleChip struct {
+	ID     string  `json:"id"`
+	Icon   string  `json:"icon,omitempty"`
+	Label  string  `json:"label"`
+	Active bool    `json:"active"`
+	Accent bool    `json:"accent,omitempty"`
+	Action *Action `json:"action,omitempty"`
+}
+
 // RowSegmentOption is one option in a ListRow's inline segmented control.
 type RowSegmentOption struct {
 	Value  string `json:"value"`
@@ -275,6 +286,7 @@ type Section struct {
 	Tabs                 []Tab           `json:"tabs,omitempty"`
 	FormFirst            bool            `json:"form_first,omitempty"`
 	Tiles                []Tile          `json:"tiles,omitempty"`
+	ToggleChips          []ToggleChip    `json:"toggle_chips,omitempty"`
 	Rows                 []ListRow       `json:"rows,omitempty"`
 	Form                 *Form           `json:"form,omitempty"`
 	Markdown             []MarkdownBlock `json:"markdown,omitempty"`

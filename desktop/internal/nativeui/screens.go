@@ -1427,7 +1427,7 @@ func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, secKey st
 		collapsed = sr.sectionFolded[sec.ID]
 	}
 
-	hasOnlyRows := len(sec.Rows) > 0 && sec.Form == nil && len(sec.Markdown) == 0 && len(sec.Diff) == 0 && sec.Description == ""
+	hasOnlyRows := len(sec.Rows) > 0 && len(sec.ToggleChips) == 0 && sec.Form == nil && len(sec.Markdown) == 0 && len(sec.Diff) == 0 && sec.Description == ""
 	card := SectionCard{
 		Title:          sec.Title,
 		Count:          posCountStr(sec.Count),
@@ -1485,6 +1485,38 @@ func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, secKey st
 						return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 1)}
 					}))
 				}
+			}
+
+			// Compact wrapping toggle chip grid (e.g. "Who gets it" / "Who reads it").
+			if len(sec.ToggleChips) > 0 {
+				chipWidgets := make([]layout.Widget, 0, len(sec.ToggleChips))
+				for i, tc := range sec.ToggleChips {
+					chip := tc
+					var clk *widget.Clickable
+					if chip.Action != nil {
+						clk = sr.click("tchip:" + secKey + ":" + sec.ID + ":" + strconv.Itoa(i) + ":" + chip.ID)
+						if clk.Clicked(gtx) {
+							sr.dispatchAction(*chip.Action, cb)
+						}
+					}
+					chipWidgets = append(chipWidgets, func(gtx layout.Context) layout.Dimensions {
+						return ToggleChipWidget{
+							Icon:        chip.Icon,
+							Label:       chip.Label,
+							Active:      chip.Active,
+							Accent:      chip.Accent,
+							Interactive: chip.Action != nil,
+						}.Layout(gtx, th, clk)
+					})
+				}
+				body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					if card.NoPad {
+						return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return WrapRow(gtx, unit.Dp(6), unit.Dp(6), chipWidgets)
+						})
+					}
+					return WrapRow(gtx, unit.Dp(6), unit.Dp(6), chipWidgets)
+				}))
 			}
 
 			// Rows list with optional collapsible disclosure and PageLimit pagination.
@@ -1582,7 +1614,7 @@ func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, secKey st
 						}))
 					}
 				}
-			} else if sec.Form == nil && len(sec.Markdown) == 0 && len(sec.Diff) == 0 && sec.EmptyText != "" {
+			} else if len(sec.ToggleChips) == 0 && sec.Form == nil && len(sec.Markdown) == 0 && len(sec.Diff) == 0 && sec.EmptyText != "" {
 				emptyInset := layout.Inset{}
 				if card.NoPad {
 					emptyInset = layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12), Left: unit.Dp(14), Right: unit.Dp(14)}
