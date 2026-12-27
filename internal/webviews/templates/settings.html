@@ -165,6 +165,132 @@
       <button class="button-plain" type="submit">Sign out all</button>
     </form>
   </section>
+  <section class="section" id="recovery-codes">
+    <div class="section-head">
+      <h2>Recovery codes</h2>
+      <span class="count">{{.RecoveryCodes.Summary}}</span>
+    </div>
+    <div class="setting-row">
+      <span class="row-main">
+        <span class="row-name">One-time passkey recovery<span class="info-wrap"><button type="button" class="info-btn" aria-label="About recovery codes" aria-expanded="false" aria-controls="info-recovery-codes">i</button><span class="info-pop" role="tooltip" id="info-recovery-codes">Generate 6 printable one-time codes so you can add a replacement passkey if you lose all of your devices. Codes are shown once and stored only as salted SHA-256 hashes. A recovery code never signs you in directly.</span></span></span>
+        <span class="row-desc">{{if .RecoveryCodes.Configured}}{{.RecoveryCodes.Summary}} · Store your printed sheet somewhere safe offline.{{else}}Not set up yet · Generate 6 one-time codes in case you lose access to all of your passkeys.{{end}}</span>
+      </span>
+      <span class="row-actions">
+        <form method="post" action="/auth/recovery/generate" class="inline-form" data-confirm="recovery_generate">
+          <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+          <input type="hidden" name="grant" value="">
+          <button class="button-plain button-small" type="submit">{{if .RecoveryCodes.Configured}}Rotate recovery codes{{else}}Generate recovery codes{{end}}</button>
+          <p class="marginalia warn-note" data-error hidden role="alert"></p>
+        </form>
+        {{if .RecoveryCodes.Configured}}
+        <form method="post" action="/auth/recovery/revoke" class="inline-form" data-confirm="recovery_revoke">
+          <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+          <input type="hidden" name="grant" value="">
+          <button class="button-plain button-small warn-btn" type="submit">Revoke codes</button>
+          <p class="marginalia warn-note" data-error hidden role="alert"></p>
+        </form>
+        {{end}}
+      </span>
+    </div>
+  </section>
+  <section class="section" id="tunnel">
+    <div class="section-head">
+      <h2>Remote access</h2>
+      {{if .RemoteAccess.PasskeyOnly}}
+      <span class="count sync-pill"><span class="led {{.RemoteAccess.StateLED}}" aria-hidden="true"></span>{{.RemoteAccess.StateWord}}</span>
+      {{else}}
+      <span class="count sync-pill"><span class="led live" aria-hidden="true"></span>Tailscale</span>
+      {{end}}
+    </div>
+    {{if not .RemoteAccess.PasskeyOnly}}
+    <div class="setting-row">
+      <span class="led live" aria-hidden="true"></span>
+      <span class="row-main">
+        <span class="row-name">Connected via Tailscale</span>
+        <span class="row-desc">This hub is reached privately over your tailnet. Outbound tunnels are only used in standalone passkey mode.</span>
+      </span>
+    </div>
+    {{else}}
+    <div class="setting-row">
+      <span class="led {{.RemoteAccess.StateLED}}" aria-hidden="true"></span>
+      <span class="row-main">
+        <span class="row-name">{{.RemoteAccess.StateWord}}<span class="info-wrap"><button type="button" class="info-btn" aria-label="About remote access" aria-expanded="false" aria-controls="info-remote-access">i</button><span class="info-pop" role="tooltip" id="info-remote-access">Connect this standalone hub to a stable HTTPS hostname using a Cloudflare Named Tunnel or your own self-hosted Mixtape Relay. Tunnel tokens are write-only and never echoed back.</span></span></span>
+        <span class="row-desc{{if .RemoteAccess.PublicURL}} mono wrap{{end}}">{{if .RemoteAccess.PublicURL}}{{.RemoteAccess.PublicURL}}{{else}}Local only — configure a stable HTTPS tunnel to reach this hub from other devices.{{end}}</span>
+      </span>
+      <span class="row-actions">
+        {{if .RemoteAccess.CanPairHTTPS}}
+        <form method="post" action="/machines/pair-code" class="inline-form">
+          <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+          <button class="button-plain button-small" type="submit">Pair iOS / Desktop</button>
+        </form>
+        {{end}}
+        {{if or .RemoteAccess.Enabled (and (ne .RemoteAccess.State "") (ne .RemoteAccess.State "stopped"))}}
+        <form method="post" action="/settings/tunnel/disconnect" class="inline-form">
+          <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+          <button class="button-plain button-small warn-btn" type="submit">Disconnect</button>
+        </form>
+        {{end}}
+      </span>
+    </div>
+    {{if .RemoteAccess.LastError}}
+    <p class="marginalia warn-note" role="alert">{{.RemoteAccess.LastError}}</p>
+    {{end}}
+    {{if not .RemoteAccess.CloudflaredFound}}
+    <div class="hub-update-advanced">
+      <details class="cli-disclosure">
+        <summary>cloudflared not found · Install guidance</summary>
+        <span class="cli-disclosure-body">Install <code class="mono">cloudflared</code> for Cloudflare Named Tunnels (macOS: <code class="mono">brew install cloudflared</code>; Linux: Cloudflare package repo or releases), or choose <strong>Self-hosted Mixtape Relay</strong> below.</span>
+      </details>
+    </div>
+    {{end}}
+    <form method="post" action="/settings/tunnel" class="art-sheet art-public-form" data-confirm="tunnel_config">
+      <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+      <input type="hidden" name="grant" value="">
+      <div class="art-row">
+        <label class="field">
+          <span class="row-name">Provider</span>
+          <select class="select" name="provider">
+            <option value="cloudflared"{{if ne .RemoteAccess.Provider "relay"}} selected{{end}}>Cloudflare Named Tunnel</option>
+            <option value="relay"{{if eq .RemoteAccess.Provider "relay"}} selected{{end}}>Self-hosted Mixtape Relay</option>
+          </select>
+        </label>
+        <label class="field grow">
+          <span class="row-name">Public HTTPS URL</span>
+          <input class="search mono" name="public_url" value="{{.RemoteAccess.PublicURL}}" placeholder="https://hub.example.com" required autocomplete="off" autocapitalize="off" spellcheck="false">
+        </label>
+      </div>
+      <div class="art-row">
+        <label class="field grow">
+          <span class="row-name">Relay URL (self-hosted relay)</span>
+          <input class="search mono" name="relay_url" value="{{.RemoteAccess.RelayURL}}" placeholder="https://relay.example.com" autocomplete="off" autocapitalize="off" spellcheck="false">
+        </label>
+        <label class="field">
+          <span class="row-name">Subdomain (self-hosted relay)</span>
+          <input class="search mono" name="subdomain" value="{{.RemoteAccess.Subdomain}}" placeholder="alice" autocomplete="off" autocapitalize="off" spellcheck="false">
+        </label>
+      </div>
+      <div class="art-row">
+        <label class="field grow">
+          <span class="row-name">Tunnel token (write-only)</span>
+          <input class="search mono" type="password" name="token" value="" placeholder="{{if .RemoteAccess.HasToken}}Leave blank to keep existing token{{else}}Paste tunnel token{{end}}" autocomplete="off" autocapitalize="off" spellcheck="false">
+        </label>
+      </div>
+      <div class="art-actions">
+        <button class="button-ink button-small" type="submit">{{if .RemoteAccess.Enabled}}Update tunnel{{else}}Enable tunnel{{end}}</button>
+      </div>
+      <p class="marginalia warn-note" data-error hidden role="alert"></p>
+    </form>
+    <div class="hub-update-advanced">
+      <details class="cli-disclosure">
+        <summary>Advanced / CLI</summary>
+        <span class="cli-disclosure-body">
+          <code class="mono">mxtp hub init --public-url https://hub.example.com --tunnel-cloudflare-token-file ~/.config/mixtape/tunnel.token</code>
+          <button class="button-plain button-sm copy-btn" type="button" data-copy="mxtp hub init --public-url https://hub.example.com --tunnel-cloudflare-token-file ~/.config/mixtape/tunnel.token">Copy</button>
+        </span>
+      </details>
+    </div>
+    {{end}}
+  </section>
   <section class="section" id="cli-tokens">
     <div class="section-head"><span class="num" aria-hidden="true">III</span><h2>CLI tokens</h2><span class="count">{{len .Tokens}}</span></div>
     {{with .NewToken}}

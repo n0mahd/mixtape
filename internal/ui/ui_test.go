@@ -2380,3 +2380,84 @@ func TestSettingsDreamingControlsFirstAndCollapsiblePastDreams(t *testing.T) {
 		t.Fatalf("dreaming run subtitle still contains raw markdown: %q", gotSub)
 	}
 }
+
+type uiTestTunnelManager struct {
+	st hubapi.TunnelStatus
+}
+
+func (m *uiTestTunnelManager) Status() hubapi.TunnelStatus { return m.st }
+func (m *uiTestTunnelManager) Apply(_ context.Context, _ hubapi.TunnelApplyRequest, tokenBytes []byte) (hubapi.TunnelApplyResult, error) {
+	clear(tokenBytes)
+	return hubapi.TunnelApplyResult{Status: m.st}, nil
+}
+func (m *uiTestTunnelManager) Disconnect(_ context.Context) error { return nil }
+
+func TestBuildSettingsRemoteAccessAndRecovery(t *testing.T) {
+	root := t.TempDir()
+	knowledge := filepath.Join(root, "Knowledge")
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(knowledge, 0o700); err != nil {
+		t.Fatalf("mkdir knowledge: %v", err)
+	}
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatalf("mkdir state: %v", err)
+	}
+	wr, err := hubapi.OpenWriter("https://hub.example.test", stateDir, 30*time.Minute)
+	if err != nil {
+		t.Fatalf("OpenWriter: %v", err)
+	}
+	st := hubapi.NewState(store.Sources{Home: root, Knowledge: knowledge}, "test-hub", []string{"workstation"}, wr)
+	t.Cleanup(st.Close)
+
+	st.PasskeyOnly = true
+	st.WithTunnelManager(&uiTestTunnelManager{
+		st: hubapi.TunnelStatus{
+			Enabled:          true,
+			Provider:         "relay",
+			State:            "reconnecting",
+			PublicURL:        "https://hub.example.test",
+			RelayURL:         "https://relay.example.test",
+			Subdomain:        "alice",
+			HasToken:         true,
+			CloudflaredFound: true,
+		},
+	})
+	codes, err := signer.GenerateRecoveryCodes(stateDir)
+	if err != nil {
+		t.Fatalf("GenerateRecoveryCodes: %v", err)
+	}
+	defer signer.WipeRecoveryCodes(codes)
+
+	signedIn := coreui.AuthState{SignedIn: true, SyncState: coreui.SyncSynced, SyncLabel: "Synced"}
+	scr, err := ui.BuildHubScreen(ui.HubSource{
+		State:    st,
+		Snapshot: &hubapi.Snapshot{Catalog: sampleCatalog()},
+		Auth:     &signedIn,
+		NowUnix:  time.Now().Unix(),
+	}, "/settings", "")
+	if err != nil {
+		t.Fatalf("BuildHubScreen /settings: %v", err)
+	}
+
+	var tunnelSec, recSec *coreui.Section
+	for i := range scr.Sections {
+		switch scr.Sections[i].ID {
+		case "tunnel":
+			tunnelSec = &scr.Sections[i]
+		case "recovery-codes":
+			recSec = &scr.Sections[i]
+		}
+	}
+	if tunnelSec == nil || tunnelSec.Form == nil {
+		t.Fatalf("missing tunnel section/form: %+v", tunnelSec)
+	}
+	if tunnelSec.Description != "Reconnecting" {
+		t.Fatalf("tunnel Description = %q, want Reconnecting", tunnelSec.Description)
+	}
+	if tunnelSec.Form.Action.ID != "tunnel_apply" {
+		t.Fatalf("tunnel form action = %q, want tunnel_apply", tunnelSec.Form.Action.ID)
+	}
+	if recSec == nil || recSec.Description != "6 of 6 codes remaining" {
+		t.Fatalf("recovery-codes section = %+v, want 6 of 6 codes remaining", recSec)
+	}
+}

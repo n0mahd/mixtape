@@ -25,6 +25,7 @@ import (
 	coreui "github.com/n0mahd/mixtape/internal/core/ui"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/safefs"
+	"github.com/n0mahd/mixtape/internal/signer"
 	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/ui"
 	"github.com/n0mahd/mixtape/internal/webauth"
@@ -254,6 +255,13 @@ func (s *Server) handleAPIAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 4b. 1-click tunnel disconnect requires signed-in session + CSRF only
+	// (NO passkey tap required so the owner can cut external exposure immediately).
+	if req.Action == "tunnel_disconnect" {
+		s.uiTunnelDisconnect(w, r, sessKey)
+		return
+	}
+
 	// 5. All other mutations enforce the shared passkey gate policy (always
 	// requiring UseGrant for fresh-tap actions, and allowing either an active
 	// verification window or single-use grant otherwise).
@@ -375,6 +383,12 @@ func (s *Server) uiConfirmActionFor(req uiActionRequest) string {
 		return webauth.ConfirmUnlockEdit
 	case "cli_token_create":
 		return webauth.ConfirmCreateToken
+	case "tunnel_apply":
+		return webauth.ConfirmTunnelConfig
+	case "recovery_generate":
+		return webauth.ConfirmRecoveryGenerate
+	case "recovery_revoke":
+		return webauth.ConfirmRecoveryRevoke
 	default:
 		return webauth.ConfirmUnlockEdit
 	}
@@ -736,6 +750,12 @@ func (s *Server) dispatchUnlockedUIAction(w http.ResponseWriter, r *http.Request
 		s.uiCLITokenCreate(w, sessKey, req)
 	case "cli_token_revoke":
 		s.uiCLITokenRevoke(w, sessKey, req)
+	case "tunnel_apply":
+		s.uiTunnelApply(w, r, sessKey, req)
+	case "recovery_generate":
+		s.uiRecoveryGenerate(w, sessKey)
+	case "recovery_revoke":
+		s.uiRecoveryRevoke(w, sessKey)
 	case "connected_app_revoke":
 		s.uiConnectedAppRevoke(w, sessKey, req)
 	case "artifacts_public_save":
@@ -3121,6 +3141,123 @@ func (s *Server) uiArtifactsPublicSave(w http.ResponseWriter, r *http.Request, s
 		return
 	}
 	s.uiOK(w, sessKey, "Artifacts public listener updated.", "/settings", nil)
+}
+
+func (s *Server) uiTunnelApply(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
+	if s.state == nil || s.state.Tunnel == nil {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "Outbound tunnel management is unavailable in this mode.",
+		})
+		return
+	}
+	var tokenBytes []byte
+	if rawTok, ok := req.Payload["token"]; ok && len(rawTok) > 0 {
+		dec, err := decodeJSONStringBytes(rawTok)
+		if err != nil {
+			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{
+				"error": err.Error(),
+			})
+			return
+		}
+		tokenBytes = dec
+	}
+	defer func() { clear(tokenBytes) }()
+
+	applyReq := hubapi.TunnelApplyRequest{
+		Provider:  strings.TrimSpace(payloadString(req.Payload, "provider")),
+		PublicURL: strings.TrimSpace(payloadString(req.Payload, "public_url")),
+		RelayURL:  strings.TrimSpace(payloadString(req.Payload, "relay_url")),
+		Subdomain: strings.TrimSpace(payloadString(req.Payload, "subdomain")),
+	}
+	clearOldCookie := s.state.Writer.Auth.ClearCookieHeader()
+	res, err := s.state.Tunnel.Apply(r.Context(), applyReq, tokenBytes)
+	if err != nil {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{
+			"error": err.Error(),
+		})
+		return
+	}
+	if s.htmlCache != nil {
+		s.htmlCache.clear()
+	}
+	if res.Migrated {
+		w.Header().Set("Set-Cookie", clearOldCookie)
+	}
+	data := map[string]any{
+		"migrated":        res.Migrated,
+		"previous_origin": res.PreviousOrigin,
+		"new_origin":      res.NewOrigin,
+		"status":          res.Status,
+	}
+	if res.SetupLink != "" {
+		data["setup_link"] = res.SetupLink
+	}
+	s.uiOK(w, sessKey, "Remote access tunnel updated.", "/settings#tunnel", data)
+}
+
+func (s *Server) uiTunnelDisconnect(w http.ResponseWriter, r *http.Request, sessKey string) {
+	if s.state == nil || s.state.Tunnel == nil {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{
+			"error": "Outbound tunnel management is unavailable in this mode.",
+		})
+		return
+	}
+	if err := s.state.Tunnel.Disconnect(r.Context()); err != nil {
+		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{
+			"error": err.Error(),
+		})
+		return
+	}
+	if s.htmlCache != nil {
+		s.htmlCache.clear()
+	}
+	s.uiOK(w, sessKey, "Remote access tunnel disconnected.", "/settings#tunnel", map[string]any{
+		"status": s.state.TunnelStatus(),
+	})
+}
+
+func (s *Server) uiRecoveryGenerate(w http.ResponseWriter, sessKey string) {
+	codes, err := signer.GenerateRecoveryCodes(s.state.Writer.StateDir)
+	if err != nil {
+		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{
+			"error": "Couldn't generate recovery codes.",
+		})
+		return
+	}
+	defer signer.WipeRecoveryCodes(codes)
+
+	codeStrs := make([]string, len(codes))
+	for i, c := range codes {
+		codeStrs[i] = string(c)
+	}
+	if s.state.UIEvents != nil {
+		s.state.UIEvents.Bump()
+	}
+	if s.htmlCache != nil {
+		s.htmlCache.clear()
+	}
+	// One-shot recovery codes returned strictly over no-store, no-compress JSON.
+	s.uiOK(w, sessKey, "Recovery codes generated (shown once).", "/settings#recovery-codes", map[string]any{
+		"codes":     codeStrs,
+		"remaining": len(codeStrs),
+		"total":     len(codeStrs),
+	})
+}
+
+func (s *Server) uiRecoveryRevoke(w http.ResponseWriter, sessKey string) {
+	if err := signer.RevokeAllRecoveryCodes(s.state.Writer.StateDir); err != nil {
+		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{
+			"error": "Couldn't revoke recovery codes.",
+		})
+		return
+	}
+	if s.state.UIEvents != nil {
+		s.state.UIEvents.Bump()
+	}
+	if s.htmlCache != nil {
+		s.htmlCache.clear()
+	}
+	s.uiOK(w, sessKey, "Recovery codes revoked.", "/settings#recovery-codes", nil)
 }
 
 func nowUnixSigned() int64 {

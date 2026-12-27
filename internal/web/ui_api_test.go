@@ -27,6 +27,8 @@ import (
 	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/git"
 	"github.com/n0mahd/mixtape/internal/hubapi"
+	"github.com/n0mahd/mixtape/internal/relay"
+	"github.com/n0mahd/mixtape/internal/signer"
 	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/web"
 	"github.com/n0mahd/mixtape/internal/webauth"
@@ -2047,5 +2049,149 @@ func TestT194dOpsPasskeyAndAtomicConfirmApplyParity(t *testing.T) {
 	}
 	if env.state.UIEvents.Current() <= genBefore {
 		t.Fatalf("expected UIEvents bumped on settings_save")
+	}
+}
+
+func TestUIAPITunnelAndRecoveryActions(t *testing.T) {
+	env := newTestHub(t)
+	env.state.PasskeyOnly = true
+	stub := &stubTunnelManager{
+		status: hubapi.TunnelStatus{
+			State: string(relay.TunnelStateStopped),
+		},
+	}
+	env.state.WithTunnelManager(stub)
+	env.enrolAndSignIn()
+
+	sessKey, ok := env.state.Writer.Auth.SessionKey(http.Header{"Cookie": []string{env.cookie}})
+	if !ok {
+		t.Fatal("missing signed-in session key")
+	}
+	// Even with an active edit-unlock verification window, fresh-tap actions MUST still reject without a grant.
+	env.state.Writer.Auth.MarkVerified(sessKey)
+
+	const testTok = "ui-api-tunnel-synthetic-value-987654" //nolint:gosec // synthetic test token
+
+	// 1. tunnel_apply without grant -> 403 passkey_required (fresh_tap=true, ConfirmTunnelConfig).
+	code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"tunnel_apply","payload":{"provider":"cloudflared","public_url":"https://hub.example.test","token":"`+testTok+`"}}`, true, true)
+	if code != http.StatusForbidden {
+		t.Fatalf("tunnel_apply without grant = %d, want 403 (%s)", code, raw)
+	}
+	var pkErr struct {
+		Error    string `json:"error"`
+		Action   string `json:"action"`
+		FreshTap bool   `json:"fresh_tap"`
+	}
+	if err := json.Unmarshal(raw, &pkErr); err != nil || pkErr.Error != "passkey_required" || pkErr.Action != webauth.ConfirmTunnelConfig || !pkErr.FreshTap {
+		t.Fatalf("tunnel_apply passkey error = %+v (raw=%s)", pkErr, raw)
+	}
+	if strings.Contains(string(raw), testTok) {
+		t.Fatalf("tunnel_apply 403 leaked raw token")
+	}
+
+	// 2. tunnel_apply with valid fresh-tap grant -> 200, no-store, no-compress, zero token echo.
+	tunGrant := env.state.Writer.Auth.Grant(sessKey, webauth.ConfirmTunnelConfig).Expose()
+	code2, hdr2, raw2 := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"tunnel_apply","grant":"`+tunGrant+`","payload":{"provider":"cloudflared","public_url":"https://hub.example.test","token":"`+testTok+`"}}`, true, true)
+	if code2 != http.StatusOK {
+		t.Fatalf("tunnel_apply with grant = %d, want 200 (%s)", code2, raw2)
+	}
+	if cc := hdr2.Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Fatalf("tunnel_apply Cache-Control = %q, want no-store", cc)
+	}
+	if ce := hdr2.Get("Content-Encoding"); ce != "" {
+		t.Fatalf("tunnel_apply Content-Encoding = %q, want empty", ce)
+	}
+	if strings.Contains(string(raw2), testTok) {
+		t.Fatalf("tunnel_apply 200 leaked raw token: %s", raw2)
+	}
+	if stub.applyCalls != 1 || stub.lastTokenLen != len(testTok) {
+		t.Fatalf("stub applyCalls=%d lastTokenLen=%d, want 1 and %d", stub.applyCalls, stub.lastTokenLen, len(testTok))
+	}
+
+	// 3. tunnel_disconnect succeeds with NO passkey (even after LockVerification and with no grant!).
+	env.state.Writer.Auth.LockVerification()
+	code3, _, raw3 := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"tunnel_disconnect"}`, true, true)
+	if code3 != http.StatusOK {
+		t.Fatalf("tunnel_disconnect without passkey = %d, want 200 (%s)", code3, raw3)
+	}
+	if stub.disconnectCalls != 1 {
+		t.Fatalf("stub disconnectCalls = %d, want 1", stub.disconnectCalls)
+	}
+
+	// Re-verify session window to prove recovery actions still require fresh-tap grants.
+	env.state.Writer.Auth.MarkVerified(sessKey)
+
+	// 4. recovery_generate without grant -> 403 passkey_required (fresh_tap=true, ConfirmRecoveryGenerate).
+	code4, _, raw4 := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"recovery_generate"}`, true, true)
+	if code4 != http.StatusForbidden {
+		t.Fatalf("recovery_generate without grant = %d, want 403 (%s)", code4, raw4)
+	}
+	pkErr = struct {
+		Error    string `json:"error"`
+		Action   string `json:"action"`
+		FreshTap bool   `json:"fresh_tap"`
+	}{}
+	if err := json.Unmarshal(raw4, &pkErr); err != nil || pkErr.Error != "passkey_required" || pkErr.Action != webauth.ConfirmRecoveryGenerate || !pkErr.FreshTap {
+		t.Fatalf("recovery_generate passkey error = %+v (raw=%s)", pkErr, raw4)
+	}
+
+	// 5. recovery_generate with fresh-tap grant -> 200, no-store, no-compress, returns 6 one-time codes.
+	genGrant := env.state.Writer.Auth.Grant(sessKey, webauth.ConfirmRecoveryGenerate).Expose()
+	code5, hdr5, raw5 := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"recovery_generate","grant":"`+genGrant+`"}`, true, true)
+	if code5 != http.StatusOK {
+		t.Fatalf("recovery_generate with grant = %d, want 200 (%s)", code5, raw5)
+	}
+	if cc := hdr5.Get("Cache-Control"); !strings.Contains(cc, "no-store") {
+		t.Fatalf("recovery_generate Cache-Control = %q, want no-store", cc)
+	}
+	if ce := hdr5.Get("Content-Encoding"); ce != "" {
+		t.Fatalf("recovery_generate Content-Encoding = %q, want empty", ce)
+	}
+	var genResp struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			Codes     []string `json:"codes"`
+			Remaining int      `json:"remaining"`
+			Total     int      `json:"total"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw5, &genResp); err != nil || !genResp.OK || len(genResp.Data.Codes) != 6 || genResp.Data.Remaining != 6 {
+		t.Fatalf("recovery_generate response = %+v (raw=%s)", genResp, raw5)
+	}
+	st, err := signer.RecoveryCodeStatus(env.stateDir)
+	if err != nil || !st.Configured || st.Remaining != 6 {
+		t.Fatalf("RecoveryCodeStatus after generate = (%+v, %v), want 6/6", st, err)
+	}
+
+	// 6. recovery_revoke without grant -> 403 passkey_required (fresh_tap=true, ConfirmRecoveryRevoke).
+	code6, _, raw6 := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"recovery_revoke"}`, true, true)
+	if code6 != http.StatusForbidden {
+		t.Fatalf("recovery_revoke without grant = %d, want 403 (%s)", code6, raw6)
+	}
+	pkErr = struct {
+		Error    string `json:"error"`
+		Action   string `json:"action"`
+		FreshTap bool   `json:"fresh_tap"`
+	}{}
+	if uErr := json.Unmarshal(raw6, &pkErr); uErr != nil || pkErr.Error != "passkey_required" || pkErr.Action != webauth.ConfirmRecoveryRevoke || !pkErr.FreshTap {
+		t.Fatalf("recovery_revoke passkey error = %+v (raw=%s)", pkErr, raw6)
+	}
+
+	// 7. recovery_revoke with fresh-tap grant -> 200 and clears status.
+	revGrant := env.state.Writer.Auth.Grant(sessKey, webauth.ConfirmRecoveryRevoke).Expose()
+	code7, _, raw7 := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"recovery_revoke","grant":"`+revGrant+`"}`, true, true)
+	if code7 != http.StatusOK {
+		t.Fatalf("recovery_revoke with grant = %d, want 200 (%s)", code7, raw7)
+	}
+	st2, err := signer.RecoveryCodeStatus(env.stateDir)
+	if err != nil || st2.Configured {
+		t.Fatalf("RecoveryCodeStatus after revoke = (%+v, %v), want unconfigured", st2, err)
 	}
 }

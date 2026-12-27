@@ -23,6 +23,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/board"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/hubapi"
+	"github.com/n0mahd/mixtape/internal/signer"
 	"github.com/n0mahd/mixtape/internal/webauth"
 	"github.com/n0mahd/mixtape/internal/webviews"
 )
@@ -608,8 +609,18 @@ func (s *Server) settingsCacheExtra(sessKey string) string {
 		if toks, err := wr.Tokens.List(); err == nil {
 			fmt.Fprintf(&b, "t=%d;", len(toks))
 		}
+		if recSt, rErr := signer.RecoveryCodeStatus(wr.StateDir); rErr == nil {
+			fmt.Fprintf(&b, "rc=%t:%d/%d;", recSt.Configured, recSt.Remaining, recSt.Total)
+		}
 		fmt.Fprintf(&b, "ca=%d;", len(wr.OAuth.ListConnectedApps()))
 		fmt.Fprintf(&b, "us=%d;", s.unsentChangeCount())
+	}
+	if s.state != nil {
+		tst := s.state.TunnelStatus()
+		fmt.Fprintf(&b, "po=%t;ts=%t:%s:%s:%s:%t:%t;", s.state.PasskeyOnly, tst.Enabled, tst.Provider, tst.State, tst.PublicURL, tst.HasToken, tst.CloudflaredFound)
+		if tst.LastError != "" {
+			b.WriteString("te=" + tst.LastError + ";")
+		}
 	}
 	if s.state != nil && s.state.HubUpdater != nil {
 		ust := s.state.HubUpdater.Status()

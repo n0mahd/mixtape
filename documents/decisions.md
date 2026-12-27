@@ -5507,3 +5507,31 @@ machine fault at all: a global skill whose only project has its own skill of tha
 - **Consequences.** Web Hub and native Pure-Go Desktop share one verified Tactile Studio
   token contract and declarative screen vocabulary, cannot drift visually, and present one
   unified editing model without split-mode `"View live on Hub"` confusion.
+
+## 00XX · 2026-12-27 · Self-hosted remote access tunnels & one-time passkey recovery codes
+
+- **Context.** Standalone `auth = "passkey"` Hubs need a zero-terminal way to connect to a
+  stable HTTPS address (for WebAuthn passkeys and iOS/Desktop pairing) and a safe way for
+  owners to recover access if they lose all passkey devices, without introducing any
+  Mixtape-hosted cloud service or weakening passkey security boundaries.
+- **Decision.**
+  - **100% self-hosted Remote access (no Mixtape-hosted relay):** Settings → Remote access
+    renders a calm `"Connected via Tailscale"` status row on Tailscale Hubs (zero tunnel
+    forms) and, on `auth = "passkey"` Hubs, supports strictly **Cloudflare Named Tunnel**
+    (`cloudflared`) and the user's own **Self-hosted Mixtape Relay** (`relay`).
+  - **Fresh-tap config, 1-click disconnect, write-only tokens:** Applying or updating tunnel
+    config (`POST /settings/tunnel` and `/api/ui/action` `tunnel_apply`) strictly requires a
+    fresh passkey tap (`ConfirmTunnelConfig`), reads tokens into wiped `[]byte` buffers, and
+    never echoes tokens back. Disconnecting (`POST /settings/tunnel/disconnect` and
+    `tunnel_disconnect`) requires signed-in session + CSRF only so external exposure can be
+    cut immediately.
+  - **Printable one-time recovery codes:** Settings → Recovery codes surfaces secret-free
+    counts from `signer.RecoveryCodeStatus(stateDir)` (`"6 of 6 codes remaining"` or
+    `"Not set up yet"`), gates Generate/Rotate (`ConfirmRecoveryGenerate`) and Revoke
+    (`ConfirmRecoveryRevoke`) behind fresh passkey taps across both Web Hub and
+    `/api/ui/action`, returns generated codes once with `Cache-Control: no-store` and
+    `NoCompress`, and redeems codes strictly to a single-use 15-minute `/setup/<token>` link.
+- **Consequences.** Web Hub and Mixtape Desktop share 1:1 Settings parity for both Remote
+  access and Recovery codes (enforced by `TestParitySettingsRemoteAccessAndRecovery` and
+  `TestUIAPITunnelAndRecoveryActions`), Mixtape stays strictly self-hosted, and owners have
+  both zero-terminal remote access and offline passkey recovery.
