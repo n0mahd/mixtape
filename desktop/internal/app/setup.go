@@ -30,6 +30,7 @@ const (
 	getShInstallCmd          = "curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/n0mahd/mixtape/main/deploy/get.sh | sh -s --"
 	maxHubConfigBytes int64  = 64 * 1024
 	maxPasskeysBytes  int64  = 512 * 1024
+	setupTokenHexLen         = 64
 )
 
 // LocalHubInfo is non-secret metadata parsed from ~/.config/mixtape/hub.toml.
@@ -533,7 +534,30 @@ func WritePrivateTokenFile(path string, token *SecretString) error {
 	return root.WriteAtomic(filepath.Base(path), payload, 0o600)
 }
 
-// FirstRunSetupPath runs `mxtp hub setup` and returns (origin, "/setup/<hex>").
+// ValidateFirstRunSetupURL strictly validates that origin is a canonical Hub origin
+// and setupPath is a same-origin /setup/<64-hex> passkey enrolment path.
+func ValidateFirstRunSetupURL(origin, setupPath string) (string, error) {
+	canonicalOrigin, err := policy.HubOrigin(origin)
+	if err != nil {
+		return "", fmt.Errorf("%w: invalid hub origin for setup link: %w", policy.ErrSecurity, err)
+	}
+	trimmedPath := strings.TrimSpace(setupPath)
+	tok, hasPrefix := strings.CutPrefix(trimmedPath, "/setup/")
+	if !hasPrefix || len(tok) != setupTokenHexLen || !isAllHex(tok) {
+		return "", fmt.Errorf("%w: invalid setup link path", policy.ErrSecurity)
+	}
+	rawURL := canonicalOrigin + "/setup/" + tok
+	u, err := url.Parse(rawURL)
+	if err != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("%w: malformed setup link URL", policy.ErrSecurity)
+	}
+	if !policy.OnHub(u, canonicalOrigin) || !policy.IsSetupPage(u, canonicalOrigin) {
+		return "", fmt.Errorf("%w: setup link origin mismatch", policy.ErrSecurity)
+	}
+	return u.String(), nil
+}
+
+// FirstRunSetupPath runs `mxtp hub setup` and returns (origin, "/setup/<64-hex>").
 func FirstRunSetupPath(home string) (string, string, error) {
 	mxtp := FindTool(home, "mxtp")
 	if mxtp == "" {
@@ -549,7 +573,7 @@ func FirstRunSetupPath(home string) (string, string, error) {
 	}
 	prefix := info.Origin + "/setup/"
 	for word := range strings.FieldsSeq(out.Text) {
-		if tok, has := strings.CutPrefix(word, prefix); has && len(tok) > 0 && isAllHex(tok) {
+		if tok, has := strings.CutPrefix(word, prefix); has && len(tok) == setupTokenHexLen && isAllHex(tok) {
 			return info.Origin, "/setup/" + tok, nil
 		}
 	}

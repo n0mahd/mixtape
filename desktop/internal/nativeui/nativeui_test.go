@@ -2234,3 +2234,128 @@ func TestCookiesParityPrimitivesAndLayout(t *testing.T) {
 		t.Fatalf("RowSelect option click dispatched = %+v, want cookies_machine_role browser=firefox", lastAct)
 	}
 }
+
+func TestLayoutUnpairedLocalHubSetupCardAndIPCDispatch(t *testing.T) {
+	type ipcCall struct {
+		method string
+		params string
+	}
+	var mu sync.Mutex
+	var calls []ipcCall
+	callCh := make(chan ipcCall, 16)
+
+	ipc := &fakeDaemonIPC{
+		onCall: func(method string, params json.RawMessage) (json.RawMessage, error) {
+			c := ipcCall{method: method, params: string(params)}
+			mu.Lock()
+			calls = append(calls, c)
+			mu.Unlock()
+			callCh <- c
+			switch method {
+			case "hub_setup_checks":
+				return json.RawMessage(`{"os_supported":true,"tailscale_installed":false,"tailscale_running":false,"hub_installed":true,"hub_configured":false}`), nil
+			case "setup_local_hub":
+				return json.RawMessage(`{"ok":true,"hub_url":"http://localhost:7443","setup_opened":true}`), nil
+			case "open_hub_first_run":
+				return json.RawMessage(`{"ok":true}`), nil
+			case "get_status":
+				return json.RawMessage(`{"paired":false}`), nil
+			case "get_update_status":
+				return json.RawMessage(`{"state":"up_to_date"}`), nil
+			default:
+				return json.RawMessage(`{}`), nil
+			}
+		},
+	}
+
+	view := NewThisMachineView(ipc, "http://127.0.0.1:49152/index.html", "http://127.0.0.1:49152/index.html", true, nil)
+
+	shaper, err := NewShaper()
+	if err != nil {
+		t.Fatalf("NewShaper: %v", err)
+	}
+	th := NewTheme(shaper, false)
+	var router input.Router
+	var ops op.Ops
+	render := func() layout.Dimensions {
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Constraints: layout.Exact(image.Pt(900, 1200)),
+			Source:      router.Source(),
+		}
+		d := view.LayoutUnpaired(gtx, th)
+		router.Frame(&ops)
+		return d
+	}
+
+	waitIdle := func() {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			view.mu.RLock()
+			busy := view.busyMsg
+			view.mu.RUnlock()
+			if busy == "" {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatal("timed out waiting for unpaired ThisMachineView IPC to finish")
+	}
+
+	waitForMethod := func(want string) ipcCall {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case c := <-callCh:
+				if c.method == want {
+					return c
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for IPC method %q", want)
+			}
+		}
+	}
+
+	if dims := render(); dims.Size.X == 0 || dims.Size.Y == 0 {
+		t.Fatalf("LayoutUnpaired returned empty dimensions: %v", dims.Size)
+	}
+
+	// 1. Click "Check readiness" -> dispatches hub_setup_checks and populates readiness state.
+	view.checkHubSetupBtn.Click()
+	render()
+	waitForMethod("hub_setup_checks")
+	waitIdle()
+	view.mu.RLock()
+	loaded := view.hubSetupLoaded
+	supported := view.hubSetup.OSSupported
+	view.mu.RUnlock()
+	if !loaded || !supported {
+		t.Fatalf("hub_setup_checks did not update view state: loaded=%v supported=%v", loaded, supported)
+	}
+
+	// 2. Click "Set up local Hub" -> dispatches setup_local_hub with mode=local and enters waiting-browser state.
+	view.setupLocalHubBtn.Click()
+	render()
+	setupCall := waitForMethod("setup_local_hub")
+	if !strings.Contains(setupCall.params, `"mode":"local"`) {
+		t.Fatalf("setup_local_hub params = %s, want mode=local", setupCall.params)
+	}
+	waitIdle()
+	view.mu.RLock()
+	waiting := view.hubSetupWaitingBrowser
+	view.mu.RUnlock()
+	if !waiting {
+		t.Fatal("expected hubSetupWaitingBrowser=true after setup_local_hub opened browser")
+	}
+
+	// 3. Re-render so "Open setup link again" is visible, then click -> dispatches open_hub_first_run.
+	render()
+	view.reopenSetupLinkBtn.Click()
+	render()
+	waitForMethod("open_hub_first_run")
+	waitIdle()
+}

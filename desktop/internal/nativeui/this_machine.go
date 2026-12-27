@@ -97,19 +97,36 @@ type DesktopUpdateStatus struct {
 	Error          *string `json:"error"`
 }
 
+// HubSetupChecksView mirrors app.HubSetup returned by daemon `hub_setup_checks`.
+type HubSetupChecksView struct {
+	OSSupported        bool    `json:"os_supported"`
+	TailscaleInstalled bool    `json:"tailscale_installed"`
+	TailscaleRunning   bool    `json:"tailscale_running"`
+	TailscaleName      *string `json:"tailscale_name"`
+	SuggestedURL       *string `json:"suggested_url"`
+	HubInstalled       bool    `json:"hub_installed"`
+	HubConfigured      bool    `json:"hub_configured"`
+	HubURL             *string `json:"hub_url"`
+	HubService         string  `json:"hub_service"`
+	InstallCommand     string  `json:"install_command"`
+}
+
 // ThisMachineView renders /_desktop/this-machine (and unpaired ModeMain onboarding)
 // natively in Tactile Studio Gio, talking directly to the resident daemon over IPC.
 type ThisMachineView struct {
-	mu           sync.RWMutex
-	status       MachineStatusView
-	statusRev    int
-	statusLoaded bool
-	update       DesktopUpdateStatus
-	busyMsg      string
-	resultMsg    string
-	resultErr    bool
-	unpairedMode bool
-	showRepair   bool
+	mu                     sync.RWMutex
+	status                 MachineStatusView
+	statusRev              int
+	statusLoaded           bool
+	update                 DesktopUpdateStatus
+	hubSetup               HubSetupChecksView
+	hubSetupLoaded         bool
+	hubSetupWaitingBrowser bool
+	busyMsg                string
+	resultMsg              string
+	resultErr              bool
+	unpairedMode           bool
+	showRepair             bool
 
 	cookieSyncedRev int
 
@@ -146,6 +163,10 @@ type ThisMachineView struct {
 	restartUpdateBtn    widget.Clickable
 	pairBtn             widget.Clickable
 	setupHubBtn         widget.Clickable
+	setupLocalHubBtn    widget.Clickable
+	reopenSetupLinkBtn  widget.Clickable
+	checkHubSetupBtn    widget.Clickable
+	hubSetupModeSeg     SegmentedControl
 	pairInput           TextInput
 	machineNameInput    TextInput
 	advancedCLI         CollapsibleDisclosure
@@ -272,6 +293,20 @@ func (v *ThisMachineView) Refresh() {
 				v.mu.Unlock()
 			}
 		}
+		v.mu.RLock()
+		needHubChecks := v.unpairedMode || (v.statusLoaded && !v.status.Paired)
+		v.mu.RUnlock()
+		if needHubChecks {
+			if raw, err := v.ipc.Call("hub_setup_checks", v.ipcURL, nil); err == nil && len(raw) > 0 {
+				var chk HubSetupChecksView
+				if json.Unmarshal(raw, &chk) == nil {
+					v.mu.Lock()
+					v.hubSetup = chk
+					v.hubSetupLoaded = true
+					v.mu.Unlock()
+				}
+			}
+		}
 		v.notify()
 	}()
 }
@@ -312,10 +347,59 @@ func (v *ThisMachineView) runIPC(busyLabel, method, targetURL string, params any
 			v.finishOp(err.Error(), true)
 			return
 		}
-		msg := formatIPCResult(method, res)
-		v.finishOp(msg, false)
+		msg, isErr := v.handleIPCResult(method, res)
+		v.finishOp(msg, isErr)
 		v.Refresh()
 	}()
+}
+
+func (v *ThisMachineView) handleIPCResult(method string, raw json.RawMessage) (string, bool) {
+	switch method {
+	case "hub_setup_checks":
+		var chk HubSetupChecksView
+		if json.Unmarshal(raw, &chk) == nil {
+			v.mu.Lock()
+			v.hubSetup = chk
+			v.hubSetupLoaded = true
+			v.mu.Unlock()
+			if !chk.OSSupported {
+				return "Local Hub setup is supported on macOS and Linux.", true
+			}
+			if chk.HubConfigured && chk.HubURL != nil && strings.TrimSpace(*chk.HubURL) != "" {
+				return "Local Hub detected at " + strings.TrimSpace(*chk.HubURL) + ".", false
+			}
+			return "This computer is ready to set up a local Mixtape Hub.", false
+		}
+	case "setup_local_hub":
+		var initRes struct {
+			OK          bool    `json:"ok"`
+			HubURL      *string `json:"hub_url"`
+			SetupOpened bool    `json:"setup_opened"`
+			Output      string  `json:"output"`
+		}
+		if json.Unmarshal(raw, &initRes) == nil {
+			if !initRes.OK {
+				out := strings.TrimSpace(initRes.Output)
+				if out == "" {
+					out = "Local Hub setup didn't complete."
+				}
+				return out, true
+			}
+			if initRes.SetupOpened {
+				v.mu.Lock()
+				v.hubSetupWaitingBrowser = true
+				v.mu.Unlock()
+				return "Opening your browser to register your passkey… Desktop will pair automatically once you finish.", false
+			}
+			return "Local Hub is running, but the setup link didn't open automatically. Click Open setup link again.", false
+		}
+	case "open_hub_first_run":
+		v.mu.Lock()
+		v.hubSetupWaitingBrowser = true
+		v.mu.Unlock()
+		return "Opening your browser to register your passkey… Desktop will pair automatically once you finish.", false
+	}
+	return formatIPCResult(method, raw), false
 }
 
 func (v *ThisMachineView) finishOp(msg string, isErr bool) {
@@ -415,6 +499,9 @@ func (v *ThisMachineView) LayoutUnpaired(gtx layout.Context, th *Theme) layout.D
 	v.mu.RLock()
 	st := v.status
 	upd := v.update
+	hubSetup := v.hubSetup
+	hubSetupLoaded := v.hubSetupLoaded
+	waitingBrowser := v.hubSetupWaitingBrowser
 	busy := v.busyMsg
 	resMsg := v.resultMsg
 	resErr := v.resultErr
@@ -435,6 +522,30 @@ func (v *ThisMachineView) LayoutUnpaired(gtx layout.Context, th *Theme) layout.D
 				"machine": machine,
 			})
 		}
+	}
+	if v.checkHubSetupBtn.Clicked(gtx) {
+		v.runIPC("Checking local Hub readiness…", "hub_setup_checks", v.ipcURL, nil)
+	}
+	if v.setupLocalHubBtn.Clicked(gtx) {
+		if hubSetupLoaded && !hubSetup.OSSupported {
+			v.finishOp("Local Hub setup is supported on macOS and Linux.", true)
+		} else {
+			mode := "local"
+			pubURL := ""
+			if hubSetup.TailscaleRunning && hubSetup.TailscaleName != nil && strings.TrimSpace(*hubSetup.TailscaleName) != "" && v.hubSetupModeSeg.Selected == 1 {
+				mode = "tailscale"
+				if hubSetup.SuggestedURL != nil {
+					pubURL = strings.TrimSpace(*hubSetup.SuggestedURL)
+				}
+			}
+			v.runIPC("Setting up a local Mixtape Hub…", "setup_local_hub", v.ipcURL, map[string]any{
+				"mode":       mode,
+				"public_url": pubURL,
+			})
+		}
+	}
+	if v.reopenSetupLinkBtn.Clicked(gtx) {
+		v.runIPC("Opening your browser to register your passkey…", "open_hub_first_run", v.ipcURL, nil)
 	}
 
 	v.scroll.Axis = layout.Vertical
@@ -485,18 +596,29 @@ func (v *ThisMachineView) LayoutUnpaired(gtx layout.Context, th *Theme) layout.D
 
 				children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return SectionCard{
-						Title: "Connect to your Mixtape Hub",
+						Title: "Pair with an existing Hub",
 					}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
 						return v.layoutPairingFormBody(gtx, th)
 					})
 				}))
 
 				children = append(children,
+					layout.Rigid(layout.Spacer{Height: unit.Dp(14)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return SectionCard{
+							Title: "Set up a Hub on this computer",
+						}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+							return v.layoutLocalHubSetupBody(gtx, th, hubSetup, hubSetupLoaded, waitingBrowser)
+						})
+					}),
+				)
+
+				children = append(children,
 					layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return v.advancedCLI.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
 							return SectionCard{}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
-								return th.Text(gtx, FontMono(), unit.Sp(12), th.Palette.Muted, "mxtp pair <hub-url> <pairing-code>\nmxtp status --json")
+								return th.Text(gtx, FontMono(), unit.Sp(12), th.Palette.Muted, "mxtp pair <hub-url> <pairing-code>\nmxtp hub init --local\nmxtp hub setup\nmxtp status --json")
 							})
 						})
 					}),
@@ -510,6 +632,108 @@ func (v *ThisMachineView) LayoutUnpaired(gtx layout.Context, th *Theme) layout.D
 			})
 		})
 	})
+}
+
+func (v *ThisMachineView) layoutLocalHubSetupBody(
+	gtx layout.Context,
+	th *Theme,
+	chk HubSetupChecksView,
+	loaded, waitingBrowser bool,
+) layout.Dimensions {
+	hasTailscale := chk.TailscaleRunning && chk.TailscaleName != nil && strings.TrimSpace(*chk.TailscaleName) != ""
+	if !hasTailscale && v.hubSetupModeSeg.Selected != 0 {
+		v.hubSetupModeSeg.Selected = 0
+	}
+
+	var rows []layout.FlexChild
+	rows = append(rows,
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return th.Text(gtx, FontUI(), unit.Sp(13), th.Palette.Muted, "No Hub yet? Start a private standalone passkey Hub right on this computer — no terminal required.")
+		}),
+		layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+	)
+
+	if waitingBrowser {
+		rows = append(rows,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return th.StatusLED(gtx, LEDAccent, "Opening your browser to register your passkey… Desktop will pair automatically once you finish.")
+			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+		)
+	} else if loaded {
+		tone := LEDLive
+		summary := "Ready · Standalone local passkey Hub (http://localhost:7443)"
+		switch {
+		case !chk.OSSupported:
+			tone = LEDWarn
+			summary = "Local Hub setup is supported on macOS and Linux."
+		case chk.HubConfigured && chk.HubURL != nil && strings.TrimSpace(*chk.HubURL) != "":
+			tone = LEDAccent
+			summary = "Local Hub configured at " + strings.TrimSpace(*chk.HubURL)
+		case hasTailscale:
+			summary = "Ready · Local passkey Hub or Tailscale HTTPS (" + strings.TrimSpace(*chk.TailscaleName) + ")"
+		}
+		rows = append(rows,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return th.StatusLED(gtx, tone, summary)
+			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+		)
+	}
+
+	if hasTailscale && !chk.HubConfigured {
+		rows = append(rows,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				dims, _ := v.hubSetupModeSeg.Layout(gtx, th, []SegmentOption{
+					{Label: "This computer only"},
+					{Label: "Tailscale HTTPS"},
+				}, true)
+				return dims
+			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+		)
+	}
+
+	rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+		var btns []layout.FlexChild
+		if waitingBrowser || chk.HubConfigured {
+			btns = append(btns,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return HardwareButton{
+						Label:   "Open setup link again",
+						Variant: ButtonPrimary,
+					}.Layout(gtx, th, &v.reopenSetupLinkBtn)
+				}),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+			)
+		}
+		if !chk.HubConfigured {
+			label := "Set up local Hub"
+			if hasTailscale && v.hubSetupModeSeg.Selected == 1 {
+				label = "Set up Tailscale Hub"
+			}
+			btns = append(btns,
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return HardwareButton{
+						Label:   label,
+						Variant: ButtonSecondary,
+					}.Layout(gtx, th, &v.setupLocalHubBtn)
+				}),
+				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+			)
+		}
+		btns = append(btns,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return HardwareButton{
+					Label:   "Check readiness",
+					Variant: ButtonGhost,
+				}.Layout(gtx, th, &v.checkHubSetupBtn)
+			}),
+		)
+		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, btns...)
+	}))
+
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
 }
 
 func (v *ThisMachineView) layoutPairingFormBody(gtx layout.Context, th *Theme) layout.Dimensions {

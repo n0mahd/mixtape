@@ -336,19 +336,21 @@ type Daemon struct {
 	stderrLogMu        sync.Mutex
 	stderrLog          io.Writer
 
-	statusMu           sync.Mutex
-	statusCache        Status
-	statusCacheAt      time.Time
-	statusCacheSyncing bool
-	statusCacheValid   bool
-	statusGen          uint64
-	statusCacheTTL     time.Duration
-	statusTimeout      time.Duration
-	nowFn              func() time.Time
-	mxtpBinFn          func() string
-	queryMxtpFn        func(ctx context.Context, bin string) (MachineStatus, bool)
-	queryHerdrFn       func(ctx context.Context, bin string) *HerdrOverlayStatus
-	checkServicesFn    func(ctx context.Context, home string) Services
+	statusMu            sync.Mutex
+	statusCache         Status
+	statusCacheAt       time.Time
+	statusCacheSyncing  bool
+	statusCacheValid    bool
+	statusGen           uint64
+	statusCacheTTL      time.Duration
+	statusTimeout       time.Duration
+	nowFn               func() time.Time
+	mxtpBinFn           func() string
+	queryMxtpFn         func(ctx context.Context, bin string) (MachineStatus, bool)
+	queryHerdrFn        func(ctx context.Context, bin string) *HerdrOverlayStatus
+	checkServicesFn     func(ctx context.Context, home string) Services
+	openExternalURLFn   func(rawURL string) error
+	firstRunSetupPathFn func(home string) (string, string, error)
 }
 
 // NewDaemon initializes a Daemon with its updater manager and isolated PIN prompt manager.
@@ -373,6 +375,8 @@ func NewDaemon(cfg Config) *Daemon {
 		queryMxtpFn:            QueryMxtpContext,
 		queryHerdrFn:           QueryHerdrOverlayContext,
 		checkServicesFn:        CheckServicesContext,
+		openExternalURLFn:      OpenBrowser,
+		firstRunSetupPathFn:    FirstRunSetupPath,
 		systemctlShowEnvFn:     querySystemctlShowEnvironment,
 		baseEnvFn:              os.Environ,
 		stderrLog:              os.Stderr,
@@ -1962,15 +1966,15 @@ func (d *Daemon) HandleIPC(method, pageURL string, params json.RawMessage) (any,
 		return CheckHubSetup(d.cfg.Home), nil
 
 	case "open_hub_first_run":
-		origin, setupPath, err := FirstRunSetupPath(d.cfg.Home)
+		origin, setupPath, err := d.firstRunSetupPath()
 		if err != nil {
 			return nil, err
 		}
+		if err := d.openFirstRunSetupInBrowser(origin, setupPath); err != nil {
+			return nil, err
+		}
 		d.setLocalSetupOrigin(origin)
-		go func() {
-			d.showHubPath(origin, "", setupPath, "")
-			d.spawnLocalHubAutoPairWatcher()
-		}()
+		d.spawnLocalHubAutoPairWatcher()
 		return map[string]bool{"ok": true}, nil
 
 	case "setup_local_hub":
@@ -2297,15 +2301,15 @@ func (d *Daemon) handleSetupLocalHub(params json.RawMessage) (HubInitResult, err
 	d.emitStep("hub-setup-step", "start", "done")
 
 	d.emitStep("hub-setup-step", "open", "running")
-	origin, setupPath, setupErr := FirstRunSetupPath(d.cfg.Home)
+	origin, setupPath, setupErr := d.firstRunSetupPath()
+	if setupErr == nil {
+		setupErr = d.openFirstRunSetupInBrowser(origin, setupPath)
+	}
 	setupOpened := setupErr == nil
 	if setupOpened {
 		d.setLocalSetupOrigin(origin)
 		d.emitStep("hub-setup-step", "open", "done")
-		go func() {
-			d.showHubPath(origin, "", setupPath, "")
-			d.spawnLocalHubAutoPairWatcher()
-		}()
+		d.spawnLocalHubAutoPairWatcher()
 	} else {
 		d.emitStep("hub-setup-step", "open", "failed")
 	}
@@ -2345,7 +2349,8 @@ func (d *Daemon) spawnDeferredHubRefresh(stateRoot, stateDir string) {
 			return
 		}
 		d.childMu.Lock()
-		needsUpgrade := d.activeCmd != nil && d.activeMode == policy.ModeHub && d.activeClientID != clientID
+		needsUpgrade := d.activeCmd != nil &&
+			((d.activeMode == policy.ModeHub && d.activeClientID != clientID) || d.activeMode == policy.ModeMain)
 		d.childMu.Unlock()
 		if needsUpgrade {
 			d.showHubPath(origin, clientID, "/", "")
@@ -2477,27 +2482,44 @@ func (d *Daemon) healLocalHubReadyToPair(info LocalHubInfo, targetPath, section 
 	}
 }
 
+func (d *Daemon) firstRunSetupPath() (string, string, error) {
+	if d.firstRunSetupPathFn != nil {
+		return d.firstRunSetupPathFn(d.cfg.Home)
+	}
+	return FirstRunSetupPath(d.cfg.Home)
+}
+
+func (d *Daemon) openFirstRunSetupInBrowser(origin, setupPath string) error {
+	setupURL, err := ValidateFirstRunSetupURL(origin, setupPath)
+	if err != nil {
+		return err
+	}
+	opener := d.openExternalURLFn
+	if opener == nil {
+		opener = OpenBrowser
+	}
+	return opener(setupURL)
+}
+
 func (d *Daemon) healLocalHubNeedsPasskey(info LocalHubInfo) {
 	if mxtp := d.mxtpBin(); mxtp != "" {
 		if _, startErr := EnsureLocalHubRunning(d.cfg.Home, mxtp, info.ListenPort); startErr != nil {
 			_ = startErr
 		}
 	}
-	origin, setupPath, err := FirstRunSetupPath(d.cfg.Home)
+	origin, setupPath, err := d.firstRunSetupPath()
 	if err == nil {
-		d.setLocalSetupOrigin(origin)
-		d.notifyChanged()
-		if !d.isPasskeyBusy() {
-			d.showHubPath(origin, "", setupPath, "")
+		if openErr := d.openFirstRunSetupInBrowser(origin, setupPath); openErr == nil {
+			d.setLocalSetupOrigin(origin)
+			d.notifyChanged()
+			d.ShowMain("")
+			d.spawnLocalHubAutoPairWatcher()
+			return
 		}
-		d.spawnLocalHubAutoPairWatcher()
-		return
 	}
 	d.setLocalSetupOrigin(info.Origin)
 	d.notifyChanged()
-	if !d.isPasskeyBusy() {
-		d.showHubPath(info.Origin, "", "/", "")
-	}
+	d.ShowMain("")
 	d.spawnLocalHubAutoPairWatcher()
 }
 
