@@ -3,7 +3,9 @@ package web_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -15,6 +17,7 @@ import (
 	"time"
 
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
+	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/board"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/cookies"
@@ -1288,5 +1291,266 @@ func TestREV301BlockersAndNits(t *testing.T) {
 		if okToggleCode != http.StatusOK || !env.state.Writer.Settings().Cookies {
 			t.Fatalf("expected cookies_toggle to succeed after restoring dir: code=%d settings=%v raw=%s", okToggleCode, env.state.Writer.Settings().Cookies, okToggleRaw)
 		}
+	}
+}
+
+func TestT190bUIAPIActionsAndSecurity(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	artStore, err := store.OpenFSArtifactStore(env.state.Writer.StateDir, artifacts.DefaultQuotaBytes)
+	if err != nil {
+		t.Fatalf("OpenFSArtifactStore: %v", err)
+	}
+	env.state.WithArtifacts(artStore)
+
+	_, _, rawCSRF := env.doUIRequest(http.MethodGet, "/api/ui/csrf", "", true, false)
+	var cResp struct {
+		CSRF string `json:"csrf"`
+	}
+	if uErr := json.Unmarshal(rawCSRF, &cResp); uErr != nil {
+		t.Fatalf("unmarshal csrf: %v", uErr)
+	}
+	env.csrf = cResp.CSRF
+	sessKey, ok := env.state.Writer.Auth.SessionKey(http.Header{"Cookie": []string{env.cookie}})
+	if !ok {
+		t.Fatalf("expected live session key")
+	}
+	env.state.Writer.Auth.MarkVerified(sessKey)
+
+	// Seed project repo for project-scoped skill, instruction, and memory tests.
+	projRoot := filepath.Join(env.root, "Projects", "demo-app")
+	pRepo, err := git.InitStarter(projRoot)
+	if err != nil {
+		t.Fatalf("InitStarter project: %v", err)
+	}
+	if wErr := store.WriteFile(projRoot, "CLAUDE.md", []byte("# Project Claude Rules\n")); wErr != nil {
+		t.Fatalf("seed project CLAUDE.md: %v", wErr)
+	}
+	if _, cErr := pRepo.CommitPaths([]string{"CLAUDE.md"}, "Seed CLAUDE.md", ""); cErr != nil {
+		t.Fatalf("commit project CLAUDE.md: %v", cErr)
+	}
+	if closeErr := pRepo.Close(); closeErr != nil {
+		t.Fatalf("close pRepo: %v", closeErr)
+	}
+	env.state.Sources.Projects = append(env.state.Sources.Projects, store.Project{
+		Name: kernel.Slug("demo-app"),
+		Root: projRoot,
+	})
+	env.state.Invalidate()
+
+	// 1. Skills actions: create (no raw body required), skill_agents, skill_machines, skill_use, skill_duplicate, skills_updates_auto, risk_ack, import_keep.
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"create_skill","payload":{"name":"alpha-skill","description":"Test skill","home":"private"}}`, true, true); code != http.StatusOK {
+		t.Fatalf("create_skill without raw body failed: %d %s", code, raw)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"skill_agents","target":"private/alpha-skill","payload":{"agent":"codex","on":"0"}}`, true, true); code != http.StatusOK {
+		t.Fatalf("skill_agents failed: %d %s", code, raw)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"skill_machines","target":"private/alpha-skill","payload":{"machine":"laptop","mode":"off"}}`, true, true); code != http.StatusOK {
+		t.Fatalf("skill_machines failed: %d %s", code, raw)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"skill_use","target":"private/alpha-skill","payload":{"use":"only","projects":["demo-app"]}}`, true, true); code != http.StatusOK {
+		t.Fatalf("skill_use only failed: %d %s", code, raw)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"skill_duplicate","target":"private/alpha-skill","payload":{"new_name":"alpha-copy"}}`, true, true); code != http.StatusOK {
+		t.Fatalf("skill_duplicate failed: %d %s", code, raw)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"skills_updates_auto","payload":{"scope":"all","mode":"on"}}`, true, true); code != http.StatusOK {
+		t.Fatalf("skills_updates_auto failed: %d %s", code, raw)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"risk_ack","payload":{"key":"skill:private/alpha-skill","mode":"dismiss"}}`, true, true); code != http.StatusOK {
+		t.Fatalf("risk_ack dismiss failed: %d %s", code, raw)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"risk_ack","payload":{"key":"skill:private/alpha-skill","mode":"restore"}}`, true, true); code != http.StatusOK {
+		t.Fatalf("risk_ack restore failed: %d %s", code, raw)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"import_keep","payload":{"key":"skill:local-ignored"}}`, true, true); code != http.StatusOK {
+		t.Fatalf("import_keep failed: %d %s", code, raw)
+	}
+
+	// 2. Instructions actions: instruction_agents, claude_agents_md, instruction_action + agent: scope refusal.
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"instruction_agents","payload":{"scope":"global","file":"AGENTS.md","agent":"codex","mode":"off"}}`, true, true); code != http.StatusOK {
+		t.Fatalf("instruction_agents failed: %d %s", code, raw)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"claude_agents_md","payload":{"value":"alongside"}}`, true, true); code != http.StatusOK {
+		t.Fatalf("claude_agents_md failed: %d %s", code, raw)
+	}
+	if code, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"instruction_agents","payload":{"scope":"agent:demo-bot","file":"INSTRUCTIONS.md","agent":"codex","mode":"off"}}`, true, true); code != http.StatusForbidden {
+		t.Fatalf("expected 403 refusing agent: instruction write, got %d", code)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"instruction_action","payload":{"scope":"demo-app","file":"CLAUDE.md","action":"to-agents"}}`, true, true); code != http.StatusOK {
+		t.Fatalf("instruction_action to-agents failed: %d %s", code, raw)
+	}
+
+	// 3. REV-301b Nit #1: resolveStoreMemoryRelPath scope disambiguation.
+	kRepo, err := git.Open(env.state.Sources.Knowledge)
+	if err != nil {
+		t.Fatalf("git.Open knowledge: %v", err)
+	}
+	if wErr := store.WriteFile(env.state.Sources.Knowledge, "memory/shared-slug.md", []byte("# Global Version\n")); wErr != nil {
+		t.Fatalf("seed global note: %v", wErr)
+	}
+	if wErr := store.WriteFile(env.state.Sources.Knowledge, "memory/projects/demo-app/shared-slug.md", []byte("# Project Version\n")); wErr != nil {
+		t.Fatalf("seed project note: %v", wErr)
+	}
+	if _, cErr := kRepo.CommitPaths([]string{"memory/shared-slug.md", "memory/projects/demo-app/shared-slug.md"}, "Seed scoped notes", ""); cErr != nil {
+		t.Fatalf("commit scoped notes: %v", cErr)
+	}
+	if closeErr := kRepo.Close(); closeErr != nil {
+		t.Fatalf("close kRepo: %v", closeErr)
+	}
+	env.state.Invalidate()
+
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"save_memory","target":"shared-slug","payload":{"scope":"demo-app","body":"# Project Updated\n"}}`, true, true); code != http.StatusOK {
+		t.Fatalf("scoped save_memory failed: %d %s", code, raw)
+	}
+	globalRaw, err := os.ReadFile(filepath.Join(env.state.Sources.Knowledge, "memory/shared-slug.md"))
+	if err != nil || string(globalRaw) != "# Global Version\n" {
+		t.Fatalf("global note was clobbered by project-scoped save_memory: err=%v body=%q", err, string(globalRaw))
+	}
+	projRaw, err := os.ReadFile(filepath.Join(env.state.Sources.Knowledge, "memory/projects/demo-app/shared-slug.md"))
+	if err != nil || string(projRaw) != "# Project Updated\n" {
+		t.Fatalf("project note was not updated: err=%v body=%q", err, string(projRaw))
+	}
+	if code, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"delete_memory","target":"shared-slug","payload":{"scope":"other-project"}}`, true, true); code != http.StatusNotFound {
+		t.Fatalf("expected 404 when deleting note from non-existent scope (must not fall back to global!), got %d", code)
+	}
+
+	// 4. Machines: pair_code_create (with deep_link), send_update (active succeeds, paused fails closed), machines_forget (hub refusal + non-hub ok).
+	pairCode, _, pairRaw := env.doUIRequest(http.MethodPost, "/api/ui/action", `{"action":"pair_code_create"}`, true, true)
+	if pairCode != http.StatusOK || !strings.Contains(string(pairRaw), "mixtape://pair") {
+		t.Fatalf("expected pair_code_create with mixtape://pair deep_link, got %d %s", pairCode, pairRaw)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action", `{"action":"send_update"}`, true, true); code != http.StatusOK {
+		t.Fatalf("expected 200 on send_update while delegation active, got %d %s", code, raw)
+	}
+	if pErr := env.state.Writer.Delegation.Pause(); pErr != nil {
+		t.Fatalf("pause delegation: %v", pErr)
+	}
+	if code, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action", `{"action":"send_update"}`, true, true); code != http.StatusForbidden {
+		t.Fatalf("expected 403 passkey_required on send_update when delegation paused, got %d", code)
+	}
+	if code, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"machines_forget","payload":{"name":"test-hub"}}`, true, true); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 refusing machines_forget on hub machine, got %d", code)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"machines_forget","payload":{"name":"old-box"}}`, true, true); code != http.StatusOK {
+		t.Fatalf("machines_forget failed: %d %s", code, raw)
+	}
+
+	// 5. Agents & Routines: agent_connect (plus secret refusal), agent_skills, routines_settings, routine_remove.
+	fakePAT := "ghp_" + strings.Repeat("a", 36)
+	if code, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"agent_connect","payload":{"slug":"leaky","provider":"openbot","display_name":"`+fakePAT+`"}}`, true, true); code != http.StatusConflict {
+		t.Fatalf("expected 409 refusing secret in agent_connect, got %d", code)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"agent_connect","payload":{"slug":"ops-bot","provider":"openbot","display_name":"Ops Bot"}}`, true, true); code != http.StatusOK {
+		t.Fatalf("agent_connect failed: %d %s", code, raw)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"agent_skills","target":"ops-bot","payload":{"skills":["alpha-skill"]}}`, true, true); code != http.StatusOK {
+		t.Fatalf("agent_skills failed: %d %s", code, raw)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"routines_settings","payload":{"t3_backup":true}}`, true, true); code != http.StatusOK {
+		t.Fatalf("routines_settings failed: %d %s", code, raw)
+	}
+
+	// 6. Artifacts: delete, restore, visibility, comment, resolve.
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"settings_save","payload":{"artifacts":true}}`, true, true); code != http.StatusOK {
+		t.Fatalf("enable artifacts failed: %d %s", code, raw)
+	}
+	artData := []byte("<h1>Hello</h1>")
+	artSum := sha256.Sum256(artData)
+	blobID, bErr := artifacts.ParseBlobID(hex.EncodeToString(artSum[:]))
+	if bErr != nil {
+		t.Fatalf("ParseBlobID: %v", bErr)
+	}
+	artTitle := "Demo Art"
+	started, sErr := artStore.Start(artifacts.OwnerPublisher(), artifacts.PublishStart{
+		Slug:   "demo-art",
+		Title:  &artTitle,
+		Target: artifacts.TargetLive,
+		Files:  []artifacts.WireFile{{Path: "index.html", SHA256: blobID, Size: uint64(len(artData))}},
+	})
+	if sErr != nil {
+		t.Fatalf("artStore.Start: %v", sErr)
+	}
+	for _, miss := range started.Missing {
+		if _, pErr := artStore.PutBlob(artifacts.OwnerPublisher(), &miss, artifacts.MaxFileBytes, bytes.NewReader(artData)); pErr != nil {
+			t.Fatalf("PutBlob: %v", pErr)
+		}
+	}
+	if _, fErr := artStore.Finish(artifacts.OwnerPublisher(), artifacts.PublishFinish{Draft: started.Draft}); fErr != nil {
+		t.Fatalf("artStore.Finish: %v", fErr)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"artifact_comment","target":"demo-art","payload":{"version":"1","body":"Looks great"}}`, true, true); code != http.StatusOK {
+		t.Fatalf("artifact_comment failed: %d %s", code, raw)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"artifact_delete","target":"demo-art"}`, true, true); code != http.StatusOK {
+		t.Fatalf("artifact_delete failed: %d %s", code, raw)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"artifact_restore","target":"demo-art"}`, true, true); code != http.StatusOK {
+		t.Fatalf("artifact_restore failed: %d %s", code, raw)
+	}
+
+	// 7. Settings: cli_token_create + cli_token_revoke, dream_save full fields, artifacts_public_save, signout_everywhere.
+	tokCode, _, tokRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"cli_token_create","payload":{"name":"ci-box"}}`, true, true)
+	if tokCode != http.StatusOK || !strings.Contains(string(tokRaw), `"token"`) {
+		t.Fatalf("cli_token_create failed: %d %s", tokCode, tokRaw)
+	}
+	var tokResp struct {
+		Data struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if uErr := json.Unmarshal(tokRaw, &tokResp); uErr != nil || tokResp.Data.ID == "" {
+		t.Fatalf("expected token ID in cli_token_create response: %s", tokRaw)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"cli_token_revoke","target":"`+tokResp.Data.ID+`"}`, true, true); code != http.StatusOK {
+		t.Fatalf("cli_token_revoke failed: %d %s", code, raw)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"dream_save","payload":{"enabled":true,"memory":"suggest","instructions":"off","skills":"off","cadence":"sessions","session_threshold":"25","agent":"claude-code"}}`, true, true); code != http.StatusOK {
+		t.Fatalf("dream_save full fields failed: %d %s", code, raw)
+	}
+	if code, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"artifacts_public_save","payload":{"action":"enable","bind":"0.0.0.0:8787"}}`, true, true); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 refusing non-loopback artifacts_public_save bind, got %d", code)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"artifacts_public_save","payload":{"action":"enable","bind":"127.0.0.1:8787"}}`, true, true); code != http.StatusOK {
+		t.Fatalf("artifacts_public_save loopback failed: %d %s", code, raw)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"signout_everywhere"}`, true, true); code != http.StatusOK {
+		t.Fatalf("signout_everywhere failed: %d %s", code, raw)
+	}
+	// Session must now be invalidated!
+	if code, _, _ := env.doUIRequest(http.MethodGet, "/api/ui/screen?path=/", "", true, false); code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 after signout_everywhere, got %d", code)
 	}
 }

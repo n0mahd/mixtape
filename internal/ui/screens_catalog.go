@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/dream"
@@ -881,8 +882,15 @@ func (c *buildContext) buildSkillsRoute(normPath string, segs []string) (coreui.
 	if len(segs) == 1 {
 		return c.buildSkillsList(normPath), nil
 	}
-	if len(segs) == 2 && segs[1] == "new" {
-		return c.buildSkillNewForm(normPath), nil
+	if len(segs) == 2 {
+		switch segs[1] {
+		case "new":
+			return c.buildSkillNewForm(normPath), nil
+		case "updates":
+			return c.buildSkillsUpdates(normPath), nil
+		case "add-github":
+			return c.buildSkillsAddGitHub(normPath), nil
+		}
 	}
 	if len(segs) >= 3 {
 		homeKey, name := segs[1], segs[2]
@@ -909,80 +917,710 @@ func (c *buildContext) findSkill(homeKey, name string) (catalog.Skill, bool) {
 	return catalog.Skill{}, false
 }
 
-func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
-	s := c.baseScreen(normPath, "list", "Skills", "skills")
-	s.CountLabel = countLabel(len(c.cat.Skills), "skill", "skills")
-	if c.live {
-		s.HeaderActions = []coreui.Action{
-			{ID: "new-skill", Label: "New skill", Kind: coreui.ActionNavigate, Route: "/skills/new", Tone: coreui.ActionTonePrimary},
+func skillHasActiveAttention(c *buildContext, sk catalog.Skill) bool {
+	if len(sk.Flags) > 0 {
+		target := hubapi.AckTarget{Kind: hubapi.AckKindSkill, SkillHome: sk.Home, Name: sk.Name}
+		if !c.isFlagDismissed(target) {
+			return true
 		}
 	}
+	return sk.Skipped != nil && *sk.Skipped != ""
+}
 
-	var rows []coreui.ListRow
-	for _, sk := range c.cat.Skills {
-		if !matchesQuery(c.query, string(sk.Name), sk.Description, sk.Home.Key()) {
-			continue
+func skillLivesInLabel(h catalog.SkillHome) string {
+	switch h.Kind {
+	case catalog.SkillHomePrivate:
+		return "Global (private)"
+	case catalog.SkillHomePublic:
+		return "Global (public)"
+	case catalog.SkillHomeProject:
+		return h.Project.String()
+	default:
+		return h.Key()
+	}
+}
+
+func skillGitHubSource(sk catalog.Skill) string {
+	if sk.Source == nil {
+		return ""
+	}
+	raw := strings.TrimSpace(*sk.Source)
+	raw = strings.TrimPrefix(raw, "https://github.com/")
+	raw = strings.TrimPrefix(raw, "http://github.com/")
+	raw = strings.TrimSuffix(raw, ".git")
+	raw = strings.TrimSuffix(raw, "/")
+	return raw
+}
+
+func skillGitHubURL(sk catalog.Skill) string {
+	src := skillGitHubSource(sk)
+	if src == "" {
+		return ""
+	}
+	parts := strings.Split(src, "/")
+	if len(parts) < 2 {
+		return ""
+	}
+	return "https://github.com/" + url.PathEscape(parts[0]) + "/" + url.PathEscape(parts[1])
+}
+
+func (c *buildContext) skillUseForm(sk catalog.Skill, backRoute string) *coreui.Form {
+	homeKey := sk.Home.Key()
+	nameStr := sk.Name.String()
+	rule := c.cat.Placements.Of(sk.Home, sk.Name)
+	useMode := "global"
+	var selectedProjs []string
+	if sk.Home.Kind == catalog.SkillHomeProject {
+		useMode = "project"
+	} else if rule.OnlyProjects != nil && len(*rule.OnlyProjects) > 0 {
+		useMode = "only"
+		for _, p := range *rule.OnlyProjects {
+			selectedProjs = append(selectedProjs, p.String())
 		}
-		badges := []coreui.Badge{{Label: sk.Home.Key(), Tone: coreui.ToneNeutral}}
-		if len(sk.Flags) > 0 {
-			badges = append(badges, coreui.Badge{Label: countLabel(len(sk.Flags), "flag", "flags"), Tone: coreui.ToneWarn})
+	}
+	projOpts := make([]coreui.FieldOption, 0, len(c.projects))
+	for _, p := range c.projects {
+		if slug := p.Project.String(); slug != "" {
+			projOpts = append(projOpts, coreui.FieldOption{Value: slug, Label: slug})
 		}
-		if sk.Skipped != nil && *sk.Skipped != "" {
-			badges = append(badges, coreui.Badge{Label: "Skipped", Tone: coreui.ToneNeutral})
+	}
+	useOpts := []coreui.FieldOption{
+		{Value: "global", Label: "Globally"},
+	}
+	if len(projOpts) > 0 {
+		useOpts = append(useOpts,
+			coreui.FieldOption{Value: "only", Label: "Only these projects"},
+			coreui.FieldOption{Value: "project", Label: "One project only"},
+		)
+	}
+	fields := []coreui.Field{
+		{Name: "use", Label: "Use " + nameStr, Kind: coreui.FieldSegmented, Value: useMode, Options: useOpts},
+	}
+	if len(projOpts) > 0 {
+		curProj := ""
+		if sk.Home.Kind == catalog.SkillHomeProject {
+			curProj = sk.Home.Project.String()
+		} else if len(projOpts) > 0 {
+			curProj = projOpts[0].Value
 		}
-		route := fmt.Sprintf("/skills/%s/%s", url.PathEscape(sk.Home.Key()), url.PathEscape(string(sk.Name)))
+		fields = append(fields,
+			coreui.Field{Name: "projects", Label: "Only these projects", Kind: coreui.FieldCheckboxes, Values: selectedProjs, Options: projOpts},
+			coreui.Field{Name: "project", Label: "Target project", Kind: coreui.FieldSelect, Value: curProj, Options: projOpts},
+		)
+	}
+	return &coreui.Form{
+		ID:                 "skill-use-" + homeKey + "-" + nameStr,
+		Title:              "Use in…",
+		SubmitLabel:        "Apply",
+		RequiresEditUnlock: true,
+		Action: coreui.Action{
+			ID:                 "skill_use",
+			Label:              "Apply",
+			Kind:               coreui.ActionMutate,
+			Target:             homeKey + "/" + nameStr,
+			Payload:            map[string]string{"home": homeKey, "name": nameStr, "back": backRoute},
+			Tone:               coreui.ActionToneDefault,
+			RequiresEditUnlock: true,
+		},
+		Fields: fields,
+	}
+}
+
+func (c *buildContext) skillAgentSwitchRows(sk catalog.Skill, backRoute string) (bool, []coreui.ListRow) {
+	homeKey := sk.Home.Key()
+	nameStr := sk.Name.String()
+	rule := c.cat.Placements.Of(sk.Home, sk.Name)
+	offSet := make(map[kernel.HarnessKind]bool, len(rule.Off))
+	for _, k := range rule.Off {
+		offSet[k] = true
+	}
+	harnesses := skillHarnessesList()
+	allOn := true
+	rows := make([]coreui.ListRow, 0, len(harnesses))
+	for _, k := range harnesses {
+		on := !offSet[k]
+		if !on {
+			allOn = false
+		}
+		nextOn := "1"
+		if on {
+			nextOn = "0"
+		}
+		var toggle *coreui.RowToggle
+		if c.live {
+			toggle = &coreui.RowToggle{
+				Checked: on,
+				Action: coreui.Action{
+					ID:                 "skill_agents",
+					Label:              k.DisplayName(),
+					Kind:               coreui.ActionMutate,
+					Target:             homeKey + "/" + nameStr,
+					Payload:            map[string]string{"home": homeKey, "name": nameStr, "agent": k.ID(), "on": nextOn, "back": backRoute},
+					RequiresEditUnlock: true,
+				},
+			}
+		}
 		rows = append(rows, coreui.ListRow{
-			ID:       sk.Home.Key() + "/" + string(sk.Name),
-			Title:    string(sk.Name),
-			Subtitle: sk.Description,
-			Stripe:   "skills",
-			Badges:   badges,
-			Route:    route,
-			Muted:    sk.Skipped != nil && *sk.Skipped != "",
+			ID:     "agent-" + homeKey + "-" + nameStr + "-" + k.ID(),
+			Title:  k.DisplayName(),
+			Toggle: toggle,
+			Muted:  !on,
 		})
 	}
-	skillsCount := 0
-	if c.query != "" || len(c.outside.Skills) > 0 {
-		skillsCount = len(rows)
-	}
-	s.Sections = append(s.Sections, coreui.Section{
-		ID:        "skills-list",
-		Title:     "Skills",
-		Count:     skillsCount,
-		Stripe:    "skills",
-		Rows:      rows,
-		EmptyText: "No skills match.",
-	})
+	return allOn, rows
+}
 
-	if len(c.outside.Skills) > 0 {
-		var outRows []coreui.ListRow
-		for _, sk := range c.outside.Skills {
-			if !matchesQuery(c.query, sk.Name, sk.Path) {
-				continue
+func (c *buildContext) buildSkillListRow(sk catalog.Skill, backRoute string) coreui.ListRow {
+	homeKey := sk.Home.Key()
+	nameStr := sk.Name.String()
+	key := homeKey + "/" + nameStr
+	route := fmt.Sprintf("/skills/%s/%s", url.PathEscape(homeKey), url.PathEscape(nameStr))
+
+	var badges []coreui.Badge
+	switch sk.Home.Kind {
+	case catalog.SkillHomePublic:
+		badges = append(badges, coreui.Badge{Label: "public", Tone: coreui.ToneNeutral})
+	case catalog.SkillHomeProject:
+		badges = append(badges, coreui.Badge{Label: sk.Home.Project.String(), Tone: coreui.ToneNeutral})
+	case catalog.SkillHomePrivate:
+		// Default home has no badge.
+	}
+	ackTarget := hubapi.AckTarget{Kind: hubapi.AckKindSkill, SkillHome: sk.Home, Name: sk.Name}
+	activeFlag := len(sk.Flags) > 0 && !c.isFlagDismissed(ackTarget)
+	statusTone := coreui.ToneNeutral
+	if activeFlag {
+		badges = append(badges, coreui.Badge{Label: riskSummary(sk.Flags), Tone: coreui.ToneWarn})
+		statusTone = coreui.ToneWarn
+	}
+	if sk.Skipped != nil && *sk.Skipped != "" {
+		badges = append(badges, coreui.Badge{Label: "Skipped", Tone: coreui.ToneNeutral})
+	}
+
+	allOn, agentRows := c.skillAgentSwitchRows(sk, backRoute)
+	var rowToggle *coreui.RowToggle
+	if c.live {
+		nextAll := "1"
+		if allOn {
+			nextAll = "0"
+		}
+		rowToggle = &coreui.RowToggle{
+			Checked: allOn,
+			Action: coreui.Action{
+				ID:                 "skill_agents",
+				Label:              "All agents",
+				Kind:               coreui.ActionMutate,
+				Target:             key,
+				Payload:            map[string]string{"home": homeKey, "name": nameStr, "agent": "all", "on": nextAll, "back": backRoute},
+				RequiresEditUnlock: true,
+			},
+		}
+	}
+
+	facts := []coreui.Fact{
+		{Key: "Lives in", Value: skillLivesInLabel(sk.Home)},
+		{Key: "File", Value: sk.Path, Mono: true},
+	}
+	if src := skillGitHubSource(sk); src != "" {
+		facts = append(facts, coreui.Fact{Key: "Source", Value: src, Mono: true})
+	}
+	if sk.Author != nil && *sk.Author != "" {
+		facts = append(facts, coreui.Fact{Key: "Author", Value: *sk.Author})
+	}
+	if len(sk.Requires) > 0 {
+		facts = append(facts, coreui.Fact{Key: "Needs", Value: strings.Join(sk.Requires, ", "), Mono: true})
+	}
+	rule := c.cat.Placements.Of(sk.Home, sk.Name)
+	machSummary := "All machines"
+	if len(rule.MachinesOff) > 0 {
+		machSummary = fmt.Sprintf("Off on %d machine(s)", len(rule.MachinesOff))
+	} else if len(rule.MachinesOn) > 0 {
+		machSummary = fmt.Sprintf("Pinned on %d machine(s)", len(rule.MachinesOn))
+	}
+	facts = append(facts, coreui.Fact{Key: "Machines", Value: machSummary})
+
+	detailSections := []coreui.Section{
+		{
+			ID:    "who-" + homeKey + "-" + nameStr,
+			Title: "Who gets it",
+			Rows:  agentRows,
+		},
+	}
+	if c.live {
+		detailSections = append(detailSections, coreui.Section{
+			ID:    "use-" + homeKey + "-" + nameStr,
+			Title: "Use in…",
+			Form:  c.skillUseForm(sk, backRoute),
+		})
+		if src := skillGitHubSource(sk); src != "" {
+			sc := kernel.GlobalScope()
+			if sk.Home.Kind == catalog.SkillHomeProject {
+				sc = kernel.ProjectScope(sk.Home.Project)
 			}
-			outRows = append(outRows, coreui.ListRow{
-				ID:       "outside-" + sk.Name,
-				Title:    sk.Name,
-				Subtitle: sk.Path,
-				Badges:   []coreui.Badge{{Label: "Local", Tone: coreui.ToneNeutral}},
-				Actions: []coreui.Action{{
-					ID:                 "import_item",
-					Label:              "Import",
-					Kind:               coreui.ActionMutate,
-					Target:             "skill:" + sk.Name,
-					Payload:            map[string]string{"kind": "skill", "name": sk.Name, "path": sk.Path},
-					RequiresEditUnlock: true,
+			autoOn := c.cat.Placements.AutoUpdatesSkill(sc, sk.Name)
+			nextMode := "on"
+			if autoOn {
+				nextMode = "off"
+			}
+			detailSections = append(detailSections, coreui.Section{
+				ID:          "auto-" + homeKey + "-" + nameStr,
+				Title:       "Auto-update",
+				Description: fmt.Sprintf("When on, clean updates from %s come in on their own.", src),
+				Rows: []coreui.ListRow{{
+					ID:    "auto-toggle-" + key,
+					Title: "Auto-update",
+					Toggle: &coreui.RowToggle{
+						Checked: autoOn,
+						Action: coreui.Action{
+							ID:                 "skills_updates_auto",
+							Label:              "Auto-update",
+							Kind:               coreui.ActionMutate,
+							Target:             key,
+							Payload:            map[string]string{"scope": key, "name": nameStr, "mode": nextMode, "back": backRoute},
+							RequiresEditUnlock: true,
+						},
+					},
 				}},
 			})
 		}
-		if len(outRows) > 0 {
-			s.Sections = append(s.Sections, coreui.Section{
-				ID:    "skills-outside",
-				Title: "Outside Mixtape",
-				Count: len(outRows),
-				Rows:  outRows,
+	}
+
+	var detailActs []coreui.Action
+	if c.live && len(sk.Flags) > 0 {
+		if c.isFlagDismissed(ackTarget) {
+			detailActs = append(detailActs, coreui.Action{
+				ID:                 "risk_ack",
+				Label:              "Restore flag",
+				Kind:               coreui.ActionMutate,
+				Target:             ackTarget.Key(),
+				Payload:            map[string]string{"key": ackTarget.Key(), "mode": "restore", "back": backRoute},
+				RequiresEditUnlock: true,
+			})
+		} else {
+			detailActs = append(detailActs, coreui.Action{
+				ID:                 "risk_ack",
+				Label:              "Dismiss flag",
+				Kind:               coreui.ActionMutate,
+				Target:             ackTarget.Key(),
+				Payload:            map[string]string{"key": ackTarget.Key(), "mode": "dismiss", "back": backRoute},
+				RequiresEditUnlock: true,
 			})
 		}
+	}
+	if c.live && sk.Home.Kind == catalog.SkillHomeProject {
+		detailActs = append(detailActs, coreui.Action{
+			ID:                 "skill_use",
+			Label:              "Move to Global",
+			Kind:               coreui.ActionMutate,
+			Target:             key,
+			Payload:            map[string]string{"home": homeKey, "name": nameStr, "use": "global", "back": backRoute},
+			RequiresEditUnlock: true,
+		})
+	}
+	detailActs = append(detailActs,
+		coreui.Action{ID: "manage-machines", Label: "Manage machines", Kind: coreui.ActionNavigate, Route: route + "#machines"},
+		coreui.Action{ID: "read-skill", Label: "Read the skill", Kind: coreui.ActionNavigate, Route: route},
+	)
+	if c.live && sk.Home.Kind != catalog.SkillHomePublic {
+		detailActs = append(detailActs, coreui.Action{
+			ID:                 "delete_skill",
+			Label:              "Delete",
+			Kind:               coreui.ActionMutate,
+			Target:             key,
+			Payload:            map[string]string{"home": homeKey, "name": nameStr},
+			Tone:               coreui.ActionToneDanger,
+			RequiresEditUnlock: true,
+			ConfirmText:        fmt.Sprintf("Delete skill %q?", sk.Name),
+		})
+	}
+
+	return coreui.ListRow{
+		ID:         key,
+		Title:      nameStr,
+		Subtitle:   sk.Description,
+		Meta:       machSummary,
+		Stripe:     "skills",
+		StatusTone: statusTone,
+		Badges:     badges,
+		Route:      route,
+		Toggle:     rowToggle,
+		Details: &coreui.RowDetails{
+			Summary:  sk.Description,
+			Facts:    facts,
+			Sections: detailSections,
+			Actions:  detailActs,
+		},
+		Muted: sk.Skipped != nil && *sk.Skipped != "",
+	}
+}
+
+func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
+	s := c.baseScreen(normPath, "list", "Skills", "skills")
+	s.CountLabel = countLabel(len(c.cat.Skills), "skill", "skills")
+	s.ScopePicker = c.scopePicker("/skills", false)
+	s.MachinePicker = c.machinePicker("/skills")
+
+	attention := c.param("attention") == "1"
+	attentionCount := 0
+	for _, sk := range c.cat.Skills {
+		if skillHasActiveAttention(c, sk) {
+			attentionCount++
+		}
+	}
+	attRoute := "/skills?attention=1"
+	attTone := coreui.ActionToneDefault
+	if attention {
+		attRoute = "/skills"
+		attTone = coreui.ActionTonePrimary
+	}
+	newRoute := "/skills/new"
+	if c.scope != "" && c.scope != "global" {
+		newRoute += "?scope=" + url.QueryEscape(c.scope)
+	}
+	toolbar := []coreui.Action{
+		{
+			ID:    "skills-attention",
+			Label: fmt.Sprintf("Needs attention %d", attentionCount),
+			Kind:  coreui.ActionNavigate,
+			Route: attRoute,
+			Tone:  attTone,
+		},
+	}
+	if c.live {
+		toolbar = append(toolbar,
+			coreui.Action{ID: "skills-updates", Label: "Updates", Kind: coreui.ActionNavigate, Route: "/skills/updates"},
+			coreui.Action{ID: "skills-add-github", Label: "Add from GitHub", Kind: coreui.ActionNavigate, Route: "/skills/add-github"},
+			coreui.Action{ID: "new-skill", Label: "New skill", Kind: coreui.ActionNavigate, Route: newRoute, Tone: coreui.ActionTonePrimary},
+		)
+	}
+	s.ToolbarActions = toolbar
+
+	// 1. Pending skill proposals.
+	if skillProps := c.waitingProposalsOfKind(catalog.ProposalSkill); len(skillProps) > 0 {
+		propRows := make([]coreui.ListRow, 0, len(skillProps))
+		for _, p := range skillProps {
+			desc := p.Note
+			if p.Summary != nil && *p.Summary != "" {
+				desc = *p.Summary
+			}
+			badges := []coreui.Badge{{Label: p.Machine, Tone: coreui.ToneNeutral}}
+			facts := []coreui.Fact{
+				{Key: "From", Value: p.Machine},
+				{Key: "Found", Value: p.Proposal.Found, Mono: true},
+			}
+			var acts []coreui.Action
+			if c.live {
+				acts = append(acts,
+					coreui.Action{
+						ID:                 "proposal_approve",
+						Label:              "Approve",
+						Kind:               coreui.ActionMutate,
+						Target:             p.ID,
+						Payload:            map[string]string{"id": p.ID, "back": "/skills"},
+						Tone:               coreui.ActionTonePrimary,
+						RequiresEditUnlock: true,
+					},
+					coreui.Action{
+						ID:                 "proposal_reject",
+						Label:              "Decline",
+						Kind:               coreui.ActionMutate,
+						Target:             p.ID,
+						Payload:            map[string]string{"id": p.ID, "back": "/skills"},
+						Tone:               coreui.ActionToneDanger,
+						RequiresEditUnlock: true,
+					},
+				)
+			}
+			propRows = append(propRows, coreui.ListRow{
+				ID:         "proposal-" + p.ID,
+				Title:      p.Proposal.Name,
+				Subtitle:   desc,
+				Stripe:     "skills",
+				StatusTone: coreui.ToneWarn,
+				Badges:     badges,
+				Actions:    acts,
+				Details:    &coreui.RowDetails{Facts: facts, Actions: acts},
+			})
+		}
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "skill-proposals",
+			Title:       "Pending skill proposals",
+			Count:       len(propRows),
+			Stripe:      "skills",
+			InfoPopover: "Paired machines staged these skills for review. They stay out of Mixtape until you approve them with your passkey or decline them.",
+			Rows:        propRows,
+			Collapsible: true,
+		})
+	}
+
+	// 2. Group catalog skills by scope (Global vs per-project) and GitHub source.
+	scopeFilter := c.scope
+	if scopeFilter == "" {
+		scopeFilter = "global"
+	}
+	var globalCustom []coreui.ListRow
+	globalBySource := map[string][]coreui.ListRow{}
+	var globalSourceOrder []string
+	projCustom := map[string][]coreui.ListRow{}
+	projBySource := map[string]map[string][]coreui.ListRow{}
+	projSourceOrder := map[string][]string{}
+	var projOrder []string
+	seenProj := map[string]bool{}
+
+	for _, sk := range c.cat.Skills {
+		if scopeFilter != "global" {
+			if sk.Home.Kind != catalog.SkillHomeProject || sk.Home.Project.String() != scopeFilter {
+				continue
+			}
+		}
+		if attention && !skillHasActiveAttention(c, sk) {
+			continue
+		}
+		src := skillGitHubSource(sk)
+		if !matchesQuery(c.query, string(sk.Name), sk.Description, sk.Home.Key(), src) {
+			continue
+		}
+		if c.machine != "" {
+			rule := c.cat.Placements.Of(sk.Home, sk.Name)
+			if rule.MachineModeFor(c.machine) == catalog.MachineModeOff {
+				continue
+			}
+		}
+		row := c.buildSkillListRow(sk, normPath)
+		if sk.Home.Kind == catalog.SkillHomeProject {
+			pKey := sk.Home.Project.String()
+			if !seenProj[pKey] {
+				seenProj[pKey] = true
+				projOrder = append(projOrder, pKey)
+			}
+			if src != "" {
+				if projBySource[pKey] == nil {
+					projBySource[pKey] = map[string][]coreui.ListRow{}
+				}
+				if _, ok := projBySource[pKey][src]; !ok {
+					projSourceOrder[pKey] = append(projSourceOrder[pKey], src)
+				}
+				projBySource[pKey][src] = append(projBySource[pKey][src], row)
+			} else {
+				projCustom[pKey] = append(projCustom[pKey], row)
+			}
+		} else {
+			if src != "" {
+				if _, ok := globalBySource[src]; !ok {
+					globalSourceOrder = append(globalSourceOrder, src)
+				}
+				globalBySource[src] = append(globalBySource[src], row)
+			} else {
+				globalCustom = append(globalCustom, row)
+			}
+		}
+	}
+
+	if scopeFilter == "global" {
+		emptyMsg := "No custom skills yet."
+		if c.query != "" {
+			emptyMsg = "No skill here matches."
+		} else if attention {
+			emptyMsg = "Nothing here needs attention."
+		}
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "skills-global",
+			Title:       "Global",
+			Count:       len(globalCustom),
+			Stripe:      "skills",
+			Rows:        globalCustom,
+			EmptyText:   emptyMsg,
+			Collapsible: true,
+		})
+		sort.Strings(globalSourceOrder)
+		for i, src := range globalSourceOrder {
+			var srcActs []coreui.Action
+			if c.live {
+				srcActs = append(srcActs, coreui.Action{
+					ID:                 "skill_updates_check",
+					Label:              "Check for updates",
+					Kind:               coreui.ActionMutate,
+					RequiresEditUnlock: true,
+				})
+			}
+			s.Sections = append(s.Sections, coreui.Section{
+				ID:          fmt.Sprintf("skills-source-%d", i),
+				Title:       "From " + src,
+				Count:       len(globalBySource[src]),
+				Stripe:      "skills",
+				Rows:        globalBySource[src],
+				Actions:     srcActs,
+				Collapsible: true,
+			})
+		}
+	}
+
+	sort.Strings(projOrder)
+	for _, pKey := range projOrder {
+		if len(projCustom[pKey]) > 0 || len(projSourceOrder[pKey]) == 0 {
+			s.Sections = append(s.Sections, coreui.Section{
+				ID:          "skills-project-" + pKey,
+				Title:       pKey,
+				Count:       len(projCustom[pKey]),
+				Stripe:      "skills",
+				Rows:        projCustom[pKey],
+				EmptyText:   "None here.",
+				Collapsible: true,
+			})
+		}
+		sort.Strings(projSourceOrder[pKey])
+		for i, src := range projSourceOrder[pKey] {
+			s.Sections = append(s.Sections, coreui.Section{
+				ID:          fmt.Sprintf("skills-project-%s-source-%d", pKey, i),
+				Title:       fmt.Sprintf("%s · From %s", pKey, src),
+				Count:       len(projBySource[pKey][src]),
+				Stripe:      "skills",
+				Rows:        projBySource[pKey][src],
+				Collapsible: true,
+			})
+		}
+	}
+
+	// 3. Outside Mixtape (local + paired-machine remote).
+	var outRows []coreui.ListRow
+	keepItems := c.cat.Placements.Keep.Items
+	for _, sk := range c.outside.Skills {
+		if !matchesQuery(c.query, sk.Name, sk.Path) {
+			continue
+		}
+		keepKey := "skill:" + sk.Name
+		var acts []coreui.Action
+		if c.live {
+			acts = append(acts,
+				coreui.Action{
+					ID:                 "import_item",
+					Label:              "Import",
+					Kind:               coreui.ActionMutate,
+					Target:             keepKey,
+					Payload:            map[string]string{"kind": "skill", "name": sk.Name, "path": sk.Path},
+					Tone:               coreui.ActionTonePrimary,
+					RequiresEditUnlock: true,
+				},
+				coreui.Action{
+					ID:                 "import_keep",
+					Label:              "Leave it outside",
+					Kind:               coreui.ActionMutate,
+					Target:             keepKey,
+					Payload:            map[string]string{"key": keepKey, "back": "/skills"},
+					RequiresEditUnlock: true,
+				},
+			)
+		}
+		outRows = append(outRows, coreui.ListRow{
+			ID:       "outside-" + sk.Name,
+			Title:    sk.Name,
+			Subtitle: sk.Path,
+			Badges:   []coreui.Badge{{Label: "Local", Tone: coreui.ToneNeutral}},
+			Actions:  acts,
+			Details: &coreui.RowDetails{
+				Facts:   []coreui.Fact{{Key: "Path", Value: sk.Path, Mono: true}},
+				Actions: acts,
+			},
+		})
+	}
+	for _, cl := range c.pairedClients() {
+		if cl.Report == nil || strings.EqualFold(cl.Machine, c.hubName) {
+			continue
+		}
+		if c.machine != "" && !strings.EqualFold(c.machine, cl.Machine) {
+			continue
+		}
+		for _, rs := range cl.Report.Outside {
+			keepKey := rs.Key
+			if keepKey == "" {
+				keepKey = fmt.Sprintf("skill:%s:%s", strings.ToLower(cl.Machine), rs.Name)
+			}
+			if slices.Contains(keepItems, keepKey) {
+				continue
+			}
+			if !matchesQuery(c.query, rs.Name, cl.Machine, rs.Path, rs.Description) {
+				continue
+			}
+			var acts []coreui.Action
+			if c.live {
+				acts = append(acts, coreui.Action{
+					ID:                 "import_keep",
+					Label:              "Leave it outside",
+					Kind:               coreui.ActionMutate,
+					Target:             keepKey,
+					Payload:            map[string]string{"key": keepKey, "back": "/skills"},
+					RequiresEditUnlock: true,
+				})
+			}
+			badges := []coreui.Badge{{Label: cl.Machine, Tone: coreui.ToneNeutral}}
+			if rs.ToolOwner != nil && *rs.ToolOwner != "" {
+				badges = append(badges, coreui.Badge{Label: *rs.ToolOwner, Tone: coreui.ToneNeutral})
+			}
+			outRows = append(outRows, coreui.ListRow{
+				ID:       fmt.Sprintf("remote-skill-%s-%s", cl.Machine, rs.Name),
+				Title:    rs.Name,
+				Subtitle: fmt.Sprintf("%s · %s", cl.Machine, rs.Path),
+				Badges:   badges,
+				Actions:  acts,
+				Details: &coreui.RowDetails{
+					Summary: rs.Description,
+					Facts: []coreui.Fact{
+						{Key: "Machine", Value: cl.Machine},
+						{Key: "Path", Value: rs.Path, Mono: true},
+					},
+					Actions: acts,
+				},
+			})
+		}
+	}
+	if len(outRows) > 0 {
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "skills-outside",
+			Title:       "Outside Mixtape",
+			Count:       len(outRows),
+			InfoPopover: "Import copies the skill into Mixtape. Each machine then swaps its old folder for Mixtape's identical copy.",
+			Rows:        outRows,
+			Collapsible: true,
+		})
+	}
+
+	// 4. Collapsible Agent & tool skills (built-ins reported on harnesses).
+	var builtInRows []coreui.ListRow
+	seenBuiltIn := map[string]bool{}
+	for _, hv := range c.harnesses {
+		for _, dir := range hv.SkillDirs {
+			for _, ent := range dir.Entries {
+				if _, isBI := ent.(catalog.SkillBuiltIn); !isBI {
+					continue
+				}
+				name := ent.Name()
+				if seenBuiltIn[name] || !matchesQuery(c.query, name, hv.Kind.DisplayName(), dir.Path) {
+					continue
+				}
+				seenBuiltIn[name] = true
+				builtInRows = append(builtInRows, coreui.ListRow{
+					ID:       "builtin-" + name,
+					Title:    name,
+					Subtitle: hv.Kind.DisplayName(),
+					Badges:   []coreui.Badge{{Label: "Built-in", Tone: coreui.ToneNeutral}},
+					Details: &coreui.RowDetails{
+						Facts: []coreui.Fact{
+							{Key: "Agent", Value: hv.Kind.DisplayName()},
+							{Key: "Path", Value: dir.Path, Mono: true},
+						},
+					},
+				})
+			}
+		}
+	}
+	if len(builtInRows) > 0 {
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "skills-built-in",
+			Title:       "Agent & tool skills",
+			Count:       len(builtInRows),
+			Rows:        builtInRows,
+			Collapsible: true,
+			Collapsed:   len(c.cat.Skills) > 0 && c.query == "",
+		})
 	}
 	return s
 }
@@ -990,37 +1628,228 @@ func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
 func (c *buildContext) buildSkillNewForm(normPath string) coreui.Screen {
 	s := c.baseScreen(normPath, "form", "New skill", "skills")
 	s.BackRoute = "/skills"
+	whereOpts := []coreui.FieldOption{{Value: "private", Label: "Global"}}
+	if c.live && c.state != nil && c.state.Sources.PublicSkills != "" {
+		whereOpts = append(whereOpts, coreui.FieldOption{Value: "public", Label: "Public"})
+	}
+	for _, p := range c.projects {
+		if slug := p.Project.String(); slug != "" {
+			whereOpts = append(whereOpts, coreui.FieldOption{Value: slug, Label: slug})
+		}
+	}
+	defaultWhere := "private"
+	if c.scope != "" && c.scope != "global" {
+		defaultWhere = c.scope
+	}
 	s.Sections = append(s.Sections, coreui.Section{
 		ID:     "skill-new-form",
-		Title:  "Create skill",
+		Title:  "New skill",
 		Stripe: "skills",
 		Form: &coreui.Form{
 			ID:                 "create-skill",
 			Title:              "New skill",
-			SubmitLabel:        "Create skill",
+			SubmitLabel:        "Create",
 			RequiresEditUnlock: true,
 			Action: coreui.Action{
 				ID:                 "create_skill",
-				Label:              "Create skill",
+				Label:              "Create",
 				Kind:               coreui.ActionMutate,
-				Target:             "private",
+				Target:             defaultWhere,
 				Tone:               coreui.ActionTonePrimary,
 				RequiresEditUnlock: true,
 			},
 			Fields: []coreui.Field{
-				{Name: "name", Label: "Name", Kind: coreui.FieldText, Placeholder: "my-skill", Required: true},
-				{
-					Name:  "home",
-					Label: "Home",
-					Kind:  coreui.FieldSegmented,
-					Value: "private",
-					Options: []coreui.FieldOption{
-						{Value: "private", Label: "Private"},
-						{Value: "public", Label: "Public"},
-					},
+				{Name: "name", Label: "Name", Kind: coreui.FieldText, Placeholder: "pdf-tools", Help: "Lowercase letters, digits and hyphens", Required: true},
+				{Name: "description", Label: "One-line description", Kind: coreui.FieldText, Placeholder: "What it does and when to use it", Required: true},
+				{Name: "home", Label: "Where", Kind: coreui.FieldSelect, Value: defaultWhere, Options: whereOpts},
+				{Name: "body", Label: "SKILL.md (optional)", Kind: coreui.FieldCode, Placeholder: "Leave blank to generate a starter SKILL.md from the name and description"},
+			},
+		},
+	})
+	return s
+}
+
+func (c *buildContext) buildSkillsUpdates(normPath string) coreui.Screen {
+	s := c.baseScreen(normPath, "list", "Skill updates", "skills")
+	s.BackRoute = "/skills"
+	autoAll := c.cat.Placements.Updates.AutoUpdateAll
+	nextAll := "on"
+	if autoAll {
+		nextAll = "off"
+	}
+
+	var rows []coreui.ListRow
+	updatable := 0
+	for _, sk := range c.cat.Skills {
+		src := skillGitHubSource(sk)
+		key := sk.Home.Key() + "/" + sk.Name.String()
+		st, hasCached := c.skillUpdateStatuses[key]
+		if src == "" && !hasCached {
+			continue
+		}
+		if src == "" {
+			src = st.Source
+		}
+		sc := kernel.GlobalScope()
+		if sk.Home.Kind == catalog.SkillHomeProject {
+			sc = kernel.ProjectScope(sk.Home.Project)
+		}
+		autoOn := c.cat.Placements.AutoUpdatesSkill(sc, sk.Name)
+		nextAuto := "on"
+		if autoOn {
+			nextAuto = "off"
+		}
+		stateLabel := "Not checked"
+		tone := coreui.ToneNeutral
+		var rowActs []coreui.Action
+		if hasCached {
+			stateLabel = st.Short
+			if stateLabel == "" {
+				stateLabel = st.Status
+			}
+			switch st.Status {
+			case "clean", "merged":
+				tone = coreui.ToneLive
+				updatable++
+				if c.live {
+					rowActs = append(rowActs, coreui.Action{
+						ID:                 "skill_updates_apply",
+						Label:              "Update",
+						Kind:               coreui.ActionMutate,
+						Target:             key,
+						Payload:            map[string]string{"key": key},
+						Tone:               coreui.ActionTonePrimary,
+						RequiresEditUnlock: true,
+					})
+				}
+			case "conflict", "flagged", "error":
+				tone = coreui.ToneWarn
+			}
+		}
+		var toggle *coreui.RowToggle
+		if c.live {
+			toggle = &coreui.RowToggle{
+				Checked: autoOn,
+				Action: coreui.Action{
+					ID:                 "skills_updates_auto",
+					Label:              "Auto-update",
+					Kind:               coreui.ActionMutate,
+					Target:             key,
+					Payload:            map[string]string{"scope": key, "name": sk.Name.String(), "mode": nextAuto, "back": "/skills/updates"},
+					RequiresEditUnlock: true,
 				},
-				{Name: "description", Label: "Description", Kind: coreui.FieldText, Placeholder: "Short summary of when to use this skill"},
-				{Name: "body", Label: "SKILL.md", Kind: coreui.FieldCode, Placeholder: "---\nname: my-skill\ndescription: ...\n---\n", Required: true},
+			}
+		}
+		sub := stateLabel
+		if src != "" {
+			sub += " · " + src
+		}
+		if st.Detail != "" {
+			sub += " · " + st.Detail
+		}
+		rows = append(rows, coreui.ListRow{
+			ID:         "update-" + key,
+			Title:      sk.Name.String(),
+			Subtitle:   sub,
+			Stripe:     "skills",
+			StatusTone: tone,
+			Badges:     []coreui.Badge{{Label: stateLabel, Tone: tone}},
+			Route:      fmt.Sprintf("/skills/%s/%s", url.PathEscape(sk.Home.Key()), url.PathEscape(sk.Name.String())),
+			Toggle:     toggle,
+			Actions:    rowActs,
+		})
+	}
+
+	if c.live {
+		s.ToolbarActions = []coreui.Action{
+			{ID: "skill_updates_check", Label: "Check for updates", Kind: coreui.ActionMutate, RequiresEditUnlock: true},
+			{ID: "skills-add-github", Label: "Add from GitHub", Kind: coreui.ActionNavigate, Route: "/skills/add-github"},
+		}
+		if updatable > 0 {
+			s.ToolbarActions = append(s.ToolbarActions, coreui.Action{
+				ID:                 "skill_updates_apply",
+				Label:              fmt.Sprintf("Update all (%d)", updatable),
+				Kind:               coreui.ActionMutate,
+				Target:             "all",
+				Payload:            map[string]string{"all": "true"},
+				Tone:               coreui.ActionTonePrimary,
+				RequiresEditUnlock: true,
+			})
+		}
+	}
+
+	s.Sections = append(s.Sections, coreui.Section{
+		ID:          "skills-updates-auto",
+		Title:       "Auto-update",
+		Description: "Auto-update checks GitHub every 6 hours.",
+		Stripe:      "skills",
+		Rows: []coreui.ListRow{{
+			ID:       "auto-update-all",
+			Title:    "Auto-update tracked skills",
+			Subtitle: "Commits clean, unedited, unflagged updates automatically.",
+			Toggle: &coreui.RowToggle{
+				Checked: autoAll,
+				Action: coreui.Action{
+					ID:                 "skills_updates_auto",
+					Label:              "Auto-update",
+					Kind:               coreui.ActionMutate,
+					Target:             "all",
+					Payload:            map[string]string{"scope": "all", "mode": nextAll, "back": "/skills/updates"},
+					RequiresEditUnlock: true,
+				},
+			},
+		}},
+	})
+
+	checkedNote := "Not checked yet."
+	if c.skillUpdatesCheckedAt > 0 {
+		checkedNote = "Checked at " + time.Unix(c.skillUpdatesCheckedAt, 0).UTC().Format("15:04") + " UTC."
+	}
+	s.Sections = append(s.Sections, coreui.Section{
+		ID:          "from-github",
+		Title:       "Installed from GitHub",
+		Count:       len(rows),
+		Description: checkedNote,
+		Stripe:      "skills",
+		Rows:        rows,
+		EmptyText:   "No skill here was installed from GitHub.",
+	})
+	return s
+}
+
+func (c *buildContext) buildSkillsAddGitHub(normPath string) coreui.Screen {
+	s := c.baseScreen(normPath, "form", "Add from GitHub", "skills")
+	s.BackRoute = "/skills"
+	targetOpts := []coreui.FieldOption{{Value: "global", Label: "Global (private)"}}
+	if c.live && c.state != nil && c.state.Sources.PublicSkills != "" {
+		targetOpts = append(targetOpts, coreui.FieldOption{Value: "public", Label: "Public skills"})
+	}
+	for _, p := range c.projects {
+		if slug := p.Project.String(); slug != "" {
+			targetOpts = append(targetOpts, coreui.FieldOption{Value: "project:" + slug, Label: slug})
+		}
+	}
+	s.Sections = append(s.Sections, coreui.Section{
+		ID:          "add-github",
+		Title:       "Find skills in a repo",
+		Description: "Reads the public repo once, without signing in to GitHub.",
+		Stripe:      "skills",
+		Form: &coreui.Form{
+			ID:                 "skill-add-github",
+			SubmitLabel:        "Add from GitHub",
+			RequiresEditUnlock: true,
+			Action: coreui.Action{
+				ID:                 "skill_add_github",
+				Label:              "Add from GitHub",
+				Kind:               coreui.ActionMutate,
+				Tone:               coreui.ActionTonePrimary,
+				RequiresEditUnlock: true,
+			},
+			Fields: []coreui.Field{
+				{Name: "repo", Label: "Repository", Kind: coreui.FieldText, Placeholder: "owner/repo, GitHub URL, or folder/SKILL.md URL", Required: true},
+				{Name: "git_ref", Label: "Branch or tag", Kind: coreui.FieldText, Placeholder: "default branch"},
+				{Name: "target", Label: "Add to", Kind: coreui.FieldSelect, Value: "global", Options: targetOpts},
+				{Name: "skills", Label: "Specific skill folders (optional)", Kind: coreui.FieldText, Placeholder: "Leave blank to add all clean skills found"},
 			},
 		},
 	})
@@ -1028,10 +1857,13 @@ func (c *buildContext) buildSkillNewForm(normPath string) coreui.Screen {
 }
 
 func (c *buildContext) buildSkillDetail(normPath string, sk catalog.Skill) coreui.Screen {
-	s := c.baseScreen(normPath, "detail", string(sk.Name), "skills")
+	homeKey := sk.Home.Key()
+	nameStr := sk.Name.String()
+	key := homeKey + "/" + nameStr
+	s := c.baseScreen(normPath, "detail", nameStr, "skills")
 	s.IsDetailTitle = true
 	s.BackRoute = "/skills"
-	editRoute := fmt.Sprintf("/skills/%s/%s/edit", url.PathEscape(sk.Home.Key()), url.PathEscape(string(sk.Name)))
+	editRoute := fmt.Sprintf("/skills/%s/%s/edit", url.PathEscape(homeKey), url.PathEscape(nameStr))
 	if c.live {
 		s.HeaderActions = []coreui.Action{
 			{ID: "edit-skill", Label: "Edit", Kind: coreui.ActionNavigate, Route: editRoute, Tone: coreui.ActionTonePrimary},
@@ -1039,8 +1871,8 @@ func (c *buildContext) buildSkillDetail(normPath string, sk catalog.Skill) coreu
 				ID:                 "delete_skill",
 				Label:              "Delete",
 				Kind:               coreui.ActionMutate,
-				Target:             sk.Home.Key() + "/" + string(sk.Name),
-				Payload:            map[string]string{"home": sk.Home.Key(), "name": string(sk.Name)},
+				Target:             key,
+				Payload:            map[string]string{"home": homeKey, "name": nameStr},
 				Tone:               coreui.ActionToneDanger,
 				RequiresEditUnlock: true,
 				ConfirmText:        fmt.Sprintf("Delete skill %q?", sk.Name),
@@ -1054,16 +1886,167 @@ func (c *buildContext) buildSkillDetail(normPath string, sk catalog.Skill) coreu
 		Stripe:      "skills",
 		Markdown:    coreui.ParseMarkdown(string(sk.Body.Raw())),
 	})
-	if len(sk.Files) > 0 {
-		rows := make([]coreui.ListRow, 0, len(sk.Files))
-		for _, f := range sk.Files {
-			rows = append(rows, coreui.ListRow{ID: f, Title: f})
+
+	// 2-col Aside: Risk, Facts, Who gets it, Machines, Files.
+	ackTarget := hubapi.AckTarget{Kind: hubapi.AckKindSkill, SkillHome: sk.Home, Name: sk.Name}
+	if riskSec := c.buildRiskSection(sk.Flags, ackTarget, normPath); riskSec != nil {
+		s.Aside = append(s.Aside, *riskSec)
+	}
+
+	factRows := []coreui.ListRow{
+		{ID: "fact-lives-in", Title: "Lives in", Meta: skillLivesInLabel(sk.Home)},
+		{ID: "fact-file", Title: "File", Meta: sk.Path},
+	}
+	if src := skillGitHubSource(sk); src != "" {
+		factRows = append(factRows, coreui.ListRow{ID: "fact-source", Title: "Source", Meta: src})
+	}
+	if sk.Author != nil && *sk.Author != "" {
+		factRows = append(factRows, coreui.ListRow{ID: "fact-author", Title: "Author", Meta: *sk.Author})
+	}
+	if sk.Homepage != nil && *sk.Homepage != "" {
+		factRows = append(factRows, coreui.ListRow{ID: "fact-homepage", Title: "Homepage", Meta: *sk.Homepage})
+	}
+	if len(sk.Requires) > 0 {
+		factRows = append(factRows, coreui.ListRow{ID: "fact-needs", Title: "Needs", Meta: strings.Join(sk.Requires, ", ")})
+	}
+	factActions := []coreui.Action{
+		{ID: "copy-raw-markdown", Label: "Copy raw markdown", Kind: coreui.ActionLocalCmd, Payload: map[string]string{"copy": string(sk.Body.Raw())}},
+	}
+	if ghURL := skillGitHubURL(sk); ghURL != "" {
+		factActions = append(factActions, coreui.Action{ID: "open-github", Label: "Open on GitHub", Kind: coreui.ActionOpenExternal, Target: ghURL})
+	}
+	var dupForm *coreui.Form
+	if c.live {
+		dupForm = &coreui.Form{
+			ID:                 "duplicate-skill",
+			Title:              "Duplicate skill",
+			SubmitLabel:        "Duplicate",
+			RequiresEditUnlock: true,
+			Action: coreui.Action{
+				ID:                 "skill_duplicate",
+				Label:              "Duplicate",
+				Kind:               coreui.ActionMutate,
+				Target:             key,
+				Payload:            map[string]string{"home": homeKey, "name": nameStr},
+				Tone:               coreui.ActionToneDefault,
+				RequiresEditUnlock: true,
+			},
+			Fields: []coreui.Field{
+				{Name: "new_name", Label: "New skill name", Kind: coreui.FieldText, Value: nameStr + "-copy", Placeholder: nameStr + "-copy", Required: true},
+			},
 		}
-		s.Sections = append(s.Sections, coreui.Section{
-			ID:    "skill-files",
-			Title: "Files",
-			Count: len(rows),
-			Rows:  rows,
+	}
+	s.Aside = append(s.Aside, coreui.Section{
+		ID:      "skill-facts",
+		Title:   "Facts",
+		Rows:    factRows,
+		Actions: factActions,
+		Form:    dupForm,
+	})
+
+	allOn, agentRows := c.skillAgentSwitchRows(sk, normPath)
+	whoRows := make([]coreui.ListRow, 0, len(agentRows)+1)
+	if c.live {
+		nextAll := "1"
+		if allOn {
+			nextAll = "0"
+		}
+		whoRows = append(whoRows, coreui.ListRow{
+			ID:    "skill-all-agents",
+			Title: "All agents",
+			Toggle: &coreui.RowToggle{
+				Checked: allOn,
+				Action: coreui.Action{
+					ID:                 "skill_agents",
+					Label:              "All agents",
+					Kind:               coreui.ActionMutate,
+					Target:             key,
+					Payload:            map[string]string{"home": homeKey, "name": nameStr, "agent": "all", "on": nextAll, "back": normPath},
+					RequiresEditUnlock: true,
+				},
+			},
+		})
+	}
+	whoRows = append(whoRows, agentRows...)
+	var useForm *coreui.Form
+	if c.live {
+		useForm = c.skillUseForm(sk, normPath)
+	}
+	s.Aside = append(s.Aside, coreui.Section{
+		ID:    "skill-who-gets-it",
+		Title: "Who gets it",
+		Rows:  whoRows,
+		Form:  useForm,
+	})
+
+	machines := c.allMachineNames()
+	if len(machines) > 0 {
+		rule := c.cat.Placements.Of(sk.Home, sk.Name)
+		mRows := make([]coreui.ListRow, 0, len(machines))
+		for _, m := range machines {
+			active := rule.MachineModeFor(m) != catalog.MachineModeOff
+			nextMode := "on"
+			if active {
+				nextMode = "off"
+			}
+			var toggle *coreui.RowToggle
+			if c.live {
+				toggle = &coreui.RowToggle{
+					Checked: active,
+					Action: coreui.Action{
+						ID:                 "skill_machines",
+						Label:              m,
+						Kind:               coreui.ActionMutate,
+						Target:             key,
+						Payload:            map[string]string{"home": homeKey, "name": nameStr, "machine": m, "mode": nextMode, "back": normPath},
+						RequiresEditUnlock: true,
+					},
+				}
+			}
+			var badges []coreui.Badge
+			if strings.EqualFold(m, c.hubName) && c.hubName != "" {
+				badges = append(badges, coreui.Badge{Label: "Hub", Tone: coreui.ToneNeutral})
+			}
+			mRows = append(mRows, coreui.ListRow{
+				ID:     "skill-machine-" + m,
+				Title:  m,
+				Badges: badges,
+				Toggle: toggle,
+				Muted:  !active,
+			})
+		}
+		var machActs []coreui.Action
+		if c.live && (len(rule.MachinesOff) > 0 || len(rule.MachinesOn) > 0) {
+			machActs = append(machActs, coreui.Action{
+				ID:                 "skill_machines",
+				Label:              "Use on all machines",
+				Kind:               coreui.ActionMutate,
+				Target:             key,
+				Payload:            map[string]string{"home": homeKey, "name": nameStr, "reset": "1", "back": normPath},
+				RequiresEditUnlock: true,
+			})
+		}
+		s.Aside = append(s.Aside, coreui.Section{
+			ID:          "skill-machines",
+			Title:       "Machines",
+			Count:       len(mRows),
+			Rows:        mRows,
+			Actions:     machActs,
+			Collapsible: true,
+		})
+	}
+
+	if len(sk.Files) > 0 {
+		fileRows := make([]coreui.ListRow, 0, len(sk.Files))
+		for _, f := range sk.Files {
+			fileRows = append(fileRows, coreui.ListRow{ID: f, Title: f})
+		}
+		s.Aside = append(s.Aside, coreui.Section{
+			ID:      "skill-files",
+			Title:   "Files",
+			Count:   len(fileRows),
+			Rows:    fileRows,
+			Actions: []coreui.Action{{ID: "all-skills", Label: "All skills", Kind: coreui.ActionNavigate, Route: "/skills"}},
 		})
 	}
 	return s
@@ -1113,6 +2096,8 @@ func (c *buildContext) buildSkillEdit(normPath string, sk catalog.Skill) coreui.
 }
 
 // ---------------------------------------------------------------- Instructions
+
+const codexInstructionMaxBytes = 32 * 1024
 
 func (c *buildContext) buildInstructionsRoute(normPath string, segs []string) (coreui.Screen, error) {
 	if len(segs) == 1 {
@@ -1176,81 +2161,453 @@ func instructionSubtitle(inst catalog.InstructionFile, scKey string) string {
 	return ""
 }
 
+func instructionSizeInfo(text string) (label string, detail string, warn bool) {
+	n := len(text)
+	lines := strings.Count(text, "\n") + 1
+	if n == 0 {
+		lines = 0
+	}
+	label = formatHumanBytes(uint64(max(n, 0))) // #nosec G115 -- non-negative len
+	detail = fmt.Sprintf("%s · %d lines", label, lines)
+	if n > codexInstructionMaxBytes {
+		warn = true
+		detail += " · exceeds Codex 32 KB limit"
+	}
+	return label, detail, warn
+}
+
+func (c *buildContext) instructionAgentSwitchRows(inst catalog.InstructionFile, scKey, backRoute string) []coreui.ListRow {
+	harnesses := skillHarnessesList()
+	rows := make([]coreui.ListRow, 0, len(harnesses))
+	for _, k := range harnesses {
+		var on bool
+		if inst.Scope.IsGlobal() {
+			on = !c.cat.Placements.Instructions.InstructionGlobalOff(k)
+		} else {
+			on = true
+			if rule, ok := c.cat.Placements.Instructions.ProjectInstructionRule(scKey, inst.FileName); ok && rule != nil {
+				on = !slices.Contains(rule.Off, k)
+			}
+		}
+		nextMode := "on"
+		if on {
+			nextMode = "off"
+		}
+		var toggle *coreui.RowToggle
+		if c.live {
+			toggle = &coreui.RowToggle{
+				Checked: on,
+				Action: coreui.Action{
+					ID:                 "instruction_agents",
+					Label:              k.DisplayName(),
+					Kind:               coreui.ActionMutate,
+					Target:             scKey + "/" + inst.FileName,
+					Payload:            map[string]string{"scope": scKey, "file": inst.FileName, "agent": k.ID(), "mode": nextMode, "back": backRoute},
+					RequiresEditUnlock: true,
+				},
+			}
+		}
+		rows = append(rows, coreui.ListRow{
+			ID:     "inst-agent-" + scKey + "-" + inst.FileName + "-" + k.ID(),
+			Title:  k.DisplayName(),
+			Toggle: toggle,
+			Muted:  !on,
+		})
+	}
+	return rows
+}
+
+func (c *buildContext) claudeAgentsMDForm(backRoute string) *coreui.Form {
+	cur := catalog.ClaudeAgentsMdWhenNoClaudeMd
+	if c.cat.Placements.Instructions.ClaudeReadsAgentsMd != nil {
+		cur = *c.cat.Placements.Instructions.ClaudeReadsAgentsMd
+	}
+	return &coreui.Form{
+		ID:                 "claude-agents-md",
+		SubmitLabel:        "Save",
+		RequiresEditUnlock: true,
+		Action: coreui.Action{
+			ID:                 "claude_agents_md",
+			Label:              "Save",
+			Kind:               coreui.ActionMutate,
+			Payload:            map[string]string{"back": backRoute},
+			Tone:               coreui.ActionToneDefault,
+			RequiresEditUnlock: true,
+		},
+		Fields: []coreui.Field{{
+			Name:  "value",
+			Label: "Claude Code reads a project's AGENTS.md",
+			Kind:  coreui.FieldSelect,
+			Value: cur.ID(),
+			Options: []coreui.FieldOption{
+				{Value: catalog.ClaudeAgentsMdWhenNoClaudeMd.ID(), Label: "When there's no CLAUDE.md"},
+				{Value: catalog.ClaudeAgentsMdAlongside.ID(), Label: "Alongside CLAUDE.md"},
+				{Value: catalog.ClaudeAgentsMdNever.ID(), Label: "Never"},
+			},
+		}},
+	}
+}
+
+func (c *buildContext) buildInstructionListRow(inst catalog.InstructionFile, scKey, backRoute string) coreui.ListRow {
+	route := fmt.Sprintf("/instructions/%s/%s", url.PathEscape(scKey), url.PathEscape(inst.FileName))
+	sizeLbl, sizeDetail, sizeWarn := instructionSizeInfo(string(inst.Body.Raw()))
+	var badges []coreui.Badge
+	statusTone := coreui.ToneNeutral
+	if sizeWarn {
+		badges = append(badges, coreui.Badge{Label: "> 32 KB (Codex limit)", Tone: coreui.ToneWarn})
+		statusTone = coreui.ToneWarn
+	}
+	ackTarget := hubapi.AckTarget{Kind: hubapi.AckKindInstruction, Scope: inst.Scope, FileName: inst.FileName}
+	if len(inst.Flags) > 0 && !c.isFlagDismissed(ackTarget) {
+		badges = append(badges, coreui.Badge{Label: riskSummary(inst.Flags), Tone: coreui.ToneWarn})
+		statusTone = coreui.ToneWarn
+	}
+	agentRows := c.instructionAgentSwitchRows(inst, scKey, backRoute)
+	facts := []coreui.Fact{
+		{Key: "File", Value: inst.Path, Mono: true},
+		{Key: "Size", Value: sizeDetail, Mono: true},
+	}
+	detailActs := []coreui.Action{
+		{ID: "open-instruction", Label: "Open " + inst.FileName, Kind: coreui.ActionNavigate, Route: route},
+	}
+	if c.live {
+		detailActs = append(detailActs, coreui.Action{ID: "edit-instruction", Label: "Edit", Kind: coreui.ActionNavigate, Route: route + "/edit"})
+		if !inst.Scope.IsGlobal() {
+			if inst.FileName == "CLAUDE.md" {
+				detailActs = append(detailActs, coreui.Action{
+					ID:                 "instruction_action",
+					Label:              "Rename to AGENTS.md",
+					Kind:               coreui.ActionMutate,
+					Target:             scKey + "/" + inst.FileName,
+					Payload:            map[string]string{"scope": scKey, "file": inst.FileName, "action": "to-agents"},
+					RequiresEditUnlock: true,
+				})
+			}
+			detailActs = append(detailActs, coreui.Action{
+				ID:                 "instruction_action",
+				Label:              "Move to Global",
+				Kind:               coreui.ActionMutate,
+				Target:             scKey + "/" + inst.FileName,
+				Payload:            map[string]string{"scope": scKey, "file": inst.FileName, "action": "to-global"},
+				RequiresEditUnlock: true,
+			})
+		}
+		if len(inst.Flags) > 0 {
+			mode := "dismiss"
+			lbl := "Dismiss flag"
+			if c.isFlagDismissed(ackTarget) {
+				mode = "restore"
+				lbl = "Restore flag"
+			}
+			detailActs = append(detailActs, coreui.Action{
+				ID:                 "risk_ack",
+				Label:              lbl,
+				Kind:               coreui.ActionMutate,
+				Target:             ackTarget.Key(),
+				Payload:            map[string]string{"key": ackTarget.Key(), "mode": mode, "back": backRoute},
+				RequiresEditUnlock: true,
+			})
+		}
+	}
+	return coreui.ListRow{
+		ID:         scKey + "/" + inst.FileName,
+		Title:      inst.FileName,
+		Subtitle:   instructionSubtitle(inst, scKey),
+		Meta:       sizeLbl,
+		Stripe:     "instructions",
+		StatusTone: statusTone,
+		Badges:     badges,
+		Route:      route,
+		Details: &coreui.RowDetails{
+			Facts: facts,
+			Sections: []coreui.Section{{
+				ID:    "inst-who-" + scKey + "-" + inst.FileName,
+				Title: "Who reads it",
+				Rows:  agentRows,
+			}},
+			Actions: detailActs,
+		},
+	}
+}
+
 func (c *buildContext) buildInstructionsList(normPath string) coreui.Screen {
 	s := c.baseScreen(normPath, "list", "Instructions", "instructions")
 	s.CountLabel = countLabel(len(c.cat.Instructions), "file", "files")
-	if c.live {
-		s.HeaderActions = []coreui.Action{
-			{ID: "new-instruction", Label: "New instruction", Kind: coreui.ActionNavigate, Route: "/instructions/new", Tone: coreui.ActionTonePrimary},
+	s.ScopePicker = c.scopePicker("/instructions", true)
+	s.MachinePicker = c.machinePicker("/instructions")
+
+	// Read-only agent workspace scope view (agent:<slug>).
+	if strings.HasPrefix(c.scope, "agent:") {
+		slug := strings.TrimPrefix(c.scope, "agent:")
+		if ws, ok := c.findWorkspace(slug); ok {
+			title := ws.Config.EffectiveDisplayName()
+			s.Banners = append(s.Banners, coreui.Banner{
+				Tone:  coreui.ToneNeutral,
+				Title: title + " · Synced backup (read-only)",
+				Body:  "Viewing backed-up agent instructions read-only.",
+				Actions: []coreui.Action{{
+					ID:    "open-agent-workspace",
+					Label: "Open workspace →",
+					Kind:  coreui.ActionNavigate,
+					Route: "/agents/" + url.PathEscape(slug),
+				}},
+			})
+			if ws.Instructions != nil {
+				s.Sections = append(s.Sections, coreui.Section{
+					ID:          "agent-instructions",
+					Title:       ws.Instructions.RelPath,
+					Description: "Synced backup (read-only)",
+					Stripe:      "instructions",
+					Markdown:    coreui.ParseMarkdown(string(ws.Instructions.Body.Raw())),
+				})
+			} else {
+				s.Sections = append(s.Sections, coreui.Section{
+					ID:        "agent-instructions-empty",
+					Title:     "Backed-up instructions",
+					Stripe:    "instructions",
+					EmptyText: fmt.Sprintf("No instruction or identity files backed up for %s yet.", title),
+				})
+			}
+			return s
 		}
 	}
 
-	var rows []coreui.ListRow
+	// 1. Pending instruction proposals.
+	if instProps := c.waitingProposalsOfKind(catalog.ProposalInstruction); len(instProps) > 0 {
+		propRows := make([]coreui.ListRow, 0, len(instProps))
+		for _, p := range instProps {
+			var acts []coreui.Action
+			if c.live {
+				acts = append(acts,
+					coreui.Action{
+						ID:                 "proposal_approve",
+						Label:              "Merge into Global",
+						Kind:               coreui.ActionMutate,
+						Target:             p.ID,
+						Payload:            map[string]string{"id": p.ID, "back": "/instructions"},
+						Tone:               coreui.ActionTonePrimary,
+						RequiresEditUnlock: true,
+					},
+					coreui.Action{
+						ID:                 "proposal_reject",
+						Label:              "Decline",
+						Kind:               coreui.ActionMutate,
+						Target:             p.ID,
+						Payload:            map[string]string{"id": p.ID, "back": "/instructions"},
+						Tone:               coreui.ActionToneDanger,
+						RequiresEditUnlock: true,
+					},
+				)
+			}
+			propRows = append(propRows, coreui.ListRow{
+				ID:         "inst-proposal-" + p.ID,
+				Title:      p.Proposal.Name,
+				Subtitle:   p.Proposal.Found,
+				Meta:       formatRelTime(p.ReceivedAt, c.nowUnix),
+				Stripe:     "instructions",
+				StatusTone: coreui.ToneWarn,
+				Badges:     []coreui.Badge{{Label: p.Machine, Tone: coreui.ToneNeutral}},
+				Actions:    acts,
+				Details: &coreui.RowDetails{
+					Facts: []coreui.Fact{
+						{Key: "From", Value: p.Machine},
+						{Key: "Found", Value: p.Proposal.Found, Mono: true},
+						{Key: "Goes to", Value: "AGENTS.md", Mono: true},
+					},
+					Actions: acts,
+				},
+			})
+		}
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "instruction-proposals",
+			Title:       "Pending instruction proposals",
+			Count:       len(propRows),
+			Stripe:      "instructions",
+			InfoPopover: "Paired machines staged these home instruction files. Merging appends their text to Global AGENTS.md without overwriting existing rules.",
+			Rows:        propRows,
+			Collapsible: true,
+		})
+	}
+
+	// 2. Global + per-project instruction sections.
+	scopeFilter := c.scope
+	if scopeFilter == "" {
+		scopeFilter = "global"
+	}
+	var globalRows []coreui.ListRow
+	projRows := map[string][]coreui.ListRow{}
+	var projOrder []string
+	seenProj := map[string]bool{}
 	for _, inst := range c.cat.Instructions {
 		scKey := scopeKeyOf(inst.Scope)
+		if scopeFilter != "global" && scKey != scopeFilter {
+			continue
+		}
 		if !matchesQuery(c.query, inst.FileName, scKey, inst.Path) {
 			continue
 		}
-		route := fmt.Sprintf("/instructions/%s/%s", url.PathEscape(scKey), url.PathEscape(inst.FileName))
-		badges := []coreui.Badge{{Label: scKey, Tone: coreui.ToneNeutral}}
-		if len(inst.Flags) > 0 {
-			badges = append(badges, coreui.Badge{Label: countLabel(len(inst.Flags), "flag", "flags"), Tone: coreui.ToneWarn})
+		row := c.buildInstructionListRow(inst, scKey, normPath)
+		if inst.Scope.IsGlobal() {
+			globalRows = append(globalRows, row)
+		} else {
+			if !seenProj[scKey] {
+				seenProj[scKey] = true
+				projOrder = append(projOrder, scKey)
+			}
+			projRows[scKey] = append(projRows[scKey], row)
 		}
-		rows = append(rows, coreui.ListRow{
-			ID:       scKey + "/" + inst.FileName,
-			Title:    inst.FileName,
-			Subtitle: instructionSubtitle(inst, scKey),
-			Stripe:   "instructions",
-			Badges:   badges,
-			Route:    route,
+	}
+
+	if scopeFilter == "global" {
+		globalCount := 0
+		if c.query != "" || len(projOrder) > 0 || len(c.outside.Instructions) > 0 {
+			globalCount = len(globalRows)
+		}
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:        "instructions-global",
+			Title:     "Global",
+			Count:     globalCount,
+			Stripe:    "instructions",
+			Rows:      globalRows,
+			EmptyText: "No global instructions file yet.",
 		})
 	}
-	instCount := 0
-	if c.query != "" || len(c.outside.Instructions) > 0 {
-		instCount = len(rows)
-	}
-	s.Sections = append(s.Sections, coreui.Section{
-		ID:        "instructions-list",
-		Title:     "Instructions",
-		Count:     instCount,
-		Stripe:    "instructions",
-		Rows:      rows,
-		EmptyText: "No instruction files match.",
-	})
 
-	if len(c.outside.Instructions) > 0 {
-		var outRows []coreui.ListRow
-		for _, inst := range c.outside.Instructions {
-			label := inst.Shown
-			if label == "" {
-				label = inst.Path
-			}
-			if !matchesQuery(c.query, label, inst.Path, inst.Key) {
+	sort.Strings(projOrder)
+	for _, pKey := range projOrder {
+		var pActs []coreui.Action
+		if c.live {
+			pActs = append(pActs, coreui.Action{
+				ID:                 "instruction_action",
+				Label:              "Copy Global into AGENTS.md",
+				Kind:               coreui.ActionMutate,
+				Target:             pKey + "/AGENTS.md",
+				Payload:            map[string]string{"scope": pKey, "file": "AGENTS.md", "action": "from-global"},
+				RequiresEditUnlock: true,
+			})
+		}
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:        "instructions-project-" + pKey,
+			Title:     pKey,
+			Count:     len(projRows[pKey]),
+			Stripe:    "instructions",
+			Rows:      projRows[pKey],
+			Actions:   pActs,
+			EmptyText: "No instruction files in this project.",
+		})
+	}
+
+	// 3. Agents' own files (local + paired-machine remote).
+	var outRows []coreui.ListRow
+	keepItems := c.cat.Placements.Keep.Items
+	for _, inst := range c.outside.Instructions {
+		label := inst.Shown
+		if label == "" {
+			label = inst.Path
+		}
+		if !matchesQuery(c.query, label, inst.Path, inst.Key, inst.Kind.DisplayName()) {
+			continue
+		}
+		var acts []coreui.Action
+		if c.live {
+			acts = append(acts,
+				coreui.Action{
+					ID:                 "instruction_action",
+					Label:              "Use Global instead",
+					Kind:               coreui.ActionMutate,
+					Target:             "global/" + inst.Kind.ID(),
+					Payload:            map[string]string{"scope": "global", "file": inst.Kind.ID(), "action": "use-global"},
+					Tone:               coreui.ActionTonePrimary,
+					RequiresEditUnlock: true,
+				},
+				coreui.Action{
+					ID:                 "import_keep",
+					Label:              "Leave it outside",
+					Kind:               coreui.ActionMutate,
+					Target:             inst.Key,
+					Payload:            map[string]string{"key": inst.Key, "back": "/instructions"},
+					RequiresEditUnlock: true,
+				},
+			)
+		}
+		outRows = append(outRows, coreui.ListRow{
+			ID:       "outside-" + inst.Key,
+			Title:    inst.Kind.DisplayName(),
+			Subtitle: label,
+			Badges:   []coreui.Badge{{Label: "Local", Tone: coreui.ToneNeutral}},
+			Actions:  acts,
+			Details: &coreui.RowDetails{
+				Facts: []coreui.Fact{
+					{Key: "Agent", Value: inst.Kind.DisplayName()},
+					{Key: "File", Value: inst.Path, Mono: true},
+				},
+				Actions: acts,
+			},
+		})
+	}
+	for _, cl := range c.pairedClients() {
+		if cl.Report == nil || strings.EqualFold(cl.Machine, c.hubName) {
+			continue
+		}
+		if c.machine != "" && !strings.EqualFold(c.machine, cl.Machine) {
+			continue
+		}
+		for _, hv := range cl.Report.Harnesses {
+			if hv.Instructions != "separate" {
 				continue
 			}
-			outRows = append(outRows, coreui.ListRow{
-				ID:       "outside-" + inst.Key,
-				Title:    label,
-				Subtitle: inst.Path,
-				Badges:   []coreui.Badge{{Label: "Local", Tone: coreui.ToneNeutral}},
-				Actions: []coreui.Action{{
-					ID:                 "import_item",
-					Label:              "Import",
+			keepKey := fmt.Sprintf("instruction:%s:%s", strings.ToLower(cl.Machine), hv.Kind.ID())
+			if slices.Contains(keepItems, keepKey) {
+				continue
+			}
+			if !matchesQuery(c.query, cl.Machine, hv.Kind.DisplayName()) {
+				continue
+			}
+			var acts []coreui.Action
+			if c.live {
+				acts = append(acts, coreui.Action{
+					ID:                 "import_keep",
+					Label:              "Leave it outside",
 					Kind:               coreui.ActionMutate,
-					Target:             "instruction:" + inst.Key,
-					Payload:            map[string]string{"kind": "instruction", "key": inst.Key, "path": inst.Path},
+					Target:             keepKey,
+					Payload:            map[string]string{"key": keepKey, "back": "/instructions"},
 					RequiresEditUnlock: true,
-				}},
+				})
+			}
+			outRows = append(outRows, coreui.ListRow{
+				ID:       fmt.Sprintf("remote-inst-%s-%s", cl.Machine, hv.Kind.ID()),
+				Title:    hv.Kind.DisplayName(),
+				Subtitle: fmt.Sprintf("%s · Own instructions file", cl.Machine),
+				Badges:   []coreui.Badge{{Label: cl.Machine, Tone: coreui.ToneNeutral}},
+				Actions:  acts,
+				Details: &coreui.RowDetails{
+					Facts: []coreui.Fact{
+						{Key: "Machine", Value: cl.Machine},
+						{Key: "Agent", Value: hv.Kind.DisplayName()},
+					},
+					Actions: acts,
+				},
 			})
 		}
-		if len(outRows) > 0 {
-			s.Sections = append(s.Sections, coreui.Section{
-				ID:    "instructions-outside",
-				Title: "Outside Mixtape",
-				Count: len(outRows),
-				Rows:  outRows,
-			})
-		}
+	}
+	if len(outRows) > 0 {
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "instructions-outside",
+			Title:       "Agents' own files",
+			Count:       len(outRows),
+			Rows:        outRows,
+			Collapsible: true,
+		})
+	}
+
+	// 4. More settings: Claude Code reads a project's AGENTS.md.
+	if c.live {
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "claude-agents-md-section",
+			Title:       "More settings",
+			InfoPopover: "Global Claude Code setting (applies to all projects on Claude Code >= 2.1.277). Use a project file's Claude switch for a per-project local git-excluded @AGENTS.md bridge instead.",
+			Form:        c.claudeAgentsMDForm(normPath),
+		})
 	}
 	return s
 }
@@ -1307,6 +2664,68 @@ func (c *buildContext) buildInstructionDetail(normPath string, inst catalog.Inst
 		Title:    inst.FileName,
 		Stripe:   "instructions",
 		Markdown: coreui.ParseMarkdown(string(inst.Body.Raw())),
+	})
+
+	// 2-col Aside: Risk, Facts, Who reads it, Claude reads AGENTS.md, Change.
+	ackTarget := hubapi.AckTarget{Kind: hubapi.AckKindInstruction, Scope: inst.Scope, FileName: inst.FileName}
+	if riskSec := c.buildRiskSection(inst.Flags, ackTarget, normPath); riskSec != nil {
+		s.Aside = append(s.Aside, *riskSec)
+	}
+	_, sizeDetail, sizeWarn := instructionSizeInfo(string(inst.Body.Raw()))
+	sizeTone := coreui.ToneNeutral
+	if sizeWarn {
+		sizeTone = coreui.ToneWarn
+	}
+	s.Aside = append(s.Aside, coreui.Section{
+		ID:    "instruction-facts",
+		Title: "Facts",
+		Rows: []coreui.ListRow{
+			{ID: "fact-file", Title: "File", Meta: inst.Path},
+			{ID: "fact-size", Title: "Size", Meta: sizeDetail, StatusTone: sizeTone},
+		},
+		Actions: []coreui.Action{
+			{ID: "copy-raw-markdown", Label: "Copy raw markdown", Kind: coreui.ActionLocalCmd, Payload: map[string]string{"copy": string(inst.Body.Raw())}},
+		},
+	})
+	s.Aside = append(s.Aside, coreui.Section{
+		ID:    "instruction-who-reads",
+		Title: "Who reads it",
+		Rows:  c.instructionAgentSwitchRows(inst, scKey, normPath),
+	})
+	if c.live && !inst.Scope.IsGlobal() && (inst.FileName == "AGENTS.md" || inst.FileName == "CLAUDE.md") {
+		s.Aside = append(s.Aside, coreui.Section{
+			ID:          "instruction-claude-rule",
+			Title:       "Claude reads AGENTS.md",
+			InfoPopover: "Global Claude Code setting (applies to all projects on Claude Code >= 2.1.277). Use the Claude switch above for a per-project local git-excluded @AGENTS.md bridge instead.",
+			Form:        c.claudeAgentsMDForm(normPath),
+		})
+	}
+	changeActs := []coreui.Action{}
+	if c.live && !inst.Scope.IsGlobal() {
+		if inst.FileName == "CLAUDE.md" {
+			changeActs = append(changeActs, coreui.Action{
+				ID:                 "instruction_action",
+				Label:              "Rename to AGENTS.md",
+				Kind:               coreui.ActionMutate,
+				Target:             scKey + "/" + inst.FileName,
+				Payload:            map[string]string{"scope": scKey, "file": inst.FileName, "action": "to-agents"},
+				RequiresEditUnlock: true,
+			})
+		}
+		changeActs = append(changeActs, coreui.Action{
+			ID:                 "instruction_action",
+			Label:              "Move to Global",
+			Kind:               coreui.ActionMutate,
+			Target:             scKey + "/" + inst.FileName,
+			Payload:            map[string]string{"scope": scKey, "file": inst.FileName, "action": "to-global"},
+			RequiresEditUnlock: true,
+		})
+	}
+	changeActs = append(changeActs, coreui.Action{ID: "all-instructions", Label: "All instructions", Kind: coreui.ActionNavigate, Route: "/instructions"})
+	s.Aside = append(s.Aside, coreui.Section{
+		ID:      "instruction-change",
+		Title:   "Change",
+		Actions: changeActs,
 	})
 	return s
 }
@@ -1432,22 +2851,136 @@ func dreamScopesSummary(cfg dream.Config) string {
 	return strings.Join(parts, " · ")
 }
 
+func (c *buildContext) memoryHostPicker(route string) *coreui.SelectPicker {
+	opts := []coreui.FieldOption{
+		{Value: "all", Label: "All hosts"},
+		{Value: "shared", Label: "Shared"},
+	}
+	seen := map[string]bool{"": true, "all": true, "shared": true}
+	var extra []string
+	add := func(h string) {
+		h = strings.TrimSpace(h)
+		low := strings.ToLower(h)
+		if h == "" || seen[low] {
+			return
+		}
+		seen[low] = true
+		extra = append(extra, h)
+	}
+	for _, p := range c.cat.Memory {
+		add(p.Host)
+	}
+	for _, m := range c.allMachineNames() {
+		add(m)
+	}
+	sort.Strings(extra)
+	for _, h := range extra {
+		opts = append(opts, coreui.FieldOption{Value: h, Label: h})
+	}
+	sel := c.host
+	if sel == "" {
+		sel = "all"
+	}
+	return &coreui.SelectPicker{
+		Name:     "host",
+		Label:    "Host",
+		Selected: sel,
+		Options:  opts,
+		Route:    route,
+	}
+}
+
 func (c *buildContext) buildMemoryList(normPath string) coreui.Screen {
 	s := c.baseScreen(normPath, "list", "Memory", "memory")
 	s.CountLabel = countLabel(len(c.cat.Memory), "note", "notes")
+	s.ScopePicker = c.scopePicker("/memory", true)
+
+	// Read-only agent workspace memory view (agent:<slug>).
+	if strings.HasPrefix(c.scope, "agent:") {
+		slug := strings.TrimPrefix(c.scope, "agent:")
+		if ws, ok := c.findWorkspace(slug); ok {
+			title := ws.Config.EffectiveDisplayName()
+			s.Banners = append(s.Banners, coreui.Banner{
+				Tone:  coreui.ToneNeutral,
+				Title: title + " · Synced backup (read-only)",
+				Body:  "Viewing backed-up agent memory notes read-only.",
+				Actions: []coreui.Action{{
+					ID:    "open-agent-workspace",
+					Label: "Open workspace →",
+					Kind:  coreui.ActionNavigate,
+					Route: "/agents/" + url.PathEscape(slug),
+				}},
+			})
+			var aRows []coreui.ListRow
+			for _, f := range ws.Memory {
+				if !matchesQuery(c.query, f.Name, f.RelPath) {
+					continue
+				}
+				aRows = append(aRows, coreui.ListRow{
+					ID:      "agent-mem-" + f.RelPath,
+					Title:   f.RelPath,
+					Meta:    formatHumanBytes(uint64(max(len(f.Body.Raw()), 0))), // #nosec G115 -- non-negative len
+					Stripe:  "memory",
+					Badges:  []coreui.Badge{{Label: "Synced backup (read-only)", Tone: coreui.ToneNeutral}},
+					Details: &coreui.RowDetails{Markdown: coreui.ParseMarkdown(string(f.Body.Raw()))},
+				})
+			}
+			s.Sections = append(s.Sections, coreui.Section{
+				ID:        "agent-memory-notes",
+				Title:     title + " memory",
+				Count:     len(aRows),
+				Stripe:    "memory",
+				Rows:      aRows,
+				EmptyText: fmt.Sprintf("No memory notes backed up for %s yet.", title),
+			})
+			return s
+		}
+	}
+
+	if c.scope == "" || c.scope == "global" {
+		s.MachinePicker = c.memoryHostPicker("/memory")
+	}
 	if c.live {
 		s.HeaderActions = []coreui.Action{
 			{ID: "new-memory", Label: "New note", Kind: coreui.ActionNavigate, Route: "/memory/new", Tone: coreui.ActionTonePrimary},
 		}
 	}
-	memPropCnt := len(c.waitingMemoryProposals())
+	memProps := c.waitingMemoryProposals()
 	s.Tabs = []coreui.Tab{
 		{ID: "notes", Label: "Notes", Route: "/memory", Active: true},
-		{ID: "proposals", Label: "Proposals", Route: "/memory/proposals", Count: memPropCnt},
+		{ID: "proposals", Label: "Proposals", Route: "/memory/proposals", Count: len(memProps)},
+	}
+
+	kindFilter := strings.ToLower(c.param("kind"))
+	buildKindRoute := func(k string) string {
+		q := url.Values{}
+		if c.scope != "" && c.scope != "global" {
+			q.Set("scope", c.scope)
+		}
+		if c.host != "" && c.host != "all" {
+			q.Set("host", c.host)
+		}
+		if c.query != "" {
+			q.Set("q", c.query)
+		}
+		if k != "" && k != "all" {
+			q.Set("kind", k)
+		}
+		if enc := q.Encode(); enc != "" {
+			return "/memory?" + enc
+		}
+		return "/memory"
+	}
+	s.FilterChips = []coreui.Tab{
+		{ID: "all", Label: "All", Route: buildKindRoute("all"), Active: kindFilter == "" || kindFilter == "all"},
+		{ID: "user", Label: "User", Route: buildKindRoute("user"), Active: kindFilter == "user"},
+		{ID: "feedback", Label: "Feedback", Route: buildKindRoute("feedback"), Active: kindFilter == "feedback"},
+		{ID: "project", Label: "Project", Route: buildKindRoute("project"), Active: kindFilter == "project"},
+		{ID: "reference", Label: "Reference", Route: buildKindRoute("reference"), Active: kindFilter == "reference"},
 	}
 
 	// Dreaming summary bar linking to /settings (matching memory.html).
-	if c.live && c.state != nil && c.state.Sources.Knowledge != "" {
+	if c.live && c.state != nil && c.state.Sources.Knowledge != "" && (c.scope == "" || c.scope == "global") {
 		cfg := hubapi.ReadDreamConfig(c.state.Sources.Knowledge)
 		statusLabel := "Off"
 		statusTone := coreui.ToneNeutral
@@ -1477,8 +3010,61 @@ func (c *buildContext) buildMemoryList(normPath string) coreui.Screen {
 		})
 	}
 
+	// From your machines (inline waiting memory proposals, matching from_machines.html).
+	if len(memProps) > 0 {
+		propRows := make([]coreui.ListRow, 0, len(memProps))
+		for _, p := range memProps {
+			summary := p.Proposal.Name
+			if p.Summary != nil && *p.Summary != "" {
+				summary = *p.Summary
+			} else if summary == "" {
+				summary = p.ID
+			}
+			var acts []coreui.Action
+			if c.live {
+				acts = append(acts,
+					coreui.Action{
+						ID:                 "proposal_approve",
+						Label:              "Approve",
+						Kind:               coreui.ActionMutate,
+						Target:             p.ID,
+						Payload:            map[string]string{"id": p.ID, "back": "/memory"},
+						Tone:               coreui.ActionTonePrimary,
+						RequiresEditUnlock: true,
+					},
+					coreui.Action{
+						ID:                 "proposal_reject",
+						Label:              "Decline",
+						Kind:               coreui.ActionMutate,
+						Target:             p.ID,
+						Payload:            map[string]string{"id": p.ID, "back": "/memory"},
+						Tone:               coreui.ActionToneDanger,
+						RequiresEditUnlock: true,
+					},
+				)
+			}
+			propRows = append(propRows, coreui.ListRow{
+				ID:         "from-machine-" + p.ID,
+				Title:      summary,
+				Subtitle:   p.Machine,
+				Meta:       formatRelTime(p.ReceivedAt, c.nowUnix),
+				Stripe:     "memory",
+				StatusTone: coreui.ToneWarn,
+				Badges:     []coreui.Badge{{Label: p.Machine, Tone: coreui.ToneNeutral}},
+				Actions:    acts,
+			})
+		}
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "memory-from-machines",
+			Title:       "From your machines",
+			Count:       len(propRows),
+			Stripe:      "memory",
+			Rows:        propRows,
+			Collapsible: true,
+		})
+	}
+
 	hostFilter := strings.ToLower(c.host)
-	kindFilter := strings.ToLower(c.param("kind"))
 	scopeFilter := strings.ToLower(c.scope)
 	isFiltered := c.query != "" || (hostFilter != "" && hostFilter != "all") || (kindFilter != "" && kindFilter != "all") || (scopeFilter != "" && scopeFilter != "global")
 
@@ -1489,8 +3075,14 @@ func (c *buildContext) buildMemoryList(normPath string) coreui.Screen {
 				continue
 			}
 		}
-		if hostFilter != "" && hostFilter != "all" && !strings.EqualFold(p.Host, hostFilter) {
-			continue
+		if hostFilter != "" && hostFilter != "all" {
+			if hostFilter == "shared" {
+				if p.Host != "" && !strings.EqualFold(p.Host, "all") && !strings.EqualFold(p.Host, "shared") {
+					continue
+				}
+			} else if !strings.EqualFold(p.Host, hostFilter) {
+				continue
+			}
 		}
 		if kindFilter != "" && kindFilter != "all" {
 			lbl := ""
@@ -1511,7 +3103,9 @@ func (c *buildContext) buildMemoryList(normPath string) coreui.Screen {
 		if p.Host != "" && p.Host != "all" {
 			badges = append(badges, coreui.Badge{Label: p.Host, Tone: coreui.ToneNeutral})
 		}
-		if len(p.Flags) > 0 {
+		claudeLocal := p.KeptBy != nil && *p.KeptBy == kernel.HarnessClaudeCode
+		ackTarget := hubapi.AckTarget{Kind: hubapi.AckKindMemory, Scope: p.Scope, ClaudeLocal: claudeLocal, File: p.File}
+		if len(p.Flags) > 0 && !c.isFlagDismissed(ackTarget) {
 			badges = append(badges, coreui.Badge{Label: riskSummary(p.Flags), Tone: coreui.ToneWarn})
 		}
 		rows = append(rows, coreui.ListRow{
@@ -1533,7 +3127,7 @@ func (c *buildContext) buildMemoryList(normPath string) coreui.Screen {
 	}
 	s.Sections = append(s.Sections, coreui.Section{
 		ID:          "memory-list",
-		Title:       "Memory notes",
+		Title:       "In Mixtape",
 		Count:       memCount,
 		Stripe:      "memory",
 		Rows:        rows,
@@ -1542,34 +3136,132 @@ func (c *buildContext) buildMemoryList(normPath string) coreui.Screen {
 		Collapsible: true,
 	})
 
-	if len(c.outside.ProjectNotes)+len(c.outside.StrayNotes) > 0 {
-		var outRows []coreui.ListRow
-		for _, pn := range c.outside.ProjectNotes {
-			for _, f := range pn.Files {
-				outRows = append(outRows, coreui.ListRow{
-					ID:       "outside-note-" + pn.Project + "-" + f,
-					Title:    f,
-					Subtitle: pn.Project,
-					Badges:   []coreui.Badge{{Label: "Local", Tone: coreui.ToneNeutral}},
-					Actions: []coreui.Action{{
+	// Outside Mixtape: local project notes + stray notes + remote paired-machine notes.
+	var outRows []coreui.ListRow
+	keepItems := c.cat.Placements.Keep.Items
+	for _, pn := range c.outside.ProjectNotes {
+		for _, f := range pn.Files {
+			if !matchesQuery(c.query, f, pn.Project) {
+				continue
+			}
+			keepKey := "note:" + pn.Project + ":" + f
+			if slices.Contains(keepItems, keepKey) {
+				continue
+			}
+			var acts []coreui.Action
+			if c.live {
+				acts = append(acts,
+					coreui.Action{
 						ID:                 "import_item",
 						Label:              "Import",
 						Kind:               coreui.ActionMutate,
 						Target:             "note:" + f,
 						Payload:            map[string]string{"kind": "note", "name": f, "project": pn.Project},
+						Tone:               coreui.ActionTonePrimary,
 						RequiresEditUnlock: true,
-					}},
-				})
+					},
+					coreui.Action{
+						ID:                 "import_keep",
+						Label:              "Leave it outside",
+						Kind:               coreui.ActionMutate,
+						Target:             keepKey,
+						Payload:            map[string]string{"key": keepKey, "back": "/memory"},
+						RequiresEditUnlock: true,
+					},
+				)
 			}
-		}
-		if len(outRows) > 0 {
-			s.Sections = append(s.Sections, coreui.Section{
-				ID:    "memory-outside",
-				Title: "Outside Mixtape",
-				Count: len(outRows),
-				Rows:  outRows,
+			outRows = append(outRows, coreui.ListRow{
+				ID:       "outside-note-" + pn.Project + "-" + f,
+				Title:    f,
+				Subtitle: pn.Project,
+				Badges:   []coreui.Badge{{Label: "Local", Tone: coreui.ToneNeutral}},
+				Actions:  acts,
 			})
 		}
+	}
+	for _, sn := range c.outside.StrayNotes {
+		for _, f := range sn.Files {
+			if !matchesQuery(c.query, f, sn.Dir) {
+				continue
+			}
+			keepKey := "stray-note:" + sn.Dir + ":" + f
+			if slices.Contains(keepItems, keepKey) {
+				continue
+			}
+			var acts []coreui.Action
+			if c.live {
+				acts = append(acts,
+					coreui.Action{
+						ID:                 "import_item",
+						Label:              "Import",
+						Kind:               coreui.ActionMutate,
+						Target:             "note:" + f,
+						Payload:            map[string]string{"kind": "note", "name": f, "path": sn.Dir},
+						Tone:               coreui.ActionTonePrimary,
+						RequiresEditUnlock: true,
+					},
+					coreui.Action{
+						ID:                 "import_keep",
+						Label:              "Leave it outside",
+						Kind:               coreui.ActionMutate,
+						Target:             keepKey,
+						Payload:            map[string]string{"key": keepKey, "back": "/memory"},
+						RequiresEditUnlock: true,
+					},
+				)
+			}
+			outRows = append(outRows, coreui.ListRow{
+				ID:       "stray-note-" + sn.Dir + "-" + f,
+				Title:    f,
+				Subtitle: sn.Dir,
+				Badges:   []coreui.Badge{{Label: "Stray", Tone: coreui.ToneNeutral}},
+				Actions:  acts,
+			})
+		}
+	}
+	for _, cl := range c.pairedClients() {
+		if cl.Report == nil || strings.EqualFold(cl.Machine, c.hubName) {
+			continue
+		}
+		for _, rn := range cl.Report.MemoryOutside {
+			if !matchesQuery(c.query, rn.File, rn.Shown, cl.Machine) {
+				continue
+			}
+			keepKey := rn.Key
+			if keepKey == "" {
+				keepKey = fmt.Sprintf("note:%s:%s", strings.ToLower(cl.Machine), rn.Shown)
+			}
+			if slices.Contains(keepItems, keepKey) {
+				continue
+			}
+			var acts []coreui.Action
+			if c.live {
+				acts = append(acts, coreui.Action{
+					ID:                 "import_keep",
+					Label:              "Leave it outside",
+					Kind:               coreui.ActionMutate,
+					Target:             keepKey,
+					Payload:            map[string]string{"key": keepKey, "back": "/memory"},
+					RequiresEditUnlock: true,
+				})
+			}
+			outRows = append(outRows, coreui.ListRow{
+				ID:       fmt.Sprintf("remote-note-%s-%s", cl.Machine, rn.File),
+				Title:    rn.File,
+				Subtitle: fmt.Sprintf("%s · %s", cl.Machine, rn.Shown),
+				Badges:   []coreui.Badge{{Label: cl.Machine, Tone: coreui.ToneNeutral}},
+				Actions:  acts,
+			})
+		}
+	}
+	if len(outRows) > 0 {
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "memory-outside",
+			Title:       "Outside Mixtape",
+			Count:       len(outRows),
+			Rows:        outRows,
+			Collapsible: true,
+		})
 	}
 	return s
 }
@@ -1677,13 +3369,13 @@ func (c *buildContext) buildMemoryDetail(normPath string, p catalog.MemoryPage) 
 	s := c.baseScreen(normPath, "detail", p.Name, "memory")
 	s.IsDetailTitle = true
 	s.BackRoute = "/memory" + scopeQuery
+	dupPayload := map[string]string{"name": p.Name}
+	delPayload := map[string]string{"name": p.Name}
+	if scope != "" {
+		dupPayload["scope"] = scope
+		delPayload["scope"] = scope
+	}
 	if c.live && p.KeptBy == nil {
-		dupPayload := map[string]string{"name": p.Name}
-		delPayload := map[string]string{"name": p.Name}
-		if scope != "" {
-			dupPayload["scope"] = scope
-			delPayload["scope"] = scope
-		}
 		s.HeaderActions = []coreui.Action{
 			{ID: "edit-memory", Label: "Edit", Kind: coreui.ActionNavigate, Route: "/memory/" + url.PathEscape(p.Name) + "/edit" + scopeQuery, Tone: coreui.ActionTonePrimary},
 			{
@@ -1713,6 +3405,125 @@ func (c *buildContext) buildMemoryDetail(normPath string, p catalog.MemoryPage) 
 		Stripe:      "memory",
 		Markdown:    coreui.ParseMarkdown(string(p.Body.Raw())),
 	})
+
+	// 2-col Aside: Risk, Facts, Links to, Linked from, Actions.
+	claudeLocal := p.KeptBy != nil && *p.KeptBy == kernel.HarnessClaudeCode
+	ackTarget := hubapi.AckTarget{Kind: hubapi.AckKindMemory, Scope: p.Scope, ClaudeLocal: claudeLocal, File: p.File}
+	if riskSec := c.buildRiskSection(p.Flags, ackTarget, normPath+scopeQuery); riskSec != nil {
+		s.Aside = append(s.Aside, *riskSec)
+	}
+
+	kindLabel := "untyped"
+	if p.Kind != nil && p.Kind.Label() != "" {
+		kindLabel = p.Kind.Label()
+	}
+	hostLabel := p.Host
+	if hostLabel == "" {
+		hostLabel = "all"
+	}
+	factRows := []coreui.ListRow{}
+	if p.KeptBy != nil {
+		factRows = append(factRows, coreui.ListRow{ID: "fact-source", Title: "Source", Meta: p.KeptBy.DisplayName()})
+	}
+	factRows = append(factRows,
+		coreui.ListRow{ID: "fact-kind", Title: "Kind", Meta: kindLabel},
+		coreui.ListRow{ID: "fact-host", Title: "Host", Meta: hostLabel},
+		coreui.ListRow{ID: "fact-file", Title: "File", Meta: p.File},
+	)
+	factActs := []coreui.Action{
+		{ID: "copy-raw-markdown", Label: "Copy raw markdown", Kind: coreui.ActionLocalCmd, Payload: map[string]string{"copy": string(p.Body.Raw())}},
+	}
+	var dupForm *coreui.Form
+	if c.live && p.KeptBy == nil {
+		dupForm = &coreui.Form{
+			ID:                 "duplicate-memory",
+			Title:              "Duplicate note",
+			SubmitLabel:        "Duplicate",
+			RequiresEditUnlock: true,
+			Action: coreui.Action{
+				ID:                 "duplicate_memory",
+				Label:              "Duplicate",
+				Kind:               coreui.ActionMutate,
+				Target:             p.Name,
+				Payload:            dupPayload,
+				Tone:               coreui.ActionToneDefault,
+				RequiresEditUnlock: true,
+			},
+			Fields: []coreui.Field{
+				{Name: "new_name", Label: "New note name", Kind: coreui.FieldText, Value: p.Name + "-copy", Placeholder: p.Name + "-copy", Required: true},
+			},
+		}
+		factActs = append(factActs, coreui.Action{
+			ID:                 "delete_memory",
+			Label:              "Delete note",
+			Kind:               coreui.ActionMutate,
+			Target:             p.Name,
+			Payload:            delPayload,
+			Tone:               coreui.ActionToneDanger,
+			RequiresEditUnlock: true,
+			ConfirmText:        fmt.Sprintf("Delete %s? Git keeps history.", p.Name),
+		})
+	}
+	s.Aside = append(s.Aside, coreui.Section{
+		ID:      "memory-facts",
+		Title:   "Facts",
+		Rows:    factRows,
+		Actions: factActs,
+		Form:    dupForm,
+	})
+
+	// Wiki-links: Links to / Linked from.
+	byName := make(map[string]catalog.MemoryPage, len(c.cat.Memory))
+	for _, mp := range c.cat.Memory {
+		byName[mp.Name] = mp
+	}
+	outLinks := extractWikiLinks(string(p.Body.Raw()))
+	if len(outLinks) > 0 {
+		lRows := make([]coreui.ListRow, 0, len(outLinks))
+		for _, target := range outLinks {
+			if targetPage, exists := byName[target]; exists {
+				lRows = append(lRows, coreui.ListRow{
+					ID:    "link-to-" + target,
+					Title: target,
+					Route: memoryNoteRoute(targetPage),
+				})
+			} else {
+				lRows = append(lRows, coreui.ListRow{
+					ID:       "link-to-" + target,
+					Title:    target,
+					Subtitle: "no page yet",
+					Muted:    true,
+				})
+			}
+		}
+		s.Aside = append(s.Aside, coreui.Section{
+			ID:    "memory-links-to",
+			Title: "Links to",
+			Count: len(lRows),
+			Rows:  lRows,
+		})
+	}
+	var backlinkRows []coreui.ListRow
+	for _, other := range c.cat.Memory {
+		if other.Name == p.Name && other.File == p.File {
+			continue
+		}
+		if slices.Contains(extractWikiLinks(string(other.Body.Raw())), p.Name) {
+			backlinkRows = append(backlinkRows, coreui.ListRow{
+				ID:    "linked-from-" + other.Name,
+				Title: other.Name,
+				Route: memoryNoteRoute(other),
+			})
+		}
+	}
+	if len(backlinkRows) > 0 {
+		s.Aside = append(s.Aside, coreui.Section{
+			ID:    "memory-linked-from",
+			Title: "Linked from",
+			Count: len(backlinkRows),
+			Rows:  backlinkRows,
+		})
+	}
 	return s
 }
 
@@ -1803,6 +3614,38 @@ func (c *buildContext) findHook(scopeKey, name string) (catalog.HookDef, bool) {
 	return catalog.HookDef{}, false
 }
 
+func simpleLineDiffHunk(header, before, after string) coreui.DiffHunk {
+	oldLines := strings.Split(strings.TrimRight(before, "\n"), "\n")
+	newLines := strings.Split(strings.TrimRight(after, "\n"), "\n")
+	if before == "" {
+		oldLines = nil
+	}
+	if after == "" {
+		newLines = nil
+	}
+	var lines []coreui.DiffLine
+	i, j := 0, 0
+	for i < len(oldLines) && j < len(newLines) {
+		if oldLines[i] == newLines[j] {
+			lines = append(lines, coreui.DiffLine{Kind: coreui.DiffLineContext, Text: oldLines[i]})
+			i++
+			j++
+			continue
+		}
+		lines = append(lines, coreui.DiffLine{Kind: coreui.DiffLineDel, Text: oldLines[i]})
+		lines = append(lines, coreui.DiffLine{Kind: coreui.DiffLineAdd, Text: newLines[j]})
+		i++
+		j++
+	}
+	for ; i < len(oldLines); i++ {
+		lines = append(lines, coreui.DiffLine{Kind: coreui.DiffLineDel, Text: oldLines[i]})
+	}
+	for ; j < len(newLines); j++ {
+		lines = append(lines, coreui.DiffLine{Kind: coreui.DiffLineAdd, Text: newLines[j]})
+	}
+	return coreui.DiffHunk{Header: header, Lines: lines}
+}
+
 func (c *buildContext) buildHooksList(normPath string) coreui.Screen {
 	s := c.baseScreen(normPath, "list", "Hooks", "hooks")
 	s.CountLabel = countLabel(len(c.cat.Hooks), "hook", "hooks")
@@ -1811,44 +3654,252 @@ func (c *buildContext) buildHooksList(normPath string) coreui.Screen {
 			{ID: "new-hook", Label: "New hook", Kind: coreui.ActionNavigate, Route: "/hooks/new", Tone: coreui.ActionTonePrimary},
 		}
 	}
+
+	// 1. Pending hook proposals (matching _hook_proposal_row.html).
+	if hookProps := c.waitingProposalsOfKind(catalog.ProposalHook); len(hookProps) > 0 {
+		propRows := make([]coreui.ListRow, 0, len(hookProps))
+		for _, p := range hookProps {
+			isEdit := p.EditTarget != nil
+			title := p.Proposal.Name
+			if title == "" {
+				title = p.ID
+			}
+			desc := p.Note
+			if p.Summary != nil && *p.Summary != "" {
+				desc = *p.Summary
+			}
+			var badges []coreui.Badge
+			if isEdit {
+				badges = append(badges, coreui.Badge{Label: "Edit", Tone: coreui.ToneWarn})
+			} else {
+				badges = append(badges, coreui.Badge{Label: "New", Tone: coreui.ToneLive})
+			}
+			if p.Machine != "" {
+				badges = append(badges, coreui.Badge{Label: p.Machine, Tone: coreui.ToneNeutral})
+			}
+			facts := []coreui.Fact{
+				{Key: "From", Value: p.Machine},
+				{Key: "Goes to", Value: "hooks/" + title, Mono: true},
+			}
+			if isEdit {
+				facts = append(facts, coreui.Fact{Key: "Change", Value: "Edit existing hook"})
+			} else {
+				facts = append(facts, coreui.Fact{Key: "Change", Value: "New hook"})
+			}
+			var detailSections []coreui.Section
+			if files, dErr := p.DecodeFiles(); dErr == nil {
+				var diffs []coreui.DiffHunk
+				var codeBlocks []string
+				for _, f := range files {
+					codeBlocks = append(codeBlocks, fmt.Sprintf("**`%s`**\n\n```\n%s\n```", f.Path, string(f.Data)))
+					if isEdit && c.live && c.state != nil && c.state.Sources.Knowledge != "" {
+						livePath := filepath.Join(c.state.Sources.Knowledge, "hooks", title, filepath.FromSlash(f.Path))
+						prev := ""
+						if rawPrev, rErr := safefs.ReadBoundedRegularUnder(c.state.Sources.Knowledge, livePath, store.MaxHookBytes); rErr == nil {
+							prev = string(rawPrev)
+						}
+						if prev != string(f.Data) {
+							diffs = append(diffs, simpleLineDiffHunk(f.Path, prev, string(f.Data)))
+						}
+					}
+				}
+				if len(diffs) > 0 {
+					detailSections = append(detailSections, coreui.Section{
+						ID:    "hook-prop-diff-" + p.ID,
+						Title: "Changes against live hook",
+						Diff:  diffs,
+					})
+				}
+				if len(codeBlocks) > 0 {
+					detailSections = append(detailSections, coreui.Section{
+						ID:       "hook-prop-code-" + p.ID,
+						Title:    "Proposed files",
+						Markdown: coreui.ParseMarkdown(strings.Join(codeBlocks, "\n\n")),
+					})
+				}
+			}
+			var acts []coreui.Action
+			if c.live {
+				acts = append(acts,
+					coreui.Action{
+						ID:                 "proposal_approve",
+						Label:              "Approve & Enable",
+						Kind:               coreui.ActionMutate,
+						Target:             p.ID,
+						Payload:            map[string]string{"id": p.ID, "mode": "enable", "back": "/hooks"},
+						Tone:               coreui.ActionTonePrimary,
+						RequiresEditUnlock: true,
+					},
+					coreui.Action{
+						ID:                 "proposal_approve",
+						Label:              "Approve Paused",
+						Kind:               coreui.ActionMutate,
+						Target:             p.ID,
+						Payload:            map[string]string{"id": p.ID, "mode": "paused", "back": "/hooks"},
+						RequiresEditUnlock: true,
+					},
+					coreui.Action{
+						ID:                 "proposal_reject",
+						Label:              "Reject",
+						Kind:               coreui.ActionMutate,
+						Target:             p.ID,
+						Payload:            map[string]string{"id": p.ID, "back": "/hooks"},
+						Tone:               coreui.ActionToneDanger,
+						RequiresEditUnlock: true,
+					},
+				)
+			}
+			propRows = append(propRows, coreui.ListRow{
+				ID:         "hook-proposal-" + p.ID,
+				Title:      title,
+				Subtitle:   desc,
+				Meta:       p.Machine,
+				Stripe:     "hooks",
+				StatusTone: coreui.ToneWarn,
+				Badges:     badges,
+				Actions:    acts,
+				Details: &coreui.RowDetails{
+					Facts:    facts,
+					Sections: detailSections,
+					Actions:  acts,
+				},
+			})
+		}
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "hook-proposals",
+			Title:       "Pending hook proposals",
+			Count:       len(propRows),
+			Stripe:      "hooks",
+			InfoPopover: "Proposed hooks stay inactive until you approve them with your passkey. Approve Paused adds the hook disabled until you turn it on.",
+			Rows:        propRows,
+			Collapsible: true,
+		})
+	}
+
+	// 2. In Mixtape hooks.
 	var rows []coreui.ListRow
 	for _, hk := range c.cat.Hooks {
 		scKey := scopeKeyOf(hk.Scope)
 		if !matchesQuery(c.query, string(hk.Name), hk.Manifest.Description, hk.Manifest.Event.ID()) {
 			continue
 		}
-		stateLabel := "Off"
-		stateTone := coreui.ToneNeutral
-		toggleLabel := "Enable"
+		var badges []coreui.Badge
+		if hk.Manifest.EffectiveMode() == catalog.HookModeCustom {
+			badges = append(badges, coreui.Badge{Label: "Custom", Tone: coreui.ToneNeutral})
+		}
+		if !hk.Manifest.Enabled {
+			badges = append(badges, coreui.Badge{Label: "Paused", Tone: coreui.ToneNeutral})
+		}
+		statusTone := coreui.ToneNeutral
+		ackTarget := hubapi.AckTarget{Kind: hubapi.AckKindHook, Scope: hk.Scope, Name: hk.Name}
+		if len(hk.Flags) > 0 && !c.isFlagDismissed(ackTarget) {
+			badges = append(badges, coreui.Badge{Label: riskSummary(hk.Flags), Tone: coreui.ToneWarn})
+			statusTone = coreui.ToneWarn
+		} else if !hk.ScriptPresent {
+			badges = append(badges, coreui.Badge{Label: "Script missing", Tone: coreui.ToneWarn})
+			statusTone = coreui.ToneWarn
+		}
 		nextVal := "true"
 		if hk.Manifest.Enabled {
-			stateLabel = "On"
-			stateTone = coreui.ToneNeutral
-			toggleLabel = "Disable"
 			nextVal = "false"
 		}
 		route := fmt.Sprintf("/hooks/%s/%s", url.PathEscape(scKey), url.PathEscape(string(hk.Name)))
-		var actions []coreui.Action
+		var toggle *coreui.RowToggle
 		if c.live {
-			actions = append(actions, coreui.Action{
-				ID:                 "toggle_hook",
-				Label:              toggleLabel,
-				Kind:               coreui.ActionMutate,
-				Target:             scKey + "/" + string(hk.Name),
-				Payload:            map[string]string{"scope": scKey, "name": string(hk.Name), "enabled": nextVal},
-				RequiresEditUnlock: true,
-			})
+			toggle = &coreui.RowToggle{
+				Checked: hk.Manifest.Enabled,
+				Action: coreui.Action{
+					ID:                 "toggle_hook",
+					Label:              "Enable hook " + hk.Name.String(),
+					Kind:               coreui.ActionMutate,
+					Target:             scKey + "/" + string(hk.Name),
+					Payload:            map[string]string{"scope": scKey, "name": string(hk.Name), "enabled": nextVal},
+					RequiresEditUnlock: true,
+				},
+			}
+		}
+		runStr := hk.Manifest.Run
+		if runStr == "" {
+			runStr = store.HookScriptName
+		}
+		if hk.Manifest.Timeout != nil && *hk.Manifest.Timeout > 0 {
+			runStr = fmt.Sprintf("%s · %ds", runStr, *hk.Manifest.Timeout)
+		}
+		harnessesStr := "Every agent"
+		if len(hk.Manifest.Harnesses) > 0 {
+			names := make([]string, 0, len(hk.Manifest.Harnesses))
+			for _, h := range hk.Manifest.Harnesses {
+				names = append(names, h.DisplayName())
+			}
+			harnessesStr = strings.Join(names, ", ")
+		}
+		facts := []coreui.Fact{
+			{Key: "When", Value: hk.Manifest.Event.Label()},
+			{Key: "Scope", Value: scKey},
+			{Key: "Runs", Value: runStr, Mono: true},
+			{Key: "Agents", Value: harnessesStr},
+			{Key: "File", Value: hk.Path, Mono: true},
+		}
+		if hk.Manifest.Matcher != nil && *hk.Manifest.Matcher != "" {
+			facts = append(facts, coreui.Fact{Key: "Tools", Value: *hk.Manifest.Matcher, Mono: true})
+		}
+		if len(hk.Manifest.Machines) > 0 {
+			facts = append(facts, coreui.Fact{Key: "Machines", Value: strings.Join(hk.Manifest.Machines, ", ")})
+		}
+		var scriptMD []coreui.MarkdownBlock
+		if hk.ScriptPreview != nil && *hk.ScriptPreview != "" {
+			scriptMD = coreui.ParseMarkdown("```sh\n" + *hk.ScriptPreview + "\n```")
+		}
+		var detailActs []coreui.Action
+		if c.live {
+			if len(hk.Flags) > 0 {
+				mode := "dismiss"
+				lbl := "Dismiss flag"
+				if c.isFlagDismissed(ackTarget) {
+					mode = "restore"
+					lbl = "Restore flag"
+				}
+				detailActs = append(detailActs, coreui.Action{
+					ID:                 "risk_ack",
+					Label:              lbl,
+					Kind:               coreui.ActionMutate,
+					Target:             ackTarget.Key(),
+					Payload:            map[string]string{"key": ackTarget.Key(), "mode": mode, "back": "/hooks"},
+					RequiresEditUnlock: true,
+				})
+			}
+			if hk.Scope.IsGlobal() {
+				detailActs = append(detailActs,
+					coreui.Action{ID: "edit-hook", Label: "Edit hook", Kind: coreui.ActionNavigate, Route: route + "/edit"},
+					coreui.Action{
+						ID:                 "delete_hook",
+						Label:              "Delete hook",
+						Kind:               coreui.ActionMutate,
+						Target:             scKey + "/" + string(hk.Name),
+						Payload:            map[string]string{"scope": scKey, "name": string(hk.Name)},
+						Tone:               coreui.ActionToneDanger,
+						RequiresEditUnlock: true,
+						ConfirmText:        fmt.Sprintf("Delete %s? Git keeps the history, and Mixtape removes it from your machines.", hk.Name),
+					},
+				)
+			}
 		}
 		rows = append(rows, coreui.ListRow{
 			ID:         scKey + "/" + string(hk.Name),
 			Title:      string(hk.Name),
 			Subtitle:   hk.Manifest.Description,
 			Stripe:     "hooks",
-			StatusTone: stateTone,
-			Badges:     []coreui.Badge{{Label: stateLabel, Tone: stateTone}, {Label: hk.Manifest.Event.ID(), Tone: coreui.ToneNeutral}},
+			StatusTone: statusTone,
+			Badges:     badges,
 			Route:      route,
-			Actions:    actions,
-			Muted:      !hk.Manifest.Enabled,
+			Toggle:     toggle,
+			Details: &coreui.RowDetails{
+				Summary:  hk.Manifest.Description,
+				Facts:    facts,
+				Markdown: scriptMD,
+				Actions:  detailActs,
+			},
+			Muted: !hk.Manifest.Enabled,
 		})
 	}
 	hooksCount := 0
@@ -1856,37 +3907,127 @@ func (c *buildContext) buildHooksList(normPath string) coreui.Screen {
 		hooksCount = len(rows)
 	}
 	s.Sections = append(s.Sections, coreui.Section{
-		ID:        "hooks-list",
-		Title:     "Hooks",
-		Count:     hooksCount,
-		Stripe:    "hooks",
-		Rows:      rows,
-		EmptyText: "No hooks match.",
+		ID:          "hooks-list",
+		Title:       "In Mixtape",
+		Count:       hooksCount,
+		Description: "Global hooks run for every project. A project's own live in its repo.",
+		Stripe:      "hooks",
+		Rows:        rows,
+		EmptyText:   "No hooks in Mixtape yet.",
+		Collapsible: true,
 	})
+	if len(rows) == 0 && c.query == "" {
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "hooks-format-help",
+			Title:       "Advanced: file format (hook.toml)",
+			Description: "Add a hook folder directly in your repository",
+			Stripe:      "hooks",
+			Collapsible: true,
+			Collapsed:   true,
+			Markdown:    coreui.ParseMarkdown("```toml\n# Standard (single event) — hooks/no-worktrees/hook.toml\ndescription = \"Keep git worktrees out of project folders\"\nevent = \"pre-tool-use\"\nmatcher = \"Bash\"\nrun = \"check.py\"\ntimeout = 10\nharnesses = [\"claude-code\"]\n\n# Custom (code) — hooks/session-guard/hook.toml\ndescription = \"Handle dynamic logic in code via MIXTAPE_HOOK_EVENT\"\nmode = \"custom\"\nevents = [\"session-start\", \"user-prompt\", \"stop\"]\nrun = \"run.sh\"\n```"),
+		})
+	}
 
-	if len(c.outside.Hooks) > 0 {
-		var outRows []coreui.ListRow
-		for _, hk := range c.outside.Hooks {
-			outRows = append(outRows, coreui.ListRow{
-				ID:       "outside-hook-" + hk.Event + "-" + hk.Command,
-				Title:    hk.Event,
-				Subtitle: hk.Command,
-				Badges:   []coreui.Badge{{Label: "Local", Tone: coreui.ToneNeutral}},
-				Actions: []coreui.Action{{
+	// 3. Outside Mixtape (local + paired-machine remote hooks).
+	var outRows []coreui.ListRow
+	keepItems := c.cat.Placements.Keep.Items
+	for _, hk := range c.outside.Hooks {
+		if !matchesQuery(c.query, hk.Event, hk.Command, hk.Config, hk.Kind.DisplayName()) {
+			continue
+		}
+		if slices.Contains(keepItems, hk.Key) {
+			continue
+		}
+		var acts []coreui.Action
+		if c.live {
+			acts = append(acts,
+				coreui.Action{
 					ID:                 "import_item",
 					Label:              "Import",
 					Kind:               coreui.ActionMutate,
 					Target:             "hook:" + hk.Event,
-					Payload:            map[string]string{"kind": "hook", "event": hk.Event, "command": hk.Command},
+					Payload:            map[string]string{"kind": "hook", "event": hk.Event, "command": hk.Command, "key": hk.Key},
+					Tone:               coreui.ActionTonePrimary,
 					RequiresEditUnlock: true,
-				}},
-			})
+				},
+				coreui.Action{
+					ID:                 "import_keep",
+					Label:              "Leave it outside",
+					Kind:               coreui.ActionMutate,
+					Target:             hk.Key,
+					Payload:            map[string]string{"key": hk.Key, "back": "/hooks"},
+					RequiresEditUnlock: true,
+				},
+			)
 		}
+		outRows = append(outRows, coreui.ListRow{
+			ID:       "outside-hook-" + hk.Event + "-" + hk.Command,
+			Title:    hk.Command,
+			Subtitle: hk.Kind.DisplayName() + " · " + hk.Event,
+			Meta:     hk.Event,
+			Badges:   []coreui.Badge{{Label: "Local", Tone: coreui.ToneNeutral}},
+			Actions:  acts,
+			Details: &coreui.RowDetails{
+				Facts: []coreui.Fact{
+					{Key: "Agent", Value: hk.Kind.DisplayName()},
+					{Key: "Config", Value: hk.Config, Mono: true},
+				},
+				Markdown: coreui.ParseMarkdown("```sh\n" + hk.Command + "\n```"),
+				Actions:  acts,
+			},
+		})
+	}
+	for _, cl := range c.pairedClients() {
+		if cl.Report == nil || strings.EqualFold(cl.Machine, c.hubName) {
+			continue
+		}
+		for _, hv := range cl.Report.Harnesses {
+			for _, rh := range hv.HooksOutside {
+				if !matchesQuery(c.query, rh.Command, rh.Event, cl.Machine, hv.Kind.DisplayName()) {
+					continue
+				}
+				keepKey := fmt.Sprintf("hook:%s:%s:%s:%s", strings.ToLower(cl.Machine), hv.Kind.ID(), rh.Event, rh.Command)
+				if slices.Contains(keepItems, keepKey) {
+					continue
+				}
+				var acts []coreui.Action
+				if c.live {
+					acts = append(acts, coreui.Action{
+						ID:                 "import_keep",
+						Label:              "Leave it outside",
+						Kind:               coreui.ActionMutate,
+						Target:             keepKey,
+						Payload:            map[string]string{"key": keepKey, "back": "/hooks"},
+						RequiresEditUnlock: true,
+					})
+				}
+				outRows = append(outRows, coreui.ListRow{
+					ID:       fmt.Sprintf("remote-hook-%s-%s-%s", cl.Machine, hv.Kind.ID(), rh.Event),
+					Title:    rh.Command,
+					Subtitle: fmt.Sprintf("%s · %s · %s", cl.Machine, hv.Kind.DisplayName(), rh.Event),
+					Meta:     rh.Event,
+					Badges:   []coreui.Badge{{Label: cl.Machine, Tone: coreui.ToneNeutral}},
+					Actions:  acts,
+					Details: &coreui.RowDetails{
+						Facts: []coreui.Fact{
+							{Key: "Machine", Value: cl.Machine},
+							{Key: "Agent", Value: hv.Kind.DisplayName()},
+							{Key: "Config", Value: rh.Config, Mono: true},
+						},
+						Markdown: coreui.ParseMarkdown("```sh\n" + rh.Command + "\n```"),
+						Actions:  acts,
+					},
+				})
+			}
+		}
+	}
+	if len(outRows) > 0 {
 		s.Sections = append(s.Sections, coreui.Section{
-			ID:    "hooks-outside",
-			Title: "Outside Mixtape",
-			Count: len(outRows),
-			Rows:  outRows,
+			ID:          "hooks-outside",
+			Title:       "Outside Mixtape",
+			Count:       len(outRows),
+			Rows:        outRows,
+			Collapsible: true,
 		})
 	}
 	return s
