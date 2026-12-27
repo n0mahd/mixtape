@@ -42,14 +42,15 @@ type sendReviewState struct {
 	nextRoute   string
 	backRoute   string
 
-	pendingID        string
-	number           uint64
-	code             string
-	summary          string
-	note             string
-	needsReviewFetch bool
-	signOptions      *PasskeyGetOptions
-	review           *SendReviewPayload
+	pendingID                  string
+	number                     uint64
+	code                       string
+	summary                    string
+	note                       string
+	needsReviewFetch           bool
+	needsRefreshAfterFinishErr bool
+	signOptions                *PasskeyGetOptions
+	review                     *SendReviewPayload
 
 	passkeyAvailable   bool
 	hasLocalCredential bool
@@ -142,7 +143,6 @@ func (d *DesktopApp) openSendReviewModal(summary, reviewURL string) {
 		backRoute:    curRoute,
 		backendLabel: "Passkey",
 	}
-	d.sendReviewList.Position = layout.Position{}
 	d.mu.Unlock()
 	if oldPoll != nil {
 		oldPoll()
@@ -312,10 +312,15 @@ func (d *DesktopApp) startSendReviewSign(gen uint64) {
 	pendingID := sr.pendingID
 	nextRoute := sr.nextRoute
 	backRoute := sr.backRoute
+	fallbackURL := sr.fallbackURL
 	number := sr.number
-	needsFreshStart := sr.needsReviewFetch || sr.signOptions == nil
+	prevCode := sr.code
+	prevNumber := sr.number
+	hadReview := sr.review != nil
+	needsRefresh := sr.needsRefreshAfterFinishErr || pendingID == ""
+	needsFreshStart := needsRefresh || sr.needsReviewFetch || sr.signOptions == nil
 	var cachedOpts PasskeyGetOptions
-	if sr.signOptions != nil {
+	if !needsFreshStart && sr.signOptions != nil {
 		cachedOpts = *sr.signOptions
 	}
 	d.mu.Unlock()
@@ -323,6 +328,134 @@ func (d *DesktopApp) startSendReviewSign(gen uint64) {
 
 	go func() {
 		opts := cachedOpts
+		if needsRefresh {
+			refCtx, refCancel := context.WithTimeout(d.ctx, 15*time.Second)
+			refRes, refErr := d.hub.StartSend(refCtx, nextRoute, backRoute, "")
+			refCancel()
+			if !d.isAuthGen(gen) {
+				return
+			}
+			if refErr != nil {
+				if errors.Is(refErr, ErrSignInRequired) {
+					if d.closeAuthModalIfGen(gen) {
+						d.startSignInFlow(d.currentRoute())
+					}
+					return
+				}
+				d.setSendReviewFinishError(gen, refErr.Error())
+				return
+			}
+			if refRes.Nothing {
+				if d.closeAuthModalIfGen(gen) {
+					d.setToast(refRes.Message, false)
+					d.fetchLiveScreen(d.currentRoute())
+				}
+				return
+			}
+			if refRes.Review != "" {
+				revCtx, revCancel := context.WithTimeout(d.ctx, 15*time.Second)
+				payload, revErr := d.hub.FetchSendReview(revCtx, refRes.ReviewID)
+				revCancel()
+				if !d.isAuthGen(gen) {
+					return
+				}
+				if revErr != nil {
+					if errors.Is(revErr, ErrSignInRequired) {
+						if d.closeAuthModalIfGen(gen) {
+							d.startSignInFlow(d.currentRoute())
+						}
+						return
+					}
+					d.setSendReviewFinishError(gen, revErr.Error())
+					return
+				}
+				browserURL := fallbackURL
+				if cand, vErr := d.hub.validateSameOriginSendReviewURL(d.hub.Origin() + "/send/review/" + payload.ID); vErr == nil {
+					browserURL = cand
+				}
+				sameReview := hadReview && prevCode != "" && payload.Code == prevCode && payload.Number == prevNumber
+				d.mu.Lock()
+				updated := d.isAuthGenLocked(gen) && d.sendReview != nil
+				if updated {
+					d.modalURL = browserURL
+					cur := d.sendReview
+					cur.pendingID = payload.ID
+					cur.number = payload.Number
+					cur.code = payload.Code
+					cur.summary = payload.Summary
+					cur.note = payload.Note
+					cur.needsReviewFetch = true
+					cur.needsRefreshAfterFinishErr = false
+					cur.signOptions = nil
+					cur.review = &payload
+					cur.fallbackURL = browserURL
+					if !sameReview {
+						cur.signing = false
+						cur.signErr = ""
+						cur.cancelNote = "Update details changed. Review the refreshed changes and sign again."
+					}
+				}
+				d.mu.Unlock()
+				if !updated {
+					return
+				}
+				d.invalidate()
+				if !sameReview {
+					return
+				}
+				pendingID = payload.ID
+				number = payload.Number
+				needsFreshStart = true
+			} else {
+				pendingID = refRes.Pending
+				if refRes.Number > 0 {
+					number = refRes.Number
+				}
+				opts = refRes.Options
+				needsFreshStart = false
+
+				if allowIDs := AllowCredentialIDs(opts.AllowCredentials); len(allowIDs) > 0 && d.passkeys != nil {
+					st, stErr := d.passkeys.Status(nextRoute, allowIDs)
+					if !d.isAuthGen(gen) {
+						return
+					}
+					if stErr != nil || !st.Available || !st.HasCredential {
+						d.setSendReviewSignError(
+							gen,
+							"This update must be signed by an already-trusted passkey. Review & sign in your browser or use another trusted device.",
+							true,
+						)
+						return
+					}
+					d.mu.Lock()
+					if d.isAuthGenLocked(gen) && d.sendReview != nil {
+						d.sendReview.backendLabel = backendActionLabel(st.EffectiveBackend())
+					}
+					d.mu.Unlock()
+				}
+
+				optsCopy := opts
+				d.mu.Lock()
+				updated := d.isAuthGenLocked(gen) && d.sendReview != nil
+				if updated {
+					cur := d.sendReview
+					cur.pendingID = pendingID
+					cur.number = number
+					cur.code = refRes.Code
+					cur.summary = refRes.Summary
+					cur.note = refRes.Note
+					cur.needsReviewFetch = false
+					cur.needsRefreshAfterFinishErr = false
+					cur.signOptions = &optsCopy
+					cur.review = nil
+				}
+				d.mu.Unlock()
+				if updated {
+					d.invalidate()
+				}
+			}
+		}
+
 		if needsFreshStart {
 			ctx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
 			res, err := d.hub.StartSend(ctx, nextRoute, backRoute, pendingID)
@@ -335,6 +468,11 @@ func (d *DesktopApp) startSendReviewSign(gen uint64) {
 					if d.closeAuthModalIfGen(gen) {
 						d.startSignInFlow(d.currentRoute())
 					}
+					return
+				}
+				var statusErr *hubStatusError
+				if errors.As(err, &statusErr) && statusErr.status == 403 {
+					d.setSendReviewFinishError(gen, err.Error())
 					return
 				}
 				d.setSendReviewSignError(gen, err.Error(), false)
@@ -378,6 +516,7 @@ func (d *DesktopApp) startSendReviewSign(gen uint64) {
 					optsCopy := opts
 					d.sendReview.signOptions = &optsCopy
 					d.sendReview.needsReviewFetch = false
+					d.sendReview.needsRefreshAfterFinishErr = false
 				}
 				d.mu.Unlock()
 			}
@@ -428,7 +567,10 @@ func (d *DesktopApp) startSendReviewSign(gen uint64) {
 				}
 				return
 			}
-			d.setSendReviewSignError(gen, finErr.Error(), false)
+			// Hub handleSendFinish consumes s.sendReview[id] unconditionally before
+			// verifying/pushing, so clear pendingID & signOptions so retry creates a
+			// fresh pending review instead of reusing the deleted token.
+			d.setSendReviewFinishError(gen, finErr.Error())
 			return
 		}
 
@@ -445,6 +587,24 @@ func (d *DesktopApp) startSendReviewSign(gen uint64) {
 			d.fetchLiveScreen(d.currentRoute())
 		}
 	}()
+}
+
+func (d *DesktopApp) setSendReviewFinishError(gen uint64, msg string) {
+	d.mu.Lock()
+	updated := d.isAuthGenLocked(gen) && d.sendReview != nil
+	if updated {
+		d.sendReview.signing = false
+		d.sendReview.signErr = strings.TrimSpace(msg)
+		d.sendReview.cancelNote = ""
+		d.sendReview.pendingID = ""
+		d.sendReview.signOptions = nil
+		d.sendReview.needsReviewFetch = true
+		d.sendReview.needsRefreshAfterFinishErr = true
+	}
+	d.mu.Unlock()
+	if updated {
+		d.invalidate()
+	}
 }
 
 func (d *DesktopApp) setSendReviewSignError(gen uint64, msg string, clearLocalCred bool) {
@@ -509,6 +669,11 @@ func (d *DesktopApp) layoutSendReviewModal(gtx layout.Context, th *Theme) layout
 	sr := d.sendReview.clone()
 	hasPasskeys := d.passkeys != nil
 	d.mu.RUnlock()
+
+	if d.sendReviewListGen != sr.gen {
+		d.sendReviewList.Position = layout.Position{}
+		d.sendReviewListGen = sr.gen
+	}
 
 	if sr.fallbackURL != "" {
 		fallbackURL = sr.fallbackURL
@@ -750,6 +915,8 @@ func (d *DesktopApp) layoutSendReviewFooter(gtx layout.Context, th *Theme, sr se
 	case canLocalSign:
 		if sr.signing {
 			primaryLabel = "Signing…"
+		} else if sr.needsRefreshAfterFinishErr {
+			primaryLabel = "Refresh & sign again"
 		} else {
 			label := sr.backendLabel
 			if label == "" {
@@ -849,16 +1016,12 @@ func (d *DesktopApp) layoutSendReviewFooter(gtx layout.Context, th *Theme, sr se
 func (d *DesktopApp) layoutSendReviewCardList(gtx layout.Context, th *Theme, rev *SendReviewPayload, cards []sendReviewCardKind) layout.Dimensions {
 	d.sendReviewList.Axis = layout.Vertical
 	// Reserve room for modal chrome, header, check code, summary, and footer so the
-	// dialog stays comfortably inside both 1280x760 and 720x760 viewports.
+	// dialog stays comfortably inside both 1280x760 and 720x760 viewports, and never
+	// overshoots available height on short windows.
 	maxListH := gtx.Dp(unit.Dp(340))
 	if gtx.Constraints.Max.Y > 0 {
-		avail := gtx.Constraints.Max.Y - gtx.Dp(unit.Dp(260))
-		if avail < maxListH {
-			maxListH = avail
-		}
-		if maxListH < gtx.Dp(unit.Dp(140)) {
-			maxListH = min(gtx.Constraints.Max.Y, gtx.Dp(unit.Dp(180)))
-		}
+		avail := max(0, gtx.Constraints.Max.Y-gtx.Dp(unit.Dp(260)))
+		maxListH = min(maxListH, avail)
 	}
 
 	listGtx := gtx

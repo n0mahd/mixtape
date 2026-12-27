@@ -1199,6 +1199,12 @@ func (c *HubClient) FetchSendReview(ctx context.Context, id string) (SendReviewP
 	}
 	if strings.TrimSpace(payload.ID) == "" {
 		payload.ID = safeID
+	} else {
+		validID, vErr := ValidateSendReviewID(payload.ID)
+		if vErr != nil {
+			return SendReviewPayload{}, vErr
+		}
+		payload.ID = validID
 	}
 	return payload, nil
 }

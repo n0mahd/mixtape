@@ -105,6 +105,10 @@ func TestSendReviewIDAndPathValidatorsFailClosed(t *testing.T) {
 			writeTestJSON(t, w, map[string]any{
 				"review": "https://evil.example/send/review/abcdefghij1234",
 			})
+		case "/api/ui/send/review/valid-token-1234":
+			writeTestJSON(t, w, map[string]any{
+				"id": "../../etc/passwd",
+			})
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -124,6 +128,11 @@ func TestSendReviewIDAndPathValidatorsFailClosed(t *testing.T) {
 	}
 	if reqCount.Load() != 0 {
 		t.Fatalf("FetchSendReview made %d HTTP requests for invalid IDs, want 0", reqCount.Load())
+	}
+
+	// FetchSendReview must also fail closed when the Hub returns a malformed non-empty payload.ID.
+	if _, err := hc.FetchSendReview(context.Background(), "valid-token-1234"); err == nil {
+		t.Fatal("FetchSendReview accepted malformed response payload.ID, want fail-closed error")
 	}
 
 	// StartSend must fail closed when Hub returns a cross-origin review path.
@@ -1224,4 +1233,489 @@ func TestSendReviewNetworkFailuresFallBackToBrowser(t *testing.T) {
 			t.Fatal("expected modal closed after fallback browser open")
 		}
 	})
+}
+
+// 9. Concurrency test (run with -race): openSendReviewModal from a background goroutine
+// concurrently with layoutSendReviewModal frames on the UI goroutine must have zero
+// data races on d.sendReviewList.Position, and must reset Position on the UI goroutine
+// whenever sr.gen advances.
+func TestSendReviewOpenLayoutConcurrentNoRace(t *testing.T) {
+	shaper, err := NewShaper()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/ui/csrf":
+			writeTestJSON(t, w, map[string]any{"csrf": "csrf-race"})
+		case "/send/start":
+			writeTestJSON(t, w, map[string]any{
+				"review": "/send/review/race-token-12345",
+			})
+		case "/api/ui/send/review/race-token-12345":
+			writeTestJSON(t, w, SendReviewPayload{
+				ID:        "race-token-12345",
+				Number:    7,
+				Code:      "11223344",
+				Summary:   "Update 7 · 1 client build",
+				NeedsLook: true,
+				Builds: []SendReviewBuildRow{
+					{Target: "linux-x86_64", Text: "sha256:abcdef0123456789"},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	mockIPC := &mockPasskeyIPC{
+		handler: func(method, _ string, _ json.RawMessage) (json.RawMessage, error) {
+			if method == "passkey_status" {
+				return json.Marshal(PasskeyStatus{Available: true, HasCredential: true, Backend: "encrypted-vault"})
+			}
+			return nil, errors.New("unexpected method")
+		},
+	}
+
+	d, _, _ := newTestDesktopAppForPasskey(t, srv.URL, mockIPC)
+	d.lightTh = NewTheme(shaper, false)
+	d.darkTh = NewTheme(shaper, true)
+	d.themeMode = ThemeDark
+	d.screen = buildTestNavScreen("/settings")
+
+	// Simulate scrolled list position before opening a new modal generation.
+	d.sendReviewList.Position = layout.Position{First: 2, Offset: 48}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			d.openSendReviewModal("Sign update", srv.URL+"/settings#updates")
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+
+	var router input.Router
+	var ops op.Ops
+	vp := image.Pt(1280, 760)
+	for i := 0; i < 40; i++ {
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Now:         time.Now(),
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Constraints: layout.Exact(vp),
+			Source:      router.Source(),
+		}
+		d.layoutFrame(gtx)
+		router.Frame(&ops)
+		time.Sleep(1 * time.Millisecond)
+	}
+	wg.Wait()
+
+	// After a final open and one UI frame, the UI goroutine must have reset the list
+	// position and tracked the new generation.
+	d.sendReviewList.Position = layout.Position{First: 3, Offset: 90}
+	d.openSendReviewModal("Sign update", srv.URL+"/settings#updates")
+	ops.Reset()
+	gtx := layout.Context{
+		Ops:         &ops,
+		Now:         time.Now(),
+		Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+		Constraints: layout.Exact(vp),
+		Source:      router.Source(),
+	}
+	d.layoutFrame(gtx)
+	router.Frame(&ops)
+
+	d.mu.RLock()
+	wantGen := d.sendReview.gen
+	d.mu.RUnlock()
+	if d.sendReviewListGen != wantGen {
+		t.Fatalf("sendReviewListGen = %d, want %d", d.sendReviewListGen, wantGen)
+	}
+	if d.sendReviewList.Position.First != 0 || d.sendReviewList.Position.Offset != 0 {
+		t.Fatalf("sendReviewList.Position = %+v, want First==0 and Offset==0 after gen change", d.sendReviewList.Position)
+	}
+}
+
+// 10. Retry after failed POST /send/finish (Hub unconditionally deletes s.sendReview[id]
+// before verifying/pushing):
+//   - Subtest 1: transient 502 on first finish deletes id1; clicking retry creates fresh
+//     id2 via StartSend("") -> FetchSendReview(id2) -> StartSend(id2) -> passkey_get ->
+//     FinishSend(id2) and SUCCEEDS cleanly!
+//   - Subtest 2: transient 502 on first finish followed by changed manifest digest on id2
+//     refreshes the review cards and pauses for user inspection instead of signing blindly.
+func TestSendReviewRetryAfterFailedFinish(t *testing.T) {
+	runScenario := func(t *testing.T, changeManifestOnRetry bool) {
+		t.Helper()
+		const updateNumber = uint64(55)
+
+		type pendingRec struct {
+			id             string
+			shown          bool
+			manifestBytes  []byte
+			manifestDigest [32]byte
+		}
+
+		var (
+			mu          sync.Mutex
+			nextSeq     int
+			pendingMap  = map[string]*pendingRec{}
+			trace       []string
+			finishCount int
+			verifiedOK  bool
+			ownerKey    mcrypto.OwnerKey
+			srvOrigin   string
+			srvRPID     string
+		)
+		makeManifest := func(commitChar byte) ([]byte, [32]byte) {
+			m := mcrypto.Manifest{
+				Format:    mcrypto.ReleaseFormat,
+				Number:    updateNumber,
+				Created:   1735000000,
+				Hub:       srvOrigin,
+				OwnerKeys: []mcrypto.OwnerKey{ownerKey},
+				Sources: []mcrypto.Source{
+					{
+						ID:     mcrypto.SourceID{Kind: "knowledge"},
+						Commit: strings.Repeat(string(commitChar), 40),
+						Tree:   strings.Repeat("b", 40),
+					},
+				},
+				ClientBuilds: map[string]mcrypto.ClientBuild{
+					"linux-x86_64": {SHA256: strings.Repeat("c", 64)},
+				},
+			}
+			raw, mErr := json.Marshal(m)
+			if mErr != nil {
+				t.Fatal(mErr)
+			}
+			return raw, sha256.Sum256(raw)
+		}
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.URL.Path == "/api/ui/csrf":
+				writeTestJSON(t, w, map[string]any{"csrf": "csrf-retry"})
+			case r.URL.Path == "/send/start":
+				var req struct {
+					Next    string `json:"next"`
+					Back    string `json:"back"`
+					Pending string `json:"pending"`
+				}
+				decodeTestJSON(t, r, &req)
+				mu.Lock()
+				defer mu.Unlock()
+				if req.Pending == "" {
+					nextSeq++
+					id := fmt.Sprintf("retry-pending-%02d", nextSeq)
+					commitChar := byte('a')
+					if changeManifestOnRetry && nextSeq > 1 {
+						commitChar = 'f'
+					}
+					mBytes, mDigest := makeManifest(commitChar)
+					pendingMap[id] = &pendingRec{
+						id:             id,
+						manifestBytes:  mBytes,
+						manifestDigest: mDigest,
+					}
+					trace = append(trace, "start:new:"+id)
+					writeTestJSON(t, w, map[string]any{
+						"review": "/send/review/" + id,
+					})
+					return
+				}
+				rec, ok := pendingMap[req.Pending]
+				if !ok {
+					trace = append(trace, "start:expired:"+req.Pending)
+					w.WriteHeader(http.StatusForbidden)
+					writeTestJSON(t, w, map[string]string{"error": "That request expired. Send again."})
+					return
+				}
+				if !rec.shown {
+					writeTestJSON(t, w, map[string]any{
+						"review": "/send/review/" + rec.id,
+					})
+					return
+				}
+				trace = append(trace, "start:challenge:"+rec.id)
+				writeTestJSON(t, w, map[string]any{
+					"id":        rec.id,
+					"pending":   rec.id,
+					"number":    updateNumber,
+					"challenge": mcrypto.EncodeBase64URL(rec.manifestDigest[:]),
+					"rpId":      srvRPID,
+					"allowCredentials": []map[string]string{
+						{"type": "public-key", "id": ownerKey.CredentialID},
+					},
+					"userVerification": "required",
+					"timeout":          120000,
+					"summary":          "Update 55 · 1 client build",
+					"next":             "/settings",
+				})
+			case strings.HasPrefix(r.URL.Path, "/api/ui/send/review/"):
+				id := strings.TrimPrefix(r.URL.Path, "/api/ui/send/review/")
+				mu.Lock()
+				rec, ok := pendingMap[id]
+				if !ok {
+					mu.Unlock()
+					w.WriteHeader(http.StatusNotFound)
+					writeTestJSON(t, w, map[string]string{"error": "not found"})
+					return
+				}
+				rec.shown = true
+				code := fmt.Sprintf("%x", rec.manifestDigest[:4])
+				trace = append(trace, "review:"+id)
+				mu.Unlock()
+				writeTestJSON(t, w, SendReviewPayload{
+					ID:        id,
+					Number:    updateNumber,
+					Code:      code,
+					Summary:   "Update 55 · 1 client build",
+					NeedsLook: true,
+					Builds: []SendReviewBuildRow{
+						{Target: "linux-x86_64", Text: "sha256:cccccc"},
+					},
+				})
+			case r.URL.Path == "/send/finish":
+				var req struct {
+					Pending    string            `json:"pending"`
+					Credential mcrypto.Assertion `json:"credential"`
+				}
+				decodeTestJSON(t, r, &req)
+				mu.Lock()
+				rec, ok := pendingMap[req.Pending]
+				if !ok {
+					mu.Unlock()
+					w.WriteHeader(http.StatusForbidden)
+					writeTestJSON(t, w, map[string]string{"error": "That request expired. Send again."})
+					return
+				}
+				if !rec.shown {
+					mu.Unlock()
+					w.WriteHeader(http.StatusForbidden)
+					writeTestJSON(t, w, map[string]string{"error": "Review the changes before sending."})
+					return
+				}
+				// Match real handleSendFinish: unconditionally delete pending review before push/verify!
+				delete(pendingMap, req.Pending)
+				finishCount++
+				attempt := finishCount
+				trace = append(trace, fmt.Sprintf("finish:%s:attempt%d", req.Pending, attempt))
+				mBytes := rec.manifestBytes
+				mu.Unlock()
+
+				if attempt == 1 {
+					w.WriteHeader(http.StatusBadGateway)
+					writeTestJSON(t, w, map[string]string{"error": "Update 55 couldn't be pushed: temporary git error"})
+					return
+				}
+				signed := mcrypto.SignedRelease{
+					Number:    updateNumber,
+					Manifest:  mcrypto.EncodeBase64URL(mBytes),
+					Signature: &req.Credential,
+				}
+				if _, vErr := mcrypto.VerifyRelease(signed, []mcrypto.OwnerKey{ownerKey}, srvOrigin, srvRPID); vErr != nil {
+					w.WriteHeader(http.StatusForbidden)
+					writeTestJSON(t, w, map[string]string{"error": "verify failed: " + vErr.Error()})
+					return
+				}
+				mu.Lock()
+				verifiedOK = true
+				mu.Unlock()
+				writeTestJSON(t, w, map[string]any{"ok": true, "number": updateNumber, "next": "/settings"})
+			case r.URL.Path == "/api/ui/screen":
+				writeTestJSON(t, w, coreui.Screen{Route: "/settings", Title: "Settings"})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		srvOrigin = strings.Replace(srv.URL, "http://127.0.0.1:", "http://localhost:", 1)
+		parsedURL, err := url.Parse(srvOrigin)
+		if err != nil {
+			t.Fatal(err)
+		}
+		srvRPID = parsedURL.Hostname()
+
+		bridge, keyInfo, _ := setupVaultPasskeyForTest(t, srvOrigin)
+		ownerKey = keyInfo
+
+		d, openCount, _ := newTestDesktopAppForPasskey(t, srvOrigin, bridge)
+		d.openSendReviewModal("Sign update", srvOrigin+"/settings#updates")
+
+		waitUntil(t, 4*time.Second, "initial review loaded", func() bool {
+			d.mu.RLock()
+			defer d.mu.RUnlock()
+			return d.modalMode == authModalSendReview && d.sendReview != nil && !d.sendReview.loading && d.sendReview.review != nil
+		})
+
+		d.mu.RLock()
+		gen := d.sendReview.gen
+		d.mu.RUnlock()
+
+		// First attempt fails with 502 after Hub deletes retry-pending-01.
+		d.startSendReviewSign(gen)
+		waitUntil(t, 5*time.Second, "first finish 502 error settled", func() bool {
+			d.mu.RLock()
+			defer d.mu.RUnlock()
+			return d.sendReview != nil && !d.sendReview.signing && d.sendReview.signErr != ""
+		})
+
+		d.mu.RLock()
+		afterErr := d.sendReview.clone()
+		d.mu.RUnlock()
+		if afterErr.pendingID != "" || afterErr.signOptions != nil || !afterErr.needsRefreshAfterFinishErr {
+			t.Fatalf("after FinishSend error expected cleared pendingID/signOptions & needsRefreshAfterFinishErr=true; got %+v", afterErr)
+		}
+
+		// Click retry: triggers StartSend("") -> FetchSendReview(id2) -> ...
+		d.startSendReviewSign(gen)
+
+		if !changeManifestOnRetry {
+			waitUntil(t, 5*time.Second, "retry succeeded and modal closed", func() bool {
+				d.mu.RLock()
+				defer d.mu.RUnlock()
+				return d.modalMode == authModalNone && d.toastText != ""
+			})
+			mu.Lock()
+			gotTrace := append([]string(nil), trace...)
+			ok := verifiedOK
+			mu.Unlock()
+			if !ok {
+				t.Fatal("expected second finish to verify cleanly")
+			}
+			wantTrace := []string{
+				"start:new:retry-pending-01",
+				"review:retry-pending-01",
+				"start:challenge:retry-pending-01",
+				"finish:retry-pending-01:attempt1",
+				"start:new:retry-pending-02",
+				"review:retry-pending-02",
+				"start:challenge:retry-pending-02",
+				"finish:retry-pending-02:attempt2",
+			}
+			if strings.Join(gotTrace, ",") != strings.Join(wantTrace, ",") {
+				t.Fatalf("retry trace = %v, want %v", gotTrace, wantTrace)
+			}
+		} else {
+			waitUntil(t, 5*time.Second, "changed review refreshed and paused for inspection", func() bool {
+				d.mu.RLock()
+				defer d.mu.RUnlock()
+				return d.sendReview != nil && !d.sendReview.signing && d.sendReview.pendingID == "retry-pending-02"
+			})
+			d.mu.RLock()
+			paused := d.sendReview.clone()
+			mode := d.modalMode
+			d.mu.RUnlock()
+			if mode != authModalSendReview || paused.needsRefreshAfterFinishErr || paused.cancelNote == "" {
+				t.Fatalf("expected modal paused with refreshed review notice, got mode=%v sr=%+v", mode, paused)
+			}
+			// Now user signs the refreshed review.
+			d.startSendReviewSign(gen)
+			waitUntil(t, 5*time.Second, "refreshed review signed and closed", func() bool {
+				d.mu.RLock()
+				defer d.mu.RUnlock()
+				return d.modalMode == authModalNone && d.toastText != ""
+			})
+			mu.Lock()
+			ok := verifiedOK
+			mu.Unlock()
+			if !ok {
+				t.Fatal("expected refreshed review finish to verify cleanly")
+			}
+		}
+		if openCount.Load() != 0 {
+			t.Fatalf("expected 0 browser opens, got %d", openCount.Load())
+		}
+	}
+
+	t.Run("transient-502-same-review-succeeds", func(t *testing.T) {
+		runScenario(t, false)
+	})
+	t.Run("transient-502-changed-review-pauses-for-inspection", func(t *testing.T) {
+		runScenario(t, true)
+	})
+}
+
+// 11. Short-viewport guard: maxListH never overshoots available height so footer buttons
+// stay visible and clickable even on a short 600x360 window.
+func TestSendReviewModalShortViewportFooterNotClipped(t *testing.T) {
+	shaper, err := NewShaper()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var longDiff []SendReviewDiffLine
+	for i := 0; i < 30; i++ {
+		longDiff = append(longDiff, SendReviewDiffLine{Class: "add", Text: fmt.Sprintf("+line-%02d", i)})
+	}
+	d, _, _ := newTestDesktopAppForPasskey(t, "http://127.0.0.1:9999", &mockPasskeyIPC{})
+	d.lightTh = NewTheme(shaper, false)
+	d.darkTh = NewTheme(shaper, true)
+	d.themeMode = ThemeDark
+	d.screen = buildTestNavScreen("/settings")
+	d.mu.Lock()
+	gen := d.bumpAuthGenLocked()
+	d.modalMode = authModalSendReview
+	d.modalTitle = "SIGN UPDATE WITH PASSKEY"
+	d.sendReview = &sendReviewState{
+		gen:                gen,
+		fallbackURL:        "http://127.0.0.1:9999/send/review/short-vp-token-1",
+		nextRoute:          "/settings",
+		backRoute:          "/settings",
+		pendingID:          "short-vp-token-1",
+		number:             14,
+		code:               "1234abcd",
+		summary:            "Update 14 · 1 hook changed",
+		needsReviewFetch:   true,
+		passkeyAvailable:   true,
+		hasLocalCredential: true,
+		backendLabel:       "Passkey",
+		review: &SendReviewPayload{
+			ID:        "short-vp-token-1",
+			Number:    14,
+			Code:      "1234abcd",
+			Summary:   "Update 14 · 1 hook changed",
+			NeedsLook: true,
+			Hooks:     []SendReviewHookRow{{New: true, Name: "hook-a", Diff: longDiff}},
+		},
+	}
+	d.mu.Unlock()
+
+	var router input.Router
+	var ops op.Ops
+	vp := image.Pt(600, 360)
+	render := func() {
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Now:         time.Now(),
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Constraints: layout.Exact(vp),
+			Source:      router.Source(),
+		}
+		d.layoutFrame(gtx)
+		router.Frame(&ops)
+	}
+	render()
+
+	var cancelHover bool
+	for y := 240; y < 358 && !cancelHover; y += 4 {
+		for x := 360; x < 580; x += 8 {
+			router.Queue(pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: f32.Pt(float32(x), float32(y))})
+			render()
+			if d.modalCancelBtn.Hovered() {
+				cancelHover = true
+				break
+			}
+		}
+	}
+	if !cancelHover {
+		t.Fatal("Cancel footer button was clipped outside short 600x360 viewport")
+	}
 }

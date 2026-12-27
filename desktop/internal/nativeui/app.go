@@ -146,6 +146,7 @@ type DesktopApp struct {
 	modalReopenBtn       widget.Clickable
 	sendReviewBrowserBtn widget.Clickable
 	sendReviewList       widget.List
+	sendReviewListGen    uint64
 	openExternalFn       func(string) error
 	ctx                  context.Context
 	cancel               context.CancelFunc
@@ -2105,8 +2106,8 @@ func (d *DesktopApp) layoutAuthModal(gtx layout.Context, th *Theme) layout.Dimen
 
 	if !busy && d.modalPrimaryBtn.Clicked(gtx) {
 		switch mode {
-		case authModalNone, authModalEnrol:
-			// Closed or progress-only enrollment modal; no primary click action.
+		case authModalNone, authModalEnrol, authModalSendReview:
+			// Closed, progress-only enrollment, or Send Review (handled above in layoutSendReviewModal).
 		case authModalSignIn:
 			if approveURL != "" {
 				if openErr := d.openExternalURL(approveURL); openErr != nil {
@@ -2131,19 +2132,6 @@ func (d *DesktopApp) layoutAuthModal(gtx layout.Context, th *Theme) layout.Dimen
 			}
 		case authModalDelegation:
 			d.startDelegationFlow(body)
-		case authModalSendReview:
-			if approveURL != "" {
-				if err := d.openExternalURL(approveURL); err != nil {
-					d.mu.Lock()
-					d.modalErr = err.Error()
-					d.mu.Unlock()
-					d.invalidate()
-				} else {
-					d.closeAuthModal()
-					d.setToast("Opened Send review in your browser.", false)
-					return layout.Dimensions{}
-				}
-			}
 		case authModalConfirmAction:
 			d.mu.Lock()
 			act := d.confirmAct
