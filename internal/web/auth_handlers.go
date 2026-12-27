@@ -1078,21 +1078,20 @@ func (s *Server) handleUpdatesApply(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	grant := extractUpdateGrant(raw, r.Header)
-	outcome, applyErr := s.state.HubUpdater.ConfirmApply(r.Context(), s.state.Writer.Auth, sessKey, grant)
+	outcome, applyErr := s.confirmApplyHubUpdate(r.Context(), sessKey, grant)
 	if applyErr != nil {
+		var we *hubapi.WriteError
 		switch {
 		case errors.Is(applyErr, webauth.ErrUpdateNeedsConfirm):
 			writeJSONError(w, http.StatusForbidden, "Confirm with a fresh passkey tap to update Mixtape Hub.")
 		case errors.Is(applyErr, webauth.ErrUpdateBusy):
 			writeJSONError(w, http.StatusConflict, applyErr.Error())
+		case errors.As(applyErr, &we):
+			writeJSONError(w, we.HTTPStatus(), we.Error())
 		default:
 			writeJSONError(w, http.StatusBadGateway, applyErr.Error())
 		}
 		return
-	}
-	if outcome.Restarting && outcome.ExecPath != "" {
-		s.setStagedRestartExec(outcome.ExecPath)
-		s.state.HubUpdater.ScheduleRestart(outcome.ExecPath)
 	}
 	var managed *string
 	if outcome.HubManagedReason != "" {
@@ -1169,7 +1168,7 @@ func (s *Server) handleUpdatesRestart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	grant := extractUpdateGrant(raw, r.Header)
-	if grant == "" || !s.state.Writer.Auth.UseGrant(grant, sessKey, webauth.ConfirmHubUpdate) {
+	if !s.evaluatePasskeyGate(sessKey, grant, webauth.ConfirmHubUpdate, passkeyGateGrantOnly).Allowed {
 		writeJSONError(w, http.StatusForbidden, "Confirm with a fresh passkey tap to restart Mixtape Hub.")
 		return
 	}

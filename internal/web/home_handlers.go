@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -63,7 +64,7 @@ func (s *Server) snapshotSkillUpdateStatuses() map[string]ui.SkillUpdateStatus {
 			Short:  v.Short,
 			Detail: v.Detail,
 			Source: v.Source,
-			Flags:  v.Flags,
+			Flags:  slices.Clone(v.Flags),
 		}
 	}
 	return out
@@ -590,11 +591,10 @@ func (s *Server) handleDelegationRevoke(w http.ResponseWriter, r *http.Request) 
 		s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Your session ended. Sign in again; nothing changed.")
 		return
 	}
-	if err := wr.Delegation.Pause(); err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, err.Error())
+	if err := hubapi.PauseSyncDelegation(s.state); err != nil {
+		s.writeOpsError(w, r, err)
 		return
 	}
-	s.state.UIEvents.Bump()
 	if wantsJSON(r.Header) || r.URL.Path == "/delegation/revoke" {
 		writeJSON(w, http.StatusOK, map[string]any{"paused": true, "active": false})
 		return

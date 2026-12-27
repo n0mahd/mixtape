@@ -141,10 +141,12 @@ Next milestones:
 
 ## Debt register
 Structure first, ranked by what it costs the next change:
-1. Write operations in `internal/hubapi/` and `internal/web/` still share HTTP/state
-   wiring for several older flows (while Agents, Artifacts, Cookies, and Board sit cleanly behind
-   ports in `internal/core/`). Continue moving write use cases behind core ports as areas
-   are touched.
+1. Repo, secret, and ops write use cases now live in shared `internal/hubapi/write_*.go`
+   and `internal/web/write_*.go` adapters behind one passkey gate (with Agents, Artifacts,
+   Cookies, Routines, and Board behind ports in `internal/core/`), and Web↔Desktop parity
+   is enforced across all 12 routes by `internal/web/parity_contract_test.go`. Continuing
+   to extract remaining hub-state use cases behind `internal/core/` ports remains optional
+   incremental work as areas are touched.
 2. Planned supply-chain protections not yet built: separate owner signing key for release
    binaries verified automatically by `deploy/get.sh` and `deploy/install.sh`.
 3. `mxtp` client daemon (`deploy/mxtp-daemon.service` / `deploy/mxtp-daemon.plist`) is

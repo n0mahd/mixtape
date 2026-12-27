@@ -634,3 +634,76 @@ func TestCookiesHeadlessRemoteSinkHintsAndSharedConsolidation(t *testing.T) {
 		}
 	}
 }
+
+func TestCookiesAndSettingsWebWriteParityPropagatesErrorsAndInvalidates(t *testing.T) {
+	_, st, origin, cookie := newWhiteBoxTestServer(t)
+	ch, err := hubapi.OpenCookieHub(st.Writer.StateDir, origin, st.UIEvents)
+	if err != nil {
+		t.Fatalf("OpenCookieHub: %v", err)
+	}
+	st.Cookies = ch
+	csrf := wbCSRF(t, origin, cookie)
+	sessKey := wbSessionKey(t, st, cookie)
+
+	// 1. handleCookiesToggle without passkey grant returns 403; with grant enables cookies & bumps UIEvents.
+	if resp := wbPostForm(t, origin, "/settings/cookies", cookie, url.Values{
+		"csrf": {csrf},
+		"on":   {"1"},
+	}, nil); resp.status != http.StatusForbidden {
+		t.Fatalf("POST /settings/cookies on without grant: status=%d want 403", resp.status)
+	}
+	onGrant := st.Writer.Auth.Grant(sessKey, confirmCookiesOn).Expose()
+	genBefore := st.UIEvents.Current()
+	if resp := wbPostForm(t, origin, "/settings/cookies", cookie, url.Values{
+		"csrf":  {csrf},
+		"on":    {"1"},
+		"grant": {onGrant},
+	}, nil); resp.status != http.StatusSeeOther {
+		t.Fatalf("POST /settings/cookies on with grant: status=%d body=%q", resp.status, resp.body)
+	}
+	if st.UIEvents.Current() <= genBefore {
+		t.Fatalf("expected UIEvents bumped on handleCookiesToggle")
+	}
+
+	// 2. handleCookiesKeep & handleSettingsSave invalidate cache & bump UIEvents.
+	genBefore = st.UIEvents.Current()
+	if resp := wbPostForm(t, origin, "/browser-signins/keep", cookie, url.Values{
+		"csrf":   {csrf},
+		"domain": {"example.org"},
+	}, nil); resp.status != http.StatusSeeOther {
+		t.Fatalf("POST /browser-signins/keep: status=%d body=%q", resp.status, resp.body)
+	}
+	if st.UIEvents.Current() <= genBefore {
+		t.Fatalf("expected UIEvents bumped on handleCookiesKeep")
+	}
+
+	genBefore = st.UIEvents.Current()
+	if resp := wbPostForm(t, origin, "/settings", cookie, url.Values{
+		"csrf":            {csrf},
+		"push_after_save": {"1"},
+	}, nil); resp.status != http.StatusSeeOther {
+		t.Fatalf("POST /settings: status=%d body=%q", resp.status, resp.body)
+	}
+	if st.UIEvents.Current() <= genBefore {
+		t.Fatalf("expected UIEvents bumped on handleSettingsSave")
+	}
+
+	// 3. handleCookiesToggle propagates Cookies.Off() errors (never silently swallowing!).
+	cookieDir := filepath.Join(st.Writer.StateDir, "cookies")
+	if rErr := os.RemoveAll(cookieDir); rErr != nil {
+		t.Fatalf("remove cookies dir: %v", rErr)
+	}
+	if wErr := os.WriteFile(cookieDir, []byte("blocker"), 0o600); wErr != nil {
+		t.Fatalf("write blocker file: %v", wErr)
+	}
+	offResp := wbPostForm(t, origin, "/settings/cookies", cookie, url.Values{
+		"csrf": {csrf},
+		"on":   {"0"},
+	}, nil)
+	if offResp.status != http.StatusInternalServerError {
+		t.Fatalf("expected 500 when Cookies.Off fails, got %d body=%q", offResp.status, offResp.body)
+	}
+	if !st.Writer.Settings().Cookies {
+		t.Fatalf("expected Settings.Cookies unchanged when Cookies.Off fails")
+	}
+}

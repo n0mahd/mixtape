@@ -10,19 +10,15 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"path"
-	"path/filepath"
 	"strconv"
 	"strings"
 
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
-	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/core/secret"
 	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/safefs"
-	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/webauth"
 	"github.com/n0mahd/mixtape/internal/webviews"
 )
@@ -347,47 +343,12 @@ func (s *Server) handleAgentConnect(w http.ResponseWriter, r *http.Request) {
 		})
 	}
 
-	slug, err := kernel.NewSlug(rawSlug)
-	if err != nil {
-		renderValidationErr("Workspace slug must be lowercase a-z, 0-9, and single hyphens.")
-		return
-	}
-	provider, err := coreagents.ParseProviderKind(rawProvider)
-	if err != nil {
-		renderValidationErr("Choose a supported agent provider (OpenBot, GrokBot, Muse, or Dot).")
-		return
-	}
-	if provider == coreagents.ProviderDot {
-		rawMachine = ""
-		rawEndpoint = ""
-		rawSecretKey = ""
-		allowTailnet = false
-	}
-	mode := coreagents.SyncModeBackup
-	if rawMode != "" {
-		parsedMode, mErr := coreagents.ParseSyncMode(rawMode)
-		if mErr != nil || parsedMode != coreagents.SyncModeBackup {
-			renderValidationErr("Only backup (read-only) mode is supported right now.")
-			return
-		}
-		mode = parsedMode
-	}
-	if rawEndpoint != "" {
-		if epErr := coreagents.ValidateEndpointWithOptions(rawEndpoint, allowTailnet); epErr != nil {
-			renderValidationErr(epErr.Error())
-			return
-		}
-	}
-	if rawSecretKey != "" && !coreagents.ValidSecretKeyName(rawSecretKey) {
-		renderValidationErr("Keystore secret name must be 1–64 chars of a-z, 0-9, '.', '_', or '-', starting with a-z or 0-9.")
-		return
-	}
-
-	cfg := coreagents.WorkspaceConfig{
-		Slug:         slug,
-		Provider:     provider,
+	csrf := resolvedFormCSRF(formVals, r.Header)
+	res, connectErr := hubapi.ConnectAgentWorkspace(r.Context(), s.state, hubapi.OwnerActor(r.Header, csrf), hubapi.ConnectAgentWorkspaceRequest{
+		Slug:         rawSlug,
+		Provider:     rawProvider,
 		DisplayName:  rawDisplayName,
-		Mode:         mode,
+		Mode:         rawMode,
 		Machine:      rawMachine,
 		Endpoint:     rawEndpoint,
 		SecretKey:    rawSecretKey,
@@ -395,61 +356,27 @@ func (s *Server) handleAgentConnect(w http.ResponseWriter, r *http.Request) {
 		Model:        rawModel,
 		ProviderName: rawProviderName,
 		AllowTailnet: allowTailnet,
-	}
-	if valErr := cfg.Validate(); valErr != nil {
-		renderValidationErr(valErr.Error())
-		return
-	}
-	formatted, fmtErr := coreagents.FormatWorkspaceConfig(cfg)
-	if fmtErr != nil {
-		renderValidationErr(fmtErr.Error())
-		return
-	}
-
-	wsRelDir := path.Join(coreagents.WorkspacesDir, string(slug))
-	relConfig := path.Join(wsRelDir, coreagents.WorkspaceConfigFile)
-	repos := []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
-		Paths:   []string{relConfig},
-		Message: fmt.Sprintf("Connect %s agent workspace (%s)", slug, provider.ID()),
-	}}
-
-	unlock := s.state.LockAgentWorkspace(slug)
-	defer unlock()
-
-	// Refuse duplicate workspace slug inside the workspace lock + CommitChange
-	// callback so concurrent connect/remove/sync calls serialize cleanly.
-	alreadyExists := false
-	_, changeErr := hubapi.CommitChange(s.state, r.Header, formVals.Get("csrf"), repos, func() error {
-		kRoot, openErr := safefs.OpenRootNoSymlinkAncestors(s.state.Sources.Knowledge)
-		if openErr != nil {
-			return openErr
-		}
-		defer func() { ignoreErr(kRoot.Close()) }()
-
-		if _, stErr := kRoot.Lstat(wsRelDir); stErr == nil {
-			alreadyExists = true
-			return fmt.Errorf("agent workspace %q is already connected", slug)
-		} else if !errors.Is(stErr, os.ErrNotExist) {
-			return stErr
-		}
-
-		if mkErr := ensureAgentSubdirsNoSymlink(kRoot, wsRelDir); mkErr != nil {
-			return mkErr
-		}
-		return safefs.WriteAtomic(kRoot.Raw(), relConfig, []byte(formatted), 0o644)
 	})
-	if alreadyExists {
-		renderValidationErr(fmt.Sprintf("Agent workspace %q is already connected.", slug))
-		return
-	}
-	if changeErr != nil {
-		hubapi.WriteChangeError(w, r, changeErr)
+	if connectErr != nil {
+		var we *hubapi.WriteError
+		if errors.As(connectErr, &we) && (we.HTTPStatus() == http.StatusBadRequest || we.HTTPStatus() == http.StatusConflict) {
+			renderValidationErr(we.Error())
+			return
+		}
+		var ce *hubapi.ChangeError
+		if errors.As(connectErr, &ce) {
+			hubapi.WriteChangeError(w, r, ce)
+			return
+		}
+		s.writeOpsError(w, r, connectErr)
 		return
 	}
 
-	s.finishSave(w, r, "/agents/"+string(slug)+"?connected=1")
+	connectedSlug := rawSlug
+	if len(res.Connected) > 0 {
+		connectedSlug = res.Connected[0].Slug
+	}
+	s.finishSave(w, r, "/agents/"+connectedSlug+"?connected=1")
 }
 
 // ---------------------------------------------------------------- Flow 1A: Batch Import Discovered Agents
@@ -459,65 +386,10 @@ func (s *Server) handleAgentsImportDiscovered(w http.ResponseWriter, r *http.Req
 	if !ok {
 		return
 	}
-	selectedKeys := formVals["agent"]
-	if len(selectedKeys) == 0 {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Select at least one discovered agent to import.")
-		return
-	}
-
-	discovered := s.state.DiscoveredAgents()
-	byKey := make(map[string]coreagents.DiscoveredAgent, len(discovered))
-	for _, d := range discovered {
-		byKey[webviews.DiscoveredAgentKey(d)] = d
-	}
-
-	seen := make(map[string]struct{}, len(selectedKeys))
-	batchItems := make([]hubapi.AgentConnectRequest, 0, len(selectedKeys))
-	for _, rawKey := range selectedKeys {
-		key := strings.TrimSpace(rawKey)
-		if key == "" {
-			continue
-		}
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		d, found := byKey[key]
-		if !found {
-			continue
-		}
-		seen[key] = struct{}{}
-		batchItems = append(batchItems, hubapi.AgentConnectRequest{
-			// Leave Slug empty so BatchConnectAgents derives a collision-free slug
-			// automatically via DeriveWorkspaceSlug (zero hand-typed slugs!).
-			Provider:    d.Provider.ID(),
-			DisplayName: d.DisplayName,
-			Mode:        coreagents.SyncModeBackup.ID(),
-			Machine:     d.Machine,
-			Endpoint:    d.Endpoint,
-			ExternalID:  d.ExternalID,
-		})
-	}
-	if len(batchItems) == 0 {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "None of the selected discovered agents are still waiting to import.")
-		return
-	}
-
-	csrf := formVals.Get("csrf")
-	if csrf == "" {
-		csrf = csrfHeader(r.Header)
-	}
-	res, statusCode, bErr := s.state.BatchConnectAgents(
-		r.Context(),
-		hubapi.OwnerActor(r.Header, csrf),
-		hubapi.AgentBatchConnectRequest{Agents: batchItems, SyncNow: false},
-	)
+	csrf := resolvedFormCSRF(formVals, r.Header)
+	res, bErr := s.importDiscoveredAgents(r.Context(), hubapi.OwnerActor(r.Header, csrf), formVals["agent"])
 	if bErr != nil {
-		var ce *hubapi.ChangeError
-		if errors.As(bErr, &ce) {
-			hubapi.WriteChangeError(w, r, ce)
-			return
-		}
-		s.writeForbiddenOrJSON(w, r, statusCode, bErr.Error())
+		s.writeOpsError(w, r, bErr)
 		return
 	}
 
@@ -1256,15 +1128,7 @@ func (s *Server) handleAgentMode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	passkeyVerified := false
-	if s.state != nil && s.state.Writer != nil && s.state.Writer.Auth != nil {
-		if passkeyGrant != "" {
-			passkeyVerified = s.state.Writer.Auth.UseGrant(passkeyGrant, sessKey, hubapi.ConfirmAgentTwoWay(slug))
-		}
-		if !passkeyVerified {
-			passkeyVerified = s.state.Writer.Auth.IsVerified(sessKey)
-		}
-	}
+	passkeyVerified := s.evaluatePasskeyGate(sessKey, passkeyGrant, hubapi.ConfirmAgentTwoWay(slug), passkeyGateWindowOrGrant).Allowed
 
 	_, nextCfg, statusCode, modeErr := s.state.SetAgentSyncMode(
 		r.Context(),
@@ -1802,66 +1666,9 @@ func (s *Server) handleAgentRemove(w http.ResponseWriter, r *http.Request) {
 		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid workspace slug.")
 		return
 	}
-
-	unlock := s.state.LockAgentWorkspace(slug)
-	defer unlock()
-
-	wsParent := filepath.Join(s.state.Sources.Knowledge, coreagents.WorkspacesDir)
-	checkRoot, openErr := safefs.OpenRootNoSymlinkAncestors(wsParent)
-	if openErr != nil {
-		if errors.Is(openErr, os.ErrNotExist) {
-			s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Agent workspace not found.")
-			return
-		}
-		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Couldn't inspect agent workspaces.")
+	if remErr := hubapi.RemoveAgentWorkspace(s.state, hubapi.OwnerActor(r.Header, resolvedFormCSRF(formVals, r.Header)), slug); remErr != nil {
+		s.writeOpsError(w, r, remErr)
 		return
-	}
-	linfo, statErr := checkRoot.Lstat(string(slug))
-	ignoreErr(checkRoot.Close())
-	if statErr != nil {
-		if errors.Is(statErr, os.ErrNotExist) {
-			s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Agent workspace not found.")
-			return
-		}
-		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Couldn't inspect agent workspace.")
-		return
-	}
-	if linfo.Mode()&os.ModeSymlink != 0 {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Refused to remove symlinked workspace.")
-		return
-	}
-
-	wsRelDir := path.Join(coreagents.WorkspacesDir, string(slug))
-	repos := []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
-		Paths:   []string{wsRelDir},
-		Message: fmt.Sprintf("Remove %s agent workspace", slug),
-	}}
-	_, changeErr := hubapi.CommitChange(s.state, r.Header, formVals.Get("csrf"), repos, func() error {
-		wsRoot, rErr := safefs.OpenRootNoSymlinkAncestors(wsParent)
-		if rErr != nil {
-			return rErr
-		}
-		defer func() { ignoreErr(wsRoot.Close()) }()
-
-		info, lErr := wsRoot.Lstat(string(slug))
-		if lErr != nil {
-			return lErr
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%w: %s", safefs.ErrSymlink, wsRelDir)
-		}
-		return wsRoot.RemoveAll(string(slug))
-	})
-	if changeErr != nil {
-		hubapi.WriteChangeError(w, r, changeErr)
-		return
-	}
-
-	if s.state.AgentStates != nil {
-		_, delErr := s.state.AgentStates.Delete(slug)
-		ignoreErr(delErr)
 	}
 	s.finishSave(w, r, "/agents?removed="+url.QueryEscape(string(slug)))
 }

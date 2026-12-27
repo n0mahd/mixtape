@@ -1921,3 +1921,131 @@ func TestREV303BlockersAndNits(t *testing.T) {
 		}
 	}
 }
+
+func TestT194dOpsPasskeyAndAtomicConfirmApplyParity(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+	sessKey, ok := env.state.Writer.Auth.SessionKey(http.Header{"Cookie": []string{env.cookie}})
+	if !ok {
+		t.Fatalf("expected live session key")
+	}
+	env.state.Writer.Auth.MarkVerified(sessKey)
+
+	// 1. agent_disconnect via /api/ui/action locks & deletes AgentStates cleanly, and refuses symlinks.
+	seedAgentWorkspace(t, env, "ui-disc-bot", "UI Disc Bot", map[string]string{"INSTRUCTIONS.md": "# Hi\n"})
+	if err := env.state.AgentStates.Save(coreagents.SyncState{
+		Slug:       kernel.Slug("ui-disc-bot"),
+		Provider:   coreagents.ProviderOpenBot,
+		LastSyncAt: 100,
+	}); err != nil {
+		t.Fatalf("AgentStates.Save: %v", err)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"agent_disconnect","target":"ui-disc-bot"}`, true, true); code != http.StatusOK {
+		t.Fatalf("agent_disconnect failed: %d %s", code, raw)
+	}
+	if _, found, lErr := env.state.AgentStates.Load(kernel.Slug("ui-disc-bot")); lErr != nil || found {
+		t.Fatalf("expected AgentStates deleted by UI agent_disconnect, found=%v err=%v", found, lErr)
+	}
+	outside := t.TempDir()
+	wsParent := filepath.Join(env.state.Sources.Knowledge, coreagents.WorkspacesDir)
+	if err := os.MkdirAll(wsParent, 0o750); err != nil {
+		t.Fatalf("mkdir workspaces: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(wsParent, "ui-sym-bot")); err != nil {
+		t.Fatalf("symlink ui-sym-bot: %v", err)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"agent_disconnect","target":"ui-sym-bot"}`, true, true); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 refusing symlink in UI agent_disconnect, got %d %s", code, raw)
+	}
+
+	// 2. dream_save validates paired machine (rejects unpaired) & supports 1-click disable preserving choices.
+	if _, err := env.state.Writer.Clients.Pair("DreamBox", "dev", ""); err != nil {
+		t.Fatalf("Pair DreamBox: %v", err)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"dream_save","payload":{"enabled":true,"machine":"unpaired-box","memory":"suggest"}}`, true, true); code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unpaired machine in UI dream_save, got %d %s", code, raw)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"dream_save","payload":{"enabled":true,"machine":"dreambox","deep_interval_days":"10","memory":"suggest"}}`, true, true); code != http.StatusOK {
+		t.Fatalf("dream_save paired machine failed: %d %s", code, raw)
+	}
+	cfg := hubapi.ReadDreamConfig(env.state.Sources.Knowledge)
+	if !cfg.Enabled || cfg.Machine == nil || *cfg.Machine != "DreamBox" || cfg.DeepIntervalDays != 10 {
+		t.Fatalf("unexpected dream config after UI save: %+v", cfg)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"dream_save","payload":{"enabled":false,"machine":"ignored"}}`, true, true); code != http.StatusOK {
+		t.Fatalf("dream_save 1-click disable failed: %d %s", code, raw)
+	}
+	cfgOff := hubapi.ReadDreamConfig(env.state.Sources.Knowledge)
+	if cfgOff.Enabled || cfgOff.Machine == nil || *cfgOff.Machine != "DreamBox" || cfgOff.DeepIntervalDays != 10 {
+		t.Fatalf("dream_save 1-click disable must preserve saved settings, got %+v", cfgOff)
+	}
+
+	// 3. apply_updates uses atomic HubUpdater.ConfirmApply: even while IsVerified, missing grant returns 403 fresh_tap=true.
+	relSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	t.Cleanup(relSrv.Close)
+	relSrc, err := webauth.ParseReleaseOverride(relSrv.URL+"/releases/latest", true)
+	if err != nil {
+		t.Fatalf("ParseReleaseOverride: %v", err)
+	}
+	env.state.HubUpdater = webauth.NewHubUpdater(webauth.HubUpdaterConfig{
+		CurrentVersion: "0.2.0",
+		HostTarget:     "linux-amd64",
+		StateDir:       env.stateDir,
+		Source:         relSrc,
+	})
+	noGrantCode, _, noGrantRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"apply_updates"}`, true, true)
+	if noGrantCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on apply_updates without grant while IsVerified, got %d %s", noGrantCode, noGrantRaw)
+	}
+	var freshErr struct {
+		Error    string `json:"error"`
+		Action   string `json:"action"`
+		FreshTap bool   `json:"fresh_tap"`
+	}
+	if uErr := json.Unmarshal(noGrantRaw, &freshErr); uErr != nil || freshErr.Error != "passkey_required" || freshErr.Action != webauth.ConfirmHubUpdate || !freshErr.FreshTap {
+		t.Fatalf("expected passkey_required fresh_tap=true hub_update, got %+v (raw=%s)", freshErr, noGrantRaw)
+	}
+	// Web POST /updates/apply without grant ALSO returns 403 while IsVerified.
+	webUpdResp, _ := env.do(http.MethodPost, "/updates/apply", strings.NewReader(`{}`), map[string]string{
+		"Content-Type":   "application/json",
+		"Origin":         env.origin,
+		"X-Mixtape-CSRF": env.csrf,
+	})
+	if webUpdResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on Web POST /updates/apply without grant while IsVerified, got %d", webUpdResp.StatusCode)
+	}
+
+	// 4. send_update still preserves T-192 403 passkey_required + send_review_url contract when delegation is paused.
+	if pErr := env.state.Writer.Delegation.Pause(); pErr != nil {
+		t.Fatalf("Delegation.Pause: %v", pErr)
+	}
+	sendCode, _, sendRaw := env.doUIRequest(http.MethodPost, "/api/ui/action", `{"action":"send_update"}`, true, true)
+	if sendCode != http.StatusForbidden {
+		t.Fatalf("expected 403 on send_update when paused, got %d %s", sendCode, sendRaw)
+	}
+	var sendErr struct {
+		Error         string `json:"error"`
+		SendReviewURL string `json:"send_review_url"`
+	}
+	if uErr := json.Unmarshal(sendRaw, &sendErr); uErr != nil || sendErr.Error != "passkey_required" || sendErr.SendReviewURL != env.origin+"/settings#updates" {
+		t.Fatalf("send_update T-192 contract broken: %+v (raw=%s)", sendErr, sendRaw)
+	}
+
+	// 5. settings_save invalidates UIEvents and propagates Cookies.Off errors.
+	genBefore := env.state.UIEvents.Current()
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"settings_save","payload":{"push_after_save":true,"artifacts":true}}`, true, true); code != http.StatusOK {
+		t.Fatalf("settings_save failed: %d %s", code, raw)
+	}
+	if env.state.UIEvents.Current() <= genBefore {
+		t.Fatalf("expected UIEvents bumped on settings_save")
+	}
+}

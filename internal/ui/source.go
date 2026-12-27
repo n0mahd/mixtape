@@ -79,6 +79,7 @@ type HubSource struct {
 	PairDeepLink          string
 	SkillUpdatesCheckedAt int64
 	SkillUpdateStatuses   map[string]SkillUpdateStatus
+	UnsentCount           int
 }
 
 // BuildAuthState derives a unified coreui.AuthState from Hub state and the
@@ -110,24 +111,37 @@ func BuildAuthState(state *hubapi.State, sessionKey string, nowUnix int64) coreu
 				}
 			}
 		}
-		if wr.Sync != nil {
-			if running, _ := wr.Sync.Activity(); running {
-				auth.SyncState = coreui.SyncSyncing
-				auth.SyncLabel = "Syncing…"
-			}
-		}
-		if auth.SyncState != coreui.SyncSyncing && wr.Delegation != nil {
+		if wr.Delegation != nil {
 			nowU64 := uint64(max(nowUnix, 0))
 			switch {
 			case wr.Delegation.IsPaused():
 				auth.SyncState = coreui.SyncPaused
 				auth.SyncLabel = "Paused"
-			case wr.Delegation.IsActive(nowU64):
-				auth.SyncState = coreui.SyncSynced
-				auth.SyncLabel = "Synced"
-			default:
+			case !wr.Delegation.IsActive(nowU64):
 				auth.SyncState = coreui.SyncAttention
 				auth.SyncLabel = "Attention"
+			default:
+				var running bool
+				var last *hubapi.AutoReleaseOutcome
+				if wr.Sync != nil {
+					running, last = wr.Sync.Activity()
+				}
+				switch {
+				case running:
+					auth.SyncState = coreui.SyncSyncing
+					auth.SyncLabel = "Syncing…"
+				case last != nil && (last.Status == hubapi.AutoReleaseFailed || last.Status == hubapi.AutoReleaseNeedsPasskey):
+					auth.SyncState = coreui.SyncAttention
+					auth.SyncLabel = "Attention"
+				default:
+					auth.SyncState = coreui.SyncSynced
+					auth.SyncLabel = "Synced"
+				}
+			}
+		} else if wr.Sync != nil {
+			if running, _ := wr.Sync.Activity(); running {
+				auth.SyncState = coreui.SyncSyncing
+				auth.SyncLabel = "Syncing…"
 			}
 		}
 	}
@@ -168,6 +182,7 @@ type buildContext struct {
 	pairDeepLink          string
 	skillUpdatesCheckedAt int64
 	skillUpdateStatuses   map[string]SkillUpdateStatus
+	unsentCount           int
 	params                url.Values
 	query                 string
 	tab                   string
@@ -350,6 +365,7 @@ func BuildHubScreen(in HubSource, route, query string) (coreui.Screen, error) {
 		pairDeepLink:          in.PairDeepLink,
 		skillUpdatesCheckedAt: in.SkillUpdatesCheckedAt,
 		skillUpdateStatuses:   in.SkillUpdateStatuses,
+		unsentCount:           in.UnsentCount,
 		params:                qVals,
 		query:                 strings.TrimSpace(qVals.Get("q")),
 		tab:                   tab,

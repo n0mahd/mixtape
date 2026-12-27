@@ -1,6 +1,7 @@
 package web
 
 import (
+	"errors"
 	"fmt"
 	"html/template"
 	"net/http"
@@ -255,40 +256,15 @@ func (s *Server) handleBoardAction(w http.ResponseWriter, r *http.Request) {
 	if machineID == "" {
 		machineID = strings.TrimSpace(form.Get("machine_id"))
 	}
-	actionType := strings.TrimSpace(form.Get("action_type"))
-	var act board.Action
-	switch actionType {
-	case "signal_workflow":
-		valJSON := strings.TrimSpace(form.Get("value_json"))
-		if valJSON == "" {
-			msg := strings.TrimSpace(form.Get("message"))
-			valJSON = fmt.Sprintf("%q", msg)
-		}
-		act.Value = board.ActionSignalWorkflow{
-			RunID:     strings.TrimSpace(form.Get("run_id")),
-			WaitName:  strings.TrimSpace(form.Get("wait_name")),
-			ValueJSON: valJSON,
-		}
-	case "resume_workflow":
-		act.Value = board.ActionResumeWorkflow{
-			RunID: strings.TrimSpace(form.Get("run_id")),
-		}
-	case "withdraw_workflow":
-		var reason *string
-		if rStr := strings.TrimSpace(form.Get("reason")); rStr != "" {
-			reason = &rStr
-		}
-		act.Value = board.ActionWithdrawWorkflow{
-			RunID:    strings.TrimSpace(form.Get("run_id")),
-			WaitName: strings.TrimSpace(form.Get("wait_name")),
-			Reason:   reason,
-		}
-	default:
-		act.Value = board.ActionReplyThread{
-			ThreadID: strings.TrimSpace(form.Get("thread_id")),
-			Message:  strings.TrimSpace(form.Get("message")),
-		}
-	}
+	act := hubapi.BuildBoardAction(hubapi.BoardActionInput{
+		ActionType: form.Get("action_type"),
+		ThreadID:   form.Get("thread_id"),
+		RunID:      form.Get("run_id"),
+		WaitName:   form.Get("wait_name"),
+		ValueJSON:  form.Get("value_json"),
+		Message:    form.Get("message"),
+		Reason:     form.Get("reason"),
+	})
 	resp, status, err := hubapi.EnqueueBoardAction(s.state, machineID, act)
 	if err != nil {
 		if boardWantsJSON(r.Header) {
@@ -696,23 +672,15 @@ func (s *Server) handleCookiesToggle(w http.ResponseWriter, r *http.Request) {
 	}
 	enable := rawToggle == "1" || rawToggle == "on" || rawToggle == "true"
 	if enable {
-		if !s.state.Writer.Auth.UseGrant(form.Get("grant"), sessKey, confirmCookiesOn) {
+		if !s.evaluatePasskeyGate(sessKey, form.Get("grant"), confirmCookiesOn, passkeyGateGrantOnly).Allowed {
 			s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Confirm with a passkey to turn on browser sign-in sync.")
 			return
 		}
-		if s.state.Cookies != nil {
-			ignoreErr(s.state.Cookies.On())
-		}
-	} else if s.state.Cookies != nil {
-		ignoreErr(s.state.Cookies.Off())
 	}
-	st := s.state.Writer.Settings()
-	st.Cookies = enable
-	if err := s.state.Writer.SaveSettings(st); err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, err.Error())
+	if err := hubapi.ToggleCookies(s.state, enable); err != nil {
+		s.writeOpsError(w, r, err)
 		return
 	}
-	s.state.Invalidate()
 	next := "/settings#browser-signins"
 	if rawNext := strings.TrimSpace(form.Get("next")); rawNext != "" {
 		next = cookieNextOf(rawNext)
@@ -726,8 +694,8 @@ func (s *Server) handleCookiesKeep(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.state.Cookies != nil {
-		if err := s.state.Cookies.Keep(strings.TrimSpace(form.Get("domain")), cookieTargetFromForm(form)); err != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
+		if err := hubapi.KeepCookieSite(s.state, form.Get("domain"), cookieTargetFromForm(form)); err != nil {
+			s.writeOpsError(w, r, err)
 			return
 		}
 	}
@@ -740,8 +708,8 @@ func (s *Server) handleCookiesRemove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.state.Cookies != nil {
-		if _, err := s.state.Cookies.Remove(strings.TrimSpace(form.Get("domain"))); err != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
+		if err := hubapi.RemoveCookieSite(s.state, form.Get("domain")); err != nil {
+			s.writeOpsError(w, r, err)
 			return
 		}
 	}
@@ -754,8 +722,8 @@ func (s *Server) handleCookiesRevoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.state.Cookies != nil {
-		if err := s.state.Cookies.Revoke(strings.TrimSpace(form.Get("domain")), cookieTargetFromForm(form)); err != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
+		if err := hubapi.RevokeCookieSite(s.state, form.Get("domain"), cookieTargetFromForm(form)); err != nil {
+			s.writeOpsError(w, r, err)
 			return
 		}
 	}
@@ -767,13 +735,13 @@ func (s *Server) handleCookiesRevokeAll(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	if !s.state.Writer.Auth.UseGrant(form.Get("grant"), sessKey, confirmCookiesRevokeAll) {
+	if !s.evaluatePasskeyGate(sessKey, form.Get("grant"), confirmCookiesRevokeAll, passkeyGateGrantOnly).Allowed {
 		s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Confirm with a passkey to revoke all synced cookies.")
 		return
 	}
 	if s.state.Cookies != nil {
-		if _, err := s.state.Cookies.RevokeAll(); err != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, err.Error())
+		if err := hubapi.RevokeAllCookies(s.state); err != nil {
+			s.writeOpsError(w, r, err)
 			return
 		}
 	}
@@ -785,17 +753,17 @@ func (s *Server) handleCookiesPolicy(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	mode := cookies.ModeAllowlist
+	mode := string(cookies.ModeAllowlist)
 	if form.Get("mode") == "blocklist" {
-		if !s.state.Writer.Auth.UseGrant(form.Get("grant"), sessKey, confirmCookiesBlocklist) {
+		if !s.evaluatePasskeyGate(sessKey, form.Get("grant"), confirmCookiesBlocklist, passkeyGateGrantOnly).Allowed {
 			s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Confirm with a passkey to enable blocklist mode.")
 			return
 		}
-		mode = cookies.ModeBlocklist
+		mode = string(cookies.ModeBlocklist)
 	}
 	if s.state.Cookies != nil {
-		if err := s.state.Cookies.SetMode(mode); err != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
+		if _, err := hubapi.SetCookiesMode(s.state, mode); err != nil {
+			s.writeOpsError(w, r, err)
 			return
 		}
 	}
@@ -808,42 +776,18 @@ func (s *Server) handleCookiesRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	clientID := r.PathValue("id")
-	if s.state.Writer == nil || !s.state.Writer.Clients.Knows(clientID) {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Not in the mixtape.")
-		return
-	}
 	asked := strings.TrimSpace(form.Get("role"))
 	if asked == "" {
 		asked = strings.TrimSpace(form.Get("current"))
 	}
-	var role cookies.Role
-	switch asked {
-	case "off":
-		role = cookies.RoleOff
-	case "source":
-		role = cookies.RoleSource
-	case "sink":
-		role = cookies.RoleSink
-	case "both":
-		role = cookies.RoleBoth
-	default:
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Choose Off, Shares sign-ins, Receives sign-ins, or Both.")
-		return
-	}
-	var browser *cookies.Browser
-	if rawBrowser := strings.TrimSpace(form.Get("browser")); rawBrowser != "" {
-		b, okB := cookies.BrowserFromSlug(rawBrowser)
-		if !okB {
-			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "That browser isn't one Mixtape reads.")
-			return
-		}
-		browser = &b
-	}
 	if s.state.Cookies != nil {
-		if err := s.state.Cookies.SetRole(clientID, role, browser); err != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
+		if err := hubapi.SetCookiesMachineRole(s.state, clientID, asked, form.Get("browser")); err != nil {
+			s.writeOpsError(w, r, err)
 			return
 		}
+	} else if s.state.Writer == nil || !s.state.Writer.Clients.Knows(clientID) {
+		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Not in the mixtape.")
+		return
 	}
 	s.finishSave(w, r, "/cookies#machines")
 }
@@ -1609,13 +1553,10 @@ func (s *Server) handleMachinesForget(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		_, mErr := s.state.Writer.Machines.Remove(name)
-		ignoreErr(mErr)
-		_, cErr := s.state.Writer.Clients.RemoveMachine(name)
-		ignoreErr(cErr)
-		hubapi.ForgetUnpairedGateway(s.state)
-		hubapi.ForgetUnpairedBoard(s.state)
-		s.state.UIEvents.Bump()
+		if err := hubapi.ForgetMachine(s.state, name); err != nil {
+			s.writeOpsError(w, r, err)
+			return
+		}
 	}
 	s.finishSave(w, r, "/machines?flash=forgotten")
 }
@@ -1624,13 +1565,10 @@ func (s *Server) handleMachineUnpair(w http.ResponseWriter, r *http.Request) {
 	if _, _, ok := s.requireOwnerForm(w, r); !ok {
 		return
 	}
-	if err := s.state.Writer.Clients.Remove(r.PathValue("id")); err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
+	if err := hubapi.UnpairMachineClient(s.state, r.PathValue("id")); err != nil {
+		s.writeOpsError(w, r, err)
 		return
 	}
-	hubapi.ForgetUnpairedGateway(s.state)
-	hubapi.ForgetUnpairedBoard(s.state)
-	s.state.UIEvents.Bump()
 	s.finishSave(w, r, "/machines?flash=unpaired")
 }
 
@@ -1640,16 +1578,15 @@ func (s *Server) handleMachineGatewayRevoke(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	id := r.PathValue("id")
-	if !s.state.Writer.Auth.UseGrant(form.Get("grant"), sessKey, confirmRevokeGWPrefix+id) {
+	if !s.evaluatePasskeyGate(sessKey, form.Get("grant"), confirmRevokeGWPrefix+id, passkeyGateGrantOnly).Allowed {
 		s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Confirm with a passkey to revoke this gateway token.")
 		return
 	}
 	if s.state.Gateway != nil {
-		if _, err := s.state.Gateway.Tokens.Revoke(id); err != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, err.Error())
+		if err := hubapi.RevokeMachineGatewayToken(s.state, id); err != nil {
+			s.writeOpsError(w, r, err)
 			return
 		}
-		s.state.UIEvents.Bump()
 	}
 	s.finishSave(w, r, "/machines?flash=revoked")
 }
@@ -1986,10 +1923,11 @@ func (s *Server) handleSettingsSave(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	st := s.state.Writer.Settings()
-	st.PushAfterSave = form.Get("push_after_save") == "1" || form.Get("push_after_save") == "on" || form.Get("push_after_save") == "true"
-	if err := s.state.Writer.SaveSettings(st); err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, err.Error())
+	pushAfterSave := form.Get("push_after_save") == "1" || form.Get("push_after_save") == "on" || form.Get("push_after_save") == "true"
+	if err := hubapi.SaveHubSettings(s.state, hubapi.OwnerActor(r.Header, resolvedFormCSRF(form, r.Header)), hubapi.HubSettingsRequest{
+		PushAfterSave: &pushAfterSave,
+	}); err != nil {
+		s.writeOpsError(w, r, err)
 		return
 	}
 	s.finishSave(w, r, "/settings?flash=saved")
@@ -1999,10 +1937,11 @@ func (s *Server) handleSignOutEverywhere(w http.ResponseWriter, r *http.Request)
 	if _, _, ok := s.requireOwnerForm(w, r); !ok {
 		return
 	}
-	wr := s.state.Writer
-	wr.Auth.EndAll()
-	s.state.UIEvents.Bump()
-	w.Header().Set("Set-Cookie", wr.Auth.ClearCookieHeader())
+	if err := hubapi.SignOutEverywhere(s.state); err != nil {
+		s.writeOpsError(w, r, err)
+		return
+	}
+	w.Header().Set("Set-Cookie", s.state.Writer.Auth.ClearCookieHeader())
 	http.Redirect(w, r, "/signin?next=/settings", http.StatusSeeOther)
 }
 
@@ -2011,16 +1950,15 @@ func (s *Server) handleSavePasskeyWindow(w http.ResponseWriter, r *http.Request)
 	if !ok {
 		return
 	}
-	secs, err := strconv.ParseUint(strings.TrimSpace(form.Get("window")), 10, 64)
-	if err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid verification window.")
-		return
-	}
-	if err := s.state.Writer.Auth.UpdateVerifyTTL(secs, sessKey, form.Get("grant"), webauth.ConfirmPasskeyWindow); err != nil {
+	if err := s.savePasskeyWindow(sessKey, form.Get("window"), form.Get("grant")); err != nil {
+		var we *hubapi.WriteError
+		if errors.As(err, &we) {
+			s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
+			return
+		}
 		s.writeForbiddenOrJSON(w, r, http.StatusForbidden, err.Error())
 		return
 	}
-	s.state.UIEvents.Bump()
 	s.finishSave(w, r, "/settings?flash=window_saved#passkeys")
 }
 
@@ -2029,7 +1967,7 @@ func (s *Server) handleLockPasskeyVerification(w http.ResponseWriter, r *http.Re
 		return
 	}
 	s.state.Writer.Auth.LockVerification()
-	s.state.UIEvents.Bump()
+	s.state.Invalidate()
 	s.finishSave(w, r, "/settings?flash=locked#passkeys")
 }
 
@@ -2039,16 +1977,14 @@ func (s *Server) handleRemoveKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	keyID := r.PathValue("id")
-	if !s.state.Writer.Auth.UseGrant(form.Get("grant"), sessKey, webauth.ConfirmRemoveKey(keyID)) {
+	if !s.evaluatePasskeyGate(sessKey, form.Get("grant"), webauth.ConfirmRemoveKey(keyID), passkeyGateGrantOnly).Allowed {
 		s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Confirm with a passkey to remove a passkey.")
 		return
 	}
-	if err := s.state.Writer.Signer.Remove(keyID); err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
+	if err := hubapi.RemovePasskey(s.state, keyID); err != nil {
+		s.writeOpsError(w, r, err)
 		return
 	}
-	s.state.Writer.Auth.EndSessionsOf(keyID)
-	s.state.UIEvents.Bump()
 	s.finishSave(w, r, "/settings?flash=removed#passkeys")
 }
 
@@ -2057,7 +1993,7 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.state.Writer.Auth.UseGrant(form.Get("grant"), sessKey, webauth.ConfirmCreateToken) {
+	if !s.evaluatePasskeyGate(sessKey, form.Get("grant"), webauth.ConfirmCreateToken, passkeyGateGrantOnly).Allowed {
 		s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Confirm with a passkey to create a CLI token.")
 		return
 	}
@@ -2066,13 +2002,12 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/settings?flash=token_name#cli-tokens", http.StatusSeeOther)
 		return
 	}
-	rec, rawTok, err := s.state.Writer.Tokens.Create(name)
+	rec, rawTok, err := hubapi.CreateCLIToken(s.state, name)
 	if err != nil {
 		http.Redirect(w, r, "/settings?flash=token_failed#cli-tokens", http.StatusSeeOther)
 		return
 	}
 	s.state.Writer.StoreNewToken(sessKey, rec.Name, "mxtp login "+s.state.Writer.Origin, rawTok.Expose())
-	s.state.UIEvents.Bump()
 	http.Redirect(w, r, "/settings#cli-tokens", http.StatusSeeOther)
 }
 
@@ -2080,11 +2015,10 @@ func (s *Server) handleRemoveToken(w http.ResponseWriter, r *http.Request) {
 	if _, _, ok := s.requireOwnerForm(w, r); !ok {
 		return
 	}
-	if _, err := s.state.Writer.Tokens.Remove(r.PathValue("id")); err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, err.Error())
+	if err := hubapi.RevokeCLIToken(s.state, r.PathValue("id")); err != nil {
+		s.writeOpsError(w, r, err)
 		return
 	}
-	s.state.UIEvents.Bump()
 	s.finishSave(w, r, "/settings?flash=token_removed#cli-tokens")
 }
 
@@ -2103,13 +2037,10 @@ func (s *Server) handleRevokeConnectedApp(w http.ResponseWriter, r *http.Request
 		s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Your session ended. Sign in again; nothing changed.")
 		return
 	}
-	removed, err := s.state.Writer.OAuth.RevokeGrant(r.PathValue("id"))
+	removed, err := hubapi.RevokeConnectedApp(s.state, r.PathValue("id"))
 	if err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, err.Error())
+		s.writeOpsError(w, r, err)
 		return
-	}
-	if removed {
-		s.state.UIEvents.Bump()
 	}
 	if wantsJSON(r.Header) {
 		writeJSON(w, http.StatusOK, map[string]bool{"revoked": removed})
