@@ -1428,3 +1428,77 @@ func TestDaemonStopUISuppressesIntentionalTerminationErrorLog(t *testing.T) {
 		t.Fatalf("StopUI() must suppress intentional termination error log, got %q", logged)
 	}
 }
+
+func TestOpenHubFirstRunUsesOSBrowserAndValidatesSetupURL(t *testing.T) {
+	tmp := t.TempDir()
+	uiSpawnMarker := filepath.Join(tmp, "ui-spawned")
+	fakeUI := filepath.Join(tmp, "fake-ui.sh")
+	script := fmt.Sprintf("#!/bin/sh\ntouch %q\n", uiSpawnMarker)
+	if err := os.WriteFile(fakeUI, []byte(script), 0o700); err != nil { // #nosec G306 -- test helper script
+		t.Fatal(err)
+	}
+
+	validTok := strings.Repeat("0123456789abcdef", 4)
+	const mainPage = "http://127.0.0.1:49152/index.html"
+
+	var openedMu sync.Mutex
+	var openedURLs []string
+
+	d := NewDaemon(Config{
+		Home:  tmp,
+		UIBin: fakeUI,
+	})
+	defer d.Shutdown()
+	d.openExternalURLFn = func(rawURL string) error {
+		openedMu.Lock()
+		openedURLs = append(openedURLs, rawURL)
+		openedMu.Unlock()
+		return nil
+	}
+	d.firstRunSetupPathFn = func(string) (string, string, error) {
+		return "http://localhost:7443", "/setup/" + validTok, nil
+	}
+
+	res, err := d.HandleIPC("open_hub_first_run", mainPage, nil)
+	if err != nil {
+		t.Fatalf("open_hub_first_run returned error: %v", err)
+	}
+	if m, ok := res.(map[string]bool); !ok || !m["ok"] {
+		t.Fatalf("open_hub_first_run result = %#v, want map[ok:true]", res)
+	}
+
+	openedMu.Lock()
+	gotOpened := append([]string(nil), openedURLs...)
+	openedMu.Unlock()
+	wantURL := "http://localhost:7443/setup/" + validTok
+	if len(gotOpened) != 1 || gotOpened[0] != wantURL {
+		t.Fatalf("openExternalURLFn calls = %v, want [%q]", gotOpened, wantURL)
+	}
+	if _, statErr := os.Stat(uiSpawnMarker); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("open_hub_first_run must NOT spawn Gio UI child on /setup/<tok>")
+	}
+
+	// Off-origin or malformed setup paths MUST be refused before invoking the OS browser opener.
+	badCases := []struct {
+		origin string
+		path   string
+	}{
+		{"http://evil.example:7443", "/setup/" + validTok},
+		{"http://localhost:7443", "/setup/too-short"},
+		{"http://localhost:7443", "/setup/" + validTok + "?next=https://evil.example"},
+		{"http://localhost:7443", "/signin"},
+	}
+	for _, bc := range badCases {
+		d.firstRunSetupPathFn = func(string) (string, string, error) {
+			return bc.origin, bc.path, nil
+		}
+		if _, badErr := d.HandleIPC("open_hub_first_run", mainPage, nil); !errors.Is(badErr, policy.ErrSecurity) {
+			t.Errorf("open_hub_first_run(%q, %q) err = %v, want policy.ErrSecurity", bc.origin, bc.path, badErr)
+		}
+	}
+	openedMu.Lock()
+	if len(openedURLs) != 1 {
+		t.Fatalf("refused setup URLs must never invoke openExternalURLFn; calls = %v", openedURLs)
+	}
+	openedMu.Unlock()
+}
