@@ -3305,10 +3305,16 @@ func TestSkillsMultiSelectAndRemoveGroup(t *testing.T) {
 				Count:       2,
 				Stripe:      "skills",
 				Collapsible: true,
-				Actions: []coreui.Action{
+				OverflowActions: []coreui.Action{
+					{
+						ID:                 "skill_updates_check",
+						Label:              "Check for updates",
+						Kind:               coreui.ActionMutate,
+						RequiresEditUnlock: true,
+					},
 					{
 						ID:                 "skills_bulk_delete",
-						Label:              "Remove group",
+						Label:              "Remove group…",
 						Kind:               coreui.ActionMutate,
 						Target:             "acme/pack",
 						Payload:            map[string]string{"skills": "private/pack-a,private/pack-b", "source": "acme/pack"},
@@ -3324,7 +3330,6 @@ func TestSkillsMultiSelectAndRemoveGroup(t *testing.T) {
 						Subtitle:   "First pack skill",
 						Stripe:     "skills",
 						Selectable: true,
-						Badges:     []coreui.Badge{{Label: "Auto", Tone: coreui.ToneLive, Icon: "github"}},
 						Details:    &coreui.RowDetails{Facts: []coreui.Fact{{Key: "Source", Value: "acme/pack", Mono: true}}},
 					},
 					{
@@ -3333,7 +3338,6 @@ func TestSkillsMultiSelectAndRemoveGroup(t *testing.T) {
 						Subtitle:   "Second pack skill",
 						Stripe:     "skills",
 						Selectable: true,
-						Badges:     []coreui.Badge{{Label: "Auto", Tone: coreui.ToneLive, Icon: "github"}},
 						Details:    &coreui.RowDetails{Facts: []coreui.Fact{{Key: "Source", Value: "acme/pack", Mono: true}}},
 					},
 				},
@@ -3421,11 +3425,40 @@ func TestSkillsMultiSelectAndRemoveGroup(t *testing.T) {
 		t.Fatalf("Done must exit selectMode and clear selectedRows, got selectMode=%v selected=%+v", sr.selectMode, sr.selectedRows)
 	}
 
-	// Clicking Remove group on From acme/pack dispatches skills_bulk_delete with ConfirmText.
+	// Clicking More opens the overflow menu WITHOUT collapsing the section, and Escape closes it.
 	dispatched = nil
 	render(fullScr)
-	sr.click("secact:main:1:0:skills_bulk_delete").Click()
+	sr.click("secoverflow:main:1:skills-source-0").Click()
 	render(fullScr)
+	if sr.overflowMenuOpen != "secoverflow:main:1:skills-source-0" {
+		t.Fatalf("expected overflow menu to open, got %q", sr.overflowMenuOpen)
+	}
+	if sr.sectionFolded["skills-source-0"] {
+		t.Fatal("opening More menu must NOT collapse section")
+	}
+	router.Queue(key.Event{Name: key.NameEscape, State: key.Press})
+	render(fullScr)
+	if sr.overflowMenuOpen != "" {
+		t.Fatalf("Escape must close overflow menu, got %q", sr.overflowMenuOpen)
+	}
+
+	// Re-open More menu and click outside (dismiss scrim): closes without dispatching.
+	sr.click("secoverflow:main:1:skills-source-0").Click()
+	render(fullScr)
+	sr.overflowDismissClick.Click()
+	render(fullScr)
+	if sr.overflowMenuOpen != "" || len(dispatched) != 0 {
+		t.Fatalf("outside click must close overflow menu without dispatch, open=%q dispatched=%+v", sr.overflowMenuOpen, dispatched)
+	}
+
+	// Re-open More menu and click Remove group…: dispatches skills_bulk_delete with ConfirmText and closes menu.
+	sr.click("secoverflow:main:1:skills-source-0").Click()
+	render(fullScr)
+	sr.click("secoverflowact:main:1:1:skills_bulk_delete").Click()
+	render(fullScr)
+	if sr.overflowMenuOpen != "" {
+		t.Fatalf("selecting menu item must close overflow menu, got %q", sr.overflowMenuOpen)
+	}
 	if len(dispatched) != 1 || dispatched[0].ID != "skills_bulk_delete" || dispatched[0].ConfirmText != "Remove all 2 skills from acme/pack?" {
 		t.Fatalf("unexpected Remove group dispatch: %+v", dispatched)
 	}

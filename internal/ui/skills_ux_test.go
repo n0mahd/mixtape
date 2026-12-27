@@ -143,17 +143,27 @@ func TestSkillsGitHubProvenanceAndGrouping(t *testing.T) {
 	if !slices.Contains(badgeLabels, "1 update") || !slices.Contains(badgeLabels, "Auto-updates") {
 		t.Fatalf("expected '1 update' and 'Auto-updates' badges on toolkit section, got %v", badgeLabels)
 	}
-	var rmAct *coreui.Action
-	for i := range toolkitSec.Actions {
-		if toolkitSec.Actions[i].ID == "skills_bulk_delete" {
-			rmAct = &toolkitSec.Actions[i]
+	// Header Actions must stay empty (Check for updates + Remove group live in OverflowActions).
+	if len(toolkitSec.Actions) != 0 {
+		t.Fatalf("expected empty exposed Actions on toolkit section, got %+v", toolkitSec.Actions)
+	}
+	var checkAct, rmAct *coreui.Action
+	for i := range toolkitSec.OverflowActions {
+		switch toolkitSec.OverflowActions[i].ID {
+		case "skill_updates_check":
+			checkAct = &toolkitSec.OverflowActions[i]
+		case "skills_bulk_delete":
+			rmAct = &toolkitSec.OverflowActions[i]
 		}
 	}
-	if rmAct == nil {
-		t.Fatalf("expected 'Remove group' action on toolkit section, got %+v", toolkitSec.Actions)
+	if checkAct == nil || checkAct.Label != "Check for updates" {
+		t.Fatalf("expected 'Check for updates' in OverflowActions, got %+v", toolkitSec.OverflowActions)
 	}
-	if rmAct.Label != "Remove group" || rmAct.Tone != coreui.ActionToneDanger {
-		t.Fatalf("unexpected Remove group action: %+v", rmAct)
+	if rmAct == nil {
+		t.Fatalf("expected 'Remove group…' in OverflowActions on toolkit section, got %+v", toolkitSec.OverflowActions)
+	}
+	if rmAct.Label != "Remove group…" || rmAct.Tone != coreui.ActionToneDanger {
+		t.Fatalf("unexpected Remove group overflow action: %+v", rmAct)
 	}
 	if !strings.Contains(rmAct.ConfirmText, "Remove all 2 skills from acme/toolkit?") {
 		t.Fatalf("unexpected ConfirmText: %q", rmAct.ConfirmText)
@@ -162,9 +172,95 @@ func TestSkillsGitHubProvenanceAndGrouping(t *testing.T) {
 		t.Fatalf("unexpected Remove group payload skills: %q", rmAct.Payload["skills"])
 	}
 
-	// Verify manual repo shows Manual badge.
+	// Verify exception-only row badges inside From acme/toolkit and zero neutral status dots on clean rows:
+	// - pack-alpha has an update -> gets 'Update' warn badge
+	// - pack-beta is clean auto in an auto pack -> zero Auto/GitHub badge wall
+	// - all clean rows have empty StatusTone ("")
+	for _, r := range yourSec.Rows {
+		if r.StatusTone != "" {
+			t.Fatalf("clean personal skill %q must not have a status dot, got StatusTone=%q", r.Title, r.StatusTone)
+		}
+	}
+	for _, r := range toolkitSec.Rows {
+		if r.StatusTone != "" {
+			t.Fatalf("clean pack skill %q must not have a status dot, got StatusTone=%q", r.Title, r.StatusTone)
+		}
+		var rBadges []string
+		for _, b := range r.Badges {
+			rBadges = append(rBadges, b.Label)
+		}
+		switch r.Title {
+		case "pack-alpha":
+			if !slices.Contains(rBadges, "Update") {
+				t.Fatalf("expected exception 'Update' badge on pack-alpha, got %v", rBadges)
+			}
+		case "pack-beta":
+			if slices.Contains(rBadges, "Auto") || slices.Contains(rBadges, "GitHub") {
+				t.Fatalf("clean pack-beta must not repeat Auto/GitHub badge, got %v", rBadges)
+			}
+		}
+	}
+
+	// Verify manual repo shows Manual badge on header and no redundant GitHub badge on its clean row.
 	if manualSec == nil || len(manualSec.Badges) == 0 || manualSec.Badges[0].Label != "Manual" {
 		t.Fatalf("expected 'Manual' badge on manual-repo section, got %+v", manualSec)
+	}
+	if len(manualSec.Rows) != 1 || len(manualSec.Rows[0].Badges) != 0 {
+		t.Fatalf("expected zero repetitive row badges on clean manual-repo row, got %+v", manualSec.Rows)
+	}
+}
+
+func TestSkillPackMixedAutoShowsExceptionBadgeOnly(t *testing.T) {
+	a1 := mustTestSlug(t, "auto-one")
+	a2 := mustTestSlug(t, "auto-two")
+	m1 := mustTestSlug(t, "manual-override")
+	off := false
+	cat := &catalog.StoreCatalog{
+		Skills: []catalog.Skill{
+			{Home: catalog.PrivateHome(), Name: a1, Path: "skills/auto-one/SKILL.md"},
+			{Home: catalog.PrivateHome(), Name: a2, Path: "skills/auto-two/SKILL.md"},
+			{Home: catalog.PrivateHome(), Name: m1, Path: "skills/manual-override/SKILL.md"},
+		},
+		Placements: catalog.Placements{
+			Updates: catalog.UpdatesConfig{AutoUpdateAll: true},
+			Global: map[kernel.Slug]catalog.Placement{
+				m1: {AutoUpdate: &off},
+			},
+		},
+	}
+	screen, err := BuildHubScreen(HubSource{
+		Snapshot: &hubapi.Snapshot{Catalog: cat},
+		Auth:     &coreui.AuthState{SignedIn: true},
+		SkillSources: map[string]string{
+			"private/auto-one":        "acme/mixed",
+			"private/auto-two":        "acme/mixed",
+			"private/manual-override": "acme/mixed",
+		},
+		NowUnix: 1700000000,
+	}, "/skills", "")
+	if err != nil {
+		t.Fatalf("BuildHubScreen: %v", err)
+	}
+	var sec *coreui.Section
+	for i := range screen.Sections {
+		if screen.Sections[i].Title == "From acme/mixed" {
+			sec = &screen.Sections[i]
+		}
+	}
+	if sec == nil {
+		t.Fatalf("missing From acme/mixed section")
+	}
+	for _, r := range sec.Rows {
+		switch r.Title {
+		case "auto-one", "auto-two":
+			if len(r.Badges) != 0 {
+				t.Fatalf("majority-auto row %q should have no badges, got %+v", r.Title, r.Badges)
+			}
+		case "manual-override":
+			if len(r.Badges) != 1 || r.Badges[0].Label != "Manual" || r.Badges[0].Tone != coreui.ToneNeutral {
+				t.Fatalf("manual exception row should have single 'Manual' badge, got %+v", r.Badges)
+			}
+		}
 	}
 }
 

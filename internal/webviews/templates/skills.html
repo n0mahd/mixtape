@@ -174,19 +174,24 @@
         {{end}}
         {{end}}
         {{if $.Page.SignedIn}}
-        <form class="switches" method="post" action="/skills/updates/check">
-          <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
-          <button class="mini" type="submit" title="Checking asks GitHub once per source, without signing in." aria-describedby="check-why">Check for updates</button>
-        </form>
-        {{if $sec.InMixtape}}
-        <form class="switches" method="post" action="/skills/bulk" data-send-on-save data-confirm-modal="Remove {{if eq (len .Rows) 1}}1 skill{{else}}all {{len .Rows}} skills{{end}} from {{.Source}}?" data-confirm-label="Remove group">
-          <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
-          <input type="hidden" name="back" value="{{$.V.Back}}">
-          <input type="hidden" name="action" value="delete">
-          {{range .Rows}}{{if ne .Home "public"}}<input type="hidden" name="s" value="{{.Key}}">{{end}}{{end}}
-          <button class="mini danger" type="submit" aria-label="Remove all skills from {{.Source}}">Remove group</button>
-        </form>
-        {{end}}
+        <details class="more-menu" data-more-menu>
+          <summary class="mini more-menu-btn" aria-label="More actions for {{.Source}}" aria-haspopup="menu">More<span class="more-chev" aria-hidden="true"></span></summary>
+          <div class="more-menu-pop" role="menu">
+            <form method="post" action="/skills/updates/check">
+              <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+              <button class="more-menu-item" type="submit" role="menuitem" title="Checking asks GitHub once per source, without signing in." aria-describedby="check-why">Check for updates</button>
+            </form>
+            {{if $sec.InMixtape}}
+            <form method="post" action="/skills/bulk" data-send-on-save data-confirm-modal="Remove {{if eq (len .Rows) 1}}1 skill{{else}}all {{len .Rows}} skills{{end}} from {{.Source}}?" data-confirm-label="Remove group">
+              <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
+              <input type="hidden" name="back" value="{{$.V.Back}}">
+              <input type="hidden" name="action" value="delete">
+              {{range .Rows}}{{if ne .Home "public"}}<input type="hidden" name="s" value="{{.Key}}">{{end}}{{end}}
+              <button class="more-menu-item danger" type="submit" role="menuitem" aria-label="Remove all skills from {{.Source}}">Remove group…</button>
+            </form>
+            {{end}}
+          </div>
+        </details>
         {{end}}
       </div>
       <ul class="rows">

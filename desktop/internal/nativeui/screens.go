@@ -65,27 +65,29 @@ type ScreenRenderer struct {
 	tipCopiedUntil      time.Time
 	localDismissed      map[string]bool
 
-	clicks          map[string]*widget.Clickable
-	inputs          map[string]*TextInput
-	codeEditors     map[string]*CodeEditor
-	toggles         map[string]*widget.Bool
-	rowToggles      map[string]*widget.Bool
-	checkboxes      map[string]*widget.Bool
-	segments        map[string]*SegmentedControl
-	disclosures     map[string]*CollapsibleDisclosure
-	popovers        map[string]*InfoPopover
-	mdViews         map[string]*MarkdownView
-	diffStates      map[string]*diffViewState
-	dirty           map[string]bool
-	sectionFolded   map[string]bool
-	sectionFoldInit map[string]bool
-	rowsFolded      map[string]bool
-	rowsFoldInit    map[string]bool
-	pageShown       map[string]int
-	rowExpanded     map[string]bool
-	pickerOpen      map[string]bool
-	selectMode      bool
-	selectedRows    map[string]bool
+	clicks               map[string]*widget.Clickable
+	inputs               map[string]*TextInput
+	codeEditors          map[string]*CodeEditor
+	toggles              map[string]*widget.Bool
+	rowToggles           map[string]*widget.Bool
+	checkboxes           map[string]*widget.Bool
+	segments             map[string]*SegmentedControl
+	disclosures          map[string]*CollapsibleDisclosure
+	popovers             map[string]*InfoPopover
+	mdViews              map[string]*MarkdownView
+	diffStates           map[string]*diffViewState
+	dirty                map[string]bool
+	sectionFolded        map[string]bool
+	sectionFoldInit      map[string]bool
+	rowsFolded           map[string]bool
+	rowsFoldInit         map[string]bool
+	pageShown            map[string]int
+	rowExpanded          map[string]bool
+	pickerOpen           map[string]bool
+	overflowMenuOpen     string
+	overflowDismissClick widget.Clickable
+	selectMode           bool
+	selectedRows         map[string]bool
 }
 
 type diffViewState struct {
@@ -266,6 +268,7 @@ func (sr *ScreenRenderer) ResetForScreen(scr coreui.Screen) {
 		clear(sr.pageShown)
 		clear(sr.rowExpanded)
 		clear(sr.pickerOpen)
+		sr.overflowMenuOpen = ""
 		sr.selectMode = false
 		clear(sr.selectedRows)
 
@@ -1531,9 +1534,26 @@ func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, secKey st
 	}
 
 	var trailing layout.Widget
-	if len(sec.Actions) > 0 {
+	var trailingOverlay layout.Widget
+	overflowKey := "secoverflow:" + secKey + ":" + sec.ID
+	if len(sec.Actions) > 0 || len(sec.OverflowActions) > 0 {
+		overflowActs := sec.OverflowActions
+		var moreClk *widget.Clickable
+		if len(overflowActs) > 0 {
+			moreClk = sr.click(overflowKey)
+			if moreClk.Clicked(gtx) {
+				if sr.overflowMenuOpen == overflowKey {
+					sr.overflowMenuOpen = ""
+				} else {
+					sr.overflowMenuOpen = overflowKey
+				}
+			}
+			if sr.overflowMenuOpen == overflowKey && sr.overflowDismissClick.Clicked(gtx) {
+				sr.overflowMenuOpen = ""
+			}
+		}
 		trailing = func(gtx layout.Context) layout.Dimensions {
-			ws := make([]layout.Widget, 0, len(sec.Actions))
+			ws := make([]layout.Widget, 0, len(sec.Actions)+1)
 			for i, act := range sec.Actions {
 				a := act
 				clk := sr.click("secact:" + secKey + ":" + strconv.Itoa(i) + ":" + a.ID)
@@ -1544,7 +1564,107 @@ func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, secKey st
 					return actionButton(a, true).Layout(gtx, th, clk)
 				})
 			}
+			if moreClk != nil {
+				isOpen := sr.overflowMenuOpen == overflowKey
+				ws = append(ws, func(gtx layout.Context) layout.Dimensions {
+					return HardwareButton{
+						Label:   "More",
+						Variant: ButtonSecondary,
+						Icon:    IconChevronDown,
+						Active:  isOpen,
+						Compact: true,
+					}.Layout(gtx, th, moreClk)
+				})
+			}
 			return WrapRow(gtx, unit.Dp(6), unit.Dp(6), ws)
+		}
+		if len(overflowActs) > 0 && sr.overflowMenuOpen == overflowKey {
+			trailingOverlay = func(gtx layout.Context) layout.Dimensions {
+				for {
+					ev, ok := gtx.Event(key.Filter{Name: key.NameEscape})
+					if !ok {
+						break
+					}
+					if ke, ok := ev.(key.Event); ok && ke.State == key.Press {
+						sr.overflowMenuOpen = ""
+						return layout.Dimensions{}
+					}
+				}
+				// Full-viewport transparent backdrop catches outside clicks to close the menu.
+				bgOff := op.Offset(image.Pt(-4000, -4000)).Push(gtx.Ops)
+				sr.overflowDismissClick.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return layout.Dimensions{Size: image.Pt(8000, 8000)}
+				})
+				bgOff.Pop()
+
+				menuW := gtx.Dp(unit.Dp(184))
+				maxW := gtx.Constraints.Max.X - gtx.Dp(unit.Dp(24))
+				if maxW > 0 && menuW > maxW {
+					menuW = maxW
+				}
+				mgtx := gtx
+				mgtx.Constraints.Min.X = menuW
+				mgtx.Constraints.Max.X = menuW
+				mgtx.Constraints.Min.Y = 0
+
+				m := op.Record(mgtx.Ops)
+				rad := mgtx.Dp(unit.Dp(8))
+				itemRad := mgtx.Dp(unit.Dp(5))
+				menuDims := layout.UniformInset(unit.Dp(4)).Layout(mgtx, func(gtx layout.Context) layout.Dimensions {
+					children := make([]layout.FlexChild, 0, len(overflowActs)*2)
+					for i, act := range overflowActs {
+						a := act
+						idx := i
+						itemClk := sr.click("secoverflowact:" + secKey + ":" + strconv.Itoa(idx) + ":" + a.ID)
+						if itemClk.Clicked(gtx) {
+							sr.overflowMenuOpen = ""
+							sr.dispatchAction(a, cb)
+						}
+						if idx > 0 {
+							children = append(children, layout.Rigid(layout.Spacer{Height: unit.Dp(2)}.Layout))
+						}
+						children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return itemClk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								fg := th.Palette.Ink
+								hoverBg := th.Palette.SurfaceHead
+								if a.Tone == coreui.ActionToneDanger {
+									fg = th.Palette.Problem
+									hoverBg = th.Palette.ProblemSoft
+								}
+								im := op.Record(gtx.Ops)
+								idims := layout.Inset{
+									Top:    unit.Dp(7),
+									Bottom: unit.Dp(7),
+									Left:   unit.Dp(10),
+									Right:  unit.Dp(10),
+								}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									return th.Text(gtx, FontUIMedium(), unit.Sp(12.5), fg, a.Label)
+								})
+								icall := im.Stop()
+								w := max(idims.Size.X, gtx.Constraints.Min.X)
+								rect := image.Rect(0, 0, w, idims.Size.Y)
+								if itemClk.Hovered() || itemClk.Pressed() {
+									FillRoundedRect(gtx.Ops, rect, itemRad, hoverBg)
+								}
+								icall.Add(gtx.Ops)
+								return layout.Dimensions{Size: rect.Max}
+							})
+						}))
+					}
+					return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
+				})
+				menuCall := m.Stop()
+
+				menuRect := image.Rectangle{Max: image.Pt(menuW, menuDims.Size.Y)}
+				// Elevated shadow + surface + perimeter hairline border.
+				FillRoundedRect(gtx.Ops, menuRect.Add(image.Pt(0, gtx.Dp(unit.Dp(4)))), rad, th.Palette.Shadow)
+				FillRoundedRect(gtx.Ops, menuRect, rad, th.Palette.Surface)
+				StrokeRoundedRect(gtx.Ops, menuRect, rad, 1, th.Palette.HairStrong)
+				cl := clip.Rect(menuRect).Push(gtx.Ops)
+				menuCall.Add(gtx.Ops)
+				cl.Pop()
+				return layout.Dimensions{Size: menuRect.Max}
+			}
 		}
 	}
 
@@ -1595,18 +1715,19 @@ func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, secKey st
 
 	hasOnlyRows := len(sec.Rows) > 0 && len(sec.ToggleChips) == 0 && sec.Form == nil && len(sec.Markdown) == 0 && len(sec.Diff) == 0 && sec.Description == ""
 	card := SectionCard{
-		Title:          sec.Title,
-		Icon:           sec.Icon,
-		Count:          posCountStr(sec.Count),
-		TitleBadges:    titleBadges,
-		TitleAccessory: titleAccessory,
-		HeaderExtra:    headerExtra,
-		Trailing:       trailing,
-		NoPad:          hasOnlyRows || embedTip != nil || (sec.FormFirst && len(sec.Rows) > 0),
-		Collapsible:    sec.Collapsible,
-		Collapsed:      collapsed,
-		CollapseClick:  collapseClk,
-		ChevronClick:   collapseChevClk,
+		Title:           sec.Title,
+		Icon:            sec.Icon,
+		Count:           posCountStr(sec.Count),
+		TitleBadges:     titleBadges,
+		TitleAccessory:  titleAccessory,
+		HeaderExtra:     headerExtra,
+		Trailing:        trailing,
+		TrailingOverlay: trailingOverlay,
+		NoPad:           hasOnlyRows || embedTip != nil || (sec.FormFirst && len(sec.Rows) > 0),
+		Collapsible:     sec.Collapsible,
+		Collapsed:       collapsed,
+		CollapseClick:   collapseClk,
+		ChevronClick:    collapseChevClk,
 	}
 
 	renderFormBlock := func() layout.FlexChild {

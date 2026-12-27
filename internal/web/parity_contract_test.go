@@ -1588,21 +1588,26 @@ func TestSkillsGitHubParityAndRemoveGroup(t *testing.T) {
 		t.Fatalf("unmarshal /skills screen: %v", err)
 	}
 
-	// Web Hub assertions: Your skills, Imported from GitHub, From solo/one-pack, From acme/multi-pack, Remove group, GitHub SVG.
+	// Web Hub assertions: Your skills, Imported from GitHub, From solo/one-pack, From acme/multi-pack, More overflow menu with Check for updates & Remove group…, GitHub SVG.
 	for _, want := range []string{
 		"Your skills",
 		"Imported from GitHub",
 		"From solo/one-pack",
 		"From acme/multi-pack",
-		"Remove group",
+		"data-more-menu",
+		"Check for updates",
+		"Remove group…",
 		"group-gh-icon",
 	} {
 		if !strings.Contains(htmlBody, want) {
 			t.Fatalf("Web Hub /skills missing %q", want)
 		}
 	}
+	if strings.Contains(htmlBody, `class="mini danger"`) {
+		t.Fatalf("Web Hub /skills must not expose red Remove group button outside More menu")
+	}
 
-	// Desktop JSON assertions: exact 1:1 parity on grouping, GitHub icon, Remove group, and non-duplicated description.
+	// Desktop JSON assertions: exact 1:1 parity on grouping, GitHub icon, OverflowActions (More menu), clean rows (no neutral dots, no repetitive Auto/GitHub badges), and non-duplicated description.
 	var foundYour, foundSolo, foundMulti bool
 	for _, sec := range scr.Sections {
 		switch sec.Title {
@@ -1612,19 +1617,32 @@ func TestSkillsGitHubParityAndRemoveGroup(t *testing.T) {
 				if r.Title == "solo-gh-skill" || r.Title == "pack-one" || r.Title == "pack-two" {
 					t.Fatalf("GitHub skill %q leaked into Your skills", r.Title)
 				}
+				if r.StatusTone != "" {
+					t.Fatalf("clean skill %q must not have leading status dot, got %q", r.Title, r.StatusTone)
+				}
 				if r.Details != nil && r.Details.Summary != "" {
 					t.Fatalf("row %q duplicated description in Details.Summary: %q", r.Title, r.Details.Summary)
 				}
 			}
 		case "From solo/one-pack":
 			foundSolo = true
-			if sec.Icon != "github" || len(sec.Rows) != 1 {
+			if sec.Icon != "github" || len(sec.Rows) != 1 || len(sec.Actions) != 0 || len(sec.OverflowActions) < 2 {
 				t.Fatalf("unexpected solo GitHub section: %+v", sec)
 			}
 		case "From acme/multi-pack":
 			foundMulti = true
-			if sec.Icon != "github" || len(sec.Rows) != 2 {
+			if sec.Icon != "github" || len(sec.Rows) != 2 || len(sec.Actions) != 0 || len(sec.OverflowActions) < 2 {
 				t.Fatalf("unexpected multi GitHub section: %+v", sec)
+			}
+			for _, r := range sec.Rows {
+				if r.StatusTone != "" {
+					t.Fatalf("clean pack skill %q must not have leading status dot, got %q", r.Title, r.StatusTone)
+				}
+				for _, b := range r.Badges {
+					if b.Label == "Auto" || b.Label == "GitHub" {
+						t.Fatalf("clean pack skill %q must not repeat %q badge", r.Title, b.Label)
+					}
+				}
 			}
 		}
 	}

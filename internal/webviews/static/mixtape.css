@@ -1413,6 +1413,39 @@ fieldset.choice-row > legend { float: left; padding: 0; margin-right: 12px; }
 .badge-warn { color: var(--warn-ink, var(--problem)); background: var(--warn-bg, var(--problem-soft)); border-color: var(--warn-border, color-mix(in srgb, var(--problem) 45%, transparent)); }
 .group-head .switches { margin-left: auto; }
 .group-head .switches + .switches { margin-left: 0; }
+.group-head .switches + .more-menu { margin-left: 0; }
+.group-head .more-menu { margin-left: auto; }
+.group-head .switches ~ .more-menu { margin-left: 0; }
+
+.section:has(.more-menu[open]) { overflow: visible; }
+.more-menu { position: relative; display: inline-flex; align-items: center; }
+.more-menu > summary { list-style: none; display: inline-flex; align-items: center; gap: 5px; user-select: none; }
+.more-menu > summary::-webkit-details-marker { display: none; }
+.more-menu[open] > summary { color: var(--ink); background: var(--key-bg-hover); border-color: var(--key-border-hover); }
+.more-chev {
+  display: inline-block; width: 6px; height: 6px;
+  border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
+  transform: translateY(-1.5px) rotate(45deg); opacity: 0.75;
+}
+.more-menu-pop {
+  position: absolute; top: calc(100% + 5px); right: 0; z-index: 40;
+  min-width: 176px; padding: 4px;
+  background: var(--surface); border: 1px solid var(--hair-strong);
+  border-radius: var(--rad-sm, 8px);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.16);
+  display: flex; flex-direction: column; gap: 2px;
+}
+.more-menu-pop form { margin: 0; }
+.more-menu-item {
+  width: 100%; display: flex; align-items: center; justify-content: flex-start;
+  padding: 7px 10px; border: 0; border-radius: var(--rad-xs, 5px);
+  background: transparent; color: var(--ink); font: 500 12.5px/1.25 var(--sans);
+  text-align: left; cursor: pointer; white-space: nowrap;
+  transition: background 0.1s, color 0.1s;
+}
+.more-menu-item:hover, .more-menu-item:focus-visible { background: var(--surface-head); outline: none; }
+.more-menu-item.danger { color: var(--problem); }
+.more-menu-item.danger:hover, .more-menu-item.danger:focus-visible { background: var(--problem-soft); color: var(--problem); }
 
 .confirm-dialog {
   max-width: 420px; width: calc(100% - 32px); padding: 18px 20px;

@@ -637,7 +637,34 @@ func (c *buildContext) skillAgentToggleChips(sk catalog.Skill, backRoute string)
 	return allOn, chips
 }
 
+func (c *buildContext) skillPackDefaultAuto(skills []catalog.Skill) bool {
+	if len(skills) == 0 {
+		return c.cat.Placements.Updates.AutoUpdateAll
+	}
+	autoOnCount := 0
+	for _, sk := range skills {
+		sc := kernel.GlobalScope()
+		if sk.Home.Kind == catalog.SkillHomeProject {
+			sc = kernel.ProjectScope(sk.Home.Project)
+		}
+		if c.cat.Placements.AutoUpdatesSkill(sc, sk.Name) {
+			autoOnCount++
+		}
+	}
+	if autoOnCount > len(skills)-autoOnCount {
+		return true
+	}
+	if autoOnCount < len(skills)-autoOnCount {
+		return false
+	}
+	return c.cat.Placements.Updates.AutoUpdateAll
+}
+
 func (c *buildContext) buildSkillListRow(sk catalog.Skill, backRoute string) coreui.ListRow {
+	return c.buildSkillListRowWithPack(sk, backRoute, false, false)
+}
+
+func (c *buildContext) buildSkillListRowWithPack(sk catalog.Skill, backRoute string, inGitHubPack bool, packDefaultAuto bool) coreui.ListRow {
 	homeKey := sk.Home.Key()
 	nameStr := sk.Name.String()
 	key := homeKey + "/" + nameStr
@@ -654,7 +681,7 @@ func (c *buildContext) buildSkillListRow(sk catalog.Skill, backRoute string) cor
 	}
 	ackTarget := hubapi.AckTarget{Kind: hubapi.AckKindSkill, SkillHome: sk.Home, Name: sk.Name}
 	activeFlag := len(sk.Flags) > 0 && !c.isFlagDismissed(ackTarget)
-	statusTone := coreui.ToneNeutral
+	var statusTone coreui.Tone
 	if activeFlag {
 		badges = append(badges, coreui.Badge{Label: riskSummary(sk.Flags), Tone: coreui.ToneWarn})
 		statusTone = coreui.ToneWarn
@@ -677,13 +704,26 @@ func (c *buildContext) buildSkillListRow(sk catalog.Skill, backRoute string) cor
 				hasUpdate = true
 			}
 		}
-		switch {
-		case hasUpdate:
-			badges = append(badges, coreui.Badge{Label: "Update", Tone: coreui.ToneWarn, Icon: "github"})
-		case autoOn:
-			badges = append(badges, coreui.Badge{Label: "Auto", Tone: coreui.ToneLive, Icon: "github"})
-		default:
-			badges = append(badges, coreui.Badge{Label: "GitHub", Tone: coreui.ToneNeutral, Icon: "github"})
+		if inGitHubPack {
+			// Inside a "From owner/repo" pack, badges are reserved for exceptions:
+			// an available update or an individual auto-update override that differs from the pack.
+			switch {
+			case hasUpdate:
+				badges = append(badges, coreui.Badge{Label: "Update", Tone: coreui.ToneWarn})
+			case autoOn != packDefaultAuto:
+				if autoOn {
+					badges = append(badges, coreui.Badge{Label: "Auto", Tone: coreui.ToneLive})
+				} else {
+					badges = append(badges, coreui.Badge{Label: "Manual", Tone: coreui.ToneNeutral})
+				}
+			}
+		} else {
+			switch {
+			case hasUpdate:
+				badges = append(badges, coreui.Badge{Label: "Update", Tone: coreui.ToneWarn, Icon: "github"})
+			default:
+				badges = append(badges, coreui.Badge{Label: "GitHub", Tone: coreui.ToneNeutral, Icon: "github"})
+			}
 		}
 	}
 
@@ -957,11 +997,9 @@ func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
 		scopeFilter = "global"
 	}
 	var globalCustom []coreui.ListRow
-	globalBySource := map[string][]coreui.ListRow{}
 	globalSkillsBySource := map[string][]catalog.Skill{}
 	var globalSourceOrder []string
 	projCustom := map[string][]coreui.ListRow{}
-	projBySource := map[string]map[string][]coreui.ListRow{}
 	projSkillsBySource := map[string]map[string][]catalog.Skill{}
 	projSourceOrder := map[string][]string{}
 	var projOrder []string
@@ -986,7 +1024,6 @@ func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
 				continue
 			}
 		}
-		row := c.buildSkillListRow(sk, normPath)
 		if sk.Home.Kind == catalog.SkillHomeProject {
 			pKey := sk.Home.Project.String()
 			if !seenProj[pKey] {
@@ -994,29 +1031,57 @@ func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
 				projOrder = append(projOrder, pKey)
 			}
 			if src != "" {
-				if projBySource[pKey] == nil {
-					projBySource[pKey] = map[string][]coreui.ListRow{}
+				if projSkillsBySource[pKey] == nil {
 					projSkillsBySource[pKey] = map[string][]catalog.Skill{}
 				}
-				if _, ok := projBySource[pKey][src]; !ok {
+				if _, ok := projSkillsBySource[pKey][src]; !ok {
 					projSourceOrder[pKey] = append(projSourceOrder[pKey], src)
 				}
-				projBySource[pKey][src] = append(projBySource[pKey][src], row)
 				projSkillsBySource[pKey][src] = append(projSkillsBySource[pKey][src], sk)
 			} else {
-				projCustom[pKey] = append(projCustom[pKey], row)
+				projCustom[pKey] = append(projCustom[pKey], c.buildSkillListRow(sk, normPath))
 			}
 		} else {
 			if src != "" {
-				if _, ok := globalBySource[src]; !ok {
+				if _, ok := globalSkillsBySource[src]; !ok {
 					globalSourceOrder = append(globalSourceOrder, src)
 				}
-				globalBySource[src] = append(globalBySource[src], row)
 				globalSkillsBySource[src] = append(globalSkillsBySource[src], sk)
 			} else {
-				globalCustom = append(globalCustom, row)
+				globalCustom = append(globalCustom, c.buildSkillListRow(sk, normPath))
 			}
 		}
+	}
+
+	buildPackOverflow := func(src string, skills []catalog.Skill) []coreui.Action {
+		if !c.live {
+			return nil
+		}
+		acts := []coreui.Action{{
+			ID:                 "skill_updates_check",
+			Label:              "Check for updates",
+			Kind:               coreui.ActionMutate,
+			RequiresEditUnlock: true,
+		}}
+		var deletableKeys []string
+		for _, sk := range skills {
+			if sk.Home.Kind != catalog.SkillHomePublic {
+				deletableKeys = append(deletableKeys, sk.Home.Key()+"/"+sk.Name.String())
+			}
+		}
+		if len(deletableKeys) > 0 {
+			acts = append(acts, coreui.Action{
+				ID:                 "skills_bulk_delete",
+				Label:              "Remove group…",
+				Kind:               coreui.ActionMutate,
+				Target:             src,
+				Payload:            map[string]string{"skills": strings.Join(deletableKeys, ","), "source": src},
+				Tone:               coreui.ActionToneDanger,
+				RequiresEditUnlock: true,
+				ConfirmText:        removeGroupConfirmText(len(deletableKeys), src),
+			})
+		}
+		return acts
 	}
 
 	if scopeFilter == "global" {
@@ -1037,50 +1102,27 @@ func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
 		})
 		sort.Strings(globalSourceOrder)
 		for i, src := range globalSourceOrder {
-			rows := globalBySource[src]
 			skills := globalSkillsBySource[src]
-			var srcActs []coreui.Action
-			if c.live {
-				srcActs = append(srcActs, coreui.Action{
-					ID:                 "skill_updates_check",
-					Label:              "Check for updates",
-					Kind:               coreui.ActionMutate,
-					RequiresEditUnlock: true,
-				})
-				var deletableKeys []string
-				for _, sk := range skills {
-					if sk.Home.Kind != catalog.SkillHomePublic {
-						deletableKeys = append(deletableKeys, sk.Home.Key()+"/"+sk.Name.String())
-					}
-				}
-				if len(deletableKeys) > 0 {
-					srcActs = append(srcActs, coreui.Action{
-						ID:                 "skills_bulk_delete",
-						Label:              "Remove group",
-						Kind:               coreui.ActionMutate,
-						Target:             src,
-						Payload:            map[string]string{"skills": strings.Join(deletableKeys, ","), "source": src},
-						Tone:               coreui.ActionToneDanger,
-						RequiresEditUnlock: true,
-						ConfirmText:        removeGroupConfirmText(len(deletableKeys), src),
-					})
-				}
+			packDefaultAuto := c.skillPackDefaultAuto(skills)
+			rows := make([]coreui.ListRow, 0, len(skills))
+			for _, sk := range skills {
+				rows = append(rows, c.buildSkillListRowWithPack(sk, normPath, true, packDefaultAuto))
 			}
 			groupLbl := ""
 			if i == 0 {
 				groupLbl = "Imported from GitHub"
 			}
 			s.Sections = append(s.Sections, coreui.Section{
-				ID:          fmt.Sprintf("skills-source-%d", i),
-				GroupLabel:  groupLbl,
-				Icon:        "github",
-				Title:       "From " + src,
-				Badges:      c.skillGroupStatusBadges(skills),
-				Count:       len(rows),
-				Stripe:      "skills",
-				Rows:        rows,
-				Actions:     srcActs,
-				Collapsible: true,
+				ID:              fmt.Sprintf("skills-source-%d", i),
+				GroupLabel:      groupLbl,
+				Icon:            "github",
+				Title:           "From " + src,
+				Badges:          c.skillGroupStatusBadges(skills),
+				Count:           len(rows),
+				Stripe:          "skills",
+				Rows:            rows,
+				OverflowActions: buildPackOverflow(src, skills),
+				Collapsible:     true,
 			})
 		}
 	}
@@ -1100,45 +1142,22 @@ func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
 		}
 		sort.Strings(projSourceOrder[pKey])
 		for i, src := range projSourceOrder[pKey] {
-			rows := projBySource[pKey][src]
 			skills := projSkillsBySource[pKey][src]
-			var srcActs []coreui.Action
-			if c.live {
-				srcActs = append(srcActs, coreui.Action{
-					ID:                 "skill_updates_check",
-					Label:              "Check for updates",
-					Kind:               coreui.ActionMutate,
-					RequiresEditUnlock: true,
-				})
-				var deletableKeys []string
-				for _, sk := range skills {
-					if sk.Home.Kind != catalog.SkillHomePublic {
-						deletableKeys = append(deletableKeys, sk.Home.Key()+"/"+sk.Name.String())
-					}
-				}
-				if len(deletableKeys) > 0 {
-					srcActs = append(srcActs, coreui.Action{
-						ID:                 "skills_bulk_delete",
-						Label:              "Remove group",
-						Kind:               coreui.ActionMutate,
-						Target:             src,
-						Payload:            map[string]string{"skills": strings.Join(deletableKeys, ","), "source": src},
-						Tone:               coreui.ActionToneDanger,
-						RequiresEditUnlock: true,
-						ConfirmText:        removeGroupConfirmText(len(deletableKeys), src),
-					})
-				}
+			packDefaultAuto := c.skillPackDefaultAuto(skills)
+			rows := make([]coreui.ListRow, 0, len(skills))
+			for _, sk := range skills {
+				rows = append(rows, c.buildSkillListRowWithPack(sk, normPath, true, packDefaultAuto))
 			}
 			s.Sections = append(s.Sections, coreui.Section{
-				ID:          fmt.Sprintf("skills-project-%s-source-%d", pKey, i),
-				Icon:        "github",
-				Title:       fmt.Sprintf("%s · From %s", pKey, src),
-				Badges:      c.skillGroupStatusBadges(skills),
-				Count:       len(rows),
-				Stripe:      "skills",
-				Rows:        rows,
-				Actions:     srcActs,
-				Collapsible: true,
+				ID:              fmt.Sprintf("skills-project-%s-source-%d", pKey, i),
+				Icon:            "github",
+				Title:           fmt.Sprintf("%s · From %s", pKey, src),
+				Badges:          c.skillGroupStatusBadges(skills),
+				Count:           len(rows),
+				Stripe:          "skills",
+				Rows:            rows,
+				OverflowActions: buildPackOverflow(src, skills),
+				Collapsible:     true,
 			})
 		}
 	}
