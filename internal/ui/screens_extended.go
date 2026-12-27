@@ -3534,7 +3534,7 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 	s.Sections = append(s.Sections, coreui.Section{
 		ID:          "features",
 		Title:       "Features",
-		InfoPopover: "Push project repos after save automatically pushes git commits to your configured remote after edits in Mixtape. Browser sign-ins (Cookies) and Artifacts are optional Hub features you can turn on anytime.",
+		InfoPopover: "Automatically sends saved project edits to your linked git repo (updating main may trigger a deploy). Turn Browser sign-ins (Cookies) or Artifacts on anytime to sync browser logins or publish pages.",
 		Form: &coreui.Form{
 			ID:                 "settings-save",
 			SubmitLabel:        "Save settings",

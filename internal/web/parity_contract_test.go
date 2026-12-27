@@ -561,6 +561,36 @@ func assertSettingsUpdatesParity(t *testing.T, doc *html.Node, scr coreui.Screen
 	if htmlHasSend != jsonHasSend {
 		t.Fatalf("Settings Send update gating mismatch: HTML=%v JSON=%v", htmlHasSend, jsonHasSend)
 	}
+
+	// 3. Features / Push project repos (i) popover plain-English copy stays in lockstep.
+	htmlPushPop := findFirst(doc, func(n *html.Node) bool {
+		return n.Type == html.ElementNode && attrVal(n, "id") == "info-push"
+	})
+	if htmlPushPop == nil {
+		t.Fatalf("HTML /settings missing #info-push popover")
+	}
+	htmlPushText := collapseText(htmlPushPop)
+	if htmlPushText == "" {
+		t.Fatalf("HTML /settings #info-push popover is empty")
+	}
+	var featSec *coreui.Section
+	for i := range scr.Sections {
+		if scr.Sections[i].ID == "features" {
+			featSec = &scr.Sections[i]
+			break
+		}
+	}
+	if featSec == nil {
+		t.Fatalf("JSON /settings missing features section")
+	}
+	if !strings.HasPrefix(featSec.InfoPopover, htmlPushText) {
+		t.Fatalf("Settings Features popover drift:\nHTML #info-push: %q\nJSON features:   %q", htmlPushText, featSec.InfoPopover)
+	}
+	for _, jargon := range []string{"configured remote", "to its remote"} {
+		if strings.Contains(strings.ToLower(featSec.InfoPopover), jargon) {
+			t.Fatalf("JSON /settings features InfoPopover contains git jargon %q: %q", jargon, featSec.InfoPopover)
+		}
+	}
 }
 
 func TestParitySettingsDreamingPastDreams(t *testing.T) {
