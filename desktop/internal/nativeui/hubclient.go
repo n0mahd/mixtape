@@ -16,6 +16,7 @@ import (
 
 	"github.com/n0mahd/mixtape/desktop/internal/policy"
 	coreui "github.com/n0mahd/mixtape/internal/core/ui"
+	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
 )
 
 const (
@@ -48,6 +49,55 @@ func (e *PasskeyRequiredError) Error() string {
 	}
 	return "Passkey confirmation required."
 }
+
+// DelegationRequiredError indicates POST /api/ui/action returned 403 delegation_required.
+type DelegationRequiredError struct {
+	Message   string `json:"message,omitempty"`
+	StartURL  string `json:"start_url,omitempty"`
+	FinishURL string `json:"finish_url,omitempty"`
+}
+
+// Error implements error.
+func (e *DelegationRequiredError) Error() string {
+	if e.Message != "" {
+		return e.Message
+	}
+	return "Confirm with a passkey to resume automatic background sync."
+}
+
+// ConfirmStart holds the response from POST /auth/confirm/start.
+type ConfirmStart struct {
+	Grant   string
+	Flow    string
+	Options PasskeyGetOptions
+}
+
+// SignInStart holds the response from POST /auth/signin/start.
+type SignInStart struct {
+	Flow    string
+	Options PasskeyGetOptions
+}
+
+// EnrolStart holds the response from POST /auth/enrol/start.
+type EnrolStart struct {
+	Flow    string
+	Options PasskeyCreateOptions
+}
+
+// DelegationStart holds the response from POST /delegation/start.
+type DelegationStart struct {
+	Flow      string
+	Pending   string
+	Options   PasskeyGetOptions
+	ExpiresAt uint64
+}
+
+type hubStatusError struct {
+	status int
+	msg    string
+}
+
+func (e *hubStatusError) Error() string { return e.msg }
 
 // ActionRequest is sent to POST /api/ui/action.
 type ActionRequest struct {
@@ -248,9 +298,10 @@ func (c *HubClient) captureResponseHeaders(resp *http.Response) {
 	if resp == nil {
 		return
 	}
-	if tok := strings.TrimSpace(resp.Header.Get("X-Mixtape-CSRF")); tok != "" {
+	hdrCSRF := strings.TrimSpace(resp.Header.Get("X-Mixtape-CSRF"))
+	if hdrCSRF != "" {
 		c.mu.Lock()
-		c.csrf = tok
+		c.csrf = hdrCSRF
 		c.mu.Unlock()
 	}
 	if c.cookieName == "" {
@@ -260,6 +311,11 @@ func (c *HubClient) captureResponseHeaders(resp *http.Response) {
 		if val, ok := extractSessionCookieBytes(rawSetCookie, c.cookieName); ok {
 			c.setCookieBytes(val)
 			clear(val)
+			if hdrCSRF == "" {
+				c.mu.Lock()
+				c.csrf = ""
+				c.mu.Unlock()
+			}
 		}
 	}
 }
@@ -450,11 +506,19 @@ func (c *HubClient) postActionOnce(ctx context.Context, act ActionRequest) (Acti
 			Message       string `json:"message"`
 			FreshTap      bool   `json:"fresh_tap"`
 			SendReviewURL string `json:"send_review_url"`
+			StartURL      string `json:"start_url"`
+			FinishURL     string `json:"finish_url"`
 		}
 		if json.Unmarshal(raw, &errBody) == nil {
 			switch errBody.Error {
 			case "invalid_csrf":
 				return ActionResult{}, true, errors.New("invalid_csrf")
+			case "delegation_required":
+				return ActionResult{}, false, &DelegationRequiredError{
+					Message:   errBody.Message,
+					StartURL:  errBody.StartURL,
+					FinishURL: errBody.FinishURL,
+				}
 			case "passkey_required":
 				var safeReviewURL string
 				if strings.TrimSpace(errBody.SendReviewURL) != "" {
@@ -547,6 +611,289 @@ func marshalJSONStringBytes(b []byte) []byte {
 	}
 	out = append(out, '"')
 	return out
+}
+
+// postOwnerJSON sends an authenticated JSON POST with CSRF protection, refreshing a stale
+// CSRF token once if the Hub rejects the request before consuming flow state.
+func (c *HubClient) postOwnerJSON(ctx context.Context, path string, payload any) ([]byte, error) {
+	if err := c.ensureCSRF(ctx); err != nil {
+		return nil, err
+	}
+	raw, retryCSRF, err := c.postJSONOnce(ctx, path, payload, true)
+	if retryCSRF {
+		if _, _, csrfErr := c.FetchCSRF(ctx); csrfErr != nil {
+			return nil, csrfErr
+		}
+		raw, _, err = c.postJSONOnce(ctx, path, payload, true)
+	}
+	return raw, err
+}
+
+func (c *HubClient) postJSONOnce(ctx context.Context, path string, payload any, withCSRF bool) ([]byte, bool, error) {
+	var body []byte
+	var err error
+	if payload != nil {
+		body, err = json.Marshal(payload)
+		if err != nil {
+			return nil, false, err
+		}
+		defer clear(body)
+	} else {
+		body = []byte("{}")
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.origin+path, bytes.NewReader(body))
+	if err != nil {
+		return nil, false, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	c.applyHeaders(req, withCSRF)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, false, err
+	}
+	defer closeBody(resp.Body)
+	c.captureResponseHeaders(resp)
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxHubJSONBytes))
+	if err != nil {
+		return nil, false, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return nil, false, ErrSignInRequired
+	}
+	if resp.StatusCode == http.StatusForbidden && withCSRF {
+		var errBody struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(raw, &errBody) == nil {
+			e := strings.TrimSpace(errBody.Error)
+			if e == "invalid_csrf" || strings.Contains(e, "Your session ended") || strings.Contains(e, "Sign in to add another passkey.") {
+				return nil, true, parseHubError(resp.StatusCode, raw)
+			}
+		}
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, false, parseHubError(resp.StatusCode, raw)
+	}
+	return raw, false, nil
+}
+
+// StartConfirm begins a direct WebAuthn confirmation ceremony via POST /auth/confirm/start.
+// Returns either an immediate Grant (when within verification window and !fresh_tap) or
+// a Flow and WebAuthn GetOptions challenge.
+func (c *HubClient) StartConfirm(ctx context.Context, action string) (ConfirmStart, error) {
+	if strings.TrimSpace(action) == "" {
+		action = "unlock_edit"
+	}
+	raw, err := c.postOwnerJSON(ctx, "/auth/confirm/start", map[string]string{"action": action})
+	if err != nil {
+		return ConfirmStart{}, err
+	}
+	var parsed struct {
+		Grant   string `json:"grant"`
+		Flow    string `json:"flow"`
+		Options struct {
+			PublicKey PasskeyGetOptions `json:"publicKey"`
+		} `json:"options"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return ConfirmStart{}, fmt.Errorf("parse confirm start response: %w", err)
+	}
+	if grant := strings.TrimSpace(parsed.Grant); grant != "" {
+		return ConfirmStart{Grant: grant}, nil
+	}
+	if strings.TrimSpace(parsed.Flow) == "" || strings.TrimSpace(parsed.Options.PublicKey.Challenge) == "" {
+		return ConfirmStart{}, errors.New("hub returned incomplete passkey confirmation options")
+	}
+	return ConfirmStart{
+		Flow:    strings.TrimSpace(parsed.Flow),
+		Options: parsed.Options.PublicKey,
+	}, nil
+}
+
+// FinishConfirm completes a direct WebAuthn confirmation ceremony via POST /auth/confirm/finish
+// and returns the minted single-use grant.
+func (c *HubClient) FinishConfirm(ctx context.Context, flow string, cred PasskeyGetResponse) (string, error) {
+	raw, err := c.postOwnerJSON(ctx, "/auth/confirm/finish", struct {
+		Flow       string                      `json:"flow"`
+		Credential WebAuthnPublicKeyCredential `json:"credential"`
+	}{
+		Flow:       strings.TrimSpace(flow),
+		Credential: cred.ToPublicKeyCredential(),
+	})
+	if err != nil {
+		return "", err
+	}
+	var parsed struct {
+		Grant string `json:"grant"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", fmt.Errorf("parse confirm finish response: %w", err)
+	}
+	grant := strings.TrimSpace(parsed.Grant)
+	if grant == "" {
+		return "", errors.New("hub did not return a confirmation grant")
+	}
+	return grant, nil
+}
+
+// StartSignIn begins a direct WebAuthn sign-in ceremony via POST /auth/signin/start.
+func (c *HubClient) StartSignIn(ctx context.Context, nextPath string) (SignInStart, error) {
+	if !coreui.IsSafeRoute(nextPath) {
+		nextPath = "/"
+	}
+	raw, _, err := c.postJSONOnce(ctx, "/auth/signin/start", map[string]string{"next": nextPath}, false)
+	if err != nil {
+		return SignInStart{}, err
+	}
+	var parsed struct {
+		Flow    string `json:"flow"`
+		Options struct {
+			PublicKey PasskeyGetOptions `json:"publicKey"`
+		} `json:"options"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return SignInStart{}, fmt.Errorf("parse sign-in start response: %w", err)
+	}
+	if strings.TrimSpace(parsed.Flow) == "" || strings.TrimSpace(parsed.Options.PublicKey.Challenge) == "" {
+		return SignInStart{}, errors.New("hub returned incomplete passkey sign-in options")
+	}
+	return SignInStart{
+		Flow:    strings.TrimSpace(parsed.Flow),
+		Options: parsed.Options.PublicKey,
+	}, nil
+}
+
+// FinishSignIn completes a direct WebAuthn sign-in ceremony via POST /auth/signin/finish,
+// persisting the Set-Cookie session in HubClient and returning the validated next route.
+func (c *HubClient) FinishSignIn(ctx context.Context, flow string, cred PasskeyGetResponse) (string, error) {
+	raw, _, err := c.postJSONOnce(ctx, "/auth/signin/finish", struct {
+		Flow       string                      `json:"flow"`
+		Credential WebAuthnPublicKeyCredential `json:"credential"`
+	}{
+		Flow:       strings.TrimSpace(flow),
+		Credential: cred.ToPublicKeyCredential(),
+	}, false)
+	if err != nil {
+		return "", err
+	}
+	var parsed struct {
+		Next string `json:"next"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return "", fmt.Errorf("parse sign-in finish response: %w", err)
+	}
+	if coreui.IsSafeRoute(parsed.Next) {
+		return parsed.Next, nil
+	}
+	return "/", nil
+}
+
+// StartEnrol begins a direct WebAuthn passkey enrollment ceremony via POST /auth/enrol/start.
+func (c *HubClient) StartEnrol(ctx context.Context, grant, name string) (EnrolStart, error) {
+	raw, err := c.postOwnerJSON(ctx, "/auth/enrol/start", struct {
+		Name  string `json:"name"`
+		Grant string `json:"grant"`
+	}{
+		Name:  strings.TrimSpace(name),
+		Grant: strings.TrimSpace(grant),
+	})
+	if err != nil {
+		return EnrolStart{}, err
+	}
+	var parsed struct {
+		Flow    string `json:"flow"`
+		Options struct {
+			PublicKey PasskeyCreateOptions `json:"publicKey"`
+		} `json:"options"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return EnrolStart{}, fmt.Errorf("parse enrol start response: %w", err)
+	}
+	if strings.TrimSpace(parsed.Flow) == "" || strings.TrimSpace(parsed.Options.PublicKey.Challenge) == "" {
+		return EnrolStart{}, errors.New("hub returned incomplete passkey enrollment options")
+	}
+	return EnrolStart{
+		Flow:    strings.TrimSpace(parsed.Flow),
+		Options: parsed.Options.PublicKey,
+	}, nil
+}
+
+// FinishEnrol completes a direct WebAuthn passkey enrollment via POST /auth/enrol/finish.
+func (c *HubClient) FinishEnrol(ctx context.Context, flow string, cred PasskeyCreateResponse) error {
+	_, err := c.postOwnerJSON(ctx, "/auth/enrol/finish", struct {
+		Flow       string                     `json:"flow"`
+		Credential WebAuthnRegisterCredential `json:"credential"`
+	}{
+		Flow:       strings.TrimSpace(flow),
+		Credential: cred.ToRegisterCredential(),
+	})
+	return err
+}
+
+// StartDelegation begins a background-sync delegation ceremony via POST /delegation/start.
+func (c *HubClient) StartDelegation(ctx context.Context) (DelegationStart, error) {
+	raw, err := c.postOwnerJSON(ctx, "/delegation/start", map[string]any{})
+	if err != nil {
+		return DelegationStart{}, err
+	}
+	var parsed struct {
+		Flow             string                        `json:"flow"`
+		Pending          string                        `json:"pending"`
+		Challenge        string                        `json:"challenge"`
+		RPID             string                        `json:"rpId"`
+		AllowCredentials []PasskeyCredentialDescriptor `json:"allowCredentials"`
+		UserVerification string                        `json:"userVerification"`
+		Timeout          *uint64                       `json:"timeout"`
+		ExpiresAt        uint64                        `json:"expires_at"`
+		Options          *struct {
+			PublicKey PasskeyGetOptions `json:"publicKey"`
+		} `json:"options"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return DelegationStart{}, fmt.Errorf("parse delegation start response: %w", err)
+	}
+	flow := strings.TrimSpace(parsed.Pending)
+	if flow == "" {
+		flow = strings.TrimSpace(parsed.Flow)
+	}
+	opts := PasskeyGetOptions{
+		Challenge:        parsed.Challenge,
+		RPID:             parsed.RPID,
+		AllowCredentials: parsed.AllowCredentials,
+		UserVerification: parsed.UserVerification,
+		Timeout:          parsed.Timeout,
+	}
+	if strings.TrimSpace(opts.Challenge) == "" && parsed.Options != nil {
+		opts = parsed.Options.PublicKey
+	}
+	if flow == "" || strings.TrimSpace(opts.Challenge) == "" {
+		return DelegationStart{}, errors.New("hub returned incomplete sync delegation options")
+	}
+	return DelegationStart{
+		Flow:      flow,
+		Pending:   flow,
+		Options:   opts,
+		ExpiresAt: parsed.ExpiresAt,
+	}, nil
+}
+
+// FinishDelegation activates background-sync delegation via POST /delegation/finish
+// using the snake_case internal/crypto.Assertion wire format.
+func (c *HubClient) FinishDelegation(ctx context.Context, flow string, assertion mcrypto.Assertion) error {
+	f := strings.TrimSpace(flow)
+	_, err := c.postOwnerJSON(ctx, "/delegation/finish", struct {
+		Flow       string            `json:"flow"`
+		Pending    string            `json:"pending"`
+		Credential mcrypto.Assertion `json:"credential"`
+	}{
+		Flow:       f,
+		Pending:    f,
+		Credential: assertion,
+	})
+	return err
 }
 
 // StartAppSignIn begins a browser passkey sign-in hand-off via POST /auth/app/start.
@@ -937,16 +1284,25 @@ func (c *HubClient) streamEventsOnce(ctx context.Context, onEvent func(gen int64
 	return healthy
 }
 
+func closeBody(c io.Closer) {
+	if c == nil {
+		return
+	}
+	if err := c.Close(); err != nil {
+		_ = err
+	}
+}
+
 func parseHubError(status int, body []byte) error {
 	var parsed struct {
 		Error string `json:"error"`
 	}
 	if json.Unmarshal(body, &parsed) == nil && strings.TrimSpace(parsed.Error) != "" {
-		return errors.New(strings.TrimSpace(parsed.Error))
+		return &hubStatusError{status: status, msg: strings.TrimSpace(parsed.Error)}
 	}
 	txt := strings.TrimSpace(string(body))
 	if txt != "" && len(txt) < 240 {
-		return errors.New(txt)
+		return &hubStatusError{status: status, msg: txt}
 	}
-	return fmt.Errorf("hub returned HTTP %d", status)
+	return &hubStatusError{status: status, msg: fmt.Sprintf("hub returned HTTP %d", status)}
 }

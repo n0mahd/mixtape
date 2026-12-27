@@ -3312,10 +3312,17 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 			})
 		}
 		var passkeyActions []coreui.Action
+		passkeyActions = append(passkeyActions, coreui.Action{
+			ID:                 "desktop_passkey_enrol",
+			Label:              "Enroll this device",
+			Kind:               coreui.ActionMutate,
+			Tone:               coreui.ActionTonePrimary,
+			RequiresEditUnlock: true,
+		})
 		if c.hubURL != "" {
 			passkeyActions = append(passkeyActions, coreui.Action{
 				ID:     "add-passkey",
-				Label:  "Add passkey",
+				Label:  "Add passkey in browser",
 				Kind:   coreui.ActionOpenExternal,
 				Target: c.hubURL + "/settings#passkeys",
 			})
