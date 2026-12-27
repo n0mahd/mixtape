@@ -425,6 +425,25 @@ def _scrub_secret_fields(obj: Any, prefix: str) -> Any:
     return obj
 
 
+def _copy_scrubbed_json(src_f: Path, dst_f: Path, prefix: str) -> Any:
+    """Copy a JSON file through _scrub_secret_fields, falling back safely for non-JSON files."""
+    dst_f.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if src_f.suffix.lower() == ".json":
+        try:
+            data = json.loads(src_f.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            shutil.copy2(src_f, dst_f)
+            os.chmod(dst_f, 0o600)
+            return None
+        scrubbed = _scrub_secret_fields(data, prefix)
+        dst_f.write_text(json.dumps(scrubbed, indent=2) + "\n", encoding="utf-8")
+        os.chmod(dst_f, 0o600)
+        return scrubbed
+    shutil.copy2(src_f, dst_f)
+    os.chmod(dst_f, 0o600)
+    return None
+
+
 def _copy_safe_tree(src: Path, dst: Path) -> tuple[int, int]:
     """Copy a directory tree skipping symlinks, locks, and secret-like files."""
     copied = 0
@@ -570,7 +589,7 @@ def create_real_instance_snapshot(
             os.chmod(dst_state / fname, 0o600)
             copied_files += 1
         else:
-            shutil.copy2(src_f, dst_state / fname)
+            _copy_scrubbed_json(src_f, dst_state / fname, Path(fname).stem)
             copied_files += 1
 
     # 2. clients.json with every token_hash / secret field deterministically scrubbed
@@ -609,7 +628,7 @@ def create_real_instance_snapshot(
                 skipped_entries += s
         bstate = src_board / "state.json"
         if bstate.is_file() and not bstate.is_symlink():
-            shutil.copy2(bstate, dst_board / "state.json")
+            _copy_scrubbed_json(bstate, dst_board / "state.json", "board.state")
             copied_files += 1
 
     # 5. cookies/: ONLY index.json (NEVER cookies/vault/)
@@ -2519,6 +2538,7 @@ def main() -> int:
         for theme in themes:
             dark = theme == "dark"
             log(f"launching real mixtape-desktop (theme={theme}, {vp_w}x{vp_h})...")
+            launch_home_hits = proxy.count_screen_200("/")
             dproc, uipid = start_desktop(dark=dark, hub_origin=None)
             denv = build_desktop_env()
             if mode in ("linux-headless", "linux-live"):
@@ -2527,17 +2547,39 @@ def main() -> int:
             else:
                 wait_for_macos_window(uipid, timeout=15.0)
 
-            for route in routes:
+            for route_idx, route in enumerate(routes):
                 out_png = evidence_dir / f"{route_slug(route)}-{theme}.png"
+                route_capture_ok = False
+                cap_live_200 = False
+                cap_nav_delta_ok = False
                 try:
-                    before_hits = proxy.count_screen_200(route)
-                    send_control_cmd(sock_path, f"open {route}")
-                    if route != "/_desktop/this-machine":
-                        api_deadline = time.monotonic() + 8.0
-                        while time.monotonic() < api_deadline:
-                            if proxy.count_screen_200(route) > before_hits:
-                                break
-                            time.sleep(0.1)
+                    is_hub_route = route != "/_desktop/this-machine"
+                    is_initial_home = route_idx == 0 and route == "/"
+                    before_hits = launch_home_hits if is_initial_home else proxy.count_screen_200(route)
+                    if not is_initial_home:
+                        send_control_cmd(sock_path, f"open {route}")
+                    if is_hub_route:
+                        if proxy.count_screen_200(route) <= before_hits:
+                            api_deadline = time.monotonic() + 8.0
+                            while time.monotonic() < api_deadline:
+                                if proxy.count_screen_200(route) > before_hits:
+                                    break
+                                time.sleep(0.1)
+                        after_hits = proxy.count_screen_200(route)
+                        if after_hits <= before_hits:
+                            if out_png.exists():
+                                out_png.unlink()
+                            raise RuntimeError(
+                                f"navigation delta timeout for {route} ({theme}): "
+                                f"/api/ui/screen 200 count stayed at {after_hits} (before={before_hits})"
+                            )
+                        cap_nav_delta_ok = True
+                        cap_live_200 = True
+                    else:
+                        after_hits = before_hits
+                        cap_nav_delta_ok = True
+                        cap_live_200 = True
+
                     time.sleep(0.45)
                     if mode in ("linux-headless", "linux-live"):
                         cap = capture_hypr_window(denv, out_png, target_pid=uipid)
@@ -2547,18 +2589,21 @@ def main() -> int:
                     cap["route"] = route
                     cap["theme"] = theme
                     cap["viewport"] = f"{vp_w}x{vp_h}"
-                    cap["live_api_200"] = (
-                        True
-                        if route == "/_desktop/this-machine"
-                        else proxy.count_screen_200(route) > 0
-                    )
+                    cap["live_api_200"] = cap_live_200
+                    cap["navigation_delta_ok"] = cap_nav_delta_ok
+                    cap["nav_hits_before"] = before_hits
+                    cap["nav_hits_after"] = after_hits
+                    if is_initial_home:
+                        cap["nav_initial_home"] = True
                     captures.append(cap)
+                    route_capture_ok = True
                     log(
                         f"captured {out_png.name} ({cap['width']}x{cap['height']}, {cap['bytes']}B, "
-                        f"stddev={cap['stddev_luma']}, live_api_200={cap['live_api_200']})"
+                        f"stddev={cap['stddev_luma']}, live_api_200={cap['live_api_200']}, "
+                        f"nav_delta={before_hits}->{after_hits})"
                     )
                 except Exception as exc:
-                    log(f"WARNING: Desktop capture failed for {route} ({theme}): {exc}")
+                    log(f"ERROR: Desktop capture failed for {route} ({theme}): {exc}")
                     captures.append(
                         {
                             "surface": "desktop",
@@ -2568,8 +2613,73 @@ def main() -> int:
                             "path": str(out_png),
                             "error": str(exc),
                             "non_blank": False,
+                            "live_api_200": cap_live_200,
+                            "navigation_delta_ok": cap_nav_delta_ok,
                         }
                     )
+
+                # Inline narrow responsive Desktop capture (720x760, dark mode) while ALREADY on / or /skills
+                if (
+                    route_capture_ok
+                    and not args.skip_narrow
+                    and theme == "dark"
+                    and route in NARROW_ROUTES
+                    and mode in ("linux-headless", "linux-live")
+                ):
+                    nw, nh = NARROW_VIEWPORT
+                    narrow_png = evidence_dir / f"{route_slug(route)}-dark-narrow.png"
+                    log(f"capturing inline narrow Desktop screenshot for {route} ({nw}x{nh})...")
+                    try:
+                        set_hypr_viewport(mode, denv, nw, nh, target_pid=uipid)
+                        time.sleep(0.45)
+                        ncap = capture_hypr_window(denv, narrow_png, target_pid=uipid)
+                        if ncap["width"] != nw or ncap["height"] != nh:
+                            if narrow_png.exists():
+                                narrow_png.unlink()
+                            raise RuntimeError(
+                                f"inline narrow resize failed for {route}: expected {nw}x{nh}, "
+                                f"got {ncap['width']}x{ncap['height']}"
+                            )
+                        ncap["surface"] = "desktop"
+                        ncap["route"] = route
+                        ncap["theme"] = "dark"
+                        ncap["viewport"] = f"{nw}x{nh}"
+                        ncap["narrow"] = True
+                        ncap["inline_resize"] = True
+                        ncap["live_api_200"] = cap_live_200
+                        ncap["navigation_delta_ok"] = cap_nav_delta_ok
+                        captures.append(ncap)
+                        log(
+                            f"captured {narrow_png.name} ({ncap['width']}x{ncap['height']}, "
+                            f"{ncap['bytes']}B, stddev={ncap['stddev_luma']})"
+                        )
+                    except Exception as exc:
+                        log(f"ERROR: inline narrow Desktop capture failed for {route}: {exc}")
+                        captures.append(
+                            {
+                                "surface": "desktop",
+                                "route": route,
+                                "theme": "dark",
+                                "viewport": f"{nw}x{nh}",
+                                "narrow": True,
+                                "inline_resize": True,
+                                "path": str(narrow_png),
+                                "error": str(exc),
+                                "non_blank": False,
+                                "live_api_200": cap_live_200,
+                                "navigation_delta_ok": cap_nav_delta_ok,
+                            }
+                        )
+                    finally:
+                        set_hypr_viewport(mode, denv, vp_w, vp_h, target_pid=uipid)
+                        time.sleep(0.35)
+                        restored = find_mixtape_hypr_client(denv, target_pid=uipid)
+                        if restored is None or restored.get("size") != [vp_w, vp_h]:
+                            got = restored.get("size") if restored else None
+                            raise RuntimeError(
+                                f"failed to restore Hyprland window to {vp_w}x{vp_h} after inline "
+                                f"narrow capture on {route} (got {got})"
+                            )
 
             # Record memory footprint while UI is live
             if mode in ("linux-headless", "linux-live"):
@@ -2597,50 +2707,6 @@ def main() -> int:
                         2,
                     ),
                 }
-
-            # Narrow responsive Desktop pass (720x760, dark mode)
-            if not args.skip_narrow and theme == "dark" and mode in ("linux-headless", "linux-live"):
-                nw, nh = NARROW_VIEWPORT
-                log(f"capturing narrow responsive Desktop screenshots (dark, {nw}x{nh})...")
-                set_hypr_viewport(mode, denv, nw, nh, target_pid=uipid)
-                for route in NARROW_ROUTES:
-                    out_png = evidence_dir / f"{route_slug(route)}-dark-narrow.png"
-                    try:
-                        before_hits = proxy.count_screen_200(route)
-                        send_control_cmd(sock_path, f"open {route}")
-                        api_deadline = time.monotonic() + 8.0
-                        while time.monotonic() < api_deadline:
-                            if proxy.count_screen_200(route) > before_hits:
-                                break
-                            time.sleep(0.1)
-                        time.sleep(0.55)
-                        ncap = capture_hypr_window(denv, out_png, target_pid=uipid)
-                        ncap["surface"] = "desktop"
-                        ncap["route"] = route
-                        ncap["theme"] = "dark"
-                        ncap["viewport"] = f"{nw}x{nh}"
-                        ncap["narrow"] = True
-                        ncap["live_api_200"] = proxy.count_screen_200(route) > 0
-                        captures.append(ncap)
-                        log(
-                            f"captured {out_png.name} ({ncap['width']}x{ncap['height']}, "
-                            f"{ncap['bytes']}B, stddev={ncap['stddev_luma']})"
-                        )
-                    except Exception as exc:
-                        log(f"WARNING: narrow Desktop capture failed for {route}: {exc}")
-                        captures.append(
-                            {
-                                "surface": "desktop",
-                                "route": route,
-                                "theme": "dark",
-                                "viewport": f"{nw}x{nh}",
-                                "narrow": True,
-                                "path": str(out_png),
-                                "error": str(exc),
-                                "non_blank": False,
-                            }
-                        )
-                set_hypr_viewport(mode, denv, vp_w, vp_h, target_pid=uipid)
 
             # Close-to-tray + reopen verification on the first theme pass
             if not reopen_check:
@@ -2721,8 +2787,6 @@ def main() -> int:
         total_live_200 = sum(
             sum(1 for code in codes if code == 200) for codes in proxy.screen_hits.values()
         )
-        if total_live_200 == 0 and any(r != "/_desktop/this-machine" for r in routes):
-            raise RuntimeError("zero HTTP 200 /api/ui/screen responses observed from real Hub")
 
         (evidence_dir / "memory.json").write_text(json.dumps(memory_samples, indent=2) + "\n")
 
@@ -2734,8 +2798,40 @@ def main() -> int:
             }
 
         all_captures = web_captures + captures
+        capture_errors = sum(1 for c in all_captures if c.get("error"))
+        all_non_blank = bool(all_captures) and all(bool(c.get("non_blank")) for c in all_captures)
+        has_hub_routes = any(r != "/_desktop/this-machine" for r in routes)
+        hub_desktop_captures = [
+            c
+            for c in captures
+            if c.get("route") in routes and c.get("route") != "/_desktop/this-machine"
+        ]
+        all_live_api_200 = (
+            True
+            if not has_hub_routes
+            else (
+                total_live_200 > 0
+                and bool(hub_desktop_captures)
+                and all(bool(c.get("live_api_200")) for c in hub_desktop_captures)
+            )
+        )
+        all_navigation_delta_ok = (
+            True
+            if not has_hub_routes
+            else (
+                bool(hub_desktop_captures)
+                and all(bool(c.get("navigation_delta_ok")) for c in hub_desktop_captures)
+            )
+        )
+        ok = (
+            all_non_blank
+            and all_live_api_200
+            and all_navigation_delta_ok
+            and capture_errors == 0
+        )
+
         summary = {
-            "ok": True,
+            "ok": ok,
             "run_id": run_id,
             "mode": mode,
             "source_requested": args.source,
@@ -2757,7 +2853,10 @@ def main() -> int:
             "web_png_count": len(web_captures),
             "desktop_png_count": len(captures),
             "png_count": len(all_captures),
-            "all_non_blank": all(c.get("non_blank") for c in all_captures),
+            "capture_errors": capture_errors,
+            "all_non_blank": all_non_blank,
+            "all_live_api_200": all_live_api_200,
+            "all_navigation_delta_ok": all_navigation_delta_ok,
             "web_captures": web_captures,
             "captures": captures,
         }
@@ -2765,7 +2864,7 @@ def main() -> int:
 
         if args.json:
             print(json.dumps(summary, indent=2))
-        else:
+        elif ok:
             log(
                 f"SUCCESS: {len(web_captures)} Web + {len(captures)} Desktop = "
                 f"{len(all_captures)} real PNGs saved to {evidence_dir} "
@@ -2777,7 +2876,14 @@ def main() -> int:
                     "while desktop/internal/nativeui/hubclient.go sends '__Host-mixtape='); "
                     "bridged by telemetry proxy and recorded in summary.json."
                 )
-        return 0
+        else:
+            log(
+                f"FAILED: summary.ok=false (all_non_blank={all_non_blank}, "
+                f"all_live_api_200={all_live_api_200}, "
+                f"all_navigation_delta_ok={all_navigation_delta_ok}, "
+                f"capture_errors={capture_errors}; see {summary_path})"
+            )
+        return 0 if ok else 1
     finally:
         cleanup()
 
