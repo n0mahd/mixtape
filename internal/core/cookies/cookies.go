@@ -1144,6 +1144,46 @@ func (p Policy) DomainStatus(domain string, hardBlockHosts []string) Status {
 	return StatusNotSynced
 }
 
+// DomainUniverse returns the sorted unique set of domains referenced by idx
+// across vault entries (Domains), observed domains (Seen), and non-wildcard
+// policy rules (Policy.Rules).
+func DomainUniverse(idx CookieIndex) []string {
+	set := make(map[string]struct{}, len(idx.Domains)+len(idx.Seen)+len(idx.Policy.Rules))
+	for domain := range idx.Domains {
+		set[domain] = struct{}{}
+	}
+	for domain := range idx.Seen {
+		set[domain] = struct{}{}
+	}
+	for _, rule := range idx.Policy.Rules {
+		if !strings.HasPrefix(rule.Pattern, "*") {
+			set[rule.Pattern] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(set))
+	for d := range set {
+		out = append(out, d)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// CountSyncedDomains counts domains in DomainUniverse(idx) whose effective
+// policy status is StatusKept (excluding hard-blocked hubHost).
+func CountSyncedDomains(idx CookieIndex, hubHost string) int {
+	var hardHosts []string
+	if hubHost != "" {
+		hardHosts = []string{hubHost}
+	}
+	kept := 0
+	for _, domain := range DomainUniverse(idx) {
+		if idx.Policy.DomainStatus(domain, hardHosts) == StatusKept {
+			kept++
+		}
+	}
+	return kept
+}
+
 // MayBeDeviceBound reports whether a cookie may be bound to its originating device
 // (Google DBSC short-lived session timestamp cookies).
 func MayBeDeviceBound(domain, name string) bool {

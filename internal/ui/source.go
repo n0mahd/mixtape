@@ -4,16 +4,23 @@
 package ui
 
 import (
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
+	"github.com/n0mahd/mixtape/internal/core/scan"
 	coreui "github.com/n0mahd/mixtape/internal/core/ui"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/safefs"
@@ -120,24 +127,38 @@ func BuildAuthState(state *hubapi.State, sessionKey string, nowUnix int64) coreu
 }
 
 type buildContext struct {
-	live        bool
-	state       *hubapi.State
-	cat         *catalog.StoreCatalog
-	outside     *store.Outside
-	harnesses   []catalog.HarnessView
-	projects    []catalog.ProjectView
-	localArts   []artifacts.Artifact
-	hubURL      string
-	hubName     string
-	machineName string
-	auth        coreui.AuthState
-	theme       coreui.ThemeMode
-	cookiesOn   bool
-	artifactsOn bool
-	query       string
-	tab         string
-	threadID    string
-	nowUnix     int64
+	live           bool
+	state          *hubapi.State
+	cat            *catalog.StoreCatalog
+	outside        *store.Outside
+	dismissedFlags map[string]struct{}
+	harnesses      []catalog.HarnessView
+	projects       []catalog.ProjectView
+	localArts      []artifacts.Artifact
+	hubURL         string
+	hubName        string
+	machineName    string
+	auth           coreui.AuthState
+	theme          coreui.ThemeMode
+	cookiesOn      bool
+	artifactsOn    bool
+	params         url.Values
+	query          string
+	tab            string
+	threadID       string
+	show           string
+	project        string
+	machine        string
+	scope          string
+	host           string
+	nowUnix        int64
+}
+
+func (c *buildContext) param(key string) string {
+	if c.params == nil {
+		return ""
+	}
+	return strings.TrimSpace(c.params.Get(key))
 }
 
 // BuildLocalScreen builds a frame-0 local-cache coreui.Screen from LocalSource
@@ -195,9 +216,15 @@ func BuildLocalScreen(in LocalSource, route, query string) (coreui.Screen, error
 		theme:       theme,
 		cookiesOn:   in.CookiesOn,
 		artifactsOn: in.ArtifactsOn,
+		params:      qVals,
 		query:       strings.TrimSpace(qVals.Get("q")),
 		tab:         strings.TrimSpace(qVals.Get("tab")),
 		threadID:    strings.TrimSpace(qVals.Get("thread")),
+		show:        strings.TrimSpace(qVals.Get("show")),
+		project:     strings.TrimSpace(qVals.Get("project")),
+		machine:     strings.TrimSpace(qVals.Get("machine")),
+		scope:       strings.TrimSpace(qVals.Get("scope")),
+		host:        strings.TrimSpace(qVals.Get("host")),
 		nowUnix:     nowUnix,
 	}
 	return ctx.dispatch(normPath, qVals)
@@ -222,6 +249,7 @@ func BuildHubScreen(in HubSource, route, query string) (coreui.Screen, error) {
 	}
 	cat := &catalog.StoreCatalog{}
 	var outside store.Outside
+	var dismissedFlags map[string]struct{}
 	var harnesses []catalog.HarnessView
 	var projects []catalog.ProjectView
 	if snap != nil {
@@ -229,6 +257,7 @@ func BuildHubScreen(in HubSource, route, query string) (coreui.Screen, error) {
 			cat = snap.Catalog
 		}
 		outside = snap.Outside
+		dismissedFlags = snap.DismissedFlags
 		harnesses = snap.Harnesses
 		projects = snap.Projects
 	}
@@ -276,24 +305,34 @@ func BuildHubScreen(in HubSource, route, query string) (coreui.Screen, error) {
 	if threadID == "" {
 		threadID = strings.TrimSpace(qVals.Get("thread"))
 	}
+	if threadID == "" {
+		threadID = strings.TrimSpace(qVals.Get("need"))
+	}
 
 	ctx := &buildContext{
-		live:        true,
-		state:       in.State,
-		cat:         cat,
-		outside:     &outside,
-		harnesses:   harnesses,
-		projects:    projects,
-		hubURL:      hubURL,
-		hubName:     hubName,
-		auth:        auth,
-		theme:       theme,
-		cookiesOn:   cookiesOn,
-		artifactsOn: artifactsOn,
-		query:       strings.TrimSpace(qVals.Get("q")),
-		tab:         tab,
-		threadID:    threadID,
-		nowUnix:     nowUnix,
+		live:           true,
+		state:          in.State,
+		cat:            cat,
+		outside:        &outside,
+		dismissedFlags: dismissedFlags,
+		harnesses:      harnesses,
+		projects:       projects,
+		hubURL:         hubURL,
+		hubName:        hubName,
+		auth:           auth,
+		theme:          theme,
+		cookiesOn:      cookiesOn,
+		artifactsOn:    artifactsOn,
+		params:         qVals,
+		query:          strings.TrimSpace(qVals.Get("q")),
+		tab:            tab,
+		threadID:       threadID,
+		show:           strings.TrimSpace(qVals.Get("show")),
+		project:        strings.TrimSpace(qVals.Get("project")),
+		machine:        strings.TrimSpace(qVals.Get("machine")),
+		scope:          strings.TrimSpace(qVals.Get("scope")),
+		host:           strings.TrimSpace(qVals.Get("host")),
+		nowUnix:        nowUnix,
 	}
 	return ctx.dispatch(normPath, qVals)
 }
@@ -345,6 +384,7 @@ func parseRoute(route, query string) (string, url.Values, error) {
 func (c *buildContext) buildShell(activeRoute string) coreui.Shell {
 	activeMeta, hasMeta := coreui.RouteByPath(activeRoute)
 	var nav []coreui.NavItem
+	hasBoard := false
 	for _, r := range coreui.CanonicalRoutes {
 		if r.ID == "this-machine" {
 			continue
@@ -357,46 +397,27 @@ func (c *buildContext) buildShell(activeRoute string) coreui.Shell {
 				continue
 			}
 		}
-		stripe := r.Stripe
-		if r.ID == "board" {
-			stripe = ""
-		}
 		item := coreui.NavItem{
 			ID:     r.ID,
 			Label:  r.Title,
 			Route:  r.Path,
-			Stripe: stripe,
+			Stripe: r.Stripe,
 			Icon:   r.Icon,
 			Group:  r.Group,
 			Active: hasMeta && activeMeta.ID == r.ID,
 		}
 		switch r.ID {
 		case "board":
+			hasBoard = true
+			item.Stripe = "board"
 			if cnt := c.boardNeedsCount(); cnt > 0 {
 				item.Count = cnt
-				item.BadgeTone = coreui.ToneAccent
-			}
-		case "skills":
-			item.Count = len(c.cat.Skills)
-		case "instructions":
-			item.Count = len(c.cat.Instructions)
-		case "memory":
-			item.Count = len(c.cat.Memory)
-			if cnt := c.waitingProposalCount(); cnt > 0 {
 				item.BadgeTone = coreui.ToneWarn
 			}
-		case "hooks":
-			item.Count = len(c.cat.Hooks)
-		case "mcp":
-			item.Count = len(c.cat.MCPServers) + len(c.cat.MCPGateway)
+		case "skills":
+			item.Sep = hasBoard
 		case "machines":
-			item.Count = c.machinesCount()
-		case "agents":
-			item.Count = len(c.cat.Workspaces)
-		case "routines":
-			item.Count = len(c.cat.Routines)
-		case "artifacts":
-			item.Count = c.artifactsCount()
+			item.Sep = true
 		}
 		nav = append(nav, item)
 	}
@@ -498,11 +519,239 @@ func countLabel(n int, singular, plural string) string {
 	return fmt.Sprintf("%d %s", n, plural)
 }
 
-func (c *buildContext) waitingProposalCount() int {
+func (c *buildContext) waitingProposals() []hubapi.StoredProposal {
 	if !c.live || c.state == nil || c.state.Writer == nil || c.state.Writer.Proposals == nil {
-		return 0
+		return nil
 	}
-	return len(c.state.Writer.Proposals.Waiting())
+	return dedupePendingProposals(c.state.Writer.Proposals.Waiting())
+}
+
+func (c *buildContext) waitingProposalCount() int {
+	return len(c.waitingProposals())
+}
+
+func (c *buildContext) waitingMemoryProposals() []hubapi.StoredProposal {
+	all := c.waitingProposals()
+	var out []hubapi.StoredProposal
+	for _, p := range all {
+		if p.Proposal.Kind == catalog.ProposalNote {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func proposalDedupeKey(p hubapi.StoredProposal, files []hubapi.DecodedProposalFile) string {
+	h := sha256.New()
+	var lenBuf [8]byte
+	writeBytes := func(b []byte) {
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(b)))
+		h.Write(lenBuf[:])
+		h.Write(b)
+	}
+	writeStr := func(s string) {
+		writeBytes([]byte(s))
+	}
+	writeBool := func(v bool) {
+		if v {
+			h.Write([]byte{1})
+		} else {
+			h.Write([]byte{0})
+		}
+	}
+	writeStr(string(p.Proposal.Kind))
+	writeStr(p.Machine)
+	writeStr(p.Proposal.Name)
+	writeStr(p.Proposal.Found)
+	if p.Proposal.Project != nil {
+		writeBool(true)
+		writeStr(string(*p.Proposal.Project))
+	} else {
+		writeBool(false)
+	}
+	if p.EditTarget != nil {
+		writeBool(true)
+		writeStr(p.EditTarget.Repo)
+		writeStr(string(p.EditTarget.Project))
+	} else {
+		writeBool(false)
+	}
+	if p.HookBase != nil {
+		writeBool(true)
+		writeStr(*p.HookBase)
+	} else {
+		writeBool(false)
+	}
+	writeBool(p.IsAgent())
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(files)))
+	h.Write(lenBuf[:])
+	for _, f := range files {
+		writeStr(f.Path)
+		writeBytes(f.Data)
+		writeBool(f.Executable)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func dedupePendingProposals(waiting []hubapi.StoredProposal) []hubapi.StoredProposal {
+	if len(waiting) == 0 {
+		return nil
+	}
+	sorted := make([]hubapi.StoredProposal, len(waiting))
+	copy(sorted, waiting)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return sorted[i].ReceivedAt > sorted[j].ReceivedAt
+	})
+	out := make([]hubapi.StoredProposal, 0, len(sorted))
+	seen := make(map[string]struct{}, len(sorted))
+	for _, p := range sorted {
+		if files, dErr := p.DecodeFiles(); dErr == nil {
+			dKey := proposalDedupeKey(p, files)
+			if _, dup := seen[dKey]; dup {
+				continue
+			}
+			seen[dKey] = struct{}{}
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func riskSummary(flags []scan.Flag) string {
+	var labels []string
+	seen := make(map[string]struct{}, len(flags))
+	for _, f := range flags {
+		if _, ok := seen[f.Label]; !ok {
+			seen[f.Label] = struct{}{}
+			labels = append(labels, f.Label)
+		}
+	}
+	switch len(labels) {
+	case 0:
+		return ""
+	case 1:
+		return labels[0]
+	default:
+		return fmt.Sprintf("%s and %d more", labels[0], len(labels)-1)
+	}
+}
+
+func isItalicOpenBoundary(s string, i int) bool {
+	if i == 0 {
+		return true
+	}
+	prev, _ := utf8.DecodeLastRuneInString(s[:i])
+	return unicode.IsSpace(prev) || strings.ContainsRune("([{\"'“‘—–·>", prev)
+}
+
+func isItalicCloseBoundary(s string, j int) bool {
+	if j+1 >= len(s) {
+		return true
+	}
+	next, size := utf8.DecodeRuneInString(s[j+1:])
+	if unicode.IsSpace(next) || strings.ContainsRune(")]}\"'”’!?,;:—–·…", next) {
+		return true
+	}
+	if next == '.' {
+		if j+1+size >= len(s) {
+			return true
+		}
+		afterDot, _ := utf8.DecodeRuneInString(s[j+1+size:])
+		return unicode.IsSpace(afterDot) || strings.ContainsRune(")]}\"'”’!?,;:—–·…", afterDot)
+	}
+	return false
+}
+
+func stripInlineMarkdown(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	for {
+		openBr := strings.IndexByte(s, '[')
+		if openBr < 0 {
+			break
+		}
+		mid := strings.Index(s[openBr+1:], "](")
+		if mid < 0 {
+			break
+		}
+		mid += openBr + 1
+		closeParen := strings.IndexByte(s[mid+2:], ')')
+		if closeParen < 0 {
+			break
+		}
+		closeParen += mid + 2
+		s = s[:openBr] + s[openBr+1:mid] + s[closeParen+1:]
+	}
+	s = strings.ReplaceAll(s, "```", "")
+	s = strings.ReplaceAll(s, "`", "")
+	for {
+		start := strings.Index(s, "**")
+		if start < 0 {
+			break
+		}
+		end := strings.Index(s[start+2:], "**")
+		if end < 0 {
+			break
+		}
+		end += start + 2
+		s = s[:start] + s[start+2:end] + s[end+2:]
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == '*' && i+1 < len(s) && s[i+1] != ' ' && s[i+1] != '\t' && s[i+1] != '*' && isItalicOpenBoundary(s, i) {
+			end := -1
+			for j := i + 1; j < len(s); j++ {
+				if s[j] == '*' && s[j-1] != ' ' && s[j-1] != '\t' && isItalicCloseBoundary(s, j) {
+					end = j
+					break
+				}
+			}
+			if end > i+1 {
+				b.WriteString(s[i+1 : end])
+				i = end + 1
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func formatRelTime(ts uint64, nowUnix int64) string {
+	if ts == 0 {
+		return ""
+	}
+	tsSigned := int64(ts) // #nosec G115 -- unix timestamp in range
+	if nowUnix <= tsSigned {
+		return "just now"
+	}
+	diff := nowUnix - tsSigned
+	switch {
+	case diff < 60:
+		return "just now"
+	case diff < 3600:
+		m := diff / 60
+		if m == 1 {
+			return "1m ago"
+		}
+		return fmt.Sprintf("%dm ago", m)
+	case diff < 86400:
+		h := diff / 3600
+		if h == 1 {
+			return "1h ago"
+		}
+		return fmt.Sprintf("%dh ago", h)
+	default:
+		d := diff / 86400
+		if d == 1 {
+			return "1d ago"
+		}
+		return fmt.Sprintf("%dd ago", d)
+	}
 }
 
 func (c *buildContext) boardNeedsCount() int {

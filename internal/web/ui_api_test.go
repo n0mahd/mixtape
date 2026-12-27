@@ -17,8 +17,10 @@ import (
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/board"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
+	"github.com/n0mahd/mixtape/internal/core/cookies"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	coreui "github.com/n0mahd/mixtape/internal/core/ui"
+	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/webauth"
@@ -195,10 +197,11 @@ func TestUIActionCSRFEditUnlockMutationsAndSecrets(t *testing.T) {
 
 	// 4. board_reply works with signed-in session even while edit-locked.
 	if _, err := env.state.Board.UpsertReport(board.MachineReport{
-		SchemaVersion: board.SchemaVersion,
-		MachineID:     "mach-1",
-		MachineName:   "laptop",
-		CollectedAt:   1700000000,
+		SchemaVersion:        board.SchemaVersion,
+		MachineID:            "mach-1",
+		MachineName:          "laptop",
+		CollectedAt:          1700000000,
+		RemoteActionsEnabled: true,
 	}); err != nil {
 		t.Fatalf("UpsertReport: %v", err)
 	}
@@ -801,5 +804,211 @@ func TestUIActionCreateInstructionMemoryAndArtifactsEnable(t *testing.T) {
 		true, true)
 	if artCode != http.StatusOK || !strings.Contains(string(artRaw), `"/artifacts"`) {
 		t.Fatalf("expected 200 + redirect /artifacts on settings_save, got %d: %s", artCode, artRaw)
+	}
+}
+
+func TestT190aUIAPIParityAndDataLossFixes(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+
+	ch, err := hubapi.OpenCookieHub(env.state.Writer.StateDir, env.origin, env.state.UIEvents)
+	if err != nil {
+		t.Fatalf("OpenCookieHub: %v", err)
+	}
+	env.state.Cookies = ch
+
+	_, _, rawCSRF := env.doUIRequest(http.MethodGet, "/api/ui/csrf", "", true, false)
+	var cResp struct {
+		CSRF string `json:"csrf"`
+	}
+	if uErr := json.Unmarshal(rawCSRF, &cResp); uErr != nil {
+		t.Fatalf("unmarshal csrf: %v", uErr)
+	}
+	env.csrf = cResp.CSRF
+	sessKey, ok := env.state.Writer.Auth.SessionKey(http.Header{"Cookie": []string{env.cookie}})
+	if !ok {
+		t.Fatalf("expected live session key")
+	}
+
+	// 1. Board workflow actions (signal_workflow, resume_workflow, withdraw_workflow) + remote_actions guard.
+	if _, upErr := env.state.Board.UpsertReport(board.MachineReport{
+		SchemaVersion:        board.SchemaVersion,
+		MachineID:            "mach-wf",
+		MachineName:          "devbox",
+		CollectedAt:          1700000000,
+		RemoteActionsEnabled: true,
+	}); upErr != nil {
+		t.Fatalf("UpsertReport: %v", upErr)
+	}
+	for _, body := range []string{
+		`{"action":"board_action","payload":{"action_type":"signal_workflow","machine_id":"mach-wf","run_id":"run-1","wait_name":"gate","value_json":"true"}}`,
+		`{"action":"board_action","payload":{"action_type":"resume_workflow","machine_id":"mach-wf","run_id":"run-1"}}`,
+		`{"action":"board_action","payload":{"action_type":"withdraw_workflow","machine_id":"mach-wf","run_id":"run-1","wait_name":"gate","reason":"cancelled"}}`,
+	} {
+		code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action", body, true, true)
+		if code != http.StatusOK {
+			t.Fatalf("board workflow action %s failed: %d %s", body, code, raw)
+		}
+	}
+
+	// 2. Active passkey window (IsVerified) preserved on cookies_on, cookies_blocklist, cookies_revoke_all, and secret actions.
+	env.state.Writer.Auth.MarkVerified(sessKey)
+	for _, body := range []string{
+		`{"action":"cookies_toggle","payload":{"enabled":true}}`,
+		`{"action":"cookies_mode","payload":{"mode":"blocklist"}}`,
+		`{"action":"cookies_site_add","payload":{"domain":"github.com"}}`,
+		`{"action":"cookies_site_revoke","payload":{"domain":"bank.example.com"}}`,
+		`{"action":"cookies_revoke_all"}`,
+		`{"action":"set_mcp_secret","payload":{"name":"win_secret","value":"val-secret-123"}}`,
+		`{"action":"drop_mcp_secret","target":"win_secret"}`,
+	} {
+		code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action", body, true, true)
+		if code != http.StatusOK {
+			t.Fatalf("expected 200 while verified for %s, got %d: %s", body, code, raw)
+		}
+	}
+
+	// Query param forwarding (?show=revoked on /cookies).
+	codeScr, _, rawScr := env.doUIRequest(http.MethodGet, "/api/ui/screen?path=/cookies&show=revoked", "", true, false)
+	if codeScr != http.StatusOK {
+		t.Fatalf("GET /api/ui/screen?path=/cookies&show=revoked: %d %s", codeScr, rawScr)
+	}
+	var cScr coreui.Screen
+	if uErr := json.Unmarshal(rawScr, &cScr); uErr != nil {
+		t.Fatalf("unmarshal cookies screen: %v", uErr)
+	}
+	foundActiveRevoked := false
+	for _, tab := range cScr.Tabs {
+		if tab.ID == "revoked" && tab.Active {
+			foundActiveRevoked = true
+		}
+	}
+	if !foundActiveRevoked {
+		t.Fatalf("expected show=revoked query param forwarded to Cookies tabs, got %+v", cScr.Tabs)
+	}
+
+	// cookies_machine_role on a paired client.
+	pairedClient, pErr := env.state.Writer.Clients.Pair("laptop", "owner", "")
+	if pErr != nil {
+		t.Fatalf("Clients.Pair: %v", pErr)
+	}
+	roleCode, _, roleRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"cookies_machine_role","payload":{"client_id":"`+pairedClient.ID+`","role":"both","browser":"chrome"}}`,
+		true, true)
+	if roleCode != http.StatusOK {
+		t.Fatalf("cookies_machine_role: %d %s", roleCode, roleRaw)
+	}
+	cIdx, idxErr := ch.Index()
+	if idxErr != nil {
+		t.Fatalf("ch.Index: %v", idxErr)
+	}
+	if cIdx.Machines[pairedClient.ID].Role != cookies.RoleBoth {
+		t.Fatalf("expected RoleBoth persisted, got %+v", cIdx.Machines[pairedClient.ID])
+	}
+
+	// 3. Nested Memory (hosts/*) save, duplicate, delete without 404.
+	repo, repoErr := env.state.Writer.Repo(env.state.Sources.Knowledge)
+	if repoErr != nil {
+		t.Fatalf("open knowledge repo: %v", repoErr)
+	}
+	if wErr := store.WriteFile(env.state.Sources.Knowledge, "memory/hosts/devbox.md", []byte("---\nname: devbox\n---\n# Devbox\n")); wErr != nil {
+		t.Fatalf("WriteFile nested memory: %v", wErr)
+	}
+	if _, cErr := repo.CommitPaths([]string{"memory/hosts/devbox.md"}, "Seed nested memory", ""); cErr != nil {
+		t.Fatalf("CommitPaths nested memory: %v", cErr)
+	}
+	env.state.Invalidate()
+
+	saveNestedCode, _, saveNestedRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"save_memory","target":"devbox","payload":{"body":"---\nname: devbox\n---\n# Devbox Updated\n"}}`,
+		true, true)
+	if saveNestedCode != http.StatusOK {
+		t.Fatalf("nested save_memory failed (expected 200, not 404): %d %s", saveNestedCode, saveNestedRaw)
+	}
+	dupCode, _, dupRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"duplicate_memory","target":"devbox","payload":{"new_name":"devbox-two"}}`,
+		true, true)
+	if dupCode != http.StatusOK {
+		t.Fatalf("duplicate_memory failed: %d %s", dupCode, dupRaw)
+	}
+	if _, statErr := os.Stat(filepath.Join(env.state.Sources.Knowledge, "memory", "hosts", "devbox-two.md")); statErr != nil {
+		t.Fatalf("expected duplicated nested note at memory/hosts/devbox-two.md: %v", statErr)
+	}
+	delMemCode, _, delMemRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"delete_memory","target":"devbox-two"}`,
+		true, true)
+	if delMemCode != http.StatusOK {
+		t.Fatalf("delete_memory failed: %d %s", delMemCode, delMemRaw)
+	}
+
+	// 4. save_mcp preserves ALL fields (env, requires, tools, approve_tools, approve_destructive, harnesses, machines, auth) AND doesn't drop unspecified fields on partial edit.
+	mcpCreateCode, _, mcpCreateRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"save_mcp","payload":{"name":"search","kind":"remote","url":"https://mcp.example.test/mcp","description":"Search tool","auth_mode":"key","key":"search_key","header_mode":"custom","header_name":"X-Api-Key","tools":"web_search\nfetch","approve_tools":"delete_index","approve_destructive":true,"harnesses_mode":"only","harnesses":["claude-code"],"machines_mode":"only","machines":["laptop"]}}`,
+		true, true)
+	if mcpCreateCode != http.StatusOK {
+		t.Fatalf("save_mcp full remote failed: %d %s", mcpCreateCode, mcpCreateRaw)
+	}
+	// Partial edit (only updates description): must preserve url, auth, tools, approve_tools, approve_destructive, harnesses, machines!
+	mcpEditCode, _, mcpEditRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"save_mcp","target":"search","payload":{"name":"search","description":"Updated search tool"}}`,
+		true, true)
+	if mcpEditCode != http.StatusOK {
+		t.Fatalf("save_mcp partial edit failed: %d %s", mcpEditCode, mcpEditRaw)
+	}
+	mcpText, rErr := store.ReadMCPFile(env.state.Sources.Knowledge)
+	if rErr != nil {
+		t.Fatalf("ReadMCPFile: %v", rErr)
+	}
+	parsedMCP := store.ParseMCP(mcpText)
+	if len(parsedMCP.Gateway) != 1 {
+		t.Fatalf("expected 1 gateway server, got %+v", parsedMCP)
+	}
+	gs := parsedMCP.Gateway[0]
+	if gs.Description == nil || *gs.Description != "Updated search tool" || !gs.ApproveDestructive || len(gs.Tools) != 2 || len(gs.ApproveTools) != 1 || len(gs.Machines) != 1 || gs.Harnesses == nil {
+		t.Fatalf("save_mcp silently dropped fields on partial edit: %+v", gs)
+	}
+
+	// 5. mcp_approve action.
+	if env.state.Gateway != nil && env.state.Gateway.Approvals != nil {
+		reqApp := env.state.Gateway.Approvals.Create("call_1234567890abcd", "laptop", "search", "delete_index", map[string]any{"id": "1"})
+		appCode, _, appRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+			`{"action":"mcp_approve","target":"`+reqApp.ID+`","payload":{"decision":"approve"}}`,
+			true, true)
+		if appCode != http.StatusOK {
+			t.Fatalf("mcp_approve failed: %d %s", appCode, appRaw)
+		}
+		gotApp, found := env.state.Gateway.Approvals.Get(reqApp.ID)
+		if !found || gotApp.State != gateway.ApprovalApproved {
+			t.Fatalf("expected ApprovalApproved, got %+v", gotApp)
+		}
+	}
+
+	// 6. Hooks: save_hook preserves custom mode/events/timeout/harnesses/run, scope-aware toggle_hook, delete_hook.
+	hookCreateCode, _, hookCreateRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"save_hook","payload":{"name":"guard-custom","description":"Guard","hook_mode":"custom","events":["pre-tool-use","post-tool-use"],"matcher":"Bash","timeout":"45","harnesses":["claude-code"],"run":"check.sh","script":"#!/bin/sh\necho ok\n","enabled":true}}`,
+		true, true)
+	if hookCreateCode != http.StatusOK {
+		t.Fatalf("save_hook full custom failed: %d %s", hookCreateCode, hookCreateRaw)
+	}
+	// Partial edit (only description): must preserve mode, events, timeout, harnesses, run!
+	hookPatchCode, _, hookPatchRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"save_hook","target":"global/guard-custom","payload":{"description":"Guard v2"}}`,
+		true, true)
+	if hookPatchCode != http.StatusOK {
+		t.Fatalf("save_hook partial edit failed: %d %s", hookPatchCode, hookPatchRaw)
+	}
+	loadedHook, hErr := store.ReadHook(env.state.Sources.Knowledge, kernel.Slug("guard-custom"))
+	if hErr != nil {
+		t.Fatalf("ReadHook: %v", hErr)
+	}
+	if loadedHook.Manifest.EffectiveMode() != catalog.HookModeCustom || len(loadedHook.Manifest.Events) != 2 || loadedHook.Manifest.Timeout == nil || *loadedHook.Manifest.Timeout != 45 || len(loadedHook.Manifest.Harnesses) != 1 || loadedHook.Manifest.Run != "check.sh" {
+		t.Fatalf("save_hook dropped fields: %+v", loadedHook.Manifest)
+	}
+	// Delete hook.
+	hookDelCode, _, hookDelRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"delete_hook","target":"global/guard-custom"}`,
+		true, true)
+	if hookDelCode != http.StatusOK {
+		t.Fatalf("delete_hook failed: %d %s", hookDelCode, hookDelRaw)
 	}
 }

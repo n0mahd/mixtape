@@ -609,3 +609,50 @@ func TestAnswerNilSlicesMarshalAsEmptyArrays(t *testing.T) {
 		}
 	}
 }
+
+func TestDomainUniverseAndCountSyncedDomains(t *testing.T) {
+	idx := NewCookieIndex()
+	idx.Policy.Mode = ModeAllowlist
+	idx.Policy.Rules = []Rule{
+		{Pattern: "github.com", Verdict: VerdictKeep},
+		{Pattern: "linear.app", Verdict: VerdictKeep},
+		{Pattern: "*.example.org", Verdict: VerdictKeep}, // wildcard rule excluded from universe
+		{Pattern: "blocked.com", Verdict: VerdictRevoke},
+		{Pattern: "hub.example.test", Verdict: VerdictKeep}, // hard-blocked by hubHost
+	}
+	idx.Domains["github.com"] = DomainEntry{Source: "m1"}
+	idx.Domains["sub.example.org"] = DomainEntry{Source: "m1"} // matches wildcard keep rule
+	idx.Seen["unseen-allow.example.org"] = Seen{By: map[string]uint32{"m1": 2}}
+	idx.Seen["random.net"] = Seen{By: map[string]uint32{"m1": 1}} // not synced in allowlist mode
+
+	uni := DomainUniverse(idx)
+	wantUni := []string{
+		"blocked.com",
+		"github.com",
+		"hub.example.test",
+		"linear.app",
+		"random.net",
+		"sub.example.org",
+		"unseen-allow.example.org",
+	}
+	if len(uni) != len(wantUni) {
+		t.Fatalf("DomainUniverse = %v, want %v", uni, wantUni)
+	}
+	for i := range wantUni {
+		if uni[i] != wantUni[i] {
+			t.Fatalf("DomainUniverse[%d] = %q, want %q", i, uni[i], wantUni[i])
+		}
+	}
+
+	// Kept in allowlist mode (excluding hub.example.test and blocked.com and random.net):
+	// github.com, linear.app, sub.example.org, unseen-allow.example.org -> 4
+	if got := CountSyncedDomains(idx, "hub.example.test"); got != 4 {
+		t.Fatalf("CountSyncedDomains(allowlist) = %d, want 4", got)
+	}
+
+	// In blocklist mode, random.net is also kept -> 5
+	idx.Policy.Mode = ModeBlocklist
+	if got := CountSyncedDomains(idx, "hub.example.test"); got != 5 {
+		t.Fatalf("CountSyncedDomains(blocklist) = %d, want 5", got)
+	}
+}
