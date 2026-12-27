@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -25,7 +24,6 @@ import (
 	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/harness"
 	"github.com/n0mahd/mixtape/internal/hubapi"
-	"github.com/n0mahd/mixtape/internal/keystore"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/webauth"
@@ -1350,289 +1348,39 @@ func parseOAuthScopes(raw string) []string {
 	return out
 }
 
-func mcpServerExistsInText(text, name string) bool {
-	if strings.TrimSpace(text) == "" {
-		return false
-	}
-	parsed := store.ParseMCP(text)
-	for _, srv := range parsed.Servers {
-		if srv.Name.String() == name {
-			return true
-		}
-	}
-	for _, gw := range parsed.Gateway {
-		if gw.Name.String() == name {
-			return true
-		}
-	}
-	return false
-}
-
-func renderOAuth2ServerTOML(in store.ServerInput) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "[servers.%s]\n", in.Name)
-	b.WriteString("kind = \"remote\"\n")
-	if in.Description != "" {
-		fmt.Fprintf(&b, "description = %s\n", strconv.Quote(in.Description))
-	}
-	fmt.Fprintf(&b, "url = %s\n", strconv.Quote(in.URL))
-	if in.Auth.Key != "" {
-		fmt.Fprintf(&b, "key = %s\n", strconv.Quote(in.Auth.Key))
-	}
-	b.WriteString("auth = \"oauth2\"\n")
-	writeStrSlice := func(key string, items []string) {
-		if len(items) == 0 {
-			return
-		}
-		quoted := make([]string, len(items))
-		for i, item := range items {
-			quoted[i] = strconv.Quote(item)
-		}
-		fmt.Fprintf(&b, "%s = [%s]\n", key, strings.Join(quoted, ", "))
-	}
-	writeStrSlice("oauth_scopes", in.Auth.OAuthScopes)
-	if in.Auth.OAuthClientID != "" {
-		fmt.Fprintf(&b, "oauth_client_id = %s\n", strconv.Quote(in.Auth.OAuthClientID))
-	}
-	if in.Auth.OAuthClientSecret != "" {
-		fmt.Fprintf(&b, "oauth_client_secret = %s\n", strconv.Quote(in.Auth.OAuthClientSecret))
-	}
-	if in.Auth.OAuthAuthorizeURL != "" {
-		fmt.Fprintf(&b, "oauth_authorize_url = %s\n", strconv.Quote(in.Auth.OAuthAuthorizeURL))
-	}
-	if in.Auth.OAuthTokenURL != "" {
-		fmt.Fprintf(&b, "oauth_token_url = %s\n", strconv.Quote(in.Auth.OAuthTokenURL))
-	}
-	writeStrSlice("tools", in.Tools)
-	writeStrSlice("approve_tools", in.ApproveTools)
-	if in.ApproveDestructive {
-		b.WriteString("approve_destructive = true\n")
-	}
-	writeStrSlice("machines", in.Machines)
-	if in.Harnesses != nil {
-		switch fv := in.Harnesses.Value.(type) {
-		case catalog.HarnessFilterOnly:
-			ss := make([]string, len(fv.Harnesses))
-			for i, h := range fv.Harnesses {
-				ss[i] = h.ID()
-			}
-			writeStrSlice("harnesses", ss)
-		case catalog.HarnessFilterExcept:
-			ss := make([]string, len(fv.Harnesses))
-			for i, h := range fv.Harnesses {
-				ss[i] = strconv.Quote(h.ID())
-			}
-			fmt.Fprintf(&b, "harnesses = { except = [%s] }\n", strings.Join(ss, ", "))
-		}
-	}
-	return b.String()
-}
-
-func validateMCPServerInput(in store.ServerInput) error {
-	if !in.Auth.OAuth {
-		return store.CheckMCPServer(in)
-	}
-	if _, err := kernel.NewSlug(in.Name); err != nil {
-		return err
-	}
-	authMode := "oauth2"
-	def := catalog.GatewayDef{
-		Kind:               catalog.MCPKindRemote,
-		Auth:               &authMode,
-		OAuthScopes:        in.Auth.OAuthScopes,
-		Tools:              in.Tools,
-		ApproveTools:       in.ApproveTools,
-		ApproveDestructive: in.ApproveDestructive,
-		Machines:           in.Machines,
-		Harnesses:          in.Harnesses,
-	}
-	if in.URL != "" {
-		u := in.URL
-		def.URL = &u
-	}
-	if in.Auth.Key != "" {
-		k := in.Auth.Key
-		def.Key = &k
-	}
-	if in.Auth.OAuthClientID != "" {
-		v := in.Auth.OAuthClientID
-		def.OAuthClientID = &v
-	}
-	if in.Auth.OAuthClientSecret != "" {
-		v := in.Auth.OAuthClientSecret
-		def.OAuthClientSecret = &v
-	}
-	if in.Auth.OAuthAuthorizeURL != "" {
-		v := in.Auth.OAuthAuthorizeURL
-		def.OAuthAuthorizeURL = &v
-	}
-	if in.Auth.OAuthTokenURL != "" {
-		v := in.Auth.OAuthTokenURL
-		def.OAuthTokenURL = &v
-	}
-	if in.Description != "" {
-		d := in.Description
-		def.Description = &d
-	}
-	_, err := catalog.NewGatewayServer(in.Name, def)
-	return err
-}
-
-func applyMCPServerSave(current, oldName string, in store.ServerInput) (string, error) {
-	if oldName != in.Name && mcpServerExistsInText(current, in.Name) {
-		return "", fmt.Errorf("server named %s is already in Mixtape", in.Name)
-	}
-	baseText := current
-	if oldName != "" && oldName != in.Name {
-		removed, _, err := store.RemoveMCPServer(baseText, oldName)
-		if err != nil {
-			return "", err
-		}
-		baseText = removed
-	}
-	stripped, _, err := store.RemoveMCPServer(baseText, in.Name)
-	if err != nil {
-		return "", err
-	}
-	var updated string
-	if in.Auth.OAuth {
-		if err := validateMCPServerInput(in); err != nil {
-			return "", err
-		}
-		block := renderOAuth2ServerTOML(in)
-		if strings.TrimSpace(stripped) == "" {
-			updated = "version = 1\n\n" + strings.TrimLeft(block, "\n")
-		} else {
-			updated = strings.TrimRight(stripped, "\n") + "\n\n" + strings.TrimLeft(block, "\n")
-		}
-	} else {
-		var uErr error
-		updated, uErr = store.UpsertMCPServer(stripped, in)
-		if uErr != nil {
-			return "", uErr
-		}
-	}
-	parsed := store.ParseMCP(updated)
-	if len(parsed.Unparsed) > 0 {
-		return "", errors.New(parsed.Unparsed[0].Reason)
-	}
-	return updated, nil
-}
-
-const mcpSecretRefusalMsg = "This looks like a key or token, so it can't go in mcp.toml. Set it as a key on the MCP page and name it as {secret:<name>} in a hub or remote server."
-
-func isMCPSecretErr(err error) bool {
-	if err == nil {
-		return false
-	}
-	var mcpErr catalog.MCPError
-	if errors.As(err, &mcpErr) && mcpErr.Kind == catalog.MCPErrSecret {
-		return true
-	}
-	return err.Error() == secret.Refusal
-}
-
-func mcpFormHasSecret(form url.Values) bool {
-	hasSecretText := func(v string) bool {
-		v = strings.TrimSpace(v)
-		if v == "" {
-			return false
-		}
-		return secret.LooksLikeSecret(v) || hubapi.NoSecret("mcp.toml", v) != nil
-	}
-	for _, field := range []string{
-		"name",
-		"old",
-		"description",
-		"url",
-		"key_select",
-		"key_custom",
-		"header_name",
-		"oauth_token_key",
-		"oauth_client_id",
-		"oauth_client_secret",
-		"oauth_authorize_url",
-		"oauth_token_url",
-		"machines_extra",
-	} {
-		if hasSecretText(form.Get(field)) {
-			return true
-		}
-	}
-	for _, m := range form["machine"] {
-		if hasSecretText(m) {
-			return true
-		}
-	}
-	for _, part := range strings.FieldsFunc(form.Get("machines_extra"), func(r rune) bool {
-		return r == ',' || r == '\n' || r == '\r'
-	}) {
-		if hasSecretText(part) {
-			return true
-		}
-	}
-	cmd := strings.TrimSpace(form.Get("command"))
-	args := parseLineList(form.Get("args"))
-	if hasSecretText(cmd) {
-		return true
-	}
-	checkCmd := cmd
-	if checkCmd == "" {
-		checkCmd = "mcp"
-	}
-	if secret.InCommand(checkCmd, args) {
-		return true
-	}
-	for _, a := range args {
-		if hasSecretText(a) {
-			return true
-		}
-	}
-	for _, line := range strings.Split(form.Get("env"), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		if k, v, ok := strings.Cut(line, "="); ok {
-			k = strings.TrimSpace(k)
-			if secret.KeyLikeName(k) || secret.LooksLikeSecret(k) {
-				return true
-			}
-			if ref, isRef := catalog.SecretRef(v); isRef {
-				if secret.LooksLikeSecret(ref) {
-					return true
-				}
-				continue
-			}
-			if secret.InEnv(k, v) || hasSecretText(v) {
-				return true
-			}
-		} else if hasSecretText(line) {
-			return true
-		}
-	}
-	for _, field := range []string{"requires", "tools", "approve_tools"} {
-		for _, item := range parseLineList(form.Get(field)) {
-			if hasSecretText(item) {
-				return true
-			}
-		}
-	}
-	for _, scope := range parseOAuthScopes(form.Get("oauth_scopes")) {
-		if hasSecretText(scope) {
-			return true
-		}
-	}
-	return false
-}
-
 func (s *Server) handleMCPSave(w http.ResponseWriter, r *http.Request) {
 	form, _, ok := s.requireOwnerForm(w, r)
 	if !ok {
 		return
 	}
-	if mcpFormHasSecret(form) {
-		s.writeForbiddenOrJSON(w, r, http.StatusConflict, mcpSecretRefusalMsg)
+	rawExtras := []string{
+		form.Get("name"),
+		form.Get("old"),
+		form.Get("description"),
+		form.Get("url"),
+		form.Get("key_select"),
+		form.Get("key_custom"),
+		form.Get("header_name"),
+		form.Get("oauth_token_key"),
+		form.Get("oauth_client_id"),
+		form.Get("oauth_client_secret"),
+		form.Get("oauth_authorize_url"),
+		form.Get("oauth_token_url"),
+		form.Get("machines_extra"),
+	}
+	rawExtras = append(rawExtras, form["machine"]...)
+	rawExtras = append(rawExtras, strings.FieldsFunc(form.Get("machines_extra"), func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r'
+	})...)
+	for _, field := range []string{"requires", "tools", "approve_tools"} {
+		rawExtras = append(rawExtras, parseLineList(form.Get(field))...)
+	}
+	rawExtras = append(rawExtras, parseOAuthScopes(form.Get("oauth_scopes"))...)
+	if secErr := hubapi.ValidateNoMCPSecret(store.ServerInput{
+		Command: strings.TrimSpace(form.Get("command")),
+		Args:    parseLineList(form.Get("args")),
+	}, form.Get("env"), rawExtras...); secErr != nil {
+		s.writeForbiddenOrJSON(w, r, http.StatusConflict, hubapi.MCPSecretRefusalMsg)
 		return
 	}
 	name := strings.TrimSpace(form.Get("name"))
@@ -1746,7 +1494,7 @@ func (s *Server) handleMCPSave(w http.ResponseWriter, r *http.Request) {
 	machines, _, mErrMsg := parseMCPFormMachines(form)
 	if mErrMsg != "" {
 		if mErrMsg == secret.Refusal {
-			s.writeForbiddenOrJSON(w, r, http.StatusConflict, mcpSecretRefusalMsg)
+			s.writeForbiddenOrJSON(w, r, http.StatusConflict, hubapi.MCPSecretRefusalMsg)
 			return
 		}
 		renderFormErr(http.StatusBadRequest, mErrMsg)
@@ -1850,77 +1598,24 @@ func (s *Server) handleMCPSave(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	for _, v := range in.Env {
-		if _, isRef := catalog.SecretRef(v); isRef {
-			continue
-		}
-		if sErr := hubapi.NoSecret("mcp.toml", v); sErr != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusConflict, mcpSecretRefusalMsg)
+	if _, saveErr := hubapi.SaveMCPServer(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), hubapi.SaveMCPServerRequest{
+		OldName:     oldName,
+		Input:       in,
+		BaseHash:    reqBase,
+		RequireBase: true,
+		RawEnv:      form.Get("env"),
+		RawExtras:   rawExtras,
+	}); saveErr != nil {
+		var we *hubapi.WriteError
+		if errors.As(saveErr, &we) {
+			if we.Secret {
+				s.writeForbiddenOrJSON(w, r, http.StatusConflict, hubapi.MCPSecretRefusalMsg)
+				return
+			}
+			renderFormErr(we.HTTPStatus(), we.Error())
 			return
 		}
-	}
-	if checkErr := validateMCPServerInput(in); checkErr != nil {
-		if isMCPSecretErr(checkErr) {
-			s.writeForbiddenOrJSON(w, r, http.StatusConflict, mcpSecretRefusalMsg)
-			return
-		}
-		renderFormErr(http.StatusBadRequest, checkErr.Error())
-		return
-	}
-
-	rel := catalog.MCPFile
-	full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel))
-	curBase, _, baseErr := hubapi.FileSHA256Hash(s.state.Sources.Knowledge, rel)
-	if baseErr != nil {
-		renderFormErr(http.StatusConflict, baseErr.Error())
-		return
-	}
-	if reqBase != curBase {
-		renderFormErr(http.StatusConflict, "mcp.toml changed since you opened this page. Reload and try again.")
-		return
-	}
-	current, readErr := store.ReadMCPFile(s.state.Sources.Knowledge)
-	ignoreErr(readErr)
-	if _, uErr := applyMCPServerSave(current, oldName, in); uErr != nil {
-		status := http.StatusConflict
-		renderFormErr(status, uErr.Error())
-		return
-	}
-
-	verb := "Add"
-	if oldName != "" {
-		verb = "Edit"
-	}
-	var conflictMsg string
-	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
-		Paths:   []string{rel},
-		Message: fmt.Sprintf("%s the MCP server %s in Mixtape", verb, slug.String()),
-	}}, func() error {
-		nowBase, _, bErr := hubapi.FileSHA256Hash(s.state.Sources.Knowledge, rel)
-		if bErr != nil {
-			conflictMsg = bErr.Error()
-			return bErr
-		}
-		if reqBase != nowBase {
-			conflictMsg = "mcp.toml changed since you opened this page. Reload and try again."
-			return errors.New("mcp.toml changed since open")
-		}
-		nowText, rErr := store.ReadMCPFile(s.state.Sources.Knowledge)
-		ignoreErr(rErr)
-		updated, uErr := applyMCPServerSave(nowText, oldName, in)
-		if uErr != nil {
-			conflictMsg = uErr.Error()
-			return uErr
-		}
-		return safefs.WriteAtomicPath(full, []byte(updated), 0o644)
-	}); cErr != nil {
-		if conflictMsg != "" {
-			renderFormErr(http.StatusConflict, conflictMsg)
-			return
-		}
-		hubapi.WriteChangeError(w, r, cErr)
+		hubapi.WriteChangeError(w, r, saveErr)
 		return
 	}
 	s.finishSave(w, r, "/mcp#server-"+slug.String())
@@ -1931,64 +1626,43 @@ func (s *Server) handleMCPRemove(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	name := r.PathValue("name")
-	current, err := store.ReadMCPFile(s.state.Sources.Knowledge)
-	if err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "MCP configuration not found.")
-		return
-	}
-	updated, removed, rErr := store.RemoveMCPServer(current, name)
-	if rErr != nil || !removed {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "MCP server not found.")
-		return
-	}
-	rel := catalog.MCPFile
-	full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel))
-	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
-		Paths:   []string{rel},
-		Message: "Remove MCP server " + name + " in Mixtape",
-	}}, func() error {
-		return safefs.WriteAtomicPath(full, []byte(updated), 0o644)
-	}); cErr != nil {
-		hubapi.WriteChangeError(w, r, cErr)
+	if _, err := hubapi.DeleteMCPServer(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), r.PathValue("name")); err != nil {
+		var we *hubapi.WriteError
+		if errors.As(err, &we) {
+			s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
+			return
+		}
+		hubapi.WriteChangeError(w, r, err)
 		return
 	}
 	s.finishSave(w, r, "/mcp")
 }
 
 func (s *Server) handleMCPKeySet(w http.ResponseWriter, r *http.Request) {
-	form, sessKey, ok := s.requireOwnerForm(w, r)
+	form, sessKey, ok := s.readOwnerSecretForm(w, r)
 	if !ok {
 		return
 	}
+	defer form.clear()
 	if s.state.Gateway == nil || s.state.Gateway.Keystore() == nil {
 		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Keystore is unavailable.")
 		return
 	}
-	if !s.state.Writer.Auth.UseGrant(form.Get("grant"), sessKey, confirmSetKey) {
+	if !s.state.Writer.Auth.UseGrant(form.grant, sessKey, confirmSetKey) {
 		s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Confirm with a passkey to store an MCP key.")
 		return
 	}
-	name := strings.TrimSpace(form.Get("name"))
-	val := form.Get("value")
-	if !keystore.ValidName(name) || val == "" {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Provide a valid key name and secret value.")
-		return
-	}
-	existed := false
-	if existingNames, lErr := s.state.Gateway.Keystore().List(); lErr == nil {
-		existed = slices.Contains(existingNames, name)
-	}
-	sec := mcrypto.NewSecretBytes([]byte(val))
-	defer sec.Zero()
-	if err := s.state.Gateway.Keystore().Set(name, sec); err != nil {
+	name := strings.TrimSpace(form.name)
+	existed, err := hubapi.SetMCPSecret(s.state, name, form.value)
+	if err != nil {
+		var we *hubapi.WriteError
+		if errors.As(err, &we) {
+			s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
+			return
+		}
 		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.state.Gateway.KeyChanged(name)
-	s.state.UIEvents.Bump()
 	action := "set"
 	if existed {
 		action = "replaced"
@@ -2015,12 +1689,15 @@ func (s *Server) handleMCPKeyRemove(w http.ResponseWriter, r *http.Request) {
 		s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Confirm with a passkey to remove an MCP key.")
 		return
 	}
-	if _, err := s.state.Gateway.Keystore().Delete(name); err != nil {
+	if err := hubapi.DeleteMCPSecret(s.state, name); err != nil {
+		var we *hubapi.WriteError
+		if errors.As(err, &we) {
+			s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
+			return
+		}
 		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, err.Error())
 		return
 	}
-	s.state.Gateway.KeyChanged(name)
-	s.state.UIEvents.Bump()
 	target := "/mcp?key=removed&k=" + url.QueryEscape(name) + "#keys"
 	if wantsJSON(r.Header) {
 		writeJSON(w, http.StatusOK, hubapi.NewDone(target, false, nil))
@@ -2698,11 +2375,15 @@ func (s *Server) handleMCPProbe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
-	if s.state.Gateway == nil {
-		s.handleNotFound(w, r)
+	if _, err := s.probeMCPServer(r.Context(), name); err != nil {
+		var we *hubapi.WriteError
+		if errors.As(err, &we) && we.HTTPStatus() == http.StatusNotFound {
+			s.handleNotFound(w, r)
+			return
+		}
+		s.writeForbiddenOrJSON(w, r, hubapi.WriteErrorStatus(err), err.Error())
 		return
 	}
-	s.state.Gateway.ProbeServer(r.Context(), name)
 	if form.Get("back") == "mcp" {
 		http.Redirect(w, r, "/mcp#server-"+url.PathEscape(name), http.StatusSeeOther) // #nosec G710 -- path-only redirect with path-escaped server name
 		return
@@ -2752,74 +2433,17 @@ func (s *Server) handleMCPOAuthStart(w http.ResponseWriter, r *http.Request) {
 	if _, _, ok := s.requireOwnerForm(w, r); !ok {
 		return
 	}
-	if s.state.Gateway == nil || s.state.Gateway.OAuth == nil || s.state.Gateway.Keystore() == nil {
-		s.handleNotFound(w, r)
-		return
-	}
-	name := r.PathValue("name")
-	sv, ok := s.state.Gateway.Servers()[name]
-	if !ok || sv == nil {
-		s.handleNotFound(w, r)
-		return
-	}
-	if sv.Kind != gateway.ServerKindRemote || sv.Remote == nil || sv.Remote.OAuth == nil {
-		writePlain(w, http.StatusBadRequest, "This server isn't configured with auth = \"oauth2\".\n")
-		return
-	}
-	spec := sv.Remote.OAuth
-	discovered, dErr := gateway.DiscoverOAuth(r.Context(), s.state.Gateway.HTTPClient(), sv.Remote.URL, spec)
-	if dErr != nil {
-		writePlain(w, http.StatusBadRequest, dErr.Error()+"\n")
-		return
-	}
-	callbackPath := "/mcp/" + url.PathEscape(name) + "/oauth/callback"
-	origin := strings.TrimRight(s.state.Gateway.HubOrigin(), "/")
-	if origin == "" {
-		origin = strings.TrimRight(s.state.Writer.Origin, "/")
-	}
-	redirectURI := origin + callbackPath
-	clientID := spec.ClientID
-	if clientID == "" {
-		if discovered.RegistrationURL != "" {
-			regID, regErr := gateway.RegisterDynamicClient(r.Context(), s.state.Gateway.HTTPClient(), discovered.RegistrationURL, redirectURI)
-			if regErr != nil {
-				writePlain(w, http.StatusBadRequest, regErr.Error()+"\n")
-				return
-			}
-			clientID = regID
-		} else {
-			writePlain(w, http.StatusBadRequest, "Server does not advertise dynamic client registration; open Edit on this server to set its OAuth Client ID.\n")
+	res, err := s.startMCPOAuth(r.Context(), w, r.PathValue("name"))
+	if err != nil {
+		var we *hubapi.WriteError
+		if errors.As(err, &we) && we.HTTPStatus() == http.StatusNotFound {
+			s.handleNotFound(w, r)
 			return
 		}
-	}
-	verifier, challenge, pErr := gateway.PKCEPair()
-	if pErr != nil {
-		writePlain(w, http.StatusInternalServerError, "Could not start OAuth sign-in.\n")
+		writePlain(w, hubapi.WriteErrorStatus(err), err.Error()+"\n")
 		return
 	}
-	state := gateway.NewOAuthState()
-	authURL := gateway.BuildAuthorizeURL(discovered.AuthorizeURL, clientID, redirectURI, state, challenge, discovered.Scopes)
-	s.state.Gateway.OAuth.SavePending(gateway.PendingOAuth{
-		State:           state,
-		Server:          name,
-		TokenKey:        spec.TokenKey,
-		Verifier:        verifier,
-		TokenURL:        discovered.TokenURL,
-		ClientID:        clientID,
-		ClientSecretKey: spec.ClientSecretKey,
-		RedirectURI:     redirectURI,
-		ExpiresAt:       nowUnix() + gateway.OAuthStateTTLSecs,
-	})
-	http.SetCookie(w, &http.Cookie{ // #nosec G124 -- Secure is true on all non-loopback origins; HttpOnly and SameSite=Lax are always set
-		Name:     mcpOAuthStateCookie,
-		Value:    state,
-		Path:     callbackPath,
-		MaxAge:   int(gateway.OAuthStateTTLSecs),
-		HttpOnly: true,
-		Secure:   !webauth.IsLocalHTTPOrigin(s.state.Writer.Origin),
-		SameSite: http.SameSiteLaxMode,
-	})
-	http.Redirect(w, r, authURL, http.StatusSeeOther) // #nosec G710 -- authURL validated by gateway.DiscoverOAuth / CheckedURL
+	http.Redirect(w, r, res.AuthURL, http.StatusSeeOther) // #nosec G710 -- authURL validated by gateway.DiscoverOAuth / CheckedURL
 }
 
 func (s *Server) handleMCPOAuthCallback(w http.ResponseWriter, r *http.Request) {

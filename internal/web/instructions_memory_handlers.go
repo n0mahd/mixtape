@@ -33,26 +33,7 @@ import (
 // ---------------------------------------------------------------- Instructions
 
 func (s *Server) resolveInstructionPath(scopeStr, file string) (string, string, catalog.RepoKind, bool) {
-	if strings.Contains(file, "/") || strings.Contains(file, "\\") || strings.Contains(file, "..") || file == "" || strings.HasPrefix(file, ".") {
-		return "", "", nil, false
-	}
-	low := strings.ToLower(file)
-	if !strings.HasSuffix(low, ".md") && !strings.HasSuffix(low, ".mdc") {
-		return "", "", nil, false
-	}
-	if scopeStr == "global" {
-		return s.state.Sources.Knowledge, file, catalog.RepoKnowledge{}, true
-	}
-	slug, err := kernel.NewSlug(strings.TrimPrefix(scopeStr, "project:"))
-	if err != nil {
-		return "", "", nil, false
-	}
-	for _, p := range s.state.Sources.Projects {
-		if p.Name == slug {
-			return p.Root, file, catalog.RepoProject{Slug: slug}, true
-		}
-	}
-	return "", "", nil, false
+	return hubapi.ResolveInstructionPath(s.state, scopeStr, file)
 }
 
 func scopeURLKey(sc kernel.Scope) string {
@@ -452,12 +433,7 @@ func (s *Server) buildInstructionPlace(snap *hubapi.Snapshot, scopeStr, file, ba
 }
 
 func (s *Server) projectRootBySlug(slug string) string {
-	for _, p := range s.state.Sources.Projects {
-		if p.Name.String() == slug {
-			return p.Root
-		}
-	}
-	return ""
+	return hubapi.ProjectRootBySlug(s.state, slug)
 }
 
 func instructionUnreadFlag(place webviews.InstructionPlace) string {
@@ -491,15 +467,7 @@ func buildClaudeOption(snap *hubapi.Snapshot, num, back string) *webviews.Claude
 }
 
 func isLocalBridgeAgentsMD(projRoot, fileName string) bool {
-	if fileName != "AGENTS.md" || projRoot == "" {
-		return false
-	}
-	fi, err := os.Lstat(filepath.Join(projRoot, "AGENTS.md"))
-	if err != nil || fi.Mode()&os.ModeSymlink == 0 {
-		return false
-	}
-	target, err := os.Readlink(filepath.Join(projRoot, "AGENTS.md"))
-	return err == nil && target == "CLAUDE.md"
+	return hubapi.IsLocalBridgeAgentsMD(projRoot, fileName)
 }
 
 func (s *Server) handleInstructionsPage(w http.ResponseWriter, r *http.Request) {
@@ -1014,94 +982,47 @@ func (s *Server) handleSaveInstructionPage(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	file := r.PathValue("file")
-	root, rel, repoKind, valid := s.resolveInstructionPath(scopeStr, file)
-	if !valid {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Instruction file not found.")
-		return
-	}
 	text := form.Get("text")
 	base := form.Get("base")
 	href := fmt.Sprintf("/instructions/%s/%s", scopeStr, file)
-	full := filepath.Join(root, filepath.FromSlash(rel))
-	if curRaw, rErr := safefs.ReadBoundedRegular(full, 1024*1024); rErr == nil {
-		curHash, _, hErr := hubapi.FileSHA256Hash(root, rel)
-		ignoreErr(hErr)
-		if base != "" && curHash != "" && base != curHash {
-			frame := s.frameOrEmpty()
-			page := s.buildFramePage(r.Header, "/instructions", "Edit "+file, frame)
-			page.BackHref = href
-			syncOn := page.Sync != nil && page.Sync.On()
-			s.renderPageStatus(w, http.StatusConflict, "edit.html", webviews.EditPage{
-				Page:       page,
-				Shown:      s.shortenHome(full),
-				Base:       curHash,
-				Back:       href,
-				Text:       text,
-				Error:      "The file changed since you opened it. Your text is below; copy what you need and reload. Nothing changed.",
-				Note:       s.editorNoteForRepo(repoKind, syncOn),
-				SendOnSave: syncOn,
-				Preview:    true,
-			})
-			return
-		}
-		if text == string(curRaw) {
-			s.finishEditSave(w, r, href, "", repoKind)
-			return
-		}
-	}
-	if sErr := hubapi.NoSecret(file, text); sErr != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, sErr.Error())
-		return
-	}
-	commitMsg := fmt.Sprintf("Edit %s %s in Mixtape", scopeStr, file)
-	outcome, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-		Kind:    repoKind,
-		Root:    root,
-		Paths:   []string{rel},
-		Message: commitMsg,
-	}}, func() error {
-		return safefs.WriteAtomicPath(full, []byte(text), 0o644)
+	res, err := hubapi.SaveInstruction(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), hubapi.SaveInstructionRequest{
+		Scope:    scopeStr,
+		File:     file,
+		Text:     text,
+		BaseHash: base,
 	})
-	if cErr != nil {
-		hubapi.WriteChangeError(w, r, cErr)
+	if err != nil {
+		var we *hubapi.WriteError
+		if errors.As(err, &we) {
+			if we.Conflict && !wantsJSON(r.Header) {
+				frame := s.frameOrEmpty()
+				page := s.buildFramePage(r.Header, "/instructions", "Edit "+file, frame)
+				page.BackHref = href
+				syncOn := page.Sync != nil && page.Sync.On()
+				s.renderPageStatus(w, http.StatusConflict, "edit.html", webviews.EditPage{
+					Page:       page,
+					Shown:      s.shortenHome(res.Full),
+					Base:       we.CurrentHash,
+					Back:       href,
+					Text:       text,
+					Error:      we.Message,
+					Note:       s.editorNoteForRepo(res.RepoKind, syncOn),
+					SendOnSave: syncOn,
+					Preview:    true,
+				})
+				return
+			}
+			s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
+			return
+		}
+		hubapi.WriteChangeError(w, r, err)
 		return
 	}
-	s.finishEditSave(w, r, href, outcome.SHA, repoKind)
-}
-
-func ensureGitInfoExclude(repoRoot, pattern string) error {
-	excludePath := filepath.Join(repoRoot, ".git", "info", "exclude")
-	if err := os.MkdirAll(filepath.Dir(excludePath), 0o755); err != nil { // #nosec G301,G703 -- git info dir under registered project root
-		return err
+	if res.Unchanged {
+		s.finishEditSave(w, r, href, "", res.RepoKind)
+		return
 	}
-	cur, rErr := os.ReadFile(excludePath) // #nosec G304,G703 -- git info/exclude under registered project root
-	ignoreErr(rErr)
-	text := string(cur)
-	for _, line := range strings.Split(text, "\n") {
-		if strings.TrimSpace(line) == pattern {
-			return nil
-		}
-	}
-	if text != "" && !strings.HasSuffix(text, "\n") {
-		text += "\n"
-	}
-	text += pattern + "\n"
-	return safefs.WriteAtomicPath(excludePath, []byte(text), 0o644)
-}
-
-func appendInstructionSection(current, from, addition string) string {
-	own := strings.TrimSpace(addition)
-	if own == "" || strings.Contains(current, own) {
-		return current
-	}
-	joined := current
-	if joined != "" && !strings.HasSuffix(joined, "\n") {
-		joined += "\n"
-	}
-	if joined != "" {
-		joined += "\n"
-	}
-	return joined + fmt.Sprintf("<!-- mixtape: from %s -->\n\n%s\n", from, own)
+	s.finishEditSave(w, r, href, res.SHA, res.RepoKind)
 }
 
 func (s *Server) handleInstructionAgents(w http.ResponseWriter, r *http.Request) {
@@ -1127,81 +1048,26 @@ func (s *Server) handleInstructionAgents(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	wantOn := mode == "on" || mode == "1" || mode == "true"
-
-	if scopeStr == "global" {
-		stateWord := "off"
-		if wantOn {
-			stateWord = "on"
-		}
-		msg := fmt.Sprintf("Turn Global AGENTS.md %s for %s in Mixtape", stateWord, webviews.ShortHarnessName(target))
-		if _, cErr := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), msg, func(pl *catalog.Placements) error {
-			pl.Instructions.SetInstructionGlobalOff(target, !wantOn)
-			return nil
-		}); cErr != nil {
-			hubapi.WriteChangeError(w, r, cErr)
+	if _, err := hubapi.SetInstructionAgent(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), hubapi.InstructionAgentRequest{
+		Scope:      scopeStr,
+		File:       file,
+		Agent:      target,
+		AgentLabel: webviews.ShortHarnessName(target),
+		WantOn:     wantOn,
+	}); err != nil {
+		var we *hubapi.WriteError
+		if errors.As(err, &we) {
+			s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
 			return
 		}
-		s.finishSave(w, r, back)
-		return
-	}
-
-	projRoot := s.projectRootBySlug(scopeStr)
-	if file == "CLAUDE.md" && target != kernel.HarnessClaudeCode && projRoot != "" {
-		bridgePath := filepath.Join(projRoot, "AGENTS.md")
-		if wantOn {
-			if err := ensureGitInfoExclude(projRoot, "/AGENTS.md"); err != nil {
-				s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, err.Error())
-				return
-			}
-			if _, stErr := os.Lstat(bridgePath); stErr != nil {
-				if symErr := os.Symlink("CLAUDE.md", bridgePath); symErr != nil {
-					s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, symErr.Error())
-					return
-				}
-			}
-			msg := fmt.Sprintf("Bridge %s/CLAUDE.md for %s in Mixtape", scopeStr, webviews.ShortHarnessName(target))
-			if _, cErr := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), msg, func(pl *catalog.Placements) error {
-				pl.Instructions.SetProjectInstructionBridge(scopeStr, file, target, true)
-				return nil
-			}); cErr != nil {
-				hubapi.WriteChangeError(w, r, cErr)
-				return
-			}
-		} else {
-			if isLocalBridgeAgentsMD(projRoot, "AGENTS.md") {
-				ignoreErr(os.Remove(bridgePath))
-			}
-			msg := fmt.Sprintf("Turn %s/CLAUDE.md off for %s in Mixtape", scopeStr, webviews.ShortHarnessName(target))
-			if _, cErr := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), msg, func(pl *catalog.Placements) error {
-				pl.Instructions.SetProjectInstructionOff(scopeStr, file, target, true)
-				return nil
-			}); cErr != nil {
-				hubapi.WriteChangeError(w, r, cErr)
-				return
-			}
-		}
-		s.finishSave(w, r, back)
-		return
-	}
-
-	msg := fmt.Sprintf("Update %s/%s for %s in Mixtape", scopeStr, file, webviews.ShortHarnessName(target))
-	if _, cErr := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), msg, func(pl *catalog.Placements) error {
-		pl.Instructions.SetProjectInstructionOff(scopeStr, file, target, !wantOn)
-		return nil
-	}); cErr != nil {
-		hubapi.WriteChangeError(w, r, cErr)
+		hubapi.WriteChangeError(w, r, err)
 		return
 	}
 	s.finishSave(w, r, back)
 }
 
 func isKnownProjectInstructionFile(file string) bool {
-	switch file {
-	case "AGENTS.md", "CLAUDE.md", "CLAUDE.local.md":
-		return true
-	default:
-		return false
-	}
+	return hubapi.IsKnownProjectInstructionFile(file)
 }
 
 func (s *Server) handleInstructionConfirm(w http.ResponseWriter, r *http.Request) {
@@ -1438,281 +1304,32 @@ func (s *Server) handleInstructionAction(w http.ResponseWriter, r *http.Request)
 		s.refuseAgentScopeWrite(w, r)
 		return
 	}
-	file := r.PathValue("file")
-	action := r.PathValue("action")
-	if file == "" || strings.Contains(file, "/") || strings.Contains(file, "\\") || strings.Contains(file, "..") {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Instruction file not found.")
+	res, err := hubapi.RunInstructionAction(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), hubapi.InstructionActionRequest{
+		Scope:                 scopeStr,
+		File:                  r.PathValue("file"),
+		Action:                r.PathValue("action"),
+		Text:                  form.Get("text"),
+		EnableClaudeAlongside: isTruthyFormValue(form.Get("claude")),
+		ShortenPath:           s.shortenHome,
+	})
+	if err != nil {
+		var we *hubapi.WriteError
+		if errors.As(err, &we) {
+			s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
+			return
+		}
+		hubapi.WriteChangeError(w, r, err)
 		return
 	}
-	if scopeStr == "global" {
-		if action != "use-global" {
-			s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Instruction action not found.")
+	if res.LocalOnly {
+		if wantsJSON(r.Header) {
+			writeJSON(w, http.StatusOK, hubapi.NewDone(res.Redirect, false, nil))
 			return
 		}
-		snap, err := s.state.Snapshot()
-		if err != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Something went wrong.")
-			return
-		}
-		var found *store.OutsideInstruction
-		for i := range snap.Outside.Instructions {
-			if snap.Outside.Instructions[i].Kind.ID() == file {
-				found = &snap.Outside.Instructions[i]
-				break
-			}
-		}
-		if found == nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Agent file not found.")
-			return
-		}
-		ownRaw, rErr := safefs.ReadBoundedRegular(found.Path, 512*1024)
-		if rErr != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Agent file could not be read.")
-			return
-		}
-		ownText := strings.TrimSpace(string(ownRaw))
-		if sErr := hubapi.NoSecret(s.shortenHome(found.Path), ownText); sErr != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
-			return
-		}
-		globalPath := filepath.Join(s.state.Sources.Knowledge, "AGENTS.md")
-		curRaw, cErr := safefs.ReadBoundedRegular(globalPath, 1024*1024)
-		ignoreErr(cErr)
-		curText := string(curRaw)
-		joined := curText
-		if ownText != "" && !strings.Contains(curText, ownText) {
-			if joined != "" && !strings.HasSuffix(joined, "\n") {
-				joined += "\n"
-			}
-			if joined != "" {
-				joined += "\n"
-			}
-			joined += fmt.Sprintf("<!-- mixtape: from %s -->\n\n%s\n", s.shortenHome(found.Path), ownText)
-		}
-		if joined != curText {
-			if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-				Kind:    catalog.RepoKnowledge{},
-				Root:    s.state.Sources.Knowledge,
-				Paths:   []string{"AGENTS.md"},
-				Message: fmt.Sprintf("Add %s's instructions to Global", s.shortenHome(found.Path)),
-			}}, func() error {
-				return safefs.WriteAtomicPath(globalPath, []byte(joined), 0o644)
-			}); cErr != nil {
-				hubapi.WriteChangeError(w, r, cErr)
-				return
-			}
-		}
-		s.finishSave(w, r, "/instructions/global/AGENTS.md")
+		http.Redirect(w, r, res.Redirect, http.StatusSeeOther) // #nosec G710 -- internal relative route
 		return
 	}
-
-	projRoot := s.projectRootBySlug(scopeStr)
-	if projRoot == "" || !isKnownProjectInstructionFile(file) {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Instruction file not found.")
-		return
-	}
-	projSlug, sErr := kernel.NewSlug(scopeStr)
-	if sErr != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Project not found.")
-		return
-	}
-	repoKind := catalog.RepoProject{Slug: projSlug}
-	switch action {
-	case "to-agents":
-		if file != "CLAUDE.md" {
-			s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Instruction file not found.")
-			return
-		}
-		claudePath := filepath.Join(projRoot, "CLAUDE.md")
-		agentsPath := filepath.Join(projRoot, "AGENTS.md")
-		claudeRaw, rErr := safefs.ReadBoundedRegular(claudePath, 1024*1024)
-		if rErr != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "CLAUDE.md not found.")
-			return
-		}
-		if sErr := hubapi.NoSecret("CLAUDE.md", string(claudeRaw)); sErr != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
-			return
-		}
-		agentsIsBridge := isLocalBridgeAgentsMD(projRoot, "AGENTS.md")
-		hasRealAgents := false
-		var curAgents []byte
-		if !agentsIsBridge {
-			if raw, aErr := safefs.ReadBoundedRegular(agentsPath, 1024*1024); aErr == nil {
-				hasRealAgents = true
-				curAgents = raw
-			}
-		}
-		var finalAgents string
-		var msg string
-		if hasRealAgents {
-			finalAgents = appendInstructionSection(string(curAgents), "CLAUDE.md", string(claudeRaw))
-			msg = "Merge CLAUDE.md into AGENTS.md in Mixtape"
-		} else {
-			finalAgents = string(claudeRaw)
-			msg = "Rename CLAUDE.md to AGENTS.md in Mixtape"
-		}
-		if sErr := hubapi.NoSecret("AGENTS.md", finalAgents); sErr != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
-			return
-		}
-		if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-			Kind:    repoKind,
-			Root:    projRoot,
-			Paths:   []string{"AGENTS.md", "CLAUDE.md"},
-			Message: msg,
-		}}, func() error {
-			if agentsIsBridge {
-				ignoreErr(os.Remove(agentsPath))
-			}
-			if wErr := safefs.WriteAtomicPath(agentsPath, []byte(finalAgents), 0o644); wErr != nil {
-				return wErr
-			}
-			return os.Remove(claudePath) // #nosec G703 -- validated project root
-		}); cErr != nil {
-			hubapi.WriteChangeError(w, r, cErr)
-			return
-		}
-		if isTruthyFormValue(form.Get("claude")) {
-			if _, pErr := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), "Let Claude Code read AGENTS.md beside CLAUDE.md", func(pl *catalog.Placements) error {
-				v := catalog.ClaudeAgentsMdAlongside
-				pl.Instructions.ClaudeReadsAgentsMd = &v
-				return nil
-			}); pErr != nil {
-				hubapi.WriteChangeError(w, r, pErr)
-				return
-			}
-		}
-		s.finishSave(w, r, fmt.Sprintf("/instructions/%s/AGENTS.md", scopeStr))
-		return
-	case "to-global":
-		srcPath := filepath.Join(projRoot, file)
-		srcRaw, rErr := safefs.ReadBoundedRegular(srcPath, 1024*1024)
-		if rErr != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusNotFound, file+" not found.")
-			return
-		}
-		if sErr := hubapi.NoSecret(file, string(srcRaw)); sErr != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
-			return
-		}
-		globalPath := filepath.Join(s.state.Sources.Knowledge, "AGENTS.md")
-		curGlobal, cgErr := safefs.ReadBoundedRegular(globalPath, 1024*1024)
-		ignoreErr(cgErr)
-		from := scopeStr + "/" + file
-		joined := appendInstructionSection(string(curGlobal), from, string(srcRaw))
-		if sErr := hubapi.NoSecret("AGENTS.md", joined); sErr != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
-			return
-		}
-		// 1. Commit Global FIRST so nothing is lost on failure.
-		if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-			Kind:    catalog.RepoKnowledge{},
-			Root:    s.state.Sources.Knowledge,
-			Paths:   []string{"AGENTS.md"},
-			Message: fmt.Sprintf("Add %s to Global", from),
-		}}, func() error {
-			return safefs.WriteAtomicPath(globalPath, []byte(joined), 0o644)
-		}); cErr != nil {
-			hubapi.WriteChangeError(w, r, cErr)
-			return
-		}
-		// 2. Delete from project (commit unless CLAUDE.local.md).
-		if file == "CLAUDE.local.md" {
-			ignoreErr(os.Remove(srcPath))
-		} else {
-			if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-				Kind:    repoKind,
-				Root:    projRoot,
-				Paths:   []string{file},
-				Message: fmt.Sprintf("Move %s to Global in Mixtape", file),
-			}}, func() error {
-				return os.Remove(srcPath) // #nosec G703 -- validated file under project root
-			}); cErr != nil {
-				hubapi.WriteChangeError(w, r, cErr)
-				return
-			}
-		}
-		s.finishSave(w, r, "/instructions/global/AGENTS.md")
-		return
-	case "from-global":
-		if file != "AGENTS.md" {
-			s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Instruction file not found.")
-			return
-		}
-		globalRaw, rErr := safefs.ReadBoundedRegular(filepath.Join(s.state.Sources.Knowledge, "AGENTS.md"), 1024*1024)
-		if rErr != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Global AGENTS.md not found.")
-			return
-		}
-		if sErr := hubapi.NoSecret("AGENTS.md", string(globalRaw)); sErr != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
-			return
-		}
-		agentsPath := filepath.Join(projRoot, "AGENTS.md")
-		curAgents, caErr := safefs.ReadBoundedRegular(agentsPath, 1024*1024)
-		ignoreErr(caErr)
-		joined := appendInstructionSection(string(curAgents), "Global AGENTS.md", string(globalRaw))
-		if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-			Kind:    repoKind,
-			Root:    projRoot,
-			Paths:   []string{"AGENTS.md"},
-			Message: "Copy Global's instructions into AGENTS.md in Mixtape",
-		}}, func() error {
-			return safefs.WriteAtomicPath(agentsPath, []byte(joined), 0o644)
-		}); cErr != nil {
-			hubapi.WriteChangeError(w, r, cErr)
-			return
-		}
-		s.finishSave(w, r, fmt.Sprintf("/instructions/%s/AGENTS.md", scopeStr))
-		return
-	case "create":
-		text := form.Get("text")
-		if sErr := hubapi.NoSecret(file, text); sErr != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
-			return
-		}
-		dstPath := filepath.Join(projRoot, file)
-		if _, stErr := os.Lstat(dstPath); stErr == nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusConflict, fmt.Sprintf("%s already has %s.", scopeStr, file))
-			return
-		}
-		if file == "CLAUDE.local.md" {
-			if exErr := ensureGitInfoExclude(projRoot, "/CLAUDE.local.md"); exErr != nil {
-				s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, exErr.Error())
-				return
-			}
-			if wErr := safefs.WriteAtomicPath(dstPath, []byte(text), 0o644); wErr != nil {
-				s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, wErr.Error())
-				return
-			}
-			s.state.Invalidate()
-			s.state.UIEvents.Bump()
-			target := fmt.Sprintf("/instructions/%s/%s?local=1", scopeStr, file)
-			if wantsJSON(r.Header) {
-				writeJSON(w, http.StatusOK, hubapi.NewDone(target, false, nil))
-				return
-			}
-			http.Redirect(w, r, target, http.StatusSeeOther) // #nosec G710 -- internal relative route
-			return
-		}
-		if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-			Kind:    repoKind,
-			Root:    projRoot,
-			Paths:   []string{file},
-			Message: fmt.Sprintf("Create %s in Mixtape", file),
-		}}, func() error {
-			return safefs.WriteAtomicPath(dstPath, []byte(text), 0o644)
-		}); cErr != nil {
-			hubapi.WriteChangeError(w, r, cErr)
-			return
-		}
-		s.finishSave(w, r, fmt.Sprintf("/instructions/%s/%s", scopeStr, file))
-		return
-	default:
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Instruction action not found.")
-		return
-	}
+	s.finishSave(w, r, res.Redirect)
 }
 
 func (s *Server) handleClaudeAgentsMD(w http.ResponseWriter, r *http.Request) {
@@ -1728,23 +1345,7 @@ func (s *Server) handleClaudeAgentsMD(w http.ResponseWriter, r *http.Request) {
 	if raw == "" {
 		raw = strings.TrimSpace(form.Get("mode"))
 	}
-	val, valid := catalog.ParseClaudeAgentsMd(raw)
-	if !valid {
-		switch raw {
-		case "always", "on":
-			val = catalog.ClaudeAgentsMdAlongside
-		case "off":
-			val = catalog.ClaudeAgentsMdNever
-		default:
-			val = catalog.ClaudeAgentsMdWhenNoClaudeMd
-		}
-	}
-	msg := "Claude Code reads AGENTS.md: " + val.ID()
-	if _, err := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), msg, func(pl *catalog.Placements) error {
-		v := val
-		pl.Instructions.ClaudeReadsAgentsMd = &v
-		return nil
-	}); err != nil {
+	if _, _, err := hubapi.SetClaudeAgentsMD(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), raw); err != nil {
 		hubapi.WriteChangeError(w, r, err)
 		return
 	}
@@ -2800,26 +2401,8 @@ func (s *Server) handleMemoryDetail(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) resolveMemoryRelPath(name string) (string, string, bool) {
-	if strings.Contains(name, "..") || strings.Contains(name, "/") || strings.Contains(name, "\\") || name == "" {
-		return "", "", false
-	}
-	if cat, err := s.state.Catalog(); err == nil && cat != nil {
-		for _, n := range cat.Memory {
-			if n.Name == name && n.File != "" {
-				rel := filepath.ToSlash(filepath.Clean(n.File))
-				if !strings.HasPrefix(rel, "..") && !strings.HasPrefix(rel, "/") {
-					return rel, filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel)), true
-				}
-			}
-		}
-	}
-	rel := "memory/" + name + ".md"
-	full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel))
-	if _, err := os.Stat(full); err == nil { // #nosec G703 -- name validated under Knowledge/memory
-		return rel, full, true
-	}
-	return "", "", false
+func (s *Server) resolveMemoryRelPath(name, scopeParam string) (string, string, bool) {
+	return hubapi.ResolveStoreMemoryRelPath(s.state, name, scopeParam)
 }
 
 func (s *Server) handleEditMemoryPage(w http.ResponseWriter, r *http.Request) {
@@ -2827,16 +2410,17 @@ func (s *Server) handleEditMemoryPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
-	if strings.HasPrefix(name, "agent:") || strings.HasPrefix(strings.TrimSpace(r.URL.Query().Get("scope")), "agent:") {
+	scopeParam := strings.TrimSpace(r.URL.Query().Get("scope"))
+	if strings.HasPrefix(name, "agent:") || strings.HasPrefix(scopeParam, "agent:") {
 		s.refuseAgentScopeWrite(w, r)
 		return
 	}
-	rel, full, ok := s.resolveMemoryRelPath(name)
+	rel, full, ok := s.resolveMemoryRelPath(name, scopeParam)
 	if !ok {
 		s.handleNotFound(w, r)
 		return
 	}
-	raw, err := safefs.ReadBoundedRegular(full, 1024*1024)
+	raw, err := safefs.ReadBoundedRegularUnder(s.state.Sources.Knowledge, full, 1024*1024)
 	if err != nil {
 		s.handleNotFound(w, r)
 		return
@@ -2866,61 +2450,55 @@ func (s *Server) handleSaveMemoryPage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
-	if strings.HasPrefix(name, "agent:") || strings.HasPrefix(strings.TrimSpace(form.Get("scope")), "agent:") || strings.HasPrefix(strings.TrimSpace(r.URL.Query().Get("scope")), "agent:") {
-		s.refuseAgentScopeWrite(w, r)
-		return
+	scopeParam := strings.TrimSpace(form.Get("scope"))
+	if scopeParam == "" {
+		scopeParam = strings.TrimSpace(r.URL.Query().Get("scope"))
 	}
-	rel, full, okRel := s.resolveMemoryRelPath(name)
-	if !okRel {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Memory note not found.")
+	if strings.HasPrefix(name, "agent:") || strings.HasPrefix(scopeParam, "agent:") {
+		s.refuseAgentScopeWrite(w, r)
 		return
 	}
 	text := form.Get("text")
 	base := form.Get("base")
 	href := "/memory/" + name
-	if curRaw, rErr := safefs.ReadBoundedRegular(full, 1024*1024); rErr == nil {
-		curHash, _, hErr := hubapi.FileSHA256Hash(s.state.Sources.Knowledge, rel)
-		ignoreErr(hErr)
-		if base != "" && curHash != "" && base != curHash {
-			frame := s.frameOrEmpty()
-			page := s.buildFramePage(r.Header, "/memory", "Edit "+name, frame)
-			page.BackHref = href
-			syncOn := page.Sync != nil && page.Sync.On()
-			s.renderPageStatus(w, http.StatusConflict, "edit.html", webviews.EditPage{
-				Page:       page,
-				Shown:      s.shortenHome(full),
-				Base:       curHash,
-				Back:       href,
-				Text:       text,
-				Error:      "The file changed since you opened it. Your text is below; copy what you need and reload. Nothing changed.",
-				Note:       s.editorNoteForRepo(catalog.RepoKnowledge{}, syncOn),
-				SendOnSave: syncOn,
-				Preview:    true,
-			})
-			return
-		}
-		if text == string(curRaw) {
-			s.finishEditSave(w, r, href, "", catalog.RepoKnowledge{})
-			return
-		}
-	}
-	if sErr := hubapi.NoSecret(name+".md", text); sErr != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, sErr.Error())
-		return
-	}
-	outcome, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
-		Paths:   []string{rel},
-		Message: "Edit memory " + name + " in Mixtape",
-	}}, func() error {
-		return safefs.WriteAtomicPath(full, []byte(text), 0o644)
+	res, err := hubapi.SaveMemory(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), hubapi.SaveMemoryRequest{
+		Name:     name,
+		Scope:    scopeParam,
+		Text:     text,
+		BaseHash: base,
 	})
-	if cErr != nil {
-		hubapi.WriteChangeError(w, r, cErr)
+	if err != nil {
+		var we *hubapi.WriteError
+		if errors.As(err, &we) {
+			if we.Conflict && !wantsJSON(r.Header) {
+				frame := s.frameOrEmpty()
+				page := s.buildFramePage(r.Header, "/memory", "Edit "+name, frame)
+				page.BackHref = href
+				syncOn := page.Sync != nil && page.Sync.On()
+				s.renderPageStatus(w, http.StatusConflict, "edit.html", webviews.EditPage{
+					Page:       page,
+					Shown:      s.shortenHome(res.Full),
+					Base:       we.CurrentHash,
+					Back:       href,
+					Text:       text,
+					Error:      we.Message,
+					Note:       s.editorNoteForRepo(catalog.RepoKnowledge{}, syncOn),
+					SendOnSave: syncOn,
+					Preview:    true,
+				})
+				return
+			}
+			s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
+			return
+		}
+		hubapi.WriteChangeError(w, r, err)
 		return
 	}
-	s.finishEditSave(w, r, href, outcome.SHA, catalog.RepoKnowledge{})
+	if res.Unchanged {
+		s.finishEditSave(w, r, href, "", catalog.RepoKnowledge{})
+		return
+	}
+	s.finishEditSave(w, r, href, res.SHA, catalog.RepoKnowledge{})
 }
 
 func (s *Server) handleMemoryDuplicate(w http.ResponseWriter, r *http.Request) {
@@ -2929,62 +2507,29 @@ func (s *Server) handleMemoryDuplicate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
-	if strings.HasPrefix(name, "agent:") || strings.HasPrefix(strings.TrimSpace(form.Get("scope")), "agent:") || strings.HasPrefix(strings.TrimSpace(r.URL.Query().Get("scope")), "agent:") {
+	scopeParam := strings.TrimSpace(form.Get("scope"))
+	if scopeParam == "" {
+		scopeParam = strings.TrimSpace(r.URL.Query().Get("scope"))
+	}
+	if strings.HasPrefix(name, "agent:") || strings.HasPrefix(scopeParam, "agent:") {
 		s.refuseAgentScopeWrite(w, r)
 		return
 	}
-	rel, src, okRel := s.resolveMemoryRelPath(name)
-	if !okRel {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Memory note not found.")
-		return
-	}
-	raw, err := safefs.ReadBoundedRegular(src, 1024*1024)
+	res, err := hubapi.DuplicateMemory(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), hubapi.DuplicateMemoryRequest{
+		Name:    name,
+		Scope:   scopeParam,
+		NewName: form.Get("new_name"),
+	})
 	if err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Memory note not found.")
-		return
-	}
-	dstName := strings.TrimSpace(form.Get("new_name"))
-	if dstName == "" {
-		dstName = name + "-copy"
-	}
-	if _, sErr := kernel.NewSlug(dstName); sErr != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Memory note name must be a lowercase slug.")
-		return
-	}
-	dstDir := filepath.ToSlash(filepath.Dir(filepath.FromSlash(rel)))
-	dstRel := dstDir + "/" + dstName + ".md"
-	dst := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(dstRel))
-	if _, statErr := os.Stat(dst); statErr == nil { // #nosec G703 -- dstName validated as slug under Knowledge/memory
-		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "A memory note with that name already exists.")
-		return
-	}
-	body := string(raw)
-	if strings.HasPrefix(body, "---\n") {
-		if endIdx := strings.Index(body[4:], "\n---"); endIdx >= 0 {
-			fm := body[4 : 4+endIdx]
-			rest := body[4+endIdx:]
-			lines := strings.Split(fm, "\n")
-			for i, l := range lines {
-				if strings.HasPrefix(strings.TrimSpace(l), "name:") {
-					lines[i] = "name: " + dstName
-					break
-				}
-			}
-			body = "---\n" + strings.Join(lines, "\n") + rest
+		var we *hubapi.WriteError
+		if errors.As(err, &we) {
+			s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
+			return
 		}
-	}
-	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
-		Paths:   []string{dstRel},
-		Message: fmt.Sprintf("Duplicate memory %s as %s in Mixtape", name, dstName),
-	}}, func() error {
-		return safefs.WriteAtomicPath(dst, []byte(body), 0o644)
-	}); cErr != nil {
-		hubapi.WriteChangeError(w, r, cErr)
+		hubapi.WriteChangeError(w, r, err)
 		return
 	}
-	s.finishSave(w, r, "/memory/"+dstName)
+	s.finishSave(w, r, "/memory/"+res.Name)
 }
 
 func (s *Server) handleMemoryDelete(w http.ResponseWriter, r *http.Request) {
@@ -2993,24 +2538,24 @@ func (s *Server) handleMemoryDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := r.PathValue("name")
-	if strings.HasPrefix(name, "agent:") || strings.HasPrefix(strings.TrimSpace(form.Get("scope")), "agent:") || strings.HasPrefix(strings.TrimSpace(r.URL.Query().Get("scope")), "agent:") {
+	scopeParam := strings.TrimSpace(form.Get("scope"))
+	if scopeParam == "" {
+		scopeParam = strings.TrimSpace(r.URL.Query().Get("scope"))
+	}
+	if strings.HasPrefix(name, "agent:") || strings.HasPrefix(scopeParam, "agent:") {
 		s.refuseAgentScopeWrite(w, r)
 		return
 	}
-	rel, full, okRel := s.resolveMemoryRelPath(name)
-	if !okRel {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Memory note not found.")
-		return
-	}
-	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
-		Paths:   []string{rel},
-		Message: "Delete memory " + name + " in Mixtape",
-	}}, func() error {
-		return os.Remove(full) // #nosec G703 -- rel validated under Knowledge
-	}); cErr != nil {
-		hubapi.WriteChangeError(w, r, cErr)
+	if _, err := hubapi.DeleteMemory(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), hubapi.DeleteMemoryRequest{
+		Name:  name,
+		Scope: scopeParam,
+	}); err != nil {
+		var we *hubapi.WriteError
+		if errors.As(err, &we) {
+			s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
+			return
+		}
+		hubapi.WriteChangeError(w, r, err)
 		return
 	}
 	s.finishSave(w, r, "/memory")
@@ -3109,8 +2654,6 @@ func (s *Server) handleMemoryBulk(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	var rels []string
-	var fulls []string
-	var names []string
 	seen := make(map[string]struct{})
 	for _, rawF := range files {
 		rel := filepath.ToSlash(filepath.Clean(strings.TrimSpace(rawF)))
@@ -3121,13 +2664,11 @@ func (s *Server) handleMemoryBulk(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel))
-		if _, statErr := os.Stat(full); statErr != nil { // #nosec G703 -- rel validated under Knowledge/memory
+		if _, statErr := os.Lstat(full); statErr != nil { // #nosec G703 -- rel validated under Knowledge/memory
 			continue
 		}
 		seen[rel] = struct{}{}
 		rels = append(rels, rel)
-		fulls = append(fulls, full)
-		names = append(names, strings.TrimSuffix(filepath.Base(rel), filepath.Ext(rel)))
 	}
 	if len(rels) == 0 {
 		if wantsJSON(r.Header) {
@@ -3151,23 +2692,12 @@ func (s *Server) handleMemoryBulk(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, confirmURL, http.StatusSeeOther) // #nosec G710 -- internal relative route with url.Values encoding
 		return
 	}
-	msg := fmt.Sprintf("Delete %d memory notes in Mixtape", len(rels))
-	if len(rels) == 1 && len(names) == 1 {
-		msg = "Delete memory " + names[0] + " in Mixtape"
-	}
-	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
-		Paths:   rels,
-		Message: msg,
-	}}, func() error {
-		for _, full := range fulls {
-			if err := os.Remove(full); err != nil && !os.IsNotExist(err) { // #nosec G703 -- rel validated under Knowledge/memory
-				return err
-			}
+	if _, cErr := hubapi.BulkDeleteMemory(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), rels); cErr != nil {
+		var we *hubapi.WriteError
+		if errors.As(cErr, &we) {
+			s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
+			return
 		}
-		return nil
-	}); cErr != nil {
 		hubapi.WriteChangeError(w, r, cErr)
 		return
 	}
@@ -4353,6 +3883,7 @@ func (s *Server) handleProposalDecline(w http.ResponseWriter, r *http.Request) {
 		hubapi.WriteChangeError(w, r, err)
 		return
 	}
+	s.state.Invalidate()
 	back := webauth.SafeNext(form.Get("back"))
 	if back == "" || back == "/" {
 		back = "/proposals"

@@ -758,7 +758,8 @@ func TestUIActionCreateInstructionMemoryAndArtifactsEnable(t *testing.T) {
 	}
 	env.state.Writer.Auth.MarkVerified(sessKey)
 
-	// create_instruction: secret rejected (409), invalid file rejected (400), valid AGENTS.md succeeds (200).
+	// create_instruction: secret rejected (409), invalid file rejected (400),
+	// existing AGENTS.md refused without clobber (409), new file succeeds (200).
 	secCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action",
 		`{"action":"create_instruction","payload":{"scope":"global","file":"AGENTS.md","body":"token: ghp_1234567890abcdef1234567890abcdef1234\n"}}`,
 		true, true)
@@ -771,6 +772,26 @@ func TestUIActionCreateInstructionMemoryAndArtifactsEnable(t *testing.T) {
 	if badFileCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 on invalid instruction file, got %d", badFileCode)
 	}
+	dupInstCode, _, dupInstRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"create_instruction","payload":{"scope":"global","file":"AGENTS.md","body":"# Clobber Attempt\n"}}`,
+		true, true)
+	if dupInstCode != http.StatusConflict {
+		t.Fatalf("expected 409 refusing clobber of existing AGENTS.md, got %d: %s", dupInstCode, dupInstRaw)
+	}
+	if err := os.Remove(filepath.Join(env.state.Sources.Knowledge, "AGENTS.md")); err != nil {
+		t.Fatalf("remove seeded AGENTS.md: %v", err)
+	}
+	kRepo, kErr := git.Open(env.state.Sources.Knowledge)
+	if kErr != nil {
+		t.Fatalf("git.Open knowledge: %v", kErr)
+	}
+	if _, cmErr := kRepo.CommitPaths([]string{"AGENTS.md"}, "Remove seeded AGENTS.md", ""); cmErr != nil {
+		t.Fatalf("commit AGENTS.md removal: %v", cmErr)
+	}
+	if cErr := kRepo.Close(); cErr != nil {
+		t.Fatalf("close knowledge repo: %v", cErr)
+	}
+	env.state.Invalidate()
 	okInstCode, _, okInstRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
 		`{"action":"create_instruction","payload":{"scope":"global","file":"AGENTS.md","body":"# Global Rules\n"}}`,
 		true, true)
@@ -1780,27 +1801,76 @@ func TestREV303BlockersAndNits(t *testing.T) {
 	}
 
 	// Nit #2: nil guards on Writer.Signer, Writer.Tokens, Writer.OAuth.
-	origSigner, origTokens, origOAuth := env.state.Writer.Signer, env.state.Writer.Tokens, env.state.Writer.OAuth
-	env.state.Writer.Signer = nil
-	if nilCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action", `{"action":"passkey_remove","target":"pk-1"}`, true, true); nilCode != http.StatusNotFound {
+	// Use an isolated State/Writer copy so we never mutate env.state.Writer concurrently
+	// with background NudgeSync goroutines spawned by earlier test requests.
+	nilWriter := &hubapi.Writer{
+		Auth:     env.state.Writer.Auth,
+		Origin:   env.state.Writer.Origin,
+		StateDir: env.state.Writer.StateDir,
+		Machines: env.state.Writer.Machines,
+	}
+	nilState := hubapi.NewState(env.state.Sources, env.state.HubName, nil, nilWriter)
+	defer nilState.Close()
+	nilSrv := web.NewServer(nilState, hubapi.PasskeyOnlyAccess())
+	doNilUIAction := func(body string) int {
+		r := httptest.NewRequestWithContext(context.Background(), http.MethodPost, env.origin+"/api/ui/action", strings.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Accept", "application/json")
+		r.Header.Set("Cookie", env.cookie)
+		r.Header.Set("X-Mixtape-CSRF", env.csrf)
+		r.Header.Set("Origin", env.origin)
+		rec := httptest.NewRecorder()
+		nilSrv.Handler().ServeHTTP(rec, r)
+		return rec.Code
+	}
+	if nilCode := doNilUIAction(`{"action":"passkey_remove","target":"pk-1"}`); nilCode != http.StatusNotFound {
 		t.Fatalf("expected 404 when Signer is nil, got %d", nilCode)
 	}
-	env.state.Writer.Signer = origSigner
-
-	env.state.Writer.Tokens = nil
-	if nilCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action", `{"action":"cli_token_create","payload":{"name":"ci"}}`, true, true); nilCode != http.StatusNotFound {
+	if nilCode := doNilUIAction(`{"action":"cli_token_create","payload":{"name":"ci"}}`); nilCode != http.StatusNotFound {
 		t.Fatalf("expected 404 on cli_token_create when Tokens is nil, got %d", nilCode)
 	}
-	if nilCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action", `{"action":"cli_token_revoke","target":"tok-1"}`, true, true); nilCode != http.StatusNotFound {
+	if nilCode := doNilUIAction(`{"action":"cli_token_revoke","target":"tok-1"}`); nilCode != http.StatusNotFound {
 		t.Fatalf("expected 404 on cli_token_revoke when Tokens is nil, got %d", nilCode)
 	}
-	env.state.Writer.Tokens = origTokens
-
-	env.state.Writer.OAuth = nil
-	if nilCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action", `{"action":"connected_app_revoke","target":"app-1"}`, true, true); nilCode != http.StatusNotFound {
+	if nilCode := doNilUIAction(`{"action":"connected_app_revoke","target":"app-1"}`); nilCode != http.StatusNotFound {
 		t.Fatalf("expected 404 on connected_app_revoke when OAuth is nil, got %d", nilCode)
 	}
-	env.state.Writer.OAuth = origOAuth
+
+	// Nit #8 (REV-309): uiSaveMCP parses oauth_scopes cleanly for both string and JSON string-array payloads.
+	findOAuthScopes := func(mcpText, name string) []string {
+		for _, sv := range store.ParseMCP(mcpText).Gateway {
+			if sv.Name.String() == name {
+				if rem, ok := sv.Kind.(catalog.GatewayRemote); ok && rem.OAuth != nil {
+					return rem.OAuth.Scopes
+				}
+			}
+		}
+		return nil
+	}
+	if scCode, _, scRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"save_mcp","payload":{"name":"oauth-scopes-test","kind":"remote","url":"https://mcp.example.test/mcp","auth_mode":"oauth2","oauth_token_key":"oauth.scopes_test","oauth_scopes":["read","write"]}}`, true, true); scCode != http.StatusOK {
+		t.Fatalf("save_mcp oauth_scopes array failed: %d %s", scCode, scRaw)
+	}
+	mcpAfterArr, mErr := store.ReadMCPFile(env.state.Sources.Knowledge)
+	if mErr != nil {
+		t.Fatalf("ReadMCPFile after array scopes: %v", mErr)
+	}
+	arrScopes := findOAuthScopes(mcpAfterArr, "oauth-scopes-test")
+	if len(arrScopes) != 2 || arrScopes[0] != "read" || arrScopes[1] != "write" {
+		t.Fatalf("expected oauth_scopes [read write] from JSON array, got %#v (mcp.toml:\n%s)", arrScopes, mcpAfterArr)
+	}
+	if scCode, _, scRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"save_mcp","target":"oauth-scopes-test","payload":{"name":"oauth-scopes-test","old":"oauth-scopes-test","kind":"remote","url":"https://mcp.example.test/mcp","auth_mode":"oauth2","oauth_token_key":"oauth.scopes_test","oauth_scopes":"read, admin write"}}`, true, true); scCode != http.StatusOK {
+		t.Fatalf("save_mcp oauth_scopes string failed: %d %s", scCode, scRaw)
+	}
+	mcpAfterStr, mErr := store.ReadMCPFile(env.state.Sources.Knowledge)
+	if mErr != nil {
+		t.Fatalf("ReadMCPFile after string scopes: %v", mErr)
+	}
+	strScopes := findOAuthScopes(mcpAfterStr, "oauth-scopes-test")
+	if len(strScopes) != 3 || strScopes[0] != "read" || strScopes[1] != "admin" || strScopes[2] != "write" {
+		t.Fatalf("expected oauth_scopes [read admin write] from string, got %#v (mcp.toml:\n%s)", strScopes, mcpAfterStr)
+	}
 
 	// Nit #4: uiArtifactsPublicSave returns 400 when caller sends a different bind/public_url while locked in hub.toml.
 	lockedBindSrv := web.NewServer(env.state, hubapi.PasskeyOnlyAccess(),

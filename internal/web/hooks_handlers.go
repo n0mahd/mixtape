@@ -1261,10 +1261,7 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 
 	var ev catalog.HookEvent
 	var customEvents []catalog.HookEvent
-	var matcherPtr *string
 	matcherRaw := strings.TrimSpace(get("matcher"))
-	matcherErr := false
-
 	if hookMode == catalog.HookModeCustom {
 		ev = catalog.HookPreToolUse
 		if parsedStd, okStd := catalog.ParseHookEvent(get("event")); okStd == nil {
@@ -1282,32 +1279,12 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 				customEvents = append(customEvents, parsedEv)
 			}
 		}
-		hasToolEvent := false
-		for _, ce := range customEvents {
-			if ce.TakesMatcher() {
-				hasToolEvent = true
-				break
-			}
-		}
-		if matcherRaw != "" {
-			if !hasToolEvent {
-				matcherErr = true
-				problems = append(problems, "A matcher only applies when a custom hook includes a tool event (before or after a tool runs).")
-			} else {
-				m := matcherRaw
-				matcherPtr = &m
-			}
-		}
 	} else {
 		var evErr error
 		ev, evErr = catalog.ParseHookEvent(get("event"))
 		if evErr != nil {
 			ev = catalog.HookPreToolUse
 			problems = append(problems, "Pick when the hook runs.")
-		}
-		if matcherRaw != "" && ev.TakesMatcher() {
-			m := matcherRaw
-			matcherPtr = &m
 		}
 	}
 
@@ -1376,7 +1353,6 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 	fields := store.HookFields{
 		Description: strings.TrimSpace(get("description")),
 		Mode:        hookMode,
-		Matcher:     matcherPtr,
 		Timeout:     timeoutPtr,
 		Harnesses:   chosenHarnesses,
 		Machines:    carriedMachines,
@@ -1389,64 +1365,25 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 	} else {
 		fields.Event = ev
 	}
-	manifestText, mErr := store.HookManifestText(fields)
-	script := strings.ReplaceAll(get("script"), "\r\n", "\n")
-	capitalizeFirst := func(str string) string {
-		if str == "" {
-			return str
-		}
-		return strings.ToUpper(str[:1]) + str[1:]
-	}
-	if isNew && slug.String() == "" {
-		problems = append(problems, "Name the hook with lowercase letters, digits and hyphens.")
-	}
-	if mErr != nil {
-		problems = append(problems, capitalizeFirst(mErr.Error()))
-	}
-	if sErr := store.CheckHookScript(script); sErr != nil {
-		problems = append(problems, capitalizeFirst(sErr.Error()))
-	}
-	if sErr := hubapi.NoSecret("hook.toml", manifestText); sErr != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusConflict, capitalizeFirst(sErr.Error()))
-		return
-	}
-	if sErr := hubapi.NoSecret("the script", script); sErr != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusConflict, capitalizeFirst(sErr.Error()))
-		return
-	}
-	if sErr := hubapi.NoSecret("the description", fields.Description); sErr != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusConflict, capitalizeFirst(sErr.Error()))
-		return
-	}
-	if sErr := hubapi.NoSecret("the matcher", strings.TrimSpace(get("matcher"))); sErr != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusConflict, capitalizeFirst(sErr.Error()))
-		return
-	}
-	if isNew {
-		if sErr := hubapi.NoSecret("the hook name", strings.TrimSpace(get("name"))); sErr != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusConflict, capitalizeFirst(sErr.Error()))
-			return
-		}
-	}
-
-	var folderRel, folderFull, hookExistsMsg string
-	if slug.String() != "" {
-		folderRel = store.HookFolderRel(slug)
-		folderFull = filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(folderRel))
-		hookExistsMsg = fmt.Sprintf("A hook named %s already exists in Mixtape.", slug.String())
-		if isNew {
-			if _, stErr := os.Lstat(folderFull); stErr == nil || !os.IsNotExist(stErr) {
-				problems = append(problems, hookExistsMsg)
-			}
-		}
-	}
-
 	reqBase := strings.TrimSpace(get("base"))
-	if !isNew && existing != nil && get("intent") != "preview" && len(problems) == 0 {
-		if reqBase != existing.Base {
-			problems = append(problems, fmt.Sprintf("hooks/%s changed since you opened it. Copy what you need and reload.", slug.String()))
-		}
+	isPreview := get("intent") == "preview"
+	hookName := slug.String()
+	if isNew && hookName == "" {
+		hookName = strings.TrimSpace(get("name"))
 	}
+
+	res, err := hubapi.SaveHook(s.state, hubapi.OwnerActor(r.Header, get("csrf")), hubapi.SaveHookRequest{
+		Scope:       "global",
+		Name:        hookName,
+		IsNew:       isNew,
+		RequireBase: !isNew,
+		BaseHash:    reqBase,
+		PreviewOnly: isPreview,
+		Fields:      fields,
+		Script:      get("script"),
+		RawMatcher:  matcherRaw,
+		Problems:    problems,
+	})
 
 	renderHookForm := func(status int, errLine string, prev *webviews.HookFormPreview) {
 		frame := s.frameOrEmpty()
@@ -1464,6 +1401,10 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 		if carriedReplaces != nil {
 			replacesStr = *carriedReplaces
 		}
+		scriptText := strings.ReplaceAll(get("script"), "\r\n", "\n")
+		if res.Script != "" {
+			scriptText = res.Script
+		}
 		s.renderPageStatus(w, status, "hook_form.html", webviews.HookFormPage{
 			Page: page,
 			F: webviews.HookForm{
@@ -1478,7 +1419,7 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 				Events:         s.hookEventOptions(ev),
 				CustomEvents:   s.hookCustomEventOptions(customEvents),
 				Matcher:        matcherRaw,
-				MatcherError:   matcherErr,
+				MatcherError:   res.MatcherError,
 				Timeout:        strings.TrimSpace(get("timeout")),
 				MaxTimeout:     store.MaxHookTimeout,
 				Mode:           mode,
@@ -1486,7 +1427,7 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 				Machines:       strings.Join(carriedMachines, ", "),
 				Replaces:       replacesStr,
 				Run:            runFile,
-				Script:         script,
+				Script:         scriptText,
 				Error:          errLine,
 				Preview:        prev,
 			},
@@ -1494,92 +1435,39 @@ func (s *Server) saveHookFromForm(w http.ResponseWriter, r *http.Request, form m
 		})
 	}
 
-	if get("intent") == "preview" || len(problems) > 0 {
-		firstProblem := ""
-		if len(problems) > 0 {
-			firstProblem = problems[0]
-		}
-		if get("intent") != "preview" && wantsJSON(r.Header) {
-			writeJSONError(w, http.StatusConflict, firstProblem)
-			return
-		}
-		if get("intent") == "preview" {
-			renderHookForm(http.StatusOK, "", &webviews.HookFormPreview{
-				Problems: problems,
-				Manifest: manifestText,
-			})
-			return
-		}
-		renderHookForm(http.StatusConflict, firstProblem, nil)
-		return
-	}
-
-	manifestRel := folderRel + "/hook.toml"
-	scriptRel := folderRel + "/" + runFile
-	actionWord := "Edit"
-	if isNew {
-		actionWord = "Create"
-	}
-	var conflictMsg string
-	if _, cErr := hubapi.CommitChange(s.state, r.Header, get("csrf"), []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
-		Paths:   []string{manifestRel, scriptRel},
-		Message: fmt.Sprintf("%s hook %s in Mixtape", actionWord, slug.String()),
-	}}, func() error {
-		if isNew {
-			if _, stErr := os.Lstat(folderFull); stErr == nil || !os.IsNotExist(stErr) {
-				conflictMsg = hookExistsMsg
-				return errors.New("hook already exists")
-			}
-		} else {
-			nowLoaded, rErr := store.ReadHook(s.state.Sources.Knowledge, slug)
-			if rErr != nil {
-				conflictMsg = rErr.Error()
-				return rErr
-			}
-			if nowLoaded.Base != reqBase || nowLoaded.Manifest.Run != runFile {
-				conflictMsg = fmt.Sprintf("hooks/%s changed since you opened it. Copy what you need and reload.", slug.String())
-				return errors.New("hook changed since open")
-			}
-		}
-		if mkErr := os.MkdirAll(folderFull, 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree hook folder constrained by validated kernel.Slug
-			return mkErr
-		}
-		if wErr := safefs.WriteAtomicPath(filepath.Join(folderFull, "hook.toml"), []byte(manifestText), 0o644); wErr != nil {
-			return wErr
-		}
-		return safefs.WriteAtomicPath(filepath.Join(folderFull, runFile), []byte(script), 0o755)
-	}); cErr != nil {
-		if conflictMsg != "" {
-			if wantsJSON(r.Header) {
-				writeJSONError(w, http.StatusConflict, conflictMsg)
+	if err != nil {
+		var we *hubapi.WriteError
+		if errors.As(err, &we) {
+			if we.Secret {
+				s.writeForbiddenOrJSON(w, r, http.StatusConflict, we.Error())
 				return
 			}
-			renderHookForm(http.StatusConflict, conflictMsg, nil)
+			if wantsJSON(r.Header) {
+				writeJSONError(w, we.HTTPStatus(), we.Error())
+				return
+			}
+			renderHookForm(we.HTTPStatus(), we.Error(), nil)
 			return
 		}
-		hubapi.WriteChangeError(w, r, cErr)
+		hubapi.WriteChangeError(w, r, err)
 		return
 	}
-	s.finishSave(w, r, "/hooks#hook-global-"+slug.String())
+	if isPreview {
+		renderHookForm(http.StatusOK, "", &webviews.HookFormPreview{
+			Problems: res.Problems,
+			Manifest: res.ManifestText,
+		})
+		return
+	}
+	s.finishSave(w, r, "/hooks#hook-global-"+res.Slug.String())
 }
 
 func (s *Server) resolveHookRepoScope(scope string) (catalog.RepoKind, string, string, string) {
-	if scope == "global" {
-		for _, p := range s.state.Sources.Projects {
-			if p.Name.String() == "global" {
-				return nil, "", "", "A project is named global, so Mixtape can't tell which hook this is; edit it by hand."
-			}
-		}
-		return catalog.RepoKnowledge{}, s.state.Sources.Knowledge, store.HooksDir, ""
+	rk, root, dir, err := hubapi.ResolveHookRepoScope(s.state, scope)
+	if err != nil {
+		return nil, "", "", err.Error()
 	}
-	for _, p := range s.state.Sources.Projects {
-		if p.Name.String() == scope {
-			return catalog.RepoProject{Slug: p.Name}, p.Root, store.ProjectHooksDir, ""
-		}
-	}
-	return nil, "", "", "That isn't a project Mixtape knows."
+	return rk, root, dir, ""
 }
 
 func (s *Server) handleHookSetEnabled(w http.ResponseWriter, r *http.Request) {
@@ -1588,11 +1476,7 @@ func (s *Server) handleHookSetEnabled(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	scope := r.PathValue("scope")
-	slug, err := kernel.NewSlug(r.PathValue("name"))
-	if err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Hook not found.")
-		return
-	}
+	name := r.PathValue("name")
 	var enabled bool
 	switch strings.TrimSpace(form.Get("on")) {
 	case "1", "true", "on":
@@ -1603,53 +1487,26 @@ func (s *Server) handleHookSetEnabled(w http.ResponseWriter, r *http.Request) {
 		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "Choose on or off for this hook.")
 		return
 	}
-	repoKind, repoRoot, hooksDir, scopeErrMsg := s.resolveHookRepoScope(scope)
-	if scopeErrMsg != "" {
-		s.writeForbiddenOrJSON(w, r, http.StatusConflict, scopeErrMsg)
-		return
-	}
-	loaded, rErr := store.ReadHookIn(repoRoot, hooksDir, slug)
-	if rErr != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, rErr.Error())
+	res, err := hubapi.ToggleHook(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), hubapi.ToggleHookRequest{
+		Scope:    scope,
+		Name:     name,
+		Enabled:  &enabled,
+		BaseHash: form.Get("base"),
+	})
+	if err != nil {
+		var we *hubapi.WriteError
+		if errors.As(err, &we) {
+			s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
+			return
+		}
+		hubapi.WriteChangeError(w, r, err)
 		return
 	}
 	next := strings.TrimSpace(form.Get("back"))
 	if next == "" {
-		next = fmt.Sprintf("/hooks#hook-%s-%s", scope, slug.String())
+		next = fmt.Sprintf("/hooks#hook-%s-%s", scope, res.Slug.String())
 	} else {
 		next = webauth.SafeNext(next)
-	}
-	if loaded.Manifest.Enabled == enabled {
-		s.finishSave(w, r, next)
-		return
-	}
-	fields := store.HookFieldsOf(loaded.Manifest)
-	fields.Enabled = enabled
-	manifestText, mErr := store.HookManifestText(fields)
-	if mErr != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, mErr.Error())
-		return
-	}
-	manifestRel := store.HookFolderRelIn(hooksDir, slug) + "/hook.toml"
-	full := filepath.Join(repoRoot, filepath.FromSlash(manifestRel))
-	verb := "Pause"
-	if enabled {
-		verb = "Enable"
-	}
-	msg := fmt.Sprintf("%s hook %s in Mixtape", verb, slug.String())
-	if scope != "global" {
-		msg = fmt.Sprintf("%s hook %s in %s", verb, slug.String(), scope)
-	}
-	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-		Kind:    repoKind,
-		Root:    repoRoot,
-		Paths:   []string{manifestRel},
-		Message: msg,
-	}}, func() error {
-		return safefs.WriteAtomicPath(full, []byte(manifestText), 0o644)
-	}); cErr != nil {
-		hubapi.WriteChangeError(w, r, cErr)
-		return
 	}
 	s.finishSave(w, r, next)
 }
@@ -1659,22 +1516,16 @@ func (s *Server) handleHookDelete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	slug, err := kernel.NewSlug(r.PathValue("name"))
-	if err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Hook not found.")
-		return
-	}
-	folderRel := store.HookFolderRel(slug)
-	full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(folderRel))
-	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
-		Paths:   []string{folderRel},
-		Message: "Delete hook " + slug.String() + " in Mixtape",
-	}}, func() error {
-		return os.RemoveAll(full) // #nosec G703 -- path constrained by validated kernel.Slug under Knowledge root
-	}); cErr != nil {
-		hubapi.WriteChangeError(w, r, cErr)
+	if _, err := hubapi.DeleteHook(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), hubapi.DeleteHookRequest{
+		Scope: r.PathValue("scope"),
+		Name:  r.PathValue("name"),
+	}); err != nil {
+		var we *hubapi.WriteError
+		if errors.As(err, &we) {
+			s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
+			return
+		}
+		hubapi.WriteChangeError(w, r, err)
 		return
 	}
 	s.finishSave(w, r, "/hooks?flash=removed")
