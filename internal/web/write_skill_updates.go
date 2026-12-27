@@ -628,6 +628,7 @@ type githubInstallReq struct {
 	GitRef          string
 	Target          string
 	ExplicitFolders []string
+	ExplicitOnly    bool
 	FilterSkills    []string
 	Pins            map[string]string
 	RequirePins     bool
@@ -662,7 +663,10 @@ func (s *Server) installGitHubSkills(ctx context.Context, h http.Header, csrf st
 		return githubInstallResult{}, &hubapi.WriteError{Status: http.StatusNotFound, Message: "Target repository not configured."}
 	}
 
-	explicitMode := len(req.ExplicitFolders) > 0
+	explicitMode := req.ExplicitOnly || len(req.ExplicitFolders) > 0
+	if req.ExplicitOnly && len(req.ExplicitFolders) == 0 {
+		return githubInstallResult{}, &hubapi.WriteError{Status: http.StatusBadRequest, Message: "Select at least one skill to add."}
+	}
 	if req.RequirePins && !explicitMode && len(req.FilterSkills) == 0 && len(req.Pins) == 0 {
 		return githubInstallResult{}, &hubapi.WriteError{Status: http.StatusBadRequest, Message: "Select at least one skill to add."}
 	}

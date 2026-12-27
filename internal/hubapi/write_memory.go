@@ -310,11 +310,40 @@ func SaveMemory(s *State, actor Actor, req SaveMemoryRequest) (MemoryWriteResult
 	}
 	curRaw, rErr := safefs.ReadBoundedRegularUnder(s.Sources.Knowledge, full, 1024*1024)
 	if symErr := checkNoSymlinkFileErr(rErr); symErr != nil {
-		return MemoryWriteResult{}, symErr
+		return MemoryWriteResult{Name: name, Rel: rel, Full: full}, symErr
 	}
-	if rErr == nil {
-		curHash, _, hErr := FileSHA256Hash(s.Sources.Knowledge, rel)
-		if hErr == nil && req.BaseHash != "" && curHash != "" && req.BaseHash != curHash {
+	if rErr != nil {
+		if os.IsNotExist(rErr) {
+			if req.BaseHash != "" {
+				return MemoryWriteResult{Name: name, Rel: rel, Full: full}, &WriteError{
+					Status:   http.StatusConflict,
+					Message:  "The file changed since you opened it. Your text is below; copy what you need and reload. Nothing changed.",
+					Conflict: true,
+					Wrapped:  rErr,
+				}
+			}
+			return MemoryWriteResult{Name: name, Rel: rel, Full: full}, &WriteError{
+				Status:  http.StatusNotFound,
+				Message: "Memory note not found.",
+				Wrapped: rErr,
+			}
+		}
+		return MemoryWriteResult{Name: name, Rel: rel, Full: full}, &WriteError{
+			Status:  http.StatusConflict,
+			Message: rErr.Error(),
+			Wrapped: rErr,
+		}
+	}
+	if req.BaseHash != "" {
+		curHash, exists, hErr := FileSHA256Hash(s.Sources.Knowledge, rel)
+		if hErr != nil {
+			return MemoryWriteResult{Name: name, Rel: rel, Full: full}, &WriteError{
+				Status:  http.StatusConflict,
+				Message: hErr.Error(),
+				Wrapped: hErr,
+			}
+		}
+		if !exists || req.BaseHash != curHash {
 			return MemoryWriteResult{Name: name, Rel: rel, Full: full}, &WriteError{
 				Status:      http.StatusConflict,
 				Message:     "The file changed since you opened it. Your text is below; copy what you need and reload. Nothing changed.",
@@ -322,9 +351,9 @@ func SaveMemory(s *State, actor Actor, req SaveMemoryRequest) (MemoryWriteResult
 				CurrentHash: curHash,
 			}
 		}
-		if req.Text == string(curRaw) {
-			return MemoryWriteResult{Name: name, Rel: rel, Full: full, Unchanged: true}, nil
-		}
+	}
+	if req.Text == string(curRaw) {
+		return MemoryWriteResult{Name: name, Rel: rel, Full: full, Unchanged: true}, nil
 	}
 	if secErr := NoSecret(name+".md", req.Text); secErr != nil {
 		return MemoryWriteResult{Name: name, Rel: rel, Full: full}, &WriteError{
@@ -346,12 +375,12 @@ func SaveMemory(s *State, actor Actor, req SaveMemoryRequest) (MemoryWriteResult
 		Message: msg,
 	}}, func() error {
 		if req.BaseHash != "" {
-			curHash, _, hErr := FileSHA256Hash(s.Sources.Knowledge, rel)
+			curHash, exists, hErr := FileSHA256Hash(s.Sources.Knowledge, rel)
 			if hErr != nil {
 				applyErr = &WriteError{Status: http.StatusConflict, Message: hErr.Error(), Wrapped: hErr}
 				return applyErr
 			}
-			if curHash != "" && req.BaseHash != curHash {
+			if !exists || req.BaseHash != curHash {
 				applyErr = &WriteError{
 					Status:      http.StatusConflict,
 					Message:     "The file changed since you opened it. Your text is below; copy what you need and reload. Nothing changed.",

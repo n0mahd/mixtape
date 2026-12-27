@@ -536,6 +536,22 @@ func payloadStringSlice(m map[string]json.RawMessage, key string) []string {
 	return out
 }
 
+func parseUIOAuthScopes(m map[string]json.RawMessage, key string) []string {
+	raw, ok := m[key]
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	var arr []string
+	if err := json.Unmarshal(raw, &arr); err == nil {
+		var out []string
+		for _, item := range arr {
+			out = append(out, parseOAuthScopes(item)...)
+		}
+		return out
+	}
+	return parseOAuthScopes(payloadString(m, key))
+}
+
 func (s *Server) handleUIBoardAction(w http.ResponseWriter, sessKey string, req uiActionRequest) {
 	if s.state.Board == nil {
 		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Work Board is unavailable."})
@@ -1207,9 +1223,18 @@ func (s *Server) uiSaveHook(w http.ResponseWriter, r *http.Request, sessKey stri
 	script := payloadString(req.Payload, "script")
 	if !payloadHas(req.Payload, "script") && existing != nil && !isNew {
 		scriptFull := filepath.Join(repoRoot, filepath.FromSlash(folder), fields.Run)
-		if rawScript, sErr := safefs.ReadBoundedRegularUnder(repoRoot, scriptFull, store.MaxHookBytes); sErr == nil {
-			script = string(rawScript)
+		rawScript, sErr := safefs.ReadBoundedRegularUnder(repoRoot, scriptFull, store.MaxHookBytes)
+		if sErr != nil {
+			msg := "Could not read existing hook script."
+			if errors.Is(sErr, safefs.ErrSymlink) {
+				msg = "Hook script is a symlink; Mixtape only edits real files."
+			} else if errors.Is(sErr, safefs.ErrTooLarge) {
+				msg = sErr.Error()
+			}
+			s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": msg})
+			return
 		}
+		script = string(rawScript)
 	}
 	script = strings.ReplaceAll(script, "\r\n", "\n")
 	if strings.TrimSpace(script) == "" {
@@ -1350,8 +1375,7 @@ func (s *Server) uiSaveMCP(w http.ResponseWriter, r *http.Request, sessKey strin
 		rawExtras = append(rawExtras, parseLineList(payloadString(req.Payload, field))...)
 		rawExtras = append(rawExtras, payloadStringSlice(req.Payload, field)...)
 	}
-	rawExtras = append(rawExtras, parseOAuthScopes(payloadString(req.Payload, "oauth_scopes"))...)
-	rawExtras = append(rawExtras, payloadStringSlice(req.Payload, "oauth_scopes")...)
+	rawExtras = append(rawExtras, parseUIOAuthScopes(req.Payload, "oauth_scopes")...)
 
 	rawEnv := payloadString(req.Payload, "env")
 	if secErr := hubapi.ValidateNoMCPSecret(store.ServerInput{
@@ -1497,7 +1521,7 @@ func (s *Server) uiSaveMCP(w http.ResponseWriter, r *http.Request, sessKey strin
 						auth.Key = strings.TrimSpace(payloadString(req.Payload, "oauth_token_key"))
 					}
 					if payloadHas(req.Payload, "oauth_scopes") {
-						auth.OAuthScopes = parseOAuthScopes(payloadString(req.Payload, "oauth_scopes"))
+						auth.OAuthScopes = parseUIOAuthScopes(req.Payload, "oauth_scopes")
 					}
 					if payloadHas(req.Payload, "oauth_client_id") {
 						auth.OAuthClientID = strings.TrimSpace(payloadString(req.Payload, "oauth_client_id"))
@@ -2530,6 +2554,7 @@ func (s *Server) uiSkillUpdatesCheck(w http.ResponseWriter, r *http.Request, ses
 		s.writeUIChangeError(w, err)
 		return
 	}
+	s.state.Invalidate()
 	s.uiOK(w, sessKey, "Checked for skill updates.", "/skills/updates", map[string]any{
 		"checked":   checked,
 		"updatable": updatable,

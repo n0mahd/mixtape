@@ -166,7 +166,6 @@ func (s *Server) probeMCPServer(ctx context.Context, name string) (mcpProbeResul
 	}
 	s.state.Gateway.ProbeServer(ctx, trimmed)
 	s.state.Invalidate()
-	s.state.UIEvents.Bump()
 
 	res := mcpProbeResult{Name: trimmed}
 	if s.state.Gateway.Catalog != nil {

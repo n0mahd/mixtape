@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
@@ -1698,6 +1699,18 @@ func TestSharedWriteUseCaseParityAndSecurityRegressions(t *testing.T) {
 		defer gh.Close()
 		env.state.WithGitHubAPIBase(gh.URL)
 
+		// Web /skills/add-github/install MUST reject 0 selected skills even when hidden pin fields are submitted (REV-309 Blocker #1).
+		if r, body := env.postForm("/skills/add-github/install", url.Values{
+			"repo":   {"acme/skills"},
+			"target": {"global"},
+			"pin":    {okTreePin + ":skills/good-sk"},
+		}); r.StatusCode != http.StatusBadRequest {
+			t.Fatalf("Web add-github 0 selected skills with pins: expected 400, got %d %s", r.StatusCode, body)
+		}
+		if _, stErr := os.Lstat(filepath.Join(env.state.Sources.Knowledge, "skills", "good-sk")); !os.IsNotExist(stErr) {
+			t.Fatalf("Web add-github installed good-sk despite 0 skill checkboxes! lstat err=%v", stErr)
+		}
+
 		// Web /skills/add-github/install MUST now refuse scanner-flagged skill even with valid pin.
 		if r, body := env.postForm("/skills/add-github/install", url.Values{
 			"repo":   {"acme/skills"},
@@ -1733,6 +1746,134 @@ func TestSharedWriteUseCaseParityAndSecurityRegressions(t *testing.T) {
 			"pin":    {okTreePin + ":skills/good-sk"},
 		}); r.StatusCode != http.StatusConflict {
 			t.Fatalf("Web add-github duplicate skill: expected 409, got %d %s", r.StatusCode, body)
+		}
+	})
+
+	t.Run("rev309_concurrent_delete_basehash_and_partial_hook_edit_fail_closed", func(t *testing.T) {
+		env := newTestHub(t)
+		env.enrolAndSignIn()
+		unlockUIEditSession(t, env)
+
+		// REV-309 Blocker #2: SaveMemory & SaveInstruction via HTTP/UI fail closed (409) on concurrent deletion + stale BaseHash.
+		if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+			`{"action":"create_memory","payload":{"name":"conc-del-mem","body":"# Original memory\n"}}`, true, true); code != http.StatusOK {
+			t.Fatalf("create_memory failed: %d %s", code, raw)
+		}
+		memFull := filepath.Join(env.state.Sources.Knowledge, "memory", "conc-del-mem.md")
+		memBase, _, hErr := hubapi.FileSHA256Hash(env.state.Sources.Knowledge, "memory/conc-del-mem.md")
+		if hErr != nil || memBase == "" {
+			t.Fatalf("FileSHA256Hash mem: %v", hErr)
+		}
+		env.state.Writer.GitLock.Lock()
+		memCodeCh := make(chan int, 1)
+		go func() {
+			c, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action",
+				`{"action":"save_memory","target":"conc-del-mem","payload":{"name":"conc-del-mem","text":"# Resurrect\n","base":"`+memBase+`"}}`, true, true)
+			memCodeCh <- c
+		}()
+		time.Sleep(25 * time.Millisecond)
+		if err := os.Remove(memFull); err != nil {
+			env.state.Writer.GitLock.Unlock()
+			t.Fatalf("os.Remove memFull: %v", err)
+		}
+		if repo, oErr := git.Open(env.state.Sources.Knowledge); oErr != nil {
+			env.state.Writer.GitLock.Unlock()
+			t.Fatalf("git.Open: %v", oErr)
+		} else {
+			_, cmErr := repo.CommitPaths([]string{"memory/conc-del-mem.md"}, "concurrent delete mem", "")
+			ignoreCloseErr := repo.Close()
+			if cmErr != nil || ignoreCloseErr != nil {
+				env.state.Writer.GitLock.Unlock()
+				t.Fatalf("CommitPaths deleted mem: commit=%v close=%v", cmErr, ignoreCloseErr)
+			}
+		}
+		env.state.Writer.GitLock.Unlock()
+		if got := <-memCodeCh; got != http.StatusConflict {
+			t.Fatalf("UI save_memory concurrent delete: expected 409, got %d", got)
+		}
+		if _, stErr := os.Lstat(memFull); !os.IsNotExist(stErr) {
+			t.Fatalf("deleted memory note was resurrected via UI save_memory! lstat err=%v", stErr)
+		}
+
+		// Same check for SaveInstruction (global AGENTS.md).
+		agentsFull := filepath.Join(env.state.Sources.Knowledge, "AGENTS.md")
+		agentsBase, _, aErr := hubapi.FileSHA256Hash(env.state.Sources.Knowledge, "AGENTS.md")
+		if aErr != nil || agentsBase == "" {
+			t.Fatalf("FileSHA256Hash AGENTS.md: %v", aErr)
+		}
+		env.state.Writer.GitLock.Lock()
+		instCodeCh := make(chan int, 1)
+		go func() {
+			c, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action",
+				`{"action":"save_instruction","target":"global/AGENTS.md","payload":{"scope":"global","file":"AGENTS.md","text":"# Resurrect\n","base":"`+agentsBase+`"}}`, true, true)
+			instCodeCh <- c
+		}()
+		time.Sleep(25 * time.Millisecond)
+		if err := os.Remove(agentsFull); err != nil {
+			env.state.Writer.GitLock.Unlock()
+			t.Fatalf("os.Remove agentsFull: %v", err)
+		}
+		if repo, oErr := git.Open(env.state.Sources.Knowledge); oErr != nil {
+			env.state.Writer.GitLock.Unlock()
+			t.Fatalf("git.Open: %v", oErr)
+		} else {
+			_, cmErr := repo.CommitPaths([]string{"AGENTS.md"}, "concurrent delete AGENTS.md", "")
+			ignoreCloseErr := repo.Close()
+			if cmErr != nil || ignoreCloseErr != nil {
+				env.state.Writer.GitLock.Unlock()
+				t.Fatalf("CommitPaths deleted AGENTS.md: commit=%v close=%v", cmErr, ignoreCloseErr)
+			}
+		}
+		env.state.Writer.GitLock.Unlock()
+		if got := <-instCodeCh; got != http.StatusConflict {
+			t.Fatalf("UI save_instruction concurrent delete: expected 409, got %d", got)
+		}
+		if _, stErr := os.Lstat(agentsFull); !os.IsNotExist(stErr) {
+			t.Fatalf("deleted AGENTS.md was resurrected via UI save_instruction! lstat err=%v", stErr)
+		}
+
+		// REV-309 Blocker #3: uiSaveHook partial edit (no script in payload) MUST fail closed (409)
+		// and preserve existing hook script when reading fails (oversized or symlinked).
+		if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+			`{"action":"save_hook","payload":{"scope":"global","name":"guard-hook","is_new":true,"description":"Guard","mode":"custom","events":["stop"],"script":"#!/bin/sh\necho important\n"}}`, true, true); code != http.StatusOK {
+			t.Fatalf("create guard-hook failed: %d %s", code, raw)
+		}
+		hookScriptPath := filepath.Join(env.state.Sources.Knowledge, "hooks", "guard-hook", store.HookScriptName)
+		oversizedScript := "#!/bin/sh\n# " + strings.Repeat("A", int(store.MaxHookBytes)+64) + "\n"
+		if err := os.WriteFile(hookScriptPath, []byte(oversizedScript), 0o750); err != nil { // #nosec G306 -- hook script test fixture
+			t.Fatalf("write oversized hook.sh: %v", err)
+		}
+		env.state.Invalidate()
+		if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+			`{"action":"save_hook","target":"global/guard-hook","payload":{"scope":"global","name":"guard-hook","description":"Partial edit without script"}}`, true, true); code != http.StatusConflict {
+			t.Fatalf("partial hook edit with oversized script: expected 409, got %d %s", code, raw)
+		}
+		gotOversized, rErr := os.ReadFile(hookScriptPath) // #nosec G304 -- test path under t.TempDir()
+		if rErr != nil || string(gotOversized) != oversizedScript {
+			t.Fatalf("oversized hook script was overwritten/wiped on partial edit! err=%v len=%d", rErr, len(gotOversized))
+		}
+
+		// Symlinked hook script must also fail closed (409) on partial edit without touching symlink or target.
+		outsideTarget := filepath.Join(t.TempDir(), "outside-hook.sh")
+		if err := os.WriteFile(outsideTarget, []byte("#!/bin/sh\necho keep-outside\n"), 0o600); err != nil {
+			t.Fatalf("write outsideTarget: %v", err)
+		}
+		if err := os.Remove(hookScriptPath); err != nil {
+			t.Fatalf("remove hookScriptPath: %v", err)
+		}
+		if err := os.Symlink(outsideTarget, hookScriptPath); err != nil {
+			t.Fatalf("symlink hookScriptPath: %v", err)
+		}
+		env.state.Invalidate()
+		if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+			`{"action":"save_hook","target":"global/guard-hook","payload":{"scope":"global","name":"guard-hook","description":"Partial edit on symlink"}}`, true, true); code != http.StatusConflict {
+			t.Fatalf("partial hook edit with symlinked script: expected 409, got %d %s", code, raw)
+		}
+		if fi, lErr := os.Lstat(hookScriptPath); lErr != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Fatalf("symlinked hook.sh was replaced on partial edit! lErr=%v mode=%v", lErr, fi)
+		}
+		if outRaw, rErr := os.ReadFile(outsideTarget); rErr != nil || string(outRaw) != "#!/bin/sh\necho keep-outside\n" { // #nosec G304 -- test path under t.TempDir()
+			t.Fatalf("symlink target was modified! err=%v raw=%q", rErr, string(outRaw))
 		}
 	})
 }

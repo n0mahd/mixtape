@@ -293,7 +293,6 @@ func CreateInstruction(s *State, actor Actor, req CreateInstructionRequest) (Ins
 			}
 		}
 		s.Invalidate()
-		s.UIEvents.Bump()
 		return InstructionWriteResult{
 			Scope:     scopeKey,
 			File:      fileName,
@@ -375,6 +374,14 @@ func SaveInstruction(s *State, actor Actor, req SaveInstructionRequest) (Instruc
 	}
 	if rErr != nil {
 		if os.IsNotExist(rErr) {
+			if req.BaseHash != "" {
+				return InstructionWriteResult{Scope: scopeStr, File: file, Root: root, Rel: rel, Full: full, RepoKind: repoKind}, &WriteError{
+					Status:   http.StatusConflict,
+					Message:  "The file changed since you opened it. Your text is below; copy what you need and reload. Nothing changed.",
+					Conflict: true,
+					Wrapped:  rErr,
+				}
+			}
 			return InstructionWriteResult{Scope: scopeStr, File: file, Root: root, Rel: rel, Full: full, RepoKind: repoKind}, &WriteError{
 				Status:  http.StatusNotFound,
 				Message: "Instruction file not found.",
@@ -388,8 +395,15 @@ func SaveInstruction(s *State, actor Actor, req SaveInstructionRequest) (Instruc
 		}
 	}
 	if req.BaseHash != "" {
-		curHash, _, hErr := FileSHA256Hash(root, rel)
-		if hErr == nil && curHash != "" && req.BaseHash != curHash {
+		curHash, exists, hErr := FileSHA256Hash(root, rel)
+		if hErr != nil {
+			return InstructionWriteResult{Scope: scopeStr, File: file, Root: root, Rel: rel, Full: full, RepoKind: repoKind}, &WriteError{
+				Status:  http.StatusConflict,
+				Message: hErr.Error(),
+				Wrapped: hErr,
+			}
+		}
+		if !exists || req.BaseHash != curHash {
 			return InstructionWriteResult{Scope: scopeStr, File: file, Root: root, Rel: rel, Full: full, RepoKind: repoKind}, &WriteError{
 				Status:      http.StatusConflict,
 				Message:     "The file changed since you opened it. Your text is below; copy what you need and reload. Nothing changed.",
@@ -430,12 +444,12 @@ func SaveInstruction(s *State, actor Actor, req SaveInstructionRequest) (Instruc
 		Message: commitMsg,
 	}}, func() error {
 		if req.BaseHash != "" {
-			curHash, _, hErr := FileSHA256Hash(root, rel)
+			curHash, exists, hErr := FileSHA256Hash(root, rel)
 			if hErr != nil {
 				applyErr = &WriteError{Status: http.StatusConflict, Message: hErr.Error(), Wrapped: hErr}
 				return applyErr
 			}
-			if curHash != "" && req.BaseHash != curHash {
+			if !exists || req.BaseHash != curHash {
 				applyErr = &WriteError{
 					Status:      http.StatusConflict,
 					Message:     "The file changed since you opened it. Your text is below; copy what you need and reload. Nothing changed.",
@@ -756,6 +770,7 @@ func RunInstructionAction(s *State, actor Actor, req InstructionActionRequest) (
 				Wrapped: secErr,
 			}
 		}
+		var applyErr *WriteError
 		outcome, cErr := CommitAs(s, actor, []store.RepoChange{{
 			Kind:    repoKind,
 			Root:    projRoot,
@@ -763,8 +778,16 @@ func RunInstructionAction(s *State, actor Actor, req InstructionActionRequest) (
 			Message: msg,
 		}}, func() error {
 			if agentsIsBridge {
-				if rmErr := os.Remove(filepath.Join(projRoot, "AGENTS.md")); rmErr != nil && !os.IsNotExist(rmErr) { // #nosec G703 -- verified local AGENTS.md -> CLAUDE.md bridge symlink
-					return rmErr
+				if IsLocalBridgeAgentsMD(projRoot, "AGENTS.md") {
+					if rmErr := os.Remove(filepath.Join(projRoot, "AGENTS.md")); rmErr != nil && !os.IsNotExist(rmErr) { // #nosec G703 -- verified local AGENTS.md -> CLAUDE.md bridge symlink
+						return rmErr
+					}
+				} else if _, stErr := os.Lstat(filepath.Join(projRoot, "AGENTS.md")); !os.IsNotExist(stErr) { // #nosec G703 -- path under configured project root
+					applyErr = &WriteError{
+						Status:  http.StatusConflict,
+						Message: "AGENTS.md changed while moving CLAUDE.md; reload and try again.",
+					}
+					return applyErr
 				}
 			}
 			if wErr := store.WriteFile(projRoot, "AGENTS.md", []byte(finalAgents)); wErr != nil {
@@ -772,6 +795,9 @@ func RunInstructionAction(s *State, actor Actor, req InstructionActionRequest) (
 			}
 			return store.RemoveFile(projRoot, "CLAUDE.md")
 		})
+		if applyErr != nil {
+			return InstructionWriteResult{}, applyErr
+		}
 		if cErr != nil {
 			return InstructionWriteResult{}, cErr
 		}
@@ -856,6 +882,7 @@ func RunInstructionAction(s *State, actor Actor, req InstructionActionRequest) (
 					Wrapped: rmErr,
 				}
 			}
+			s.Invalidate()
 		} else {
 			if _, cErr := CommitAs(s, actor, []store.RepoChange{{
 				Kind:    repoKind,

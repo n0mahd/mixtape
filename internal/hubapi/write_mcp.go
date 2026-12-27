@@ -630,7 +630,6 @@ func SetMCPSecret(s *State, name string, rawSecret []byte) (existed bool, err er
 	}
 	s.Gateway.KeyChanged(trimmedName)
 	s.Invalidate()
-	s.UIEvents.Bump()
 	return existed, nil
 }
 
@@ -649,6 +648,5 @@ func DeleteMCPSecret(s *State, name string) error {
 	}
 	s.Gateway.KeyChanged(trimmedName)
 	s.Invalidate()
-	s.UIEvents.Bump()
 	return nil
 }

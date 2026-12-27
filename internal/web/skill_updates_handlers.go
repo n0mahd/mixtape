@@ -532,6 +532,7 @@ func (s *Server) handleSkillUpdatesCheck(w http.ResponseWriter, r *http.Request)
 		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Something went wrong.")
 		return
 	}
+	s.state.Invalidate()
 	target := "/skills/updates?checked=1"
 	if wantsJSON(r.Header) {
 		writeJSON(w, http.StatusOK, hubapi.NewDone(target, false, nil))
@@ -967,6 +968,10 @@ func (s *Server) handleAddGitHubInstall(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
+	if len(form["skill"]) == 0 {
+		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Select at least one skill to add.")
+		return
+	}
 	pins := make(map[string]string)
 	for _, p := range form["pin"] {
 		if sha, fld, has := strings.Cut(p, ":"); has {
@@ -978,6 +983,7 @@ func (s *Server) handleAddGitHubInstall(w http.ResponseWriter, r *http.Request) 
 		GitRef:          strings.TrimSpace(form.Get("git_ref")),
 		Target:          strings.TrimSpace(form.Get("target")),
 		ExplicitFolders: form["skill"],
+		ExplicitOnly:    true,
 		Pins:            pins,
 		RequirePins:     true,
 	})

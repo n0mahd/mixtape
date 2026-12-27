@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
@@ -133,6 +134,81 @@ func TestWriteMemoryUseCases(t *testing.T) {
 	if raw, rErr := os.ReadFile(outsideFile); rErr != nil || string(raw) != "keep me" { // #nosec G304 -- test file under t.TempDir()
 		t.Fatalf("symlink target was touched: err=%v raw=%q", rErr, string(raw))
 	}
+
+	// 5. SaveMemory refuses concurrent deletion with stale BaseHash (409 Conflict) and does NOT resurrect the file.
+	if _, err := CreateMemory(state, actor, CreateMemoryRequest{
+		Name: "notes-concurrent-del",
+		Body: "---\nname: notes-concurrent-del\n---\n# Original\n",
+	}); err != nil {
+		t.Fatalf("CreateMemory notes-concurrent-del: %v", err)
+	}
+	delRel := "memory/notes-concurrent-del.md"
+	delFull := filepath.Join(knowledge, filepath.FromSlash(delRel))
+	delBase, _, hErr := FileSHA256Hash(knowledge, delRel)
+	if hErr != nil || delBase == "" {
+		t.Fatalf("FileSHA256Hash delRel: %v", hErr)
+	}
+	state.Writer.GitLock.Lock()
+	errCh := make(chan error, 1)
+	go func() {
+		_, sErr := SaveMemory(state, actor, SaveMemoryRequest{
+			Name:     "notes-concurrent-del",
+			Text:     "# Resurrect attempt\n",
+			BaseHash: delBase,
+		})
+		errCh <- sErr
+	}()
+	time.Sleep(25 * time.Millisecond)
+	if rmErr := os.Remove(delFull); rmErr != nil {
+		state.Writer.GitLock.Unlock()
+		t.Fatalf("os.Remove delFull: %v", rmErr)
+	}
+	runGitTest(t, knowledge, "add", "-A", delRel)
+	runGitTest(t, knowledge, "commit", "-q", "-m", "concurrent delete memory")
+	state.Writer.GitLock.Unlock()
+	concErr := <-errCh
+	assertWriteStatus(t, concErr, http.StatusConflict)
+	var concWE *WriteError
+	if !errors.As(concErr, &concWE) || !concWE.Conflict {
+		t.Fatalf("expected Conflict WriteError on concurrent memory delete, got %+v", concErr)
+	}
+	if _, stErr := os.Lstat(delFull); !os.IsNotExist(stErr) {
+		t.Fatalf("deleted memory note was resurrected! lstat err=%v", stErr)
+	}
+
+	// 6. SaveMemory does NOT ignore non-symlink read errors: missing file -> 404, oversized file -> 409.
+	if _, err := CreateMemory(state, actor, CreateMemoryRequest{
+		Name: "notes-missing-cached",
+		Body: "---\nname: notes-missing-cached\n---\n# Cached\n",
+	}); err != nil {
+		t.Fatalf("CreateMemory notes-missing-cached: %v", err)
+	}
+	if _, err := state.Catalog(); err != nil {
+		t.Fatalf("warm Catalog: %v", err)
+	}
+	missingFull := filepath.Join(knowledge, "memory", "notes-missing-cached.md")
+	if err := os.Remove(missingFull); err != nil {
+		t.Fatalf("remove missingFull: %v", err)
+	}
+	_, missErr := SaveMemory(state, actor, SaveMemoryRequest{
+		Name: "notes-missing-cached",
+		Text: "# Should fail 404\n",
+	})
+	assertWriteStatus(t, missErr, http.StatusNotFound)
+	if _, stErr := os.Lstat(missingFull); !os.IsNotExist(stErr) {
+		t.Fatalf("missing memory note was resurrected on 404 path! lstat err=%v", stErr)
+	}
+
+	oversizedFull := filepath.Join(knowledge, "memory", "notes-oversized.md")
+	if err := os.WriteFile(oversizedFull, []byte(strings.Repeat("x", 1024*1024+32)), 0o600); err != nil {
+		t.Fatalf("write oversized memory note: %v", err)
+	}
+	state.Invalidate()
+	_, bigErr := SaveMemory(state, actor, SaveMemoryRequest{
+		Name: "notes-oversized",
+		Text: "# Small overwrite\n",
+	})
+	assertWriteStatus(t, bigErr, http.StatusConflict)
 }
 
 func TestWriteInstructionsUseCases(t *testing.T) {
@@ -192,6 +268,48 @@ func TestWriteInstructionsUseCases(t *testing.T) {
 	pl, _, pErr := store.ReadPlacements(knowledge)
 	if pErr != nil || pl.Instructions.ClaudeReadsAgentsMd == nil || *pl.Instructions.ClaudeReadsAgentsMd != catalog.ClaudeAgentsMdAlongside {
 		t.Fatalf("expected ClaudeReadsAgentsMd=alongside, got %+v err=%v", pl.Instructions.ClaudeReadsAgentsMd, pErr)
+	}
+
+	// 5. SaveInstruction refuses concurrent deletion with stale BaseHash (409 Conflict) and does NOT resurrect the file.
+	if _, err := CreateInstruction(state, actor, CreateInstructionRequest{
+		Scope: "alpha",
+		File:  "CLAUDE.md",
+		Body:  "# Fresh project rules\n",
+	}); err != nil {
+		t.Fatalf("CreateInstruction CLAUDE.md: %v", err)
+	}
+	instFull := filepath.Join(projRoot, "CLAUDE.md")
+	instBase, _, hErr := FileSHA256Hash(projRoot, "CLAUDE.md")
+	if hErr != nil || instBase == "" {
+		t.Fatalf("FileSHA256Hash CLAUDE.md: %v", hErr)
+	}
+	state.Writer.GitLock.Lock()
+	instErrCh := make(chan error, 1)
+	go func() {
+		_, sErr := SaveInstruction(state, actor, SaveInstructionRequest{
+			Scope:    "alpha",
+			File:     "CLAUDE.md",
+			Text:     "# Resurrect attempt\n",
+			BaseHash: instBase,
+		})
+		instErrCh <- sErr
+	}()
+	time.Sleep(25 * time.Millisecond)
+	if rmErr := os.Remove(instFull); rmErr != nil {
+		state.Writer.GitLock.Unlock()
+		t.Fatalf("os.Remove instFull: %v", rmErr)
+	}
+	runGitTest(t, projRoot, "add", "-A", "CLAUDE.md")
+	runGitTest(t, projRoot, "commit", "-q", "-m", "concurrent delete instruction")
+	state.Writer.GitLock.Unlock()
+	instConcErr := <-instErrCh
+	assertWriteStatus(t, instConcErr, http.StatusConflict)
+	var instWE *WriteError
+	if !errors.As(instConcErr, &instWE) || !instWE.Conflict {
+		t.Fatalf("expected Conflict WriteError on concurrent instruction delete, got %+v", instConcErr)
+	}
+	if _, stErr := os.Lstat(instFull); !os.IsNotExist(stErr) {
+		t.Fatalf("deleted instruction file was resurrected! lstat err=%v", stErr)
 	}
 }
 
