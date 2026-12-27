@@ -5,7 +5,6 @@ import (
 	"html/template"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,6 +18,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/hubapi"
+	"github.com/n0mahd/mixtape/internal/ui"
 	"github.com/n0mahd/mixtape/internal/webauth"
 	"github.com/n0mahd/mixtape/internal/webviews"
 )
@@ -2205,10 +2205,6 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, flash st
 		if page.Sync != nil {
 			settingsSync = &webviews.SettingsSyncView{State: *page.Sync}
 		}
-		keyNames := make(map[string]string)
-		for _, okKey := range wr.Signer.OwnerKeys() {
-			keyNames[okKey.CredentialID] = okKey.Name
-		}
 		for _, k := range wr.Signer.Keys() {
 			addedBy := ""
 			if k.AddedBy != nil {
@@ -2274,38 +2270,6 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, flash st
 			Options:      opts,
 			UnlockedLeft: unlockedLeft,
 		}
-
-		nums := wr.Releases.Numbers()
-		for i := len(nums) - 1; i >= 0 && len(updates) < 20; i-- {
-			num := nums[i]
-			dateStr := "unknown"
-			passkeyName := "passkey"
-			autoSynced := false
-			if rel, okRel := wr.Releases.Get(num); okRel {
-				if m, okM := hubapi.DecodeManifest(rel); okM {
-					dateStr = formatDay(m.Created)
-				}
-				if rel.Signature != nil {
-					if name, okN := keyNames[rel.Signature.CredentialID]; okN && name != "" {
-						passkeyName = name
-					}
-				} else if rel.Delegated != nil {
-					autoSynced = true
-					if name, okN := keyNames[rel.Delegated.Delegation.Signature.CredentialID]; okN && name != "" {
-						passkeyName = name
-					} else {
-						passkeyName = "background sync"
-					}
-				}
-			}
-			updates = append(updates, webviews.UpdateHistoryRow{
-				Number:     num,
-				Date:       dateStr,
-				Passkey:    passkeyName,
-				AutoSynced: autoSynced,
-			})
-		}
-		buildsWaiting = s.buildsWaitingLine()
 	}
 
 	if s.state.Artifacts != nil {
@@ -2367,18 +2331,36 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, flash st
 		}
 	}
 
-	hubUpdStatus := "Up to date"
-	hubUpdAvail := false
-	hubUpdLabel := "Update Hub"
-	if s.state.HubUpdater != nil {
-		ust := s.state.HubUpdater.Status()
-		hubUpdStatus = string(ust.State)
-		if ust.State == webauth.HubUpdateAvailable && ust.LatestVersion != nil {
-			hubUpdAvail = true
-			hubUpdStatus = "v" + *ust.LatestVersion + " available"
-			hubUpdLabel = "Update to v" + *ust.LatestVersion
-		}
+	unsentCount := 0
+	if page.SignedIn {
+		unsentCount = s.unsentChangeCount()
 	}
+	updProj := ui.ProjectSettingsUpdates(ui.SettingsUpdatesInput{
+		State:       s.state,
+		HubVersion:  s.hubVersion,
+		SignedIn:    page.SignedIn,
+		NowUnix:     int64(nowUnix()), // #nosec G115 -- unix timestamp in range
+		UnsentCount: unsentCount,
+	})
+	updates = make([]webviews.UpdateHistoryRow, 0, len(updProj.History))
+	for _, h := range updProj.History {
+		updates = append(updates, webviews.UpdateHistoryRow{
+			Number:     h.Number,
+			Date:       h.Date,
+			Passkey:    h.Passkey,
+			AutoSynced: h.AutoSynced,
+		})
+	}
+	buildsWaiting = updProj.BuildsWaiting
+	hubUpdStatus := updProj.HubUpdateStatus
+	hubUpdAvail := updProj.HubUpdateAvailable
+	hubUpdLabel := updProj.HubUpdateActionLabel
+	waiting := updProj.Waiting
+	needsTap := updProj.NeedsTap
+	if settingsSync != nil && needsTap != "" {
+		settingsSync.NeedsTap = needsTap
+	}
+	offersSend := updProj.OffersSend
 
 	autoUpdateAll := false
 	routinesCount := 0
@@ -2387,26 +2369,6 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, flash st
 		routinesCount = len(cat.Routines)
 	}
 	t3BackupEnabled := hubapi.ReadRoutineSettings(s.state.Sources.Knowledge).T3Backup
-	var waiting, needsTap string
-	if page.SignedIn {
-		if n := s.unsentChangeCount(); n > 0 {
-			if n == 1 {
-				waiting = "1 change isn't on your machines yet."
-			} else {
-				waiting = fmt.Sprintf("%d changes aren't on your machines yet.", n)
-			}
-		}
-		if settingsSync != nil {
-			if settingsSync.State == webviews.SyncStateHeld {
-				needsTap = "Some changes need your passkey before they reach your machines."
-				settingsSync.NeedsTap = needsTap
-			} else if s.state.Writer != nil && s.passkeysDifferFromLatestRelease() {
-				needsTap = "Passkeys changed — send with your passkey so your machines trust the new list."
-				settingsSync.NeedsTap = needsTap
-			}
-		}
-	}
-	offersSend := page.SignedIn && (buildsWaiting != "" || settingsSync == nil || !settingsSync.State.On() || needsTap != "")
 	if newTok != nil {
 		webauth.MarkNoCompress(w)
 		markHTMLNoCache(r.Context())
@@ -2447,65 +2409,11 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, flash st
 }
 
 func (s *Server) buildsWaitingLine() string {
-	if s.state == nil || s.state.Writer == nil {
-		return ""
-	}
-	wr := s.state.Writer
-	latest := wr.Releases.Latest()
-	if latest == nil {
-		return ""
-	}
-	m, okM := hubapi.DecodeManifest(latest)
-	if !okM {
-		return ""
-	}
-	staged := hubapi.ClientBuilds(filepath.Join(wr.StateDir, "dist"))
-	if len(staged) == 0 {
-		return ""
-	}
-	var waiting []string
-	for target, sha := range staged {
-		if m.ClientBuilds[target] != sha {
-			waiting = append(waiting, target)
-		}
-	}
-	sort.Strings(waiting)
-	switch len(waiting) {
-	case 0:
-		return ""
-	case 1:
-		return fmt.Sprintf("A new mxtp build for %s is ready. It goes out with your next passkey-signed update.", waiting[0])
-	default:
-		return fmt.Sprintf("New mxtp builds for %s are ready. They go out with your next passkey-signed update.", strings.Join(waiting, ", "))
-	}
+	return ui.BuildsWaitingLine(s.state)
 }
 
 func (s *Server) passkeysDifferFromLatestRelease() bool {
-	if s.state == nil || s.state.Writer == nil {
-		return false
-	}
-	latest := s.state.Writer.Releases.Latest()
-	if latest == nil {
-		return false
-	}
-	m, okM := hubapi.DecodeManifest(latest)
-	if !okM {
-		return false
-	}
-	cur := s.state.Writer.Signer.OwnerKeys()
-	if len(cur) != len(m.OwnerKeys) {
-		return true
-	}
-	have := make(map[string]string, len(m.OwnerKeys))
-	for _, k := range m.OwnerKeys {
-		have[k.CredentialID] = k.PublicKey
-	}
-	for _, k := range cur {
-		if pub, ok := have[k.CredentialID]; !ok || pub != k.PublicKey {
-			return true
-		}
-	}
-	return false
+	return ui.PasskeysDifferFromLatestRelease(s.state)
 }
 
 func (s *Server) handleSettingsPage(w http.ResponseWriter, r *http.Request) {

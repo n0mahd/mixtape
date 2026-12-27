@@ -4,15 +4,10 @@
 package ui
 
 import (
-	"crypto/sha256"
-	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
 	"path"
-	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -24,7 +19,6 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/scan"
 	coreui "github.com/n0mahd/mixtape/internal/core/ui"
 	"github.com/n0mahd/mixtape/internal/hubapi"
-	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/webauth"
 )
@@ -137,17 +131,13 @@ func BuildAuthState(state *hubapi.State, sessionKey string, nowUnix int64) coreu
 			}
 		}
 	}
-	if state.HubUpdater != nil {
-		st := state.HubUpdater.Status()
-		if st.State == webauth.HubUpdateAvailable && st.LatestVersion != nil {
-			cand := strings.TrimSpace(*st.LatestVersion)
-			if cand != "" && (strings.TrimSpace(st.CurrentVersion) == "" || kernel.IsNewer(st.CurrentVersion, cand)) {
-				if norm := kernel.NormalizeVersionDisplay(cand); norm != "" {
-					auth.UpdateAvailable = true
-					auth.UpdateVersion = "v" + norm
-				}
-			}
-		}
+	upd := ProjectSettingsUpdates(SettingsUpdatesInput{
+		State:   state,
+		NowUnix: nowUnix,
+	})
+	if upd.HubUpdateAvailable {
+		auth.UpdateAvailable = true
+		auth.UpdateVersion = upd.HubUpdateVersion
 	}
 	return auth
 }
@@ -316,21 +306,12 @@ func BuildHubScreen(in HubSource, route, query string) (coreui.Screen, error) {
 	if in.State != nil {
 		hubName = in.State.HubName
 		if in.State.Writer != nil {
-			cookiesOn = in.State.Writer.Settings().Cookies
+			cookiesOn = in.State.Writer.Settings().Cookies && in.State.Cookies != nil
 			if hubURL == "" {
 				hubURL = strings.TrimRight(in.State.Writer.Origin, "/")
 			}
 		}
-		if in.State.Sources.Knowledge != "" {
-			cfgPath := filepath.Join(in.State.Sources.Knowledge, filepath.FromSlash(artifacts.ArtifactsFile))
-			if raw, err := safefs.ReadBoundedRegularUnder(in.State.Sources.Knowledge, cfgPath, 64*1024); err == nil {
-				if cfg, pErr := store.ParseArtifactConfig(string(raw)); pErr == nil {
-					artifactsOn = cfg.Enabled
-				}
-			}
-		} else if in.State.Artifacts != nil {
-			artifactsOn = true
-		}
+		artifactsOn = in.State.ArtifactsActive() != nil
 	}
 
 	tab := strings.TrimSpace(in.Tab)
@@ -428,49 +409,27 @@ func parseRoute(route, query string) (string, url.Values, error) {
 }
 
 func (c *buildContext) buildShell(activeRoute string) coreui.Shell {
-	activeMeta, hasMeta := coreui.RouteByPath(activeRoute)
-	var nav []coreui.NavItem
-	hasBoard := false
-	for _, r := range coreui.CanonicalRoutes {
-		if r.ID == "this-machine" {
-			continue
-		}
-		if r.OptIn {
-			if r.ID == "cookies" && !c.cookiesOn {
-				continue
-			}
-			if r.ID == "artifacts" && !c.artifactsOn {
-				continue
-			}
-		}
-		item := coreui.NavItem{
-			ID:     r.ID,
-			Label:  r.Title,
-			Route:  r.Path,
-			Stripe: r.Stripe,
-			Icon:   r.Icon,
-			Group:  r.Group,
-			Active: hasMeta && activeMeta.ID == r.ID,
-		}
-		switch r.ID {
-		case "board":
-			hasBoard = true
-			item.Stripe = "board"
-			if cnt := c.boardNeedsCount(); cnt > 0 {
-				item.Count = cnt
-				item.BadgeTone = coreui.ToneWarn
-			}
-		case "skills":
-			item.Sep = hasBoard
-		case "machines":
-			item.Sep = true
-		}
-		nav = append(nav, item)
-	}
+	nav := ProjectNav(NavProjectionInput{
+		State:        c.state,
+		ActiveRoute:  activeRoute,
+		IncludeShell: true,
+		BoardEnabled: !c.live,
+		BoardNeeds:   c.boardNeedsCount(),
+		CookiesOn:    c.cookiesOn,
+		ArtifactsOn:  c.artifactsOn,
+	})
 	auth := c.auth
-	if availVer, ok := c.settingsHubUpdateAvailable(); ok {
+	upd := ProjectSettingsUpdates(SettingsUpdatesInput{
+		State:                       c.state,
+		HubVersion:                  c.hubVersion,
+		SignedIn:                    c.auth.SignedIn,
+		NowUnix:                     c.nowUnix,
+		FallbackAuthUpdateAvailable: c.auth.UpdateAvailable,
+		FallbackAuthUpdateVersion:   c.auth.UpdateVersion,
+	})
+	if upd.HubUpdateAvailable {
 		auth.UpdateAvailable = true
-		auth.UpdateVersion = availVer
+		auth.UpdateVersion = upd.HubUpdateVersion
 	} else {
 		auth.UpdateAvailable = false
 		auth.UpdateVersion = ""
@@ -577,7 +536,7 @@ func (c *buildContext) waitingProposals() []hubapi.StoredProposal {
 	if !c.live || c.state == nil || c.state.Writer == nil || c.state.Writer.Proposals == nil {
 		return nil
 	}
-	return dedupePendingProposals(c.state.Writer.Proposals.Waiting())
+	return DedupePendingProposals(c.state.Writer.Proposals.Waiting())
 }
 
 func (c *buildContext) waitingProposalCount() int {
@@ -591,82 +550,6 @@ func (c *buildContext) waitingMemoryProposals() []hubapi.StoredProposal {
 		if p.Proposal.Kind == catalog.ProposalNote {
 			out = append(out, p)
 		}
-	}
-	return out
-}
-
-func proposalDedupeKey(p hubapi.StoredProposal, files []hubapi.DecodedProposalFile) string {
-	h := sha256.New()
-	var lenBuf [8]byte
-	writeBytes := func(b []byte) {
-		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(b)))
-		h.Write(lenBuf[:])
-		h.Write(b)
-	}
-	writeStr := func(s string) {
-		writeBytes([]byte(s))
-	}
-	writeBool := func(v bool) {
-		if v {
-			h.Write([]byte{1})
-		} else {
-			h.Write([]byte{0})
-		}
-	}
-	writeStr(string(p.Proposal.Kind))
-	writeStr(p.Machine)
-	writeStr(p.Proposal.Name)
-	writeStr(p.Proposal.Found)
-	if p.Proposal.Project != nil {
-		writeBool(true)
-		writeStr(string(*p.Proposal.Project))
-	} else {
-		writeBool(false)
-	}
-	if p.EditTarget != nil {
-		writeBool(true)
-		writeStr(p.EditTarget.Repo)
-		writeStr(string(p.EditTarget.Project))
-	} else {
-		writeBool(false)
-	}
-	if p.HookBase != nil {
-		writeBool(true)
-		writeStr(*p.HookBase)
-	} else {
-		writeBool(false)
-	}
-	writeBool(p.IsAgent())
-	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(files)))
-	h.Write(lenBuf[:])
-	for _, f := range files {
-		writeStr(f.Path)
-		writeBytes(f.Data)
-		writeBool(f.Executable)
-	}
-	return hex.EncodeToString(h.Sum(nil))
-}
-
-func dedupePendingProposals(waiting []hubapi.StoredProposal) []hubapi.StoredProposal {
-	if len(waiting) == 0 {
-		return nil
-	}
-	sorted := make([]hubapi.StoredProposal, len(waiting))
-	copy(sorted, waiting)
-	sort.SliceStable(sorted, func(i, j int) bool {
-		return sorted[i].ReceivedAt > sorted[j].ReceivedAt
-	})
-	out := make([]hubapi.StoredProposal, 0, len(sorted))
-	seen := make(map[string]struct{}, len(sorted))
-	for _, p := range sorted {
-		if files, dErr := p.DecodeFiles(); dErr == nil {
-			dKey := proposalDedupeKey(p, files)
-			if _, dup := seen[dKey]; dup {
-				continue
-			}
-			seen[dKey] = struct{}{}
-		}
-		out = append(out, p)
 	}
 	return out
 }
