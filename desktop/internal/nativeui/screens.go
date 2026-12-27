@@ -57,6 +57,8 @@ type ScreenRenderer struct {
 	board               WorkBoardState
 	lastScreenK         string
 	lastRoute           string
+	lastSearchQuery     string
+	searchCleared       bool
 	pendingRestoreRoute string
 	routeStates         map[string]screenViewState
 	routeStateSeq       uint64
@@ -272,6 +274,8 @@ func (sr *ScreenRenderer) ResetForScreen(scr coreui.Screen) {
 		sr.overflowMenuOpen = ""
 		sr.selectMode = false
 		clear(sr.selectedRows)
+		sr.searchCleared = false
+		sr.lastSearchQuery = scr.SearchQuery
 
 		shouldRestore := (sr.pendingRestoreRoute != "" && sr.pendingRestoreRoute == scr.Route) || isPrimaryTabRoute(scr.Route)
 		sr.pendingRestoreRoute = ""
@@ -281,6 +285,10 @@ func (sr *ScreenRenderer) ResetForScreen(scr coreui.Screen) {
 			sr.search.Editor.SetText(scr.SearchQuery)
 		}
 		sr.lastRoute = scr.Route
+	} else if scr.SearchQuery != sr.lastSearchQuery {
+		sr.lastSearchQuery = scr.SearchQuery
+		sr.searchCleared = false
+		sr.search.Editor.SetText(scr.SearchQuery)
 	}
 
 	syncSections := func(secs []coreui.Section) {
@@ -702,16 +710,24 @@ func (sr *ScreenRenderer) Layout(gtx layout.Context, th *Theme, scr coreui.Scree
 		return sr.board.Layout(gtx, th)
 	}
 
-	// Handle search submit.
+	// Handle search live typing and submit.
 	for {
 		ev, ok := sr.search.Editor.Update(gtx)
 		if !ok {
 			break
 		}
-		if _, isSubmit := ev.(widget.SubmitEvent); isSubmit && cb.OnSearch != nil {
-			cb.OnSearch(strings.TrimSpace(sr.search.Editor.Text()))
+		switch ev.(type) {
+		case widget.ChangeEvent:
+			sr.searchCleared = strings.TrimSpace(sr.search.Editor.Text()) == ""
+		case widget.SubmitEvent:
+			q := strings.TrimSpace(sr.search.Editor.Text())
+			sr.searchCleared = q == ""
+			if cb.OnSearch != nil {
+				cb.OnSearch(q)
+			}
 		}
 	}
+	activeQuery := sr.activeSearchQuery(scr)
 
 	// Handle Back navigation button & keyboard Back shortcuts (Alt+Left, Cmd+[).
 	// Global key.Filter subscriptions must NOT register an unclipped event.Op,
@@ -978,7 +994,7 @@ func (sr *ScreenRenderer) Layout(gtx layout.Context, th *Theme, scr coreui.Scree
 					// Active multi-select bulk action bar.
 					if sr.selectMode && scr.BulkSelect != nil {
 						bs := scr.BulkSelect
-						visIDs := collectSelectableRowIDs(scr)
+						visIDs := sr.collectSelectableRowIDs(scr, activeQuery)
 						visSet := make(map[string]bool, len(visIDs))
 						for _, id := range visIDs {
 							visSet[id] = true
@@ -1114,18 +1130,30 @@ func (sr *ScreenRenderer) Layout(gtx layout.Context, th *Theme, scr coreui.Scree
 					// Main Sections + optional 2-col Screen.Aside (collapses <=1000dp).
 					renderMainSections := func(gtx layout.Context) layout.Dimensions {
 						var secChildren []layout.FlexChild
+						renderedCount := 0
 						for i, sec := range scr.Sections {
 							section := sec
 							sIdx := i
-							if sIdx > 0 {
+							if sr.shouldHideSectionForFilter(scr, section, activeQuery) {
+								continue
+							}
+							if renderedCount > 0 {
 								secChildren = append(secChildren, layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout))
 							}
+							renderedCount++
 							var embedTip *coreui.AgentTip
 							if tipVisible && section.ID == "to-review" {
 								embedTip = scr.AgentTip
 							}
 							secChildren = append(secChildren, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return sr.layoutSection(gtx, th, "main:"+strconv.Itoa(sIdx), section, embedTip, cb)
+								return sr.layoutSection(gtx, th, "main:"+strconv.Itoa(sIdx), scr, section, activeQuery, embedTip, cb)
+							}))
+						}
+						if activeQuery != "" && renderedCount == 0 && len(scr.Sections) > 0 {
+							secChildren = append(secChildren, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return SectionCard{}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+									return th.Text(gtx, FontUI(), unit.Sp(13), th.Palette.Muted, "No matches for \""+activeQuery+"\".")
+								})
 							}))
 						}
 						return layout.Flex{Axis: layout.Vertical}.Layout(gtx, secChildren...)
@@ -1140,7 +1168,7 @@ func (sr *ScreenRenderer) Layout(gtx layout.Context, th *Theme, scr coreui.Scree
 								asideChildren = append(asideChildren, layout.Rigid(layout.Spacer{Height: unit.Dp(14)}.Layout))
 							}
 							asideChildren = append(asideChildren, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return sr.layoutSection(gtx, th, "aside:"+strconv.Itoa(aIdx), section, nil, cb)
+								return sr.layoutSection(gtx, th, "aside:"+strconv.Itoa(aIdx), scr, section, "", nil, cb)
 							}))
 						}
 						return layout.Flex{Axis: layout.Vertical}.Layout(gtx, asideChildren...)
@@ -1496,7 +1524,7 @@ func (sr *ScreenRenderer) layoutAgentTip(gtx layout.Context, th *Theme, tip *cor
 	return layout.Dimensions{Size: image.Pt(w, h)}
 }
 
-func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, secKey string, sec coreui.Section, embedTip *coreui.AgentTip, cb ScreenCallbacks) layout.Dimensions {
+func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, secKey string, scr coreui.Screen, sec coreui.Section, query string, embedTip *coreui.AgentTip, cb ScreenCallbacks) layout.Dimensions {
 	// Tile grid sections render directly on the canvas (Home count tiles).
 	if len(sec.Tiles) > 0 {
 		winWdp := float32(gtx.Constraints.Max.X) / gtx.Metric.PxPerDp
@@ -1682,6 +1710,8 @@ func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, secKey st
 		}
 	}
 
+	filteredRows := sr.filteredSectionRows(scr, sec, query)
+
 	var collapseClk, collapseChevClk *widget.Clickable
 	collapsed := false
 	if sec.Collapsible {
@@ -1691,6 +1721,11 @@ func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, secKey st
 			sr.sectionFolded[sec.ID] = !sr.sectionFolded[sec.ID]
 		}
 		collapsed = sr.sectionFolded[sec.ID]
+		// Temporarily expand collapsed sections when an active search filter matches
+		// rows inside them, without mutating the user's persisted sectionFolded state.
+		if query != "" && len(filteredRows) > 0 {
+			collapsed = false
+		}
 	}
 
 	var titleBadges layout.Widget
@@ -1715,17 +1750,21 @@ func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, secKey st
 		}
 	}
 
-	hasOnlyRows := len(sec.Rows) > 0 && len(sec.ToggleChips) == 0 && sec.Form == nil && len(sec.Markdown) == 0 && len(sec.Diff) == 0 && sec.Description == ""
+	secCount := sec.Count
+	if query != "" && len(sec.Rows) > 0 && len(filteredRows) != len(sec.Rows) {
+		secCount = len(filteredRows)
+	}
+	hasOnlyRows := len(filteredRows) > 0 && len(sec.ToggleChips) == 0 && sec.Form == nil && len(sec.Markdown) == 0 && len(sec.Diff) == 0 && sec.Description == ""
 	card := SectionCard{
 		Title:           sec.Title,
 		Icon:            sec.Icon,
-		Count:           posCountStr(sec.Count),
+		Count:           posCountStr(secCount),
 		TitleBadges:     titleBadges,
 		TitleAccessory:  titleAccessory,
 		HeaderExtra:     headerExtra,
 		Trailing:        trailing,
 		TrailingOverlay: trailingOverlay,
-		NoPad:           hasOnlyRows || embedTip != nil || (sec.FormFirst && len(sec.Rows) > 0),
+		NoPad:           hasOnlyRows || embedTip != nil || (sec.FormFirst && len(filteredRows) > 0),
 		Collapsible:     sec.Collapsible,
 		Collapsed:       collapsed,
 		CollapseClick:   collapseClk,
@@ -1811,7 +1850,7 @@ func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, secKey st
 			}
 
 			// Rows list with optional collapsible disclosure and PageLimit pagination.
-			if len(sec.Rows) > 0 {
+			if len(filteredRows) > 0 {
 				rowsVisible := true
 				if sec.RowsCollapsibleTitle != "" {
 					if !sr.rowsFoldInit[sec.ID] {
@@ -1823,8 +1862,11 @@ func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, secKey st
 						sr.rowsFolded[sec.ID] = !sr.rowsFolded[sec.ID]
 					}
 					rowsFolded := sr.rowsFolded[sec.ID]
+					if query != "" {
+						rowsFolded = false
+					}
 					rowsVisible = !rowsFolded
-					rowCountStr := strconv.Itoa(len(sec.Rows))
+					rowCountStr := strconv.Itoa(len(filteredRows))
 					rowsTitle := sec.RowsCollapsibleTitle
 					toggleInset := layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8)}
 					if card.NoPad {
@@ -1865,22 +1907,22 @@ func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, secKey st
 					}
 				}
 				if rowsVisible {
-					rowsToRender := sec.Rows
+					rowsToRender := filteredRows
 					remaining := 0
-					if sec.PageLimit > 0 {
+					if sec.PageLimit > 0 && query == "" {
 						limit := sr.pageShown[sec.ID]
 						if limit <= 0 {
 							limit = sec.PageLimit
 						}
-						if len(sec.Rows) > limit {
-							rowsToRender = sec.Rows[:limit]
-							remaining = len(sec.Rows) - limit
+						if len(filteredRows) > limit {
+							rowsToRender = filteredRows[:limit]
+							remaining = len(filteredRows) - limit
 						}
 					}
-					for i, r := range rowsToRender {
-						row := r
-						rIdx := i
-						divider := rIdx < len(rowsToRender)-1 || remaining > 0
+					for i, fr := range rowsToRender {
+						row := fr.row
+						rIdx := fr.idx
+						divider := i < len(rowsToRender)-1 || remaining > 0
 						body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 							return sr.layoutListRow(gtx, th, secKey, sec.ID, rIdx, row, divider, cb)
 						}))
@@ -2372,7 +2414,7 @@ func (sr *ScreenRenderer) layoutRowDetails(gtx layout.Context, th *Theme, expand
 				parts = append(parts, layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout))
 			}
 			parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return sr.layoutSection(gtx, th, expandKey+":sec:"+strconv.Itoa(nIdx), ns, nil, cb)
+				return sr.layoutSection(gtx, th, expandKey+":sec:"+strconv.Itoa(nIdx), coreui.Screen{}, ns, "", nil, cb)
 			}))
 		}
 		if len(det.Actions) > 0 || (row.Route != "" && cb.OnNavigate != nil) {
@@ -2762,11 +2804,75 @@ func formatClockUnix(ts int64) string {
 	return time.Unix(ts, 0).Local().Format("15:04")
 }
 
-func collectSelectableRowIDs(scr coreui.Screen) []string {
+type filteredRow struct {
+	idx int
+	row coreui.ListRow
+}
+
+func (sr *ScreenRenderer) activeSearchQuery(scr coreui.Screen) string {
+	if q := strings.TrimSpace(sr.search.Editor.Text()); q != "" {
+		return q
+	}
+	if sr.searchCleared {
+		return ""
+	}
+	return strings.TrimSpace(scr.SearchQuery)
+}
+
+func rowMatchesFilter(sec coreui.Section, r coreui.ListRow, needle string) bool {
+	if needle == "" {
+		return true
+	}
+	if strings.Contains(strings.ToLower(r.Title), needle) ||
+		strings.Contains(strings.ToLower(r.Subtitle), needle) ||
+		strings.Contains(strings.ToLower(r.Meta), needle) ||
+		strings.Contains(strings.ToLower(r.ID), needle) ||
+		strings.Contains(strings.ToLower(sec.Title), needle) {
+		return true
+	}
+	for _, b := range r.Badges {
+		if strings.Contains(strings.ToLower(b.Label), needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func (sr *ScreenRenderer) filteredSectionRows(scr coreui.Screen, sec coreui.Section, query string) []filteredRow {
+	if len(sec.Rows) == 0 {
+		return nil
+	}
+	needle := strings.ToLower(strings.TrimSpace(query))
+	serverFiltered := needle != "" && strings.EqualFold(needle, strings.ToLower(strings.TrimSpace(scr.SearchQuery)))
+	out := make([]filteredRow, 0, len(sec.Rows))
+	for i, r := range sec.Rows {
+		if needle == "" || serverFiltered || rowMatchesFilter(sec, r, needle) {
+			out = append(out, filteredRow{idx: i, row: r})
+		}
+	}
+	return out
+}
+
+func (sr *ScreenRenderer) shouldHideSectionForFilter(scr coreui.Screen, sec coreui.Section, query string) bool {
+	if strings.TrimSpace(query) == "" {
+		return false
+	}
+	// Only hide pure row-list sections that have zero matching rows under an active filter.
+	if len(sec.Rows) == 0 || len(sec.Tiles) > 0 || len(sec.ToggleChips) > 0 || sec.Form != nil || len(sec.Markdown) > 0 || len(sec.Diff) > 0 {
+		return false
+	}
+	return len(sr.filteredSectionRows(scr, sec, query)) == 0
+}
+
+func (sr *ScreenRenderer) collectSelectableRowIDs(scr coreui.Screen, query string) []string {
 	var ids []string
 	seen := make(map[string]struct{})
 	for _, sec := range scr.Sections {
-		for _, r := range sec.Rows {
+		if sr.shouldHideSectionForFilter(scr, sec, query) {
+			continue
+		}
+		for _, fr := range sr.filteredSectionRows(scr, sec, query) {
+			r := fr.row
 			if !r.Selectable || r.ID == "" {
 				continue
 			}
