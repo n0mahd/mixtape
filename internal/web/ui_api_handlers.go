@@ -264,9 +264,15 @@ func (s *Server) handleAPIAction(w http.ResponseWriter, r *http.Request) {
 
 	// 5. All other mutations enforce the shared passkey gate policy (always
 	// requiring UseGrant for fresh-tap actions, and allowing either an active
-	// verification window or single-use grant otherwise).
+	// verification window or single-use grant otherwise). Fresh-tap Settings
+	// security mutations additionally pass passkeyGateGrantOnly explicitly.
 	confirmAction := s.uiConfirmActionFor(req)
-	gate := s.evaluatePasskeyGate(sessKey, req.Grant, confirmAction, passkeyGateWindowOrGrant)
+	gateMode := passkeyGateWindowOrGrant
+	switch req.Action {
+	case "tunnel_apply", "recovery_generate", "recovery_revoke":
+		gateMode = passkeyGateGrantOnly
+	}
+	gate := s.evaluatePasskeyGate(sessKey, req.Grant, confirmAction, gateMode)
 	if !gate.Allowed {
 		s.writePasskeyRequired(w, gate.Action, gate.FreshTap)
 		return
@@ -3226,22 +3232,63 @@ func (s *Server) uiRecoveryGenerate(w http.ResponseWriter, sessKey string) {
 	}
 	defer signer.WipeRecoveryCodes(codes)
 
-	codeStrs := make([]string, len(codes))
-	for i, c := range codes {
-		codeStrs[i] = string(c)
-	}
+	s.state.Invalidate()
 	if s.state.UIEvents != nil {
 		s.state.UIEvents.Bump()
 	}
 	if s.htmlCache != nil {
 		s.htmlCache.clear()
 	}
-	// One-shot recovery codes returned strictly over no-store, no-compress JSON.
-	s.uiOK(w, sessKey, "Recovery codes generated (shown once).", "/settings#recovery-codes", map[string]any{
-		"codes":     codeStrs,
-		"remaining": len(codeStrs),
-		"total":     len(codeStrs),
-	})
+
+	authJSON, err := json.Marshal(ui.BuildAuthState(s.state, sessKey, nowUnixSigned()))
+	if err != nil {
+		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{
+			"error": "Couldn't encode auth state.",
+		})
+		return
+	}
+
+	// Serialize one-time recovery codes directly from [][]byte into a single
+	// pre-sized mutable bytes.Buffer (zero immutable Go string copies) and wipe
+	// the entire backing array immediately after writing.
+	var buf bytes.Buffer
+	buf.Grow(len(authJSON) + 512 + len(codes)*40)
+	defer func() {
+		b := buf.Bytes()
+		clear(b[:cap(b)])
+		buf.Reset()
+	}()
+
+	buf.WriteString(`{"ok":true,"message":"Recovery codes generated (shown once).","redirect":"/settings#recovery-codes","auth":`)
+	buf.Write(authJSON)
+	buf.WriteString(`,"data":{"codes":[`)
+	const hexDigits = "0123456789abcdef"
+	for i, c := range codes {
+		if i > 0 {
+			buf.WriteByte(',')
+		}
+		buf.WriteByte('"')
+		for _, ch := range c {
+			if ch == '"' || ch == '\\' || ch < 0x20 {
+				buf.WriteString(`\u00`)
+				buf.WriteByte(hexDigits[ch>>4])
+				buf.WriteByte(hexDigits[ch&0x0f])
+			} else {
+				buf.WriteByte(ch)
+			}
+		}
+		buf.WriteByte('"')
+	}
+	fmt.Fprintf(&buf, `],"remaining":%d,"total":%d}}`, len(codes), len(codes))
+	buf.WriteByte('\n')
+
+	markCustomCacheControl(w, "no-store")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	webauth.MarkNoCompress(w)
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	ignoreErr(writeAll(w, buf.Bytes()))
 }
 
 func (s *Server) uiRecoveryRevoke(w http.ResponseWriter, sessKey string) {

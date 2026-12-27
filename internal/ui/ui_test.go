@@ -2457,7 +2457,53 @@ func TestBuildSettingsRemoteAccessAndRecovery(t *testing.T) {
 	if tunnelSec.Form.Action.ID != "tunnel_apply" {
 		t.Fatalf("tunnel form action = %q, want tunnel_apply", tunnelSec.Form.Action.ID)
 	}
+	var foundPairUnlock bool
+	for _, a := range tunnelSec.Actions {
+		if a.ID == "pair_code_create" && a.RequiresEditUnlock {
+			foundPairUnlock = true
+		}
+	}
+	if !foundPairUnlock {
+		t.Fatalf("tunnel actions missing pair_code_create with RequiresEditUnlock=true: %+v", tunnelSec.Actions)
+	}
 	if recSec == nil || recSec.Description != "6 of 6 codes remaining" {
 		t.Fatalf("recovery-codes section = %+v, want 6 of 6 codes remaining", recSec)
+	}
+	if len(recSec.Actions) != 2 || recSec.Actions[0].Kind != coreui.ActionOpenExternal || recSec.Actions[0].Target != "https://hub.example.test/settings#recovery-codes" || recSec.Actions[1].ID != "recovery_revoke" {
+		t.Fatalf("recovery-codes actions = %+v, want ActionOpenExternal + in-app recovery_revoke", recSec.Actions)
+	}
+
+	// Localhost Hub must hand off tunnel migration to browser so one-time setup_link is never dropped.
+	wrLocal, err := hubapi.OpenWriter("http://localhost:8787", stateDir, 30*time.Minute)
+	if err != nil {
+		t.Fatalf("OpenWriter localhost: %v", err)
+	}
+	stLocal := hubapi.NewState(store.Sources{Home: root, Knowledge: knowledge}, "test-hub", []string{"workstation"}, wrLocal)
+	t.Cleanup(stLocal.Close)
+	stLocal.PasskeyOnly = true
+	stLocal.WithTunnelManager(&uiTestTunnelManager{
+		st: hubapi.TunnelStatus{State: "stopped", CloudflaredFound: true},
+	})
+	scrLocal, err := ui.BuildHubScreen(ui.HubSource{
+		State:    stLocal,
+		Snapshot: &hubapi.Snapshot{Catalog: sampleCatalog()},
+		Auth:     &signedIn,
+		NowUnix:  time.Now().Unix(),
+	}, "/settings", "")
+	if err != nil {
+		t.Fatalf("BuildHubScreen localhost /settings: %v", err)
+	}
+	var localTun *coreui.Section
+	for i := range scrLocal.Sections {
+		if scrLocal.Sections[i].ID == "tunnel" {
+			localTun = &scrLocal.Sections[i]
+			break
+		}
+	}
+	if localTun == nil || localTun.Form != nil {
+		t.Fatalf("localhost tunnel section must have nil Form, got %+v", localTun)
+	}
+	if len(localTun.Actions) == 0 || localTun.Actions[0].Kind != coreui.ActionOpenExternal || localTun.Actions[0].Target != "http://localhost:8787/settings#remote-access" {
+		t.Fatalf("localhost tunnel actions = %+v, want ActionOpenExternal -> http://localhost:8787/settings#remote-access", localTun.Actions)
 	}
 }

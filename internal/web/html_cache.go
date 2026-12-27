@@ -617,7 +617,7 @@ func (s *Server) settingsCacheExtra(sessKey string) string {
 	}
 	if s.state != nil {
 		tst := s.state.TunnelStatus()
-		fmt.Fprintf(&b, "po=%t;ts=%t:%s:%s:%s:%t:%t;", s.state.PasskeyOnly, tst.Enabled, tst.Provider, tst.State, tst.PublicURL, tst.HasToken, tst.CloudflaredFound)
+		fmt.Fprintf(&b, "po=%t;ts=%t:%s:%s:%s:%s:%s:%t:%t;", s.state.PasskeyOnly, tst.Enabled, tst.Provider, tst.State, tst.PublicURL, tst.RelayURL, tst.Subdomain, tst.HasToken, tst.CloudflaredFound)
 		if tst.LastError != "" {
 			b.WriteString("te=" + tst.LastError + ";")
 		}

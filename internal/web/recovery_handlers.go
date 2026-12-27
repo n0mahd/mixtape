@@ -221,11 +221,11 @@ func (s *Server) handleRecoveryRevoke(w http.ResponseWriter, r *http.Request) {
 	if wantsJSON(r.Header) {
 		writeJSONNoCompress(w, http.StatusOK, map[string]any{
 			"ok":   true,
-			"next": "/settings#passkeys",
+			"next": "/settings?flash=recovery_revoked#recovery-codes",
 		})
 		return
 	}
-	http.Redirect(w, r, "/settings#passkeys", http.StatusSeeOther)
+	http.Redirect(w, r, "/settings?flash=recovery_revoked#recovery-codes", http.StatusSeeOther)
 }
 
 func readBoundedBytes(r *http.Request, limit int64) ([]byte, bool) {

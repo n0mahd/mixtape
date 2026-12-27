@@ -3340,7 +3340,8 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 		})
 	}
 
-	// 4b. Recovery codes (secret-free status summary + fresh-tap generate/rotate/revoke).
+	// 4b. Recovery codes (secret-free status summary; generate/rotate opens browser
+	// printable one-time sheet so Desktop never drops one-time codes; revoke runs in-app).
 	recSummary := "Not set up yet"
 	recConfigured := false
 	recSub := "Generate 6 one-time codes in case you lose access to all of your passkeys."
@@ -3353,12 +3354,15 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 	if recConfigured {
 		genLabel = "Rotate recovery codes"
 	}
-	recActions := []coreui.Action{{
-		ID:                 "recovery_generate",
-		Label:              genLabel,
-		Kind:               coreui.ActionMutate,
-		RequiresEditUnlock: true,
-	}}
+	var recActions []coreui.Action
+	if c.hubURL != "" {
+		recActions = append(recActions, coreui.Action{
+			ID:     "recovery-codes-open",
+			Label:  genLabel,
+			Kind:   coreui.ActionOpenExternal,
+			Target: c.hubURL + "/settings#recovery-codes",
+		})
+	}
 	if recConfigured {
 		recActions = append(recActions, coreui.Action{
 			ID:                 "recovery_revoke",
@@ -3441,11 +3445,29 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 			})
 		}
 		var tunnelActions []coreui.Action
+		needsBrowserMigration := !strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.hubURL)), "https://")
+		if needsBrowserMigration {
+			tunnelRows = append(tunnelRows, coreui.ListRow{
+				ID:       "remote-access-migration-note",
+				Title:    "Browser setup required for localhost migration",
+				Subtitle: "Migrating from localhost to HTTPS requires enrolling a passkey on your new domain in your browser.",
+			})
+			if c.hubURL != "" {
+				tunnelActions = append(tunnelActions, coreui.Action{
+					ID:     "tunnel-migrate-browser",
+					Label:  "Configure & migrate in browser",
+					Kind:   coreui.ActionOpenExternal,
+					Tone:   coreui.ActionTonePrimary,
+					Target: c.hubURL + "/settings#remote-access",
+				})
+			}
+		}
 		if strings.HasPrefix(pubURL, "https://") && (tst.State == "connected" || tst.Enabled || strings.HasPrefix(c.hubURL, "https://")) {
 			tunnelActions = append(tunnelActions, coreui.Action{
-				ID:    "pair_code_create",
-				Label: "Pair iOS / Desktop",
-				Kind:  coreui.ActionMutate,
+				ID:                 "pair_code_create",
+				Label:              "Pair iOS / Desktop",
+				Kind:               coreui.ActionMutate,
+				RequiresEditUnlock: true,
 			})
 		}
 		if tst.Enabled || (tst.State != "" && tst.State != "stopped") {
@@ -3456,27 +3478,21 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 				Tone:  coreui.ActionToneDanger,
 			})
 		}
-		providerVal := tst.Provider
-		if providerVal != "relay" {
-			providerVal = "cloudflared"
-		}
-		tokPlaceholder := "Paste tunnel token"
-		if tst.HasToken {
-			tokPlaceholder = "Leave blank to keep existing token"
-		}
-		submitLbl := "Enable tunnel"
-		if tst.Enabled {
-			submitLbl = "Update tunnel"
-		}
-		s.Sections = append(s.Sections, coreui.Section{
-			ID:          "tunnel",
-			Title:       "Remote access",
-			Description: tWord,
-			InfoPopover: "Connect this standalone hub to a stable HTTPS hostname using a Cloudflare Named Tunnel or your own self-hosted Mixtape Relay. Tunnel tokens are write-only and never echoed back.",
-			AdvancedCLI: "mxtp hub init --public-url https://hub.example.com --tunnel-cloudflare-token-file ~/.config/mixtape/tunnel.token",
-			Rows:        tunnelRows,
-			Actions:     tunnelActions,
-			Form: &coreui.Form{
+		var tunnelForm *coreui.Form
+		if !needsBrowserMigration {
+			providerVal := tst.Provider
+			if providerVal != "relay" {
+				providerVal = "cloudflared"
+			}
+			tokPlaceholder := "Paste tunnel token"
+			if tst.HasToken {
+				tokPlaceholder = "Leave blank to keep existing token"
+			}
+			submitLbl := "Enable tunnel"
+			if tst.Enabled {
+				submitLbl = "Update tunnel"
+			}
+			tunnelForm = &coreui.Form{
 				ID:                 "tunnel-config",
 				SubmitLabel:        submitLbl,
 				RequiresEditUnlock: true,
@@ -3503,7 +3519,17 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 					{Name: "subdomain", Label: "Subdomain (self-hosted relay)", Kind: coreui.FieldText, Value: tst.Subdomain, Placeholder: "alice"},
 					{Name: "token", Label: "Tunnel token (write-only)", Kind: coreui.FieldSecret, Value: "", Placeholder: tokPlaceholder},
 				},
-			},
+			}
+		}
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "tunnel",
+			Title:       "Remote access",
+			Description: tWord,
+			InfoPopover: "Connect this standalone hub to a stable HTTPS hostname using a Cloudflare Named Tunnel or your own self-hosted Mixtape Relay. Tunnel tokens are write-only and never echoed back.",
+			AdvancedCLI: "mxtp hub init --public-url https://hub.example.com --tunnel-cloudflare-token-file ~/.config/mixtape/tunnel.token",
+			Rows:        tunnelRows,
+			Actions:     tunnelActions,
+			Form:        tunnelForm,
 		})
 	}
 

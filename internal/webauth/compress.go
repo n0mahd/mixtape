@@ -65,6 +65,7 @@ var neverCompressExact = map[string]struct{}{
 	"/settings/tokens":        {},
 	"/settings/tunnel":        {},
 	"/machines/pair":          {},
+	"/api/ui/action":          {},
 	"/preview/markdown":       {},
 	"/auth/recovery/generate": {},
 	"/auth/recovery/redeem":   {},

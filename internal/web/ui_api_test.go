@@ -2139,7 +2139,10 @@ func TestUIAPITunnelAndRecoveryActions(t *testing.T) {
 		t.Fatalf("recovery_generate passkey error = %+v (raw=%s)", pkErr, raw4)
 	}
 
-	// 5. recovery_generate with fresh-tap grant -> 200, no-store, no-compress, returns 6 one-time codes.
+	// 5. recovery_generate with fresh-tap grant -> 200, no-store, Pragma: no-cache, no-compress, returns 6 one-time codes.
+	if !webauth.NeverCompressPath("/api/ui/action") {
+		t.Fatalf("expected /api/ui/action to be in NeverCompressPath")
+	}
 	genGrant := env.state.Writer.Auth.Grant(sessKey, webauth.ConfirmRecoveryGenerate).Expose()
 	code5, hdr5, raw5 := env.doUIRequest(http.MethodPost, "/api/ui/action",
 		`{"action":"recovery_generate","grant":"`+genGrant+`"}`, true, true)
@@ -2148,6 +2151,9 @@ func TestUIAPITunnelAndRecoveryActions(t *testing.T) {
 	}
 	if cc := hdr5.Get("Cache-Control"); !strings.Contains(cc, "no-store") {
 		t.Fatalf("recovery_generate Cache-Control = %q, want no-store", cc)
+	}
+	if pr := hdr5.Get("Pragma"); pr != "no-cache" {
+		t.Fatalf("recovery_generate Pragma = %q, want no-cache", pr)
 	}
 	if ce := hdr5.Get("Content-Encoding"); ce != "" {
 		t.Fatalf("recovery_generate Content-Encoding = %q, want empty", ce)

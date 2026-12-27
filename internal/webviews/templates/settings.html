@@ -194,7 +194,7 @@
     </div>
   </section>
   <section class="section" id="tunnel">
-    <div class="section-head">
+    <div class="section-head" id="remote-access">
       <h2>Remote access</h2>
       {{if .RemoteAccess.PasskeyOnly}}
       <span class="count sync-pill"><span class="led {{.RemoteAccess.StateLED}}" aria-hidden="true"></span>{{.RemoteAccess.StateWord}}</span>
@@ -219,7 +219,7 @@
       </span>
       <span class="row-actions">
         {{if .RemoteAccess.CanPairHTTPS}}
-        <form method="post" action="/machines/pair-code" class="inline-form">
+        <form method="post" action="/machines/pair" class="inline-form">
           <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
           <button class="button-plain button-small" type="submit">Pair iOS / Desktop</button>
         </form>
