@@ -140,21 +140,32 @@ func TestSkillsGitHubProvenanceAndGrouping(t *testing.T) {
 	for _, b := range toolkitSec.Badges {
 		badgeLabels = append(badgeLabels, b.Label)
 	}
-	if !slices.Contains(badgeLabels, "1 update") || !slices.Contains(badgeLabels, "Auto-updates") {
-		t.Fatalf("expected '1 update' and 'Auto-updates' badges on toolkit section, got %v", badgeLabels)
+	if !slices.Contains(badgeLabels, "2 / 2 on") || !slices.Contains(badgeLabels, "1 update") {
+		t.Fatalf("expected '2 / 2 on' and '1 update' badges on toolkit section, got %v", badgeLabels)
 	}
-	// Header Actions must stay empty (Check for updates + Remove group live in OverflowActions).
+	if slices.Contains(badgeLabels, "Auto-updates") {
+		t.Fatalf("healthy auto-updating pack must omit green 'Auto-updates' pill, got %v", badgeLabels)
+	}
+	if toolkitSec.Count != 0 {
+		t.Fatalf("expected Count=0 on GitHub pack (counter lives in Badges), got %d", toolkitSec.Count)
+	}
+	// Header Actions must stay empty (Disable all + Check for updates + Remove group live in OverflowActions).
 	if len(toolkitSec.Actions) != 0 {
 		t.Fatalf("expected empty exposed Actions on toolkit section, got %+v", toolkitSec.Actions)
 	}
-	var checkAct, rmAct *coreui.Action
+	var bulkAct, checkAct, rmAct *coreui.Action
 	for i := range toolkitSec.OverflowActions {
 		switch toolkitSec.OverflowActions[i].ID {
+		case "skills_bulk_agents":
+			bulkAct = &toolkitSec.OverflowActions[i]
 		case "skill_updates_check":
 			checkAct = &toolkitSec.OverflowActions[i]
 		case "skills_bulk_delete":
 			rmAct = &toolkitSec.OverflowActions[i]
 		}
+	}
+	if bulkAct == nil || bulkAct.Label != "Disable all (2)" || bulkAct.Payload["on"] != "0" {
+		t.Fatalf("expected 'Disable all (2)' in OverflowActions, got %+v", toolkitSec.OverflowActions)
 	}
 	if checkAct == nil || checkAct.Label != "Check for updates" {
 		t.Fatalf("expected 'Check for updates' in OverflowActions, got %+v", toolkitSec.OverflowActions)
@@ -201,12 +212,180 @@ func TestSkillsGitHubProvenanceAndGrouping(t *testing.T) {
 		}
 	}
 
-	// Verify manual repo shows Manual badge on header and no redundant GitHub badge on its clean row.
-	if manualSec == nil || len(manualSec.Badges) == 0 || manualSec.Badges[0].Label != "Manual" {
-		t.Fatalf("expected 'Manual' badge on manual-repo section, got %+v", manualSec)
+	// Verify manual repo shows enabled counter + Auto-update off badge on header and no redundant GitHub badge on its clean row.
+	if manualSec == nil || len(manualSec.Badges) < 2 || manualSec.Badges[0].Label != "1 / 1 on" || manualSec.Badges[1].Label != "Auto-update off" {
+		t.Fatalf("expected '1 / 1 on' and 'Auto-update off' badges on manual-repo section, got %+v", manualSec)
 	}
 	if len(manualSec.Rows) != 1 || len(manualSec.Rows[0].Badges) != 0 {
 		t.Fatalf("expected zero repetitive row badges on clean manual-repo row, got %+v", manualSec.Rows)
+	}
+}
+
+func TestSkillsPackAutoCollapseCounterAndBulkOverflow(t *testing.T) {
+	allOff := skillHarnessesList()
+	var skills []catalog.Skill
+	sources := map[string]string{}
+	globalPl := map[kernel.Slug]catalog.Placement{}
+
+	// 6-skill large pack: 2 enabled, 4 disabled -> should auto-collapse at rest, show "2 / 6 on", and offer both Enable all (6) and Disable all (6).
+	for i := 1; i <= 6; i++ {
+		slug := mustTestSlug(t, "large-"+string(rune('a'+i-1)))
+		skills = append(skills, catalog.Skill{
+			Home: catalog.PrivateHome(),
+			Name: slug,
+			Path: "skills/" + slug.String() + "/SKILL.md",
+		})
+		sources["private/"+slug.String()] = "acme/large-pack"
+		if i > 2 {
+			globalPl[slug] = catalog.Placement{Off: allOff}
+		}
+	}
+	// 6-skill pack with 1 pending update -> stays expanded!
+	for i := 1; i <= 6; i++ {
+		slug := mustTestSlug(t, "upd-"+string(rune('a'+i-1)))
+		skills = append(skills, catalog.Skill{
+			Home: catalog.PrivateHome(),
+			Name: slug,
+			Path: "skills/" + slug.String() + "/SKILL.md",
+		})
+		sources["private/"+slug.String()] = "acme/update-pack"
+		globalPl[slug] = catalog.Placement{Off: allOff}
+	}
+	// 5-skill small pack -> stays expanded!
+	for i := 1; i <= 5; i++ {
+		slug := mustTestSlug(t, "small-"+string(rune('a'+i-1)))
+		skills = append(skills, catalog.Skill{
+			Home: catalog.PrivateHome(),
+			Name: slug,
+			Path: "skills/" + slug.String() + "/SKILL.md",
+		})
+		sources["private/"+slug.String()] = "acme/small-pack"
+	}
+
+	cat := &catalog.StoreCatalog{
+		Skills: skills,
+		Placements: catalog.Placements{
+			Updates: catalog.UpdatesConfig{AutoUpdateAll: true},
+			Global:  globalPl,
+		},
+	}
+
+	screen, err := BuildHubScreen(HubSource{
+		Snapshot:     &hubapi.Snapshot{Catalog: cat},
+		Auth:         &coreui.AuthState{SignedIn: true},
+		SkillSources: sources,
+		SkillUpdateStatuses: map[string]SkillUpdateStatus{
+			"private/upd-a": {Status: "clean", Source: "acme/update-pack"},
+		},
+		NowUnix: 1700000000,
+	}, "/skills", "")
+	if err != nil {
+		t.Fatalf("BuildHubScreen: %v", err)
+	}
+
+	secByTitle := map[string]coreui.Section{}
+	for _, sec := range screen.Sections {
+		secByTitle[sec.Title] = sec
+	}
+
+	large := secByTitle["From acme/large-pack"]
+	if !large.Collapsible || !large.Collapsed {
+		t.Fatalf("expected 6-skill clean pack to be Collapsible=true, Collapsed=true, got %+v", large)
+	}
+	if large.Count != 0 || len(large.Badges) != 1 || large.Badges[0].Label != "2 / 6 on" {
+		t.Fatalf("expected single '2 / 6 on' badge and Count=0 on healthy large pack, got count=%d badges=%+v", large.Count, large.Badges)
+	}
+	var overflowLabels []string
+	for _, act := range large.OverflowActions {
+		overflowLabels = append(overflowLabels, act.Label)
+	}
+	for _, want := range []string{"Enable all (6)", "Disable all (6)", "Check for updates", "Remove group…"} {
+		if !slices.Contains(overflowLabels, want) {
+			t.Fatalf("large-pack OverflowActions missing %q, got %v", want, overflowLabels)
+		}
+	}
+
+	upd := secByTitle["From acme/update-pack"]
+	if upd.Collapsed {
+		t.Fatalf("6-skill pack with pending update must stay expanded")
+	}
+	if len(upd.Badges) != 2 || upd.Badges[0].Label != "0 / 6 on" || upd.Badges[1].Label != "1 update" {
+		t.Fatalf("unexpected badges on update-pack: %+v", upd.Badges)
+	}
+	var updOverflow []string
+	for _, act := range upd.OverflowActions {
+		updOverflow = append(updOverflow, act.Label)
+	}
+	if !slices.Contains(updOverflow, "Enable all (6)") || slices.Contains(updOverflow, "Disable all (6)") {
+		t.Fatalf("all-off pack should offer only Enable all (6), got %v", updOverflow)
+	}
+
+	small := secByTitle["From acme/small-pack"]
+	if small.Collapsed {
+		t.Fatalf("5-skill pack must stay expanded at rest")
+	}
+
+	// Filtering expands collapsed large packs on the server side too.
+	filtered, fErr := BuildHubScreen(HubSource{
+		Snapshot:     &hubapi.Snapshot{Catalog: cat},
+		Auth:         &coreui.AuthState{SignedIn: true},
+		SkillSources: sources,
+		NowUnix:      1700000000,
+	}, "/skills", "q=large-")
+	if fErr != nil {
+		t.Fatalf("BuildHubScreen filtered: %v", fErr)
+	}
+	for _, sec := range filtered.Sections {
+		if sec.Title == "From acme/large-pack" && sec.Collapsed {
+			t.Fatalf("filtered search must expand collapsed pack")
+		}
+	}
+}
+
+func TestSkillRowMetaExceptionsOnly(t *testing.T) {
+	defSlug := mustTestSlug(t, "default-machines")
+	offSlug := mustTestSlug(t, "off-machine")
+	pinSlug := mustTestSlug(t, "pinned-machine")
+	ctx := &buildContext{
+		live: true,
+		cat: &catalog.StoreCatalog{
+			Skills: []catalog.Skill{
+				{Home: catalog.PrivateHome(), Name: defSlug, Path: "skills/default-machines/SKILL.md"},
+				{Home: catalog.PrivateHome(), Name: offSlug, Path: "skills/off-machine/SKILL.md"},
+				{Home: catalog.PrivateHome(), Name: pinSlug, Path: "skills/pinned-machine/SKILL.md"},
+			},
+			Placements: catalog.Placements{
+				Global: map[kernel.Slug]catalog.Placement{
+					offSlug: {MachinesOff: []string{"laptop-a"}},
+					pinSlug: {MachinesOn: []string{"workstation-b"}},
+				},
+			},
+		},
+		auth:    coreui.AuthState{SignedIn: true},
+		nowUnix: 1700000000,
+	}
+
+	defRow := ctx.buildSkillListRow(ctx.cat.Skills[0], "/skills")
+	if defRow.Meta != "" {
+		t.Fatalf("default machine placement must omit resting Meta, got %q", defRow.Meta)
+	}
+	foundMachinesFact := false
+	for _, f := range defRow.Details.Facts {
+		if f.Key == "Machines" && f.Value == "All machines" {
+			foundMachinesFact = true
+		}
+	}
+	if !foundMachinesFact {
+		t.Fatalf("expected {Key: Machines, Value: All machines} inside Details.Facts, got %+v", defRow.Details.Facts)
+	}
+
+	offRow := ctx.buildSkillListRow(ctx.cat.Skills[1], "/skills")
+	if offRow.Meta != "Off on 1 machine(s)" {
+		t.Fatalf("expected exception Meta for MachinesOff, got %q", offRow.Meta)
+	}
+	pinRow := ctx.buildSkillListRow(ctx.cat.Skills[2], "/skills")
+	if pinRow.Meta != "Pinned on 1 machine(s)" {
+		t.Fatalf("expected exception Meta for MachinesOn, got %q", pinRow.Meta)
 	}
 }
 

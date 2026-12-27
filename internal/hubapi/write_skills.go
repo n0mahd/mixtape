@@ -605,6 +605,116 @@ func MoveSkillFolder(s *State, actor Actor, req MoveSkillRequest) error {
 	return rmErr
 }
 
+// SetSkillsAgents atomically enables or disables one agent (or all agents when
+// agentID is "" or "all") across multiple skills in a single placements.toml commit.
+// It validates every target slug and home, refusing public or unknown homes.
+func SetSkillsAgents(s *State, actor Actor, targets []SkillTarget, agentID string, wantOn bool) (store.ChangeOutcome, error) {
+	if len(targets) == 0 {
+		return store.ChangeOutcome{}, &WriteError{
+			Status:  http.StatusBadRequest,
+			Message: "Pick at least one skill first.",
+		}
+	}
+	seen := make(map[string]struct{}, len(targets))
+	clean := make([]SkillTarget, 0, len(targets))
+	for _, item := range targets {
+		slug, sErr := kernel.NewSlug(strings.TrimSpace(item.Name.String()))
+		if sErr != nil {
+			return store.ChangeOutcome{}, &WriteError{
+				Status:  http.StatusBadRequest,
+				Message: "Invalid skill name.",
+			}
+		}
+		if item.Home.Kind == catalog.SkillHomePublic {
+			return store.ChangeOutcome{}, &WriteError{
+				Status:  http.StatusBadRequest,
+				Message: "Invalid skill home.",
+			}
+		}
+		if _, _, ok := ResolveSkillRepoRoot(s, item.Home); !ok {
+			return store.ChangeOutcome{}, &WriteError{
+				Status:  http.StatusBadRequest,
+				Message: "Invalid skill home.",
+			}
+		}
+		canon := item.Home.Key() + "/" + slug.String()
+		if _, dup := seen[canon]; dup {
+			continue
+		}
+		seen[canon] = struct{}{}
+		clean = append(clean, SkillTarget{Home: item.Home, Name: slug})
+	}
+	if len(clean) == 0 {
+		return store.ChangeOutcome{}, &WriteError{
+			Status:  http.StatusBadRequest,
+			Message: "Pick at least one skill first.",
+		}
+	}
+
+	agentID = strings.TrimSpace(agentID)
+	allAgents := agentID == "" || agentID == "all"
+	var singleTarget kernel.HarnessKind
+	if !allAgents {
+		k, kErr := kernel.ParseHarnessKind(agentID)
+		if kErr != nil {
+			return store.ChangeOutcome{}, &WriteError{
+				Status:  http.StatusBadRequest,
+				Message: "Choose an agent first.",
+			}
+		}
+		singleTarget = k
+	}
+
+	var allOff []kernel.HarnessKind
+	if allAgents && !wantOn {
+		for _, k := range kernel.AllHarnesses() {
+			if k.IsHost() || k == kernel.HarnessClaudeDesktop {
+				continue
+			}
+			allOff = append(allOff, k)
+		}
+	}
+
+	stateWord := "off"
+	if wantOn {
+		stateWord = "on"
+	}
+	countLbl := fmt.Sprintf("%d skills", len(clean))
+	if len(clean) == 1 {
+		countLbl = clean[0].Name.String()
+	}
+	msg := fmt.Sprintf("Turn %s %s for all agents in Mixtape", countLbl, stateWord)
+	if !allAgents {
+		msg = fmt.Sprintf("Turn %s %s for %s in Mixtape", countLbl, stateWord, singleTarget.DisplayName())
+	}
+
+	return EditPlacements(s, actor, msg, func(pl *catalog.Placements) error {
+		for _, item := range clean {
+			rule := pl.Of(item.Home, item.Name)
+			if allAgents {
+				if wantOn {
+					rule.Off = nil
+				} else {
+					rule.Off = slices.Clone(allOff)
+				}
+			} else {
+				filtered := make([]kernel.HarnessKind, 0, len(rule.Off)+1)
+				for _, existing := range rule.Off {
+					if existing != singleTarget {
+						filtered = append(filtered, existing)
+					}
+				}
+				if !wantOn {
+					filtered = append(filtered, singleTarget)
+				}
+				rule.Off = filtered
+			}
+			pl.Set(item.Home, item.Name, rule)
+		}
+		return nil
+	})
+}
+
 // SetSkillAutoUpdate updates global or per-skill auto-update settings in placements.toml.
 func SetSkillAutoUpdate(s *State, actor Actor, scope, mode string, wantOn bool) (store.ChangeOutcome, error) {
 	scope = strings.TrimSpace(scope)

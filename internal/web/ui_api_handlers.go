@@ -635,6 +635,8 @@ func (s *Server) dispatchUnlockedUIAction(w http.ResponseWriter, r *http.Request
 		s.uiDeleteSkill(w, r, sessKey, req)
 	case "skills_bulk_delete":
 		s.uiSkillsBulkDelete(w, r, sessKey, req)
+	case "skills_bulk_agents":
+		s.uiSkillsBulkAgents(w, r, sessKey, req)
 	case "skill_agents":
 		s.uiSkillAgents(w, r, sessKey, req)
 	case "skill_machines":
@@ -919,7 +921,7 @@ func (s *Server) uiDeleteSkill(w http.ResponseWriter, r *http.Request, sessKey s
 	s.uiOK(w, sessKey, "Skill deleted.", "/skills", nil)
 }
 
-func (s *Server) uiSkillsBulkDelete(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
+func parseUISkillTargets(req uiActionRequest) ([]hubapi.SkillTarget, string) {
 	rawSkills := make([]string, 0, len(req.Skills))
 	rawSkills = append(rawSkills, req.Skills...)
 	if raw, ok := req.Payload["skills"]; ok && len(raw) > 0 {
@@ -935,35 +937,29 @@ func (s *Server) uiSkillsBulkDelete(w http.ResponseWriter, r *http.Request, sess
 					}
 				}
 			} else {
-				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid skills list."})
-				return
+				return nil, "Invalid skills list."
 			}
 		}
 	}
 	if len(rawSkills) == 0 {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Pick at least one skill first."})
-		return
+		return nil, "Pick at least one skill first."
 	}
 
 	seen := make(map[string]struct{}, len(rawSkills))
 	targets := make([]hubapi.SkillTarget, 0, len(rawSkills))
-	var deletedGlobal []string
 	for _, rawKey := range rawSkills {
 		key := strings.TrimSpace(rawKey)
 		homePart, namePart, hasSlash := strings.Cut(key, "/")
 		if !hasSlash || homePart == "" || namePart == "" || strings.Contains(namePart, "/") {
-			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid skill target."})
-			return
+			return nil, "Invalid skill target."
 		}
 		home, hErr := parseUISkillHome(homePart)
 		if hErr != nil || home.Kind == catalog.SkillHomePublic {
-			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid skill home."})
-			return
+			return nil, "Invalid skill home."
 		}
 		slug, sErr := kernel.NewSlug(namePart)
 		if sErr != nil {
-			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid skill name."})
-			return
+			return nil, "Invalid skill name."
 		}
 		canon := home.Key() + "/" + slug.String()
 		if _, dup := seen[canon]; dup {
@@ -971,13 +967,24 @@ func (s *Server) uiSkillsBulkDelete(w http.ResponseWriter, r *http.Request, sess
 		}
 		seen[canon] = struct{}{}
 		targets = append(targets, hubapi.SkillTarget{Home: home, Name: slug})
-		if home.Kind == catalog.SkillHomePrivate {
-			deletedGlobal = append(deletedGlobal, slug.String())
-		}
 	}
 	if len(targets) == 0 {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Pick at least one skill first."})
+		return nil, "Pick at least one skill first."
+	}
+	return targets, ""
+}
+
+func (s *Server) uiSkillsBulkDelete(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
+	targets, errMsg := parseUISkillTargets(req)
+	if errMsg != "" {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": errMsg})
 		return
+	}
+	var deletedGlobal []string
+	for _, item := range targets {
+		if item.Home.Kind == catalog.SkillHomePrivate {
+			deletedGlobal = append(deletedGlobal, item.Name.String())
+		}
 	}
 
 	if _, delErr := hubapi.DeleteSkills(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), targets); delErr != nil {
@@ -992,6 +999,46 @@ func (s *Server) uiSkillsBulkDelete(w http.ResponseWriter, r *http.Request, sess
 		msg = "Removed 1 skill."
 	}
 	s.uiOK(w, sessKey, msg, "/skills", map[string]any{"removed": len(targets)})
+}
+
+func (s *Server) uiSkillsBulkAgents(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
+	targets, errMsg := parseUISkillTargets(req)
+	if errMsg != "" {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": errMsg})
+		return
+	}
+	agentParam := strings.TrimSpace(payloadString(req.Payload, "agent"))
+	if agentParam == "" {
+		agentParam = "all"
+	}
+	wantOn, hasOn := payloadBool(req.Payload, "on")
+	if !hasOn {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Missing on parameter."})
+		return
+	}
+
+	if _, cErr := hubapi.SetSkillsAgents(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), targets, agentParam, wantOn); cErr != nil {
+		s.writeUIChangeError(w, cErr)
+		return
+	}
+	hubapi.NudgeSync(s.state)
+
+	back := webauth.SafeNext(payloadString(req.Payload, "back"))
+	if back == "" || back == "/" {
+		back = "/skills"
+	}
+	msg := fmt.Sprintf("Disabled %d skills.", len(targets))
+	if wantOn {
+		msg = fmt.Sprintf("Enabled %d skills.", len(targets))
+	}
+	if len(targets) == 1 {
+		if wantOn {
+			msg = "Enabled 1 skill."
+		} else {
+			msg = "Disabled 1 skill."
+		}
+	}
+	s.uiOK(w, sessKey, msg, back, map[string]any{"updated": len(targets)})
 }
 
 func repoKindForSkillHome(home catalog.SkillHome) catalog.RepoKind {

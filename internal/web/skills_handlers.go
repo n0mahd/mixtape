@@ -932,6 +932,10 @@ func (s *Server) handleSkillsPageInner(w http.ResponseWriter, r *http.Request) {
 	buildGroupMeta := func(src string, rows []webviews.SkillRow) webviews.SkillGroup {
 		autoOn := 0
 		updatesCount := 0
+		enabledCount := 0
+		offCount := 0
+		toggleableCount := 0
+		flaggedCount := 0
 		for _, r := range rows {
 			if au := autoRows[r.Key()]; au != nil && au.On {
 				autoOn++
@@ -941,6 +945,18 @@ func (s *Server) handleSkillsPageInner(w http.ResponseWriter, r *http.Request) {
 				case "clean", "merged", "conflict", "flagged":
 					updatesCount++
 				}
+			}
+			if r.All || len(r.Marks) > 0 {
+				enabledCount++
+			}
+			if !r.All {
+				offCount++
+			}
+			if r.Home != "public" {
+				toggleableCount++
+			}
+			if len(r.Reasons) > 0 || r.Flag != "" || !r.Risk.IsEmpty() || r.Conflict {
+				flaggedCount++
 			}
 		}
 		packDefaultAuto := autoOn > len(rows)-autoOn ||
@@ -973,23 +989,24 @@ func (s *Server) handleSkillsPageInner(w http.ResponseWriter, r *http.Request) {
 			}
 			annotated[i] = r
 		}
-		autoLabel := "Manual"
-		autoLive := false
+		autoLabel := ""
 		switch {
-		case len(rows) > 0 && autoOn == len(rows):
-			autoLabel = "Auto-updates"
-			autoLive = true
-		case autoOn > 0:
+		case len(rows) > 0 && autoOn == 0:
+			autoLabel = "Auto-update off"
+		case autoOn > 0 && autoOn < len(rows):
 			autoLabel = fmt.Sprintf("%d/%d auto", autoOn, len(rows))
-			autoLive = true
 		}
 		return webviews.SkillGroup{
-			ID:           "src-" + strings.ReplaceAll(src, "/", "-"),
-			Source:       src,
-			AutoLabel:    autoLabel,
-			AutoLive:     autoLive,
-			UpdatesCount: updatesCount,
-			Rows:         annotated,
+			ID:              "src-" + strings.ReplaceAll(src, "/", "-"),
+			Source:          src,
+			AutoLabel:       autoLabel,
+			AutoLive:        false,
+			UpdatesCount:    updatesCount,
+			EnabledCount:    enabledCount,
+			OffCount:        offCount,
+			ToggleableCount: toggleableCount,
+			Collapsed:       q == "" && len(rows) >= 6 && updatesCount == 0 && flaggedCount == 0,
+			Rows:            annotated,
 		}
 	}
 
@@ -2556,52 +2573,16 @@ func (s *Server) handleSkillsBulk(w http.ResponseWriter, r *http.Request) {
 		s.pruneGlobalLockFiles(deletedGlobal)
 		s.state.Invalidate()
 	case "off", "on":
-		target, kErr := kernel.ParseHarnessKind(agentID)
-		if kErr != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Choose an agent first.")
-			return
+		targets := make([]hubapi.SkillTarget, 0, len(chosen))
+		for _, item := range chosen {
+			targets = append(targets, hubapi.SkillTarget{Home: item.home, Name: item.slug})
 		}
-		wantOn := action == "on"
-		countLbl := webviews.Plural(len(chosen), "skill", "skills")
-		if len(chosen) == 1 {
-			countLbl = chosen[0].slug.String()
-		}
-		msg := fmt.Sprintf("Turn %s %s for %s in Mixtape", countLbl, action, webviews.ShortHarnessName(target))
-		if _, cErr := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), msg, func(pl *catalog.Placements) error {
-			for _, item := range chosen {
-				var rule catalog.Placement
-				if item.home.Kind == catalog.SkillHomeProject {
-					if pl.Project == nil {
-						pl.Project = make(map[kernel.Slug]map[kernel.Slug]catalog.Placement)
-					}
-					if pl.Project[item.home.Project] == nil {
-						pl.Project[item.home.Project] = make(map[kernel.Slug]catalog.Placement)
-					}
-					rule = pl.Project[item.home.Project][item.slug]
-				} else {
-					if pl.Global == nil {
-						pl.Global = make(map[kernel.Slug]catalog.Placement)
-					}
-					rule = pl.Global[item.slug]
-				}
-				filtered := make([]kernel.HarnessKind, 0, len(rule.Off)+1)
-				for _, existing := range rule.Off {
-					if existing != target {
-						filtered = append(filtered, existing)
-					}
-				}
-				if !wantOn {
-					filtered = append(filtered, target)
-				}
-				rule.Off = filtered
-				if item.home.Kind == catalog.SkillHomeProject {
-					pl.Project[item.home.Project][item.slug] = rule
-				} else {
-					pl.Global[item.slug] = rule
-				}
+		if _, cErr := hubapi.SetSkillsAgents(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), targets, agentID, action == "on"); cErr != nil {
+			var we *hubapi.WriteError
+			if errors.As(cErr, &we) {
+				s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
+				return
 			}
-			return nil
-		}); cErr != nil {
 			hubapi.WriteChangeError(w, r, cErr)
 			return
 		}

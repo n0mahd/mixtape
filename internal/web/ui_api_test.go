@@ -2357,3 +2357,84 @@ func TestSkillsMultiLockMergePruneAndBulkDelete(t *testing.T) {
 		t.Fatalf("agentsLock should prune lock-b and preserve lock-dup, got:\n%s", agentsAfter)
 	}
 }
+
+func TestSkillsBulkAgentsAction(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+	sessKey, ok := env.state.Writer.Auth.SessionKey(http.Header{"Cookie": []string{env.cookie}})
+	if !ok {
+		t.Fatalf("expected live session key")
+	}
+	env.state.Writer.Auth.MarkVerified(sessKey)
+	knowledge := env.state.Sources.Knowledge
+
+	writeSkill := func(name string) {
+		t.Helper()
+		dir := filepath.Join(knowledge, "skills", name)
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", name, err)
+		}
+		md := "---\nname: " + name + "\ndescription: Bulk toggle test " + name + "\n---\n\n# " + name + "\n"
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(md), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	writeSkill("pack-alpha")
+	writeSkill("pack-beta")
+
+	repo, err := git.Open(knowledge)
+	if err != nil {
+		t.Fatalf("git.Open: %v", err)
+	}
+	if _, cmErr := repo.CommitPaths([]string{
+		"skills/pack-alpha/SKILL.md",
+		"skills/pack-beta/SKILL.md",
+	}, "Seed bulk toggle skills", ""); cmErr != nil {
+		t.Fatalf("CommitPaths: %v", cmErr)
+	}
+	if cErr := repo.Close(); cErr != nil {
+		t.Fatalf("repo.Close: %v", cErr)
+	}
+	env.state.Invalidate()
+
+	// Security checks: unauth -> 401, bad CSRF -> 403, invalid/public/missing-on -> 400.
+	unauthCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"skills_bulk_agents","payload":{"skills":"private/pack-alpha","agent":"all","on":"0"}}`, false, false)
+	if unauthCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated skills_bulk_agents = %d, want 401", unauthCode)
+	}
+	badCSRFCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"skills_bulk_agents","payload":{"skills":"private/pack-alpha","agent":"all","on":"0"}}`, true, false)
+	if badCSRFCode != http.StatusForbidden {
+		t.Fatalf("bad CSRF skills_bulk_agents = %d, want 403", badCSRFCode)
+	}
+	for _, badBody := range []string{
+		`{"action":"skills_bulk_agents","payload":{"skills":"","agent":"all","on":"0"}}`,
+		`{"action":"skills_bulk_agents","payload":{"skills":"../etc/passwd","agent":"all","on":"0"}}`,
+		`{"action":"skills_bulk_agents","payload":{"skills":"public/pack-alpha","agent":"all","on":"0"}}`,
+		`{"action":"skills_bulk_agents","payload":{"skills":"private/pack-alpha","agent":"all"}}`,
+	} {
+		badCode, _, badRaw := env.doUIRequest(http.MethodPost, "/api/ui/action", badBody, true, true)
+		if badCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d (%s)", badBody, badCode, badRaw)
+		}
+	}
+
+	// Valid bulk disable -> 200 and advances generation.
+	genBefore := env.state.Slices.Generation.Load()
+	offCode, _, offRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"skills_bulk_agents","payload":{"skills":"private/pack-alpha,private/pack-beta","agent":"all","on":"0"}}`, true, true)
+	if offCode != http.StatusOK {
+		t.Fatalf("valid skills_bulk_agents(off) = %d, want 200 (%s)", offCode, offRaw)
+	}
+	if env.state.Slices.Generation.Load() <= genBefore {
+		t.Fatalf("expected Slices.Generation to advance after skills_bulk_agents(off)")
+	}
+
+	// Valid bulk enable -> 200.
+	onCode, _, onRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"skills_bulk_agents","payload":{"skills":"private/pack-alpha,private/pack-beta","agent":"all","on":"1"}}`, true, true)
+	if onCode != http.StatusOK {
+		t.Fatalf("valid skills_bulk_agents(on) = %d, want 200 (%s)", onCode, onRaw)
+	}
+}

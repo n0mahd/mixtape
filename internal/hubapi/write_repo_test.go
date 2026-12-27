@@ -574,3 +574,70 @@ func TestWriteMCPSerializationOAuthAndSecrets(t *testing.T) {
 		t.Fatalf("DeleteMCPSecret: %v", err)
 	}
 }
+
+func TestSetSkillsAgentsAtomic(t *testing.T) {
+	state, actor, knowledge := setupWriteTestState(t)
+
+	var targets []SkillTarget
+	for _, name := range []string{"bulk-a", "bulk-b", "bulk-c"} {
+		res, err := CreateSkill(state, actor, CreateSkillRequest{
+			Home:        catalog.PrivateHome(),
+			Name:        name,
+			Description: "Bulk toggle test skill " + name,
+		})
+		if err != nil {
+			t.Fatalf("CreateSkill(%s): %v", name, err)
+		}
+		targets = append(targets, SkillTarget{Home: catalog.PrivateHome(), Name: res.Slug})
+	}
+
+	// Refusals: empty, public home, unknown agent.
+	_, emptyErr := SetSkillsAgents(state, actor, nil, "all", false)
+	assertWriteStatus(t, emptyErr, http.StatusBadRequest)
+
+	_, pubErr := SetSkillsAgents(state, actor, []SkillTarget{{Home: catalog.PublicHome(), Name: targets[0].Name}}, "all", false)
+	assertWriteStatus(t, pubErr, http.StatusBadRequest)
+
+	_, badAgentErr := SetSkillsAgents(state, actor, targets, "not-an-agent", false)
+	assertWriteStatus(t, badAgentErr, http.StatusBadRequest)
+
+	commitCount := func() string {
+		t.Helper()
+		return strings.TrimSpace(runGitTest(t, knowledge, "rev-list", "--count", "HEAD"))
+	}
+
+	// Disabling all agents across 3 skills produces ONE single atomic commit.
+	beforeOff := commitCount()
+	if _, err := SetSkillsAgents(state, actor, targets, "all", false); err != nil {
+		t.Fatalf("SetSkillsAgents(off): %v", err)
+	}
+	afterOff := commitCount()
+	if beforeOff == afterOff {
+		t.Fatalf("expected placements commit after SetSkillsAgents(off), count stayed %s", afterOff)
+	}
+	cat, catErr := state.Catalog()
+	if catErr != nil {
+		t.Fatalf("state.Catalog: %v", catErr)
+	}
+	for _, tgt := range targets {
+		rule := cat.Placements.Of(tgt.Home, tgt.Name)
+		if len(rule.Off) == 0 {
+			t.Fatalf("expected %s to have all agents off after bulk disable", tgt.Name)
+		}
+	}
+
+	// Re-enabling all agents across 3 skills clears Off in ONE single atomic commit.
+	if _, err := SetSkillsAgents(state, actor, targets, "all", true); err != nil {
+		t.Fatalf("SetSkillsAgents(on): %v", err)
+	}
+	cat2, catErr2 := state.Catalog()
+	if catErr2 != nil {
+		t.Fatalf("state.Catalog after enable: %v", catErr2)
+	}
+	for _, tgt := range targets {
+		rule := cat2.Placements.Of(tgt.Home, tgt.Name)
+		if len(rule.Off) != 0 {
+			t.Fatalf("expected %s to have all agents on after bulk enable, got Off=%v", tgt.Name, rule.Off)
+		}
+	}
+}

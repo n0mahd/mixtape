@@ -127,6 +127,7 @@
     if (folded) section.setAttribute("data-folded", "true");
     else section.removeAttribute("data-folded");
     section.querySelectorAll("[data-fold-toggle]").forEach(function (b) {
+      if (b.closest("[data-fold]") !== section) return;
       b.setAttribute("aria-expanded", folded ? "false" : "true");
     });
   }
@@ -140,7 +141,9 @@
       var id = section.getAttribute("data-fold");
       var saved = null;
       try { saved = sessionStorage.getItem(foldKey(id)); } catch (e) {}
-      setFold(section, !searching && saved === "1");
+      var defaultFolded = section.getAttribute("data-default-folded") === "true";
+      var wantFolded = saved !== null ? saved === "1" : defaultFolded;
+      setFold(section, !searching && wantFolded);
     });
   }
 
