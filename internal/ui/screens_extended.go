@@ -3490,18 +3490,21 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 			dreamRunRows = append(dreamRunRows, coreui.ListRow{
 				ID:         fmt.Sprintf("dream-run-%d", i),
 				Title:      title,
-				Subtitle:   rr.Summary,
+				Subtitle:   coreui.StripMarkdownSummary(rr.Summary),
 				StatusTone: tone,
 				Badges:     []coreui.Badge{{Label: stateLbl, Tone: tone}},
 			})
 		}
 	}
 	s.Sections = append(s.Sections, coreui.Section{
-		ID:          "dreaming",
-		Title:       "Dreaming",
-		InfoPopover: "Reviews recent agent sessions in the background to keep memory, instructions, and skills tidy. Choose Off (skipped), Suggest (sent to Proposals for your review), or On (applied automatically; skills with scripts still go to Proposals) for each area.",
-		Rows:        dreamRunRows,
-		PageLimit:   5,
+		ID:                   "dreaming",
+		Title:                "Dreaming",
+		InfoPopover:          "Reviews recent agent sessions in the background to keep memory, instructions, and skills tidy. Choose Off (skipped), Suggest (sent to Proposals for your review), or On (applied automatically; skills with scripts still go to Proposals) for each area.",
+		FormFirst:            true,
+		Rows:                 dreamRunRows,
+		RowsCollapsibleTitle: "Past Dreams",
+		RowsDefaultCollapsed: true,
+		PageLimit:            5,
 		Form: &coreui.Form{
 			ID:                 "dream-settings",
 			SubmitLabel:        "Save dreaming",
