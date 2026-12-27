@@ -51,21 +51,23 @@ var neverCompressPrefixes = []string{
 }
 
 var neverCompressExact = map[string]struct{}{
-	"/gateway":             {},
-	"/oauth/authorize":     {},
-	"/oauth/register":      {},
-	"/oauth/token":         {},
-	"/api/events":          {},
-	"/ui/events":           {},
-	"/install":             {},
-	"/api/pair":            {},
-	"/api/cookies/sync":    {},
-	"/api/gateway/token":   {},
-	"/api/admin/pair-code": {},
-	"/settings/tokens":     {},
-	"/settings/tunnel":     {},
-	"/machines/pair":       {},
-	"/preview/markdown":    {},
+	"/gateway":                {},
+	"/oauth/authorize":        {},
+	"/oauth/register":         {},
+	"/oauth/token":            {},
+	"/api/events":             {},
+	"/ui/events":              {},
+	"/install":                {},
+	"/api/pair":               {},
+	"/api/cookies/sync":       {},
+	"/api/gateway/token":      {},
+	"/api/admin/pair-code":    {},
+	"/settings/tokens":        {},
+	"/settings/tunnel":        {},
+	"/machines/pair":          {},
+	"/preview/markdown":       {},
+	"/auth/recovery/generate": {},
+	"/auth/recovery/redeem":   {},
 }
 
 // NeverCompressPath reports whether path must never be compressed regardless

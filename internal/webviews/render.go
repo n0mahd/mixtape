@@ -83,6 +83,7 @@ var pageTemplates = []string{
 	"oauth_authorize.html",
 	"overview.html",
 	"proposals.html",
+	"recovery.html",
 	"routine_detail.html",
 	"routines.html",
 	"send_check.html",
