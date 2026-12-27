@@ -15,6 +15,7 @@ Description=Mixtape client: apply the latest signed update
 
 [Service]
 Type=oneshot
+Environment="PATH=%h/.local/bin:%h/.t3/bin:/usr/local/bin:/usr/bin:/bin"
 ExecStart=%h/.local/bin/mxtp run
 UMask=0077
 NoNewPrivileges=yes
@@ -98,7 +99,7 @@ const installMacOSPlist = `<?xml version="1.0" encoding="UTF-8"?>
     <key>HOME</key>
     <string>__HOME__</string>
     <key>PATH</key>
-    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>__HOME__/.local/bin:__HOME__/.t3/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>

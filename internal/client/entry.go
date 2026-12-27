@@ -560,7 +560,7 @@ func runOneShotBoardSync(ctx context.Context, paths Paths) {
 		NewBoardHubClient(cfg.Hub, cfg.Token),
 		st,
 		board.DefaultCollectorConfig(paths.Home, cfg.Machine),
-		board.DefaultActionRunnerConfig(paths.Home),
+		defaultBoardActionRunnerConfig(paths.Home, cfg.Machine),
 		false,
 	); syncErr != nil {
 		_ = syncErr

@@ -1811,6 +1811,18 @@ func (s *State) handleGetBoard(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, collected.Report)
 }
 
+func (s *State) resolveLocalMachineName() string {
+	if cfg, ok := loadClientConfigBasic(s.Paths.Config); ok {
+		if name := strings.TrimSpace(cfg.machine); name != "" {
+			return name
+		}
+	}
+	if host, err := os.Hostname(); err == nil {
+		return strings.TrimSpace(host)
+	}
+	return ""
+}
+
 func (s *State) handlePostBoardAction(w http.ResponseWriter, r *http.Request) {
 	raw, err := io.ReadAll(io.LimitReader(r.Body, MaxBoardActionBodyBytes+1))
 	if err != nil {
@@ -1833,7 +1845,7 @@ func (s *State) handlePostBoardAction(w http.ResponseWriter, r *http.Request) {
 
 	runnerCfg := board.DefaultActionRunnerConfig(s.Paths.Home)
 	runnerCfg.T3Bin = s.BoardT3BinOverride
-	runnerCfg.Timeout = board.DefaultActionTimeout
+	runnerCfg.MachineName = s.resolveLocalMachineName()
 
 	idSuffix, uuidErr := freshUUIDv4()
 	if uuidErr != nil {

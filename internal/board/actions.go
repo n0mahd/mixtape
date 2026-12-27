@@ -3,43 +3,69 @@
 package board
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	coreboard "github.com/n0mahd/mixtape/internal/core/board"
+	"github.com/n0mahd/mixtape/internal/safefs"
 )
 
 // Local t3 CLI action runner defaults and bounds.
 const (
-	// DefaultActionTimeout is the default wall-clock timeout for a local t3 CLI action.
+	// DefaultActionTimeout is the default wall-clock timeout for a local native t3 CLI action.
 	DefaultActionTimeout = 15 * time.Second
-	maxActionStdoutBytes = 64 * 1024
-	maxActionStderrBytes = 32 * 1024
+	// DesktopShimActionTimeout is the default wall-clock timeout when running a T3 Code Desktop
+	// bundled shim (<t3Dir>/bin/t3) that may invoke AppImage mount/extract on a cold start.
+	DesktopShimActionTimeout = 45 * time.Second
+	maxActionStdoutBytes     = 64 * 1024
+	maxActionStderrBytes     = 32 * 1024
+	maxT3MetadataBytes       = 64 * 1024
+	maxRuntimeVersionEntries = 256
+)
+
+var (
+	defaultSystemT3Bins = []string{
+		"/opt/homebrew/bin/t3",
+		"/usr/local/bin/t3",
+		"/usr/bin/t3",
+	}
+	defaultPlatformAppBundlesFn = func(home string) []string {
+		return platformAppBundleCandidates(runtime.GOOS, home)
+	}
 )
 
 // ActionRunnerConfig configures the strictly allowlisted local t3 CLI action runner.
 type ActionRunnerConfig struct {
-	// Home is the user's home directory (used to locate ~/.local/bin/t3).
+	// Home is the user's home directory (used to locate T3 Code runtimes and user bin dirs).
 	Home string
 	// T3Bin optionally overrides the t3 CLI binary path.
 	T3Bin string
-	// BaseDir optionally passes --base-dir=<dir> to t3.
+	// BaseDir optionally passes --base-dir=<dir> to t3 and is searched first for T3 Code runtimes.
 	BaseDir string
+	// MachineName optionally names this machine in error messages when the t3 CLI is missing.
+	MachineName string
 	// Timeout is the wall-clock timeout before killing the t3 child process.
+	// When zero, native binaries default to DefaultActionTimeout (15s) and Desktop shims
+	// (<t3Dir>/bin/t3) default to DesktopShimActionTimeout (45s).
 	Timeout time.Duration
 }
 
 // DefaultActionRunnerConfig returns default runner configuration for home.
 func DefaultActionRunnerConfig(home string) ActionRunnerConfig {
 	return ActionRunnerConfig{
-		Home:    home,
-		Timeout: DefaultActionTimeout,
+		Home: home,
 	}
 }
 
@@ -70,18 +96,426 @@ func (e *ActionError) Unwrap() error {
 	return e.Err
 }
 
-// FindT3Binary locates the t3 CLI binary, checking ~/.local/bin/t3 first then $PATH.
+// FindT3Binary locates the t3 CLI binary using default T3 Code locations under home,
+// system PATH, and platform application bundles, preferring native standalone binaries
+// over Desktop AppImage/launcher shims.
 func FindT3Binary(home string) string {
-	if home != "" {
+	return FindT3BinaryIn(home, "")
+}
+
+// FindT3BinaryIn locates the t3 CLI binary, checking custom baseDir (e.g. T3CODE_HOME)
+// before ~/.t3, and preferring native standalone runtime binaries over Desktop shims.
+func FindT3BinaryIn(home, baseDir string) string {
+	return findT3BinaryWith(home, baseDir, defaultSystemT3Bins, defaultPlatformAppBundlesFn(home))
+}
+
+func findT3BinaryWith(home, baseDir string, systemBins, appBundles []string) string {
+	t3Dirs := candidateT3Dirs(home, baseDir)
+
+	// Tiers 2-5: Native managed runtimes and T3-recorded launchers under <t3Dir>.
+	for _, t3Dir := range t3Dirs {
+		if p := findServerRuntimeBinary(t3Dir); p != "" {
+			return p
+		}
+		if p := findActiveRuntimeBinary(t3Dir); p != "" {
+			return p
+		}
+		if p := findNewestRuntimeBinary(t3Dir); p != "" {
+			return p
+		}
+		if p := findLaunchersBinary(t3Dir, home, baseDir); p != "" {
+			return p
+		}
+	}
+
+	// Tier 6: ~/.local/bin/t3 (created by `t3 install`).
+	if isCleanHomeDir(home) {
 		localBin := filepath.Join(home, ".local", "bin", "t3")
 		if isExecutableFile(localBin) {
 			return localBin
 		}
 	}
-	if p, err := exec.LookPath("t3"); err == nil && isExecutableFile(p) {
+
+	// Tier 7: Non-shim PATH match + common system/user bin directories (stripped systemd/launchd PATH).
+	if p := lookPathNonShim(home, baseDir); p != "" {
 		return p
 	}
+	for _, cand := range systemBins {
+		if isExecutableFile(cand) {
+			return cand
+		}
+	}
+	if isCleanHomeDir(home) {
+		userBins := []string{
+			filepath.Join(home, ".bun", "bin", "t3"),
+			filepath.Join(home, ".npm-global", "bin", "t3"),
+			filepath.Join(home, ".local", "share", "mise", "shims", "t3"),
+			filepath.Join(home, ".volta", "bin", "t3"),
+		}
+		for _, cand := range userBins {
+			if isExecutableFile(cand) {
+				return cand
+			}
+		}
+	}
+
+	// Tier 8: T3 Code Desktop bundled shim (<t3Dir>/bin/t3), checked after native binaries.
+	for _, t3Dir := range t3Dirs {
+		shim := filepath.Join(t3Dir, "bin", "t3")
+		if isExecutableFile(shim) {
+			return shim
+		}
+	}
+
+	// Tier 9: Platform app-bundle standalone CLI fallback (no app.asar internals).
+	for _, cand := range appBundles {
+		if isExecutableFile(cand) {
+			return cand
+		}
+	}
+
 	return ""
+}
+
+func isCleanHomeDir(home string) bool {
+	if home == "" || !filepath.IsAbs(home) {
+		return false
+	}
+	return !strings.ContainsRune(home, 0) && !strings.ContainsFunc(home, unicode.IsControl)
+}
+
+func candidateT3Dirs(home, baseDir string) []string {
+	dirs := make([]string, 0, 2)
+	if isCleanHomeDir(baseDir) {
+		dirs = append(dirs, filepath.Clean(baseDir))
+	}
+	if isCleanHomeDir(home) {
+		defaultDir := filepath.Clean(filepath.Join(home, ".t3"))
+		if !slices.Contains(dirs, defaultDir) {
+			dirs = append(dirs, defaultDir)
+		}
+	}
+	return dirs
+}
+
+func isValidRuntimeVersion(v string) bool {
+	if v == "" || len(v) > 128 {
+		return false
+	}
+	if v[0] == '.' || strings.Contains(v, "..") {
+		return false
+	}
+	for i := range len(v) {
+		b := v[i]
+		ok := (b >= 'a' && b <= 'z') ||
+			(b >= 'A' && b <= 'Z') ||
+			(b >= '0' && b <= '9') ||
+			b == '.' || b == '_' || b == '+' || b == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func runtimeVersionBinary(t3Dir, version string) string {
+	if !isValidRuntimeVersion(version) {
+		return ""
+	}
+	versionsDir := filepath.Clean(filepath.Join(t3Dir, "runtime", "versions"))
+	versionDir := filepath.Clean(filepath.Join(versionsDir, version))
+	binPath := filepath.Clean(filepath.Join(versionDir, "t3"))
+
+	rel, err := filepath.Rel(versionsDir, binPath)
+	if err != nil || rel == "." || rel == ".." ||
+		strings.HasPrefix(rel, ".."+string(filepath.Separator)) ||
+		filepath.Dir(rel) != version || filepath.Base(rel) != "t3" {
+		return ""
+	}
+	if err := safefs.CheckNoSymlinksAlong(versionDir); err != nil {
+		return ""
+	}
+	if !isExecutableFile(binPath) {
+		return ""
+	}
+	return binPath
+}
+
+func findServerRuntimeBinary(t3Dir string) string {
+	path := filepath.Join(t3Dir, "userdata", "server-runtime.json")
+	data, err := safefs.ReadBoundedRegular(path, maxT3MetadataBytes)
+	if err != nil {
+		return ""
+	}
+	var meta struct {
+		ServerVersion string `json:"serverVersion"`
+	}
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return ""
+	}
+	return runtimeVersionBinary(t3Dir, meta.ServerVersion)
+}
+
+func findActiveRuntimeBinary(t3Dir string) string {
+	path := filepath.Join(t3Dir, "runtime", "service-state.json")
+	data, err := safefs.ReadBoundedRegular(path, maxT3MetadataBytes)
+	if err != nil {
+		return ""
+	}
+	var meta struct {
+		ActiveVersion string `json:"activeVersion"`
+	}
+	if err := json.Unmarshal(data, &meta); err != nil {
+		return ""
+	}
+	return runtimeVersionBinary(t3Dir, meta.ActiveVersion)
+}
+
+func findNewestRuntimeBinary(t3Dir string) string {
+	versionsDir := filepath.Clean(filepath.Join(t3Dir, "runtime", "versions"))
+	if err := safefs.CheckNoSymlinksAlong(versionsDir); err != nil {
+		return ""
+	}
+	root, _, err := openNonSymlinkDir(versionsDir)
+	if err != nil {
+		return ""
+	}
+	defer closeQuiet(root)
+
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return ""
+	}
+	defer closeQuiet(dirFile)
+
+	entries, readErr := dirFile.ReadDir(maxRuntimeVersionEntries)
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return ""
+	}
+
+	type candidate struct {
+		version  string
+		binPath  string
+		complete bool
+		modTime  time.Time
+	}
+	candidates := make([]candidate, 0, len(entries))
+	for _, entry := range entries {
+		name := entry.Name()
+		if !isValidRuntimeVersion(name) {
+			continue
+		}
+		if entry.Type()&os.ModeSymlink != 0 || !entry.IsDir() {
+			continue
+		}
+		binPath := runtimeVersionBinary(t3Dir, name)
+		if binPath == "" {
+			continue
+		}
+		info, statErr := os.Stat(binPath)
+		if statErr != nil || info.IsDir() || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
+			continue
+		}
+		complete := false
+		if cInfo, cErr := root.Lstat(filepath.Join(name, ".install-complete")); cErr == nil &&
+			cInfo.Mode()&os.ModeSymlink == 0 && cInfo.Mode().IsRegular() {
+			complete = true
+		}
+		candidates = append(candidates, candidate{
+			version:  name,
+			binPath:  binPath,
+			complete: complete,
+			modTime:  info.ModTime(),
+		})
+	}
+	if len(candidates) == 0 {
+		return ""
+	}
+	slices.SortFunc(candidates, func(a, b candidate) int {
+		if a.complete != b.complete {
+			if a.complete {
+				return -1
+			}
+			return 1
+		}
+		if !a.modTime.Equal(b.modTime) {
+			if a.modTime.After(b.modTime) {
+				return -1
+			}
+			return 1
+		}
+		return cmp.Compare(b.version, a.version)
+	})
+	return candidates[0].binPath
+}
+
+func isSafeLauncherPath(line string) bool {
+	if line == "" || !filepath.IsAbs(line) {
+		return false
+	}
+	if strings.ContainsFunc(line, unicode.IsControl) {
+		return false
+	}
+	for seg := range strings.SplitSeq(line, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	return filepath.Clean(line) == line
+}
+
+func findLaunchersBinary(t3Dir, home, baseDir string) string {
+	path := filepath.Join(t3Dir, "runtime", "launchers")
+	data, err := safefs.ReadBoundedRegular(path, maxT3MetadataBytes)
+	if err != nil {
+		return ""
+	}
+	for rawLine := range strings.SplitSeq(string(data), "\n") {
+		line := strings.Trim(rawLine, " \t\r")
+		if !isSafeLauncherPath(line) {
+			continue
+		}
+		if isDesktopShimPathFor(line, home, baseDir) {
+			continue
+		}
+		if isExecutableFile(line) {
+			return line
+		}
+	}
+	return ""
+}
+
+func lookPathNonShim(home, baseDir string) string {
+	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
+		if dir == "" || !filepath.IsAbs(dir) {
+			continue
+		}
+		cand := filepath.Join(dir, "t3")
+		if isDesktopShimPathFor(cand, home, baseDir) {
+			continue
+		}
+		if isExecutableFile(cand) {
+			return cand
+		}
+	}
+	return ""
+}
+
+func platformAppBundleCandidates(goos, home string) []string {
+	switch goos {
+	case "darwin":
+		cands := []string{
+			"/Applications/T3 Code.app/Contents/Resources/bin/t3",
+			"/Applications/T3 Code (Nightly).app/Contents/Resources/bin/t3",
+		}
+		if isCleanHomeDir(home) {
+			cands = append(cands,
+				filepath.Join(home, "Applications", "T3 Code.app", "Contents", "Resources", "bin", "t3"),
+				filepath.Join(home, "Applications", "T3 Code (Nightly).app", "Contents", "Resources", "bin", "t3"),
+			)
+		}
+		return cands
+	case "linux":
+		return []string{
+			"/opt/T3 Code/resources/bin/t3",
+			"/opt/T3 Code (Nightly)/resources/bin/t3",
+		}
+	default:
+		return nil
+	}
+}
+
+func isDesktopShimPath(binPath string) bool {
+	if binPath == "" {
+		return false
+	}
+	cleaned := filepath.Clean(binPath)
+	if filepath.Base(cleaned) != "t3" {
+		return false
+	}
+	binDir := filepath.Dir(cleaned)
+	if filepath.Base(binDir) != "bin" {
+		return false
+	}
+	return filepath.Base(filepath.Dir(binDir)) == ".t3"
+}
+
+func isDesktopShimPathFor(binPath, home, baseDir string) bool {
+	if isDesktopShimPath(binPath) {
+		return true
+	}
+	if binPath == "" {
+		return false
+	}
+	cleaned := filepath.Clean(binPath)
+	for _, t3Dir := range candidateT3Dirs(home, baseDir) {
+		if cleaned == filepath.Clean(filepath.Join(t3Dir, "bin", "t3")) {
+			return true
+		}
+	}
+	return false
+}
+
+func effectiveActionTimeout(cfg ActionRunnerConfig, resolvedBin string) time.Duration {
+	if cfg.Timeout > 0 {
+		return cfg.Timeout
+	}
+	if isDesktopShimPathFor(resolvedBin, cfg.Home, cfg.BaseDir) {
+		return DesktopShimActionTimeout
+	}
+	return DefaultActionTimeout
+}
+
+func augmentSubprocessEnv(baseEnv []string, home string) []string {
+	out := make([]string, 0, len(baseEnv)+1)
+	pathVal := ""
+	for _, entry := range baseEnv {
+		if v, ok := strings.CutPrefix(entry, "PATH="); ok {
+			pathVal = v
+			continue
+		}
+		out = append(out, entry)
+	}
+
+	extraDirs := make([]string, 0, 6)
+	if isCleanHomeDir(home) {
+		extraDirs = append(extraDirs,
+			filepath.Clean(filepath.Join(home, ".local", "bin")),
+			filepath.Clean(filepath.Join(home, ".t3", "bin")),
+		)
+	}
+	extraDirs = append(extraDirs,
+		"/opt/homebrew/bin",
+		"/usr/local/bin",
+		"/usr/bin",
+		"/bin",
+	)
+
+	existing := filepath.SplitList(pathVal)
+	parts := make([]string, 0, len(existing)+len(extraDirs))
+	seen := make(map[string]bool, len(existing)+len(extraDirs))
+	for _, p := range existing {
+		if p == "" {
+			continue
+		}
+		clean := filepath.Clean(p)
+		if seen[clean] {
+			continue
+		}
+		parts = append(parts, p)
+		seen[clean] = true
+	}
+	for _, d := range extraDirs {
+		clean := filepath.Clean(d)
+		if seen[clean] {
+			continue
+		}
+		parts = append(parts, clean)
+		seen[clean] = true
+	}
+
+	out = append(out, "PATH="+strings.Join(parts, string(os.PathListSeparator)))
+	return out
 }
 
 // BuildT3CommandSpec constructs the exact allowlisted argv and optional stdin payload for
@@ -153,11 +587,16 @@ func resolveT3Binary(cfg ActionRunnerConfig) (string, error) {
 		}
 		return cfg.T3Bin, nil
 	}
-	bin := FindT3Binary(cfg.Home)
+	bin := FindT3BinaryIn(cfg.Home, cfg.BaseDir)
 	if bin == "" {
+		machine := strings.TrimSpace(cfg.MachineName)
+		msg := "Couldn't find T3 Code's CLI on this machine. Open T3 Code once (or install the t3 CLI) and try again."
+		if machine != "" {
+			msg = "Couldn't find T3 Code's CLI on " + machine + ". Open T3 Code once on " + machine + " (or install the t3 CLI) and try again."
+		}
 		return "", &ActionError{
 			Kind:    ActionErrUnavailable,
-			Message: "The `t3` CLI is not installed on this machine (~/.local/bin/t3 or PATH).",
+			Message: msg,
 		}
 	}
 	return bin, nil
@@ -178,10 +617,7 @@ func ExecuteBoardAction(ctx context.Context, cfg ActionRunnerConfig, actionID st
 	if err != nil {
 		return coreboard.ActionResult{}, err
 	}
-	timeout := cfg.Timeout
-	if timeout <= 0 {
-		timeout = DefaultActionTimeout
-	}
+	timeout := effectiveActionTimeout(cfg, t3Bin)
 
 	args, stdinPayload, hasStdin := BuildT3CommandSpec(action, cfg.BaseDir)
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -189,6 +625,7 @@ func ExecuteBoardAction(ctx context.Context, cfg ActionRunnerConfig, actionID st
 
 	//nolint:gosec // G204: t3Bin is verified executable and args are constructed solely by BuildT3CommandSpec from validated IDs.
 	cmd := exec.CommandContext(runCtx, t3Bin, args...)
+	cmd.Env = augmentSubprocessEnv(os.Environ(), cfg.Home)
 	cmd.WaitDelay = 200 * time.Millisecond
 	if hasStdin {
 		cmd.Stdin = strings.NewReader(stdinPayload)

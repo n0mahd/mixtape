@@ -466,9 +466,25 @@ func runBoardSyncLoop(ctx context.Context, paths Paths) {
 		syncCfg := board.SyncConfig{RemoteActionsEnabled: cfg.BoardRemoteActions}
 		hubClient := NewBoardHubClient(cfg.Hub, cfg.Token)
 		collectorCfg := board.DefaultCollectorConfig(paths.Home, cfg.Machine)
-		runnerCfg := board.DefaultActionRunnerConfig(paths.Home)
+		runnerCfg := defaultBoardActionRunnerConfig(paths.Home, cfg.Machine)
 		return syncCfg, hubClient, collectorCfg, runnerCfg, true
 	})
+}
+
+func defaultBoardActionRunnerConfig(home, configuredMachine string) board.ActionRunnerConfig {
+	runnerCfg := board.DefaultActionRunnerConfig(home)
+	runnerCfg.MachineName = resolveActionMachineName(configuredMachine)
+	return runnerCfg
+}
+
+func resolveActionMachineName(configured string) string {
+	if name := strings.TrimSpace(configured); name != "" {
+		return name
+	}
+	if host, err := os.Hostname(); err == nil {
+		return strings.TrimSpace(host)
+	}
+	return ""
 }
 
 func runOverlayInDaemon(ctx context.Context, paths Paths, t3 T3Config, errOut io.Writer) {

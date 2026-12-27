@@ -212,7 +212,7 @@ func runBoardSyncCLI(ctx context.Context, paths Paths, a parsedBoardArgs, stdout
 		hubClient,
 		st,
 		board.DefaultCollectorConfig(paths.Home, cfg.Machine),
-		board.DefaultActionRunnerConfig(paths.Home),
+		defaultBoardActionRunnerConfig(paths.Home, cfg.Machine),
 		true,
 	)
 	if sErr != nil {

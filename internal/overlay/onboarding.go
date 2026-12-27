@@ -443,6 +443,7 @@ Description=Mixtape T3 Code overlay proxy
 
 [Service]
 Type=simple
+Environment="PATH=%h/.local/bin:%h/.t3/bin:/usr/local/bin:/usr/bin:/bin"
 ExecStart="%h/.local/bin/mxtp" t3-overlay
 Restart=on-failure
 RestartSec=3
@@ -484,7 +485,7 @@ func RenderLaunchdPlist(home string) (string, error) {
     <key>HOME</key>
     <string>%s</string>
     <key>PATH</key>
-    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <string>%s/.local/bin:%s/.t3/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
   <key>RunAtLoad</key>
   <true/>
@@ -502,7 +503,7 @@ func RenderLaunchdPlist(home string) (string, error) {
   <string>%s/Library/Logs/mxtp-t3-overlay.log</string>
 </dict>
 </plist>
-`, LaunchdLabel, homeXML, homeXML, homeXML, homeXML), nil
+`, LaunchdLabel, homeXML, homeXML, homeXML, homeXML, homeXML, homeXML), nil
 }
 
 func xmlEscape(s string) string {
