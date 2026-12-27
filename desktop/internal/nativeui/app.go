@@ -14,8 +14,10 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"gioui.org/app"
 	"gioui.org/io/key"
@@ -58,18 +60,33 @@ const (
 	authModalUnlock
 	authModalConfirmAction
 	authModalSendReview
+	authModalDelegation
+	authModalEnrol
 )
 
 type pendingMutation struct {
 	act         coreui.Action
 	secretField string
 	secretBytes []byte
+	onGrant     func(grant string)
+	onCancel    func()
 }
 
 func (p *pendingMutation) clearSecret() {
 	if p != nil && len(p.secretBytes) > 0 {
 		clear(p.secretBytes)
 		p.secretBytes = nil
+	}
+}
+
+func (p *pendingMutation) cancel() {
+	if p == nil {
+		return
+	}
+	p.clearSecret()
+	if fn := p.onCancel; fn != nil {
+		p.onCancel = nil
+		fn()
 	}
 }
 
@@ -82,9 +99,13 @@ type DesktopApp struct {
 	darkTh   *Theme
 	cache    *LocalCache
 	hub      *HubClient
+	passkeys *PasskeyClient
 	prefs    *PrefsStore
 	renderer *ScreenRenderer
 	machine  *ThisMachineView
+
+	authGen       atomic.Uint64
+	enrolInFlight atomic.Bool
 
 	mu                   sync.RWMutex
 	route                string
@@ -219,12 +240,18 @@ func Run(cfg RunConfig) error {
 		mode = ThemeLight
 	}
 
+	var passkeyClient *PasskeyClient
+	if cfg.WindowMode == policy.ModeHub && cfg.IPC != nil && strings.TrimSpace(cfg.HubOrigin) != "" {
+		passkeyClient = NewPasskeyClient(ipcAdapter{client: cfg.IPC}, cfg.HubOrigin)
+	}
+
 	d := &DesktopApp{
 		cfg:           cfg,
 		lightTh:       NewTheme(shaper, false),
 		darkTh:        NewTheme(shaper, true),
 		cache:         cache,
 		hub:           hubClient,
+		passkeys:      passkeyClient,
 		prefs:         prefsStore,
 		renderer:      &ScreenRenderer{},
 		route:         initialRoute,
@@ -676,32 +703,151 @@ func (d *DesktopApp) signOut() {
 	d.startSignInFlow(cur)
 }
 
+func (d *DesktopApp) bumpAuthGen() uint64 {
+	return d.authGen.Add(1)
+}
+
+func (d *DesktopApp) isAuthGen(gen uint64) bool {
+	return d.authGen.Load() == gen
+}
+
 func (d *DesktopApp) startSignInFlow(nextRoute string) {
 	if d.hub == nil {
 		return
 	}
 	d.cancelPoll()
+	gen := d.bumpAuthGen()
+	initialBody := "Approve this sign-in in your browser using your Mixtape passkey."
+	if d.passkeys != nil {
+		initialBody = "Checking for a passkey on this device…"
+	}
 	d.mu.Lock()
 	d.modalMode = authModalSignIn
 	d.modalIsActionConfirm = false
 	d.modalConfirmAction = ""
 	d.modalTitle = "SIGN IN WITH PASSKEY"
-	d.modalBody = "Approve this sign-in in your browser using your Mixtape passkey."
+	d.modalBody = initialBody
 	d.modalCode = ""
 	d.modalURL = ""
+	d.modalPoll = ""
 	d.modalErr = ""
 	d.modalBusy = true
 	d.mu.Unlock()
 	d.invalidate()
 
 	go func() {
+		if d.passkeys != nil {
+			st, stErr := d.passkeys.Status(nextRoute, nil)
+			if !d.isAuthGen(gen) {
+				return
+			}
+			if stErr == nil && st.Available && st.HasCredential {
+				startCtx, startCancel := context.WithTimeout(d.ctx, 15*time.Second)
+				signStart, err := d.hub.StartSignIn(startCtx, nextRoute)
+				startCancel()
+				if !d.isAuthGen(gen) {
+					return
+				}
+				if err != nil {
+					d.mu.Lock()
+					if d.isAuthGen(gen) {
+						d.modalBusy = false
+						d.modalErr = err.Error()
+					}
+					d.mu.Unlock()
+					d.invalidate()
+					return
+				}
+
+				useLocal := true
+				actionLabel := backendActionLabel(st.EffectiveBackend())
+				if allowIDs := AllowCredentialIDs(signStart.Options.AllowCredentials); len(allowIDs) > 0 {
+					st2, st2Err := d.passkeys.Status(nextRoute, allowIDs)
+					if !d.isAuthGen(gen) {
+						return
+					}
+					if st2Err != nil || !st2.Available || !st2.HasCredential {
+						useLocal = false
+					} else {
+						actionLabel = backendActionLabel(st2.EffectiveBackend())
+					}
+				}
+
+				if useLocal {
+					d.mu.Lock()
+					if d.isAuthGen(gen) {
+						d.modalBody = fmt.Sprintf("Confirm with %s to sign in to Mixtape.", actionLabel)
+					}
+					d.mu.Unlock()
+					d.invalidate()
+
+					assertion, getErr := d.passkeys.Get(nextRoute, signStart.Options)
+					if !d.isAuthGen(gen) {
+						return
+					}
+					if getErr == nil {
+						finCtx, finCancel := context.WithTimeout(d.ctx, 15*time.Second)
+						next, finErr := d.hub.FinishSignIn(finCtx, signStart.Flow, assertion)
+						finCancel()
+						if !d.isAuthGen(gen) {
+							return
+						}
+						if finErr != nil {
+							d.mu.Lock()
+							if d.isAuthGen(gen) {
+								d.modalBusy = false
+								d.modalErr = finErr.Error()
+							}
+							d.mu.Unlock()
+							d.invalidate()
+							return
+						}
+						d.closeAuthModal()
+						target := nextRoute
+						if coreui.IsSafeRoute(next) {
+							target = next
+						}
+						d.navigate(target)
+						return
+					}
+					if errors.Is(getErr, ErrPasskeyCancelled) {
+						d.closeAuthModal()
+						d.setToast("Passkey sign-in cancelled.", false)
+						return
+					}
+					if !errors.Is(getErr, ErrNoLocalCredential) && !errors.Is(getErr, ErrPasskeyIPCUnavailable) {
+						d.mu.Lock()
+						if d.isAuthGen(gen) {
+							d.modalBusy = false
+							d.modalErr = getErr.Error()
+						}
+						d.mu.Unlock()
+						d.invalidate()
+						return
+					}
+				}
+			}
+		}
+
+		d.mu.Lock()
+		if d.isAuthGen(gen) {
+			d.modalBody = "Approve this sign-in in your browser using your Mixtape passkey."
+		}
+		d.mu.Unlock()
+		d.invalidate()
+
 		ctx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
 		handoff, err := d.hub.StartAppSignIn(ctx, nextRoute)
 		cancel()
+		if !d.isAuthGen(gen) {
+			return
+		}
 		if err != nil {
 			d.mu.Lock()
-			d.modalBusy = false
-			d.modalErr = err.Error()
+			if d.isAuthGen(gen) {
+				d.modalBusy = false
+				d.modalErr = err.Error()
+			}
 			d.mu.Unlock()
 			d.invalidate()
 			return
@@ -709,6 +855,10 @@ func (d *DesktopApp) startSignInFlow(nextRoute string) {
 		pollCtx, pollCancel := context.WithTimeout(d.ctx, 6*time.Minute)
 		defer pollCancel()
 		d.mu.Lock()
+		if !d.isAuthGen(gen) {
+			d.mu.Unlock()
+			return
+		}
 		d.modalBusy = false
 		d.modalCode = handoff.Code
 		d.modalURL = handoff.ApproveURL
@@ -719,7 +869,9 @@ func (d *DesktopApp) startSignInFlow(nextRoute string) {
 
 		if openErr := d.openExternalURL(handoff.ApproveURL); openErr != nil {
 			d.mu.Lock()
-			d.modalErr = openErr.Error()
+			if d.isAuthGen(gen) {
+				d.modalErr = openErr.Error()
+			}
 			d.mu.Unlock()
 			d.invalidate()
 		}
@@ -731,7 +883,7 @@ func (d *DesktopApp) startSignInFlow(nextRoute string) {
 			case <-pollCtx.Done():
 				if errors.Is(pollCtx.Err(), context.DeadlineExceeded) {
 					d.mu.Lock()
-					if d.modalMode == authModalSignIn && d.modalPoll == handoff.Poll {
+					if d.isAuthGen(gen) && d.modalMode == authModalSignIn && d.modalPoll == handoff.Poll {
 						d.modalErr = "That sign-in code expired. Try again."
 						d.modalCode = ""
 						d.modalURL = ""
@@ -741,13 +893,21 @@ func (d *DesktopApp) startSignInFlow(nextRoute string) {
 				}
 				return
 			case <-ticker.C:
+				if !d.isAuthGen(gen) {
+					return
+				}
 				approved, next, pErr := d.hub.PollAppSignIn(pollCtx, handoff.Poll)
+				if !d.isAuthGen(gen) {
+					return
+				}
 				if pErr != nil {
 					if errors.Is(pErr, ErrHandoffExpired) {
 						d.mu.Lock()
-						d.modalErr = "That sign-in code expired. Try again."
-						d.modalCode = ""
-						d.modalURL = ""
+						if d.isAuthGen(gen) {
+							d.modalErr = "That sign-in code expired. Try again."
+							d.modalCode = ""
+							d.modalURL = ""
+						}
 						d.mu.Unlock()
 						d.invalidate()
 						return
@@ -770,12 +930,11 @@ func (d *DesktopApp) startSignInFlow(nextRoute string) {
 
 func (d *DesktopApp) startUnlockFlow(confirmAction, summary string, pending *pendingMutation) {
 	if d.hub == nil {
-		if pending != nil {
-			pending.clearSecret()
-		}
+		pending.cancel()
 		return
 	}
 	d.cancelPoll()
+	gen := d.bumpAuthGen()
 	if confirmAction == "" {
 		confirmAction = "unlock_edit"
 	}
@@ -790,9 +949,7 @@ func (d *DesktopApp) startUnlockFlow(confirmAction, summary string, pending *pen
 	}
 
 	d.mu.Lock()
-	if d.pending != nil {
-		d.pending.clearSecret()
-	}
+	oldPending := d.pending
 	d.pending = pending
 	d.modalMode = authModalUnlock
 	d.modalIsActionConfirm = isActionConfirm
@@ -801,29 +958,127 @@ func (d *DesktopApp) startUnlockFlow(confirmAction, summary string, pending *pen
 	d.modalBody = summary
 	d.modalCode = ""
 	d.modalURL = ""
+	d.modalPoll = ""
 	d.modalErr = ""
 	d.modalBusy = true
 	d.mu.Unlock()
+	oldPending.cancel()
 	d.invalidate()
 
 	go func() {
 		ctx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
-		started, err := d.hub.StartAppConfirm(ctx, confirmAction)
+		cStart, cErr := d.hub.StartConfirm(ctx, confirmAction)
 		cancel()
-		if err != nil {
-			d.mu.Lock()
-			if d.pending != nil {
-				d.pending.clearSecret()
-				d.pending = nil
+		if !d.isAuthGen(gen) {
+			return
+		}
+		if cErr != nil {
+			var hse *hubStatusError
+			if errors.Is(cErr, ErrSignInRequired) {
+				d.clearPending()
+				d.startSignInFlow(d.currentRoute())
+				return
 			}
-			d.mu.Unlock()
+			// Fall back to /auth/app/confirm/start only if /auth/confirm/start is absent (404).
+			if !errors.As(cErr, &hse) || hse.status != 404 {
+				d.clearPending()
+				d.mu.Lock()
+				if d.isAuthGen(gen) {
+					d.modalBusy = false
+					d.modalErr = cErr.Error()
+				}
+				d.mu.Unlock()
+				d.invalidate()
+				return
+			}
+		} else {
+			if strings.TrimSpace(cStart.Grant) != "" {
+				d.finishUnlockWithGrant(cStart.Grant)
+				return
+			}
+
+			if d.passkeys != nil {
+				route := d.currentRoute()
+				allowIDs := AllowCredentialIDs(cStart.Options.AllowCredentials)
+				st, stErr := d.passkeys.Status(route, allowIDs)
+				if !d.isAuthGen(gen) {
+					return
+				}
+				if stErr == nil && st.Available && st.HasCredential {
+					actionLabel := backendActionLabel(st.EffectiveBackend())
+					d.mu.Lock()
+					if d.isAuthGen(gen) {
+						d.modalBody = fmt.Sprintf("Confirm with %s…", actionLabel)
+					}
+					d.mu.Unlock()
+					d.invalidate()
+
+					assertion, getErr := d.passkeys.Get(route, cStart.Options)
+					if !d.isAuthGen(gen) {
+						return
+					}
+					if getErr == nil {
+						finCtx, finCancel := context.WithTimeout(d.ctx, 15*time.Second)
+						grant, finErr := d.hub.FinishConfirm(finCtx, cStart.Flow, assertion)
+						finCancel()
+						if !d.isAuthGen(gen) {
+							return
+						}
+						if finErr != nil {
+							if errors.Is(finErr, ErrSignInRequired) {
+								d.clearPending()
+								d.startSignInFlow(d.currentRoute())
+								return
+							}
+							d.mu.Lock()
+							if d.isAuthGen(gen) {
+								d.modalBusy = false
+								d.modalErr = finErr.Error()
+							}
+							d.mu.Unlock()
+							d.invalidate()
+							return
+						}
+						d.finishUnlockWithGrant(grant)
+						return
+					}
+					if errors.Is(getErr, ErrPasskeyCancelled) {
+						d.closeAuthModal()
+						d.setToast("Passkey confirmation cancelled.", false)
+						return
+					}
+					if !errors.Is(getErr, ErrNoLocalCredential) && !errors.Is(getErr, ErrPasskeyIPCUnavailable) {
+						d.mu.Lock()
+						if d.isAuthGen(gen) {
+							d.modalBusy = false
+							d.modalErr = getErr.Error()
+						}
+						d.mu.Unlock()
+						d.invalidate()
+						return
+					}
+				}
+			}
+		}
+
+		// Seamless browser handoff fallback when no local credential or IPC is unavailable.
+		appCtx, appCancel := context.WithTimeout(d.ctx, 15*time.Second)
+		started, err := d.hub.StartAppConfirm(appCtx, confirmAction)
+		appCancel()
+		if !d.isAuthGen(gen) {
+			return
+		}
+		if err != nil {
+			d.clearPending()
 			if errors.Is(err, ErrSignInRequired) {
 				d.startSignInFlow(d.currentRoute())
 				return
 			}
 			d.mu.Lock()
-			d.modalBusy = false
-			d.modalErr = err.Error()
+			if d.isAuthGen(gen) {
+				d.modalBusy = false
+				d.modalErr = err.Error()
+			}
 			d.mu.Unlock()
 			d.invalidate()
 			return
@@ -835,6 +1090,10 @@ func (d *DesktopApp) startUnlockFlow(confirmAction, summary string, pending *pen
 		pollCtx, pollCancel := context.WithTimeout(d.ctx, 6*time.Minute)
 		defer pollCancel()
 		d.mu.Lock()
+		if !d.isAuthGen(gen) {
+			d.mu.Unlock()
+			return
+		}
 		d.modalBusy = false
 		d.modalCode = started.Code
 		d.modalURL = started.ApproveURL
@@ -845,7 +1104,9 @@ func (d *DesktopApp) startUnlockFlow(confirmAction, summary string, pending *pen
 
 		if openErr := d.openExternalURL(started.ApproveURL); openErr != nil {
 			d.mu.Lock()
-			d.modalErr = openErr.Error()
+			if d.isAuthGen(gen) {
+				d.modalErr = openErr.Error()
+			}
 			d.mu.Unlock()
 			d.invalidate()
 		}
@@ -856,33 +1117,41 @@ func (d *DesktopApp) startUnlockFlow(confirmAction, summary string, pending *pen
 			select {
 			case <-pollCtx.Done():
 				if errors.Is(pollCtx.Err(), context.DeadlineExceeded) {
+					var expiredPend *pendingMutation
 					d.mu.Lock()
-					if d.modalMode == authModalUnlock && d.modalPoll == started.Poll {
-						if d.pending != nil {
-							d.pending.clearSecret()
-							d.pending = nil
-						}
+					if d.isAuthGen(gen) && d.modalMode == authModalUnlock && d.modalPoll == started.Poll {
+						expiredPend = d.pending
+						d.pending = nil
 						d.modalErr = "Confirmation expired. Try again."
 						d.modalCode = ""
 						d.modalURL = ""
 					}
 					d.mu.Unlock()
+					expiredPend.cancel()
 					d.invalidate()
 				}
 				return
 			case <-ticker.C:
+				if !d.isAuthGen(gen) {
+					return
+				}
 				approved, grant, pErr := d.hub.PollAppConfirm(pollCtx, started.Poll)
+				if !d.isAuthGen(gen) {
+					return
+				}
 				if pErr != nil {
 					if errors.Is(pErr, ErrHandoffExpired) {
+						var expiredPend *pendingMutation
 						d.mu.Lock()
-						if d.pending != nil {
-							d.pending.clearSecret()
+						if d.isAuthGen(gen) {
+							expiredPend = d.pending
 							d.pending = nil
+							d.modalErr = "Confirmation expired. Try again."
+							d.modalCode = ""
+							d.modalURL = ""
 						}
-						d.modalErr = "Confirmation expired. Try again."
-						d.modalCode = ""
-						d.modalURL = ""
 						d.mu.Unlock()
+						expiredPend.cancel()
 						d.invalidate()
 						return
 					}
@@ -897,6 +1166,14 @@ func (d *DesktopApp) startUnlockFlow(confirmAction, summary string, pending *pen
 	}()
 }
 
+func (d *DesktopApp) clearPending() {
+	d.mu.Lock()
+	pend := d.pending
+	d.pending = nil
+	d.mu.Unlock()
+	pend.cancel()
+}
+
 func (d *DesktopApp) finishUnlockWithGrant(grant string) {
 	grant = strings.TrimSpace(grant)
 	d.mu.Lock()
@@ -907,15 +1184,302 @@ func (d *DesktopApp) finishUnlockWithGrant(grant string) {
 
 	if pend != nil {
 		if grant == "" {
-			pend.clearSecret()
+			pend.cancel()
 			d.setToast("Passkey confirmation failed. Try again.", true)
 			return
 		}
+		if pend.onGrant != nil {
+			pend.onCancel = nil
+			pend.clearSecret()
+			pend.onGrant(grant)
+			return
+		}
+		pend.onCancel = nil
 		d.executeMutation(pend.act, pend.secretField, pend.secretBytes, grant)
 		return
 	}
 	d.setToast("Editing unlocked.", false)
 	d.fetchLiveScreen(d.currentRoute())
+}
+
+func (d *DesktopApp) startDelegationFlow(summary string) {
+	if d.hub == nil {
+		d.setToast("Connect to your Hub to resume background sync.", true)
+		return
+	}
+	d.cancelPoll()
+	gen := d.bumpAuthGen()
+	if strings.TrimSpace(summary) == "" {
+		summary = "Confirm with your passkey to resume automatic background sync."
+	}
+
+	d.mu.Lock()
+	oldPending := d.pending
+	d.pending = nil
+	d.modalMode = authModalDelegation
+	d.modalIsActionConfirm = true
+	d.modalConfirmAction = "sync_resume"
+	d.modalTitle = "RESUME BACKGROUND SYNC"
+	d.modalBody = summary
+	d.modalCode = ""
+	d.modalURL = ""
+	d.modalPoll = ""
+	d.modalErr = ""
+	d.modalBusy = true
+	d.mu.Unlock()
+	oldPending.cancel()
+	d.invalidate()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
+		delStart, err := d.hub.StartDelegation(ctx)
+		cancel()
+		if !d.isAuthGen(gen) {
+			return
+		}
+		if err != nil {
+			if errors.Is(err, ErrSignInRequired) {
+				d.startSignInFlow(d.currentRoute())
+				return
+			}
+			d.mu.Lock()
+			if d.isAuthGen(gen) {
+				d.modalBusy = false
+				d.modalErr = err.Error()
+			}
+			d.mu.Unlock()
+			d.invalidate()
+			return
+		}
+
+		fallbackBrowser := func() {
+			fallbackURL := d.hub.Origin() + "/settings#sync"
+			d.closeAuthModal()
+			if openErr := d.openExternalURL(fallbackURL); openErr != nil {
+				d.setToast(openErr.Error(), true)
+				return
+			}
+			d.setToast("Finish resuming sync in your browser.", false)
+		}
+
+		if d.passkeys == nil {
+			fallbackBrowser()
+			return
+		}
+
+		route := d.currentRoute()
+		allowIDs := AllowCredentialIDs(delStart.Options.AllowCredentials)
+		st, stErr := d.passkeys.Status(route, allowIDs)
+		if !d.isAuthGen(gen) {
+			return
+		}
+		if stErr != nil || !st.Available || !st.HasCredential {
+			fallbackBrowser()
+			return
+		}
+
+		actionLabel := backendActionLabel(st.EffectiveBackend())
+		d.mu.Lock()
+		if d.isAuthGen(gen) {
+			d.modalBody = fmt.Sprintf("Confirm with %s to resume automatic background sync.", actionLabel)
+		}
+		d.mu.Unlock()
+		d.invalidate()
+
+		resp, getErr := d.passkeys.Get(route, delStart.Options)
+		if !d.isAuthGen(gen) {
+			return
+		}
+		if getErr != nil {
+			if errors.Is(getErr, ErrPasskeyCancelled) {
+				d.closeAuthModal()
+				d.setToast("Sync resume cancelled.", false)
+				return
+			}
+			if errors.Is(getErr, ErrNoLocalCredential) || errors.Is(getErr, ErrPasskeyIPCUnavailable) {
+				fallbackBrowser()
+				return
+			}
+			d.mu.Lock()
+			if d.isAuthGen(gen) {
+				d.modalBusy = false
+				d.modalErr = getErr.Error()
+			}
+			d.mu.Unlock()
+			d.invalidate()
+			return
+		}
+
+		finCtx, finCancel := context.WithTimeout(d.ctx, 15*time.Second)
+		finErr := d.hub.FinishDelegation(finCtx, delStart.Flow, resp.ToCryptoAssertion())
+		finCancel()
+		if !d.isAuthGen(gen) {
+			return
+		}
+		if finErr != nil {
+			if errors.Is(finErr, ErrSignInRequired) {
+				d.startSignInFlow(d.currentRoute())
+				return
+			}
+			d.mu.Lock()
+			if d.isAuthGen(gen) {
+				d.modalBusy = false
+				d.modalErr = finErr.Error()
+			}
+			d.mu.Unlock()
+			d.invalidate()
+			return
+		}
+
+		d.closeAuthModal()
+		d.setToast("Sync resumed", false)
+		d.fetchLiveScreen(d.currentRoute())
+	}()
+}
+
+func (d *DesktopApp) startDesktopPasskeyEnrol() {
+	if d.hub == nil {
+		d.setToast("Connect to your Hub to enroll a passkey.", true)
+		return
+	}
+	if d.passkeys == nil {
+		d.setToast("Desktop passkey storage is unavailable. Use Add passkey in browser instead.", true)
+		return
+	}
+	if !d.enrolInFlight.CompareAndSwap(false, true) {
+		d.setToast("Passkey enrollment is already in progress.", false)
+		return
+	}
+
+	d.startUnlockFlow("enrol", "Confirm with an existing passkey to enroll this device.", &pendingMutation{
+		onGrant: func(grant string) {
+			go d.completeDesktopPasskeyEnrol(grant)
+		},
+		onCancel: func() {
+			d.enrolInFlight.Store(false)
+		},
+	})
+}
+
+func (d *DesktopApp) completeDesktopPasskeyEnrol(grant string) {
+	defer d.enrolInFlight.Store(false)
+
+	grant = strings.TrimSpace(grant)
+	if grant == "" || d.hub == nil || d.passkeys == nil {
+		d.setToast("Passkey enrollment could not start. Try again.", true)
+		return
+	}
+
+	d.cancelPoll()
+	gen := d.bumpAuthGen()
+	d.mu.Lock()
+	d.modalMode = authModalEnrol
+	d.modalIsActionConfirm = true
+	d.modalConfirmAction = "enrol"
+	d.modalTitle = "ENROLL THIS DEVICE"
+	d.modalBody = "Preparing a passkey for this device…"
+	d.modalCode = ""
+	d.modalURL = ""
+	d.modalPoll = ""
+	d.modalErr = ""
+	d.modalBusy = true
+	d.mu.Unlock()
+	d.invalidate()
+
+	deviceLabel := d.defaultDesktopPasskeyLabel()
+	ctx, cancel := context.WithTimeout(d.ctx, 15*time.Second)
+	enrolStart, err := d.hub.StartEnrol(ctx, grant, deviceLabel)
+	cancel()
+	if !d.isAuthGen(gen) {
+		return
+	}
+	if err != nil {
+		d.closeAuthModal()
+		if errors.Is(err, ErrSignInRequired) {
+			d.startSignInFlow(d.currentRoute())
+			return
+		}
+		d.setToast(err.Error(), true)
+		return
+	}
+
+	route := d.currentRoute()
+	actionLabel := "Passkey"
+	if st, stErr := d.passkeys.Status(route, nil); stErr == nil {
+		actionLabel = backendActionLabel(st.Backend)
+	}
+	d.mu.Lock()
+	if d.isAuthGen(gen) {
+		d.modalBody = fmt.Sprintf("Confirm with %s to save a passkey on this device.", actionLabel)
+	}
+	d.mu.Unlock()
+	d.invalidate()
+
+	created, err := d.passkeys.Create(route, enrolStart.Options)
+	if !d.isAuthGen(gen) {
+		return
+	}
+	if err != nil {
+		d.closeAuthModal()
+		if errors.Is(err, ErrPasskeyCancelled) {
+			d.setToast("Passkey enrollment cancelled.", false)
+			return
+		}
+		d.setToast(err.Error(), true)
+		return
+	}
+
+	finCtx, finCancel := context.WithTimeout(d.ctx, 15*time.Second)
+	err = d.hub.FinishEnrol(finCtx, enrolStart.Flow, created)
+	finCancel()
+	if !d.isAuthGen(gen) {
+		return
+	}
+	if err != nil {
+		d.closeAuthModal()
+		if errors.Is(err, ErrSignInRequired) {
+			d.startSignInFlow(d.currentRoute())
+			return
+		}
+		d.setToast(err.Error(), true)
+		return
+	}
+
+	d.closeAuthModal()
+	d.setToast("Desktop passkey added", false)
+	d.fetchLiveScreen(d.currentRoute())
+}
+
+func (d *DesktopApp) defaultDesktopPasskeyLabel() string {
+	const maxLabelRunes = 60
+	var base string
+	if d.machine != nil {
+		d.machine.mu.RLock()
+		base = strings.TrimSpace(d.machine.status.MachineName)
+		d.machine.mu.RUnlock()
+	}
+	if base == "" {
+		if host, err := os.Hostname(); err == nil {
+			base = strings.TrimSuffix(strings.TrimSpace(host), ".local")
+		}
+	}
+	if base == "" {
+		return "Mixtape Desktop"
+	}
+	label := base + " (Desktop)"
+	if utf8.RuneCountInString(label) <= maxLabelRunes {
+		return label
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range label {
+		if count >= maxLabelRunes {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return strings.TrimSpace(b.String())
 }
 
 func (d *DesktopApp) lockEdits() {
@@ -950,14 +1514,13 @@ func (d *DesktopApp) openSendReviewModal(summary, reviewURL string) {
 		return
 	}
 	d.cancelPoll()
+	d.bumpAuthGen()
 	if strings.TrimSpace(summary) == "" {
 		summary = "Signing and sending this update requires your passkey. Review and sign it in your browser."
 	}
 	d.mu.Lock()
-	if d.pending != nil {
-		d.pending.clearSecret()
-		d.pending = nil
-	}
+	oldPending := d.pending
+	d.pending = nil
 	if len(d.confirmSecB) > 0 {
 		clear(d.confirmSecB)
 		d.confirmSecB = nil
@@ -975,6 +1538,7 @@ func (d *DesktopApp) openSendReviewModal(summary, reviewURL string) {
 	d.modalErr = ""
 	d.modalBusy = false
 	d.mu.Unlock()
+	oldPending.cancel()
 	d.invalidate()
 }
 
@@ -1004,6 +1568,12 @@ func (d *DesktopApp) executeMutation(act coreui.Action, secretField string, secr
 			SecretBytes: secretBytes,
 		})
 		if err != nil {
+			var delErr *DelegationRequiredError
+			if errors.As(err, &delErr) {
+				clear(secretBytes)
+				d.startDelegationFlow(delErr.Error())
+				return
+			}
 			var pkErr *PasskeyRequiredError
 			if errors.As(err, &pkErr) {
 				if pkErr.SendReviewURL != "" {
@@ -1048,11 +1618,10 @@ func (d *DesktopApp) executeMutation(act coreui.Action, secretField string, secr
 
 func (d *DesktopApp) closeAuthModal() {
 	d.cancelPoll()
+	d.bumpAuthGen()
 	d.mu.Lock()
-	if d.pending != nil {
-		d.pending.clearSecret()
-		d.pending = nil
-	}
+	oldPending := d.pending
+	d.pending = nil
 	if len(d.confirmSecB) > 0 {
 		clear(d.confirmSecB)
 		d.confirmSecB = nil
@@ -1070,6 +1639,7 @@ func (d *DesktopApp) closeAuthModal() {
 	d.modalErr = ""
 	d.modalBusy = false
 	d.mu.Unlock()
+	oldPending.cancel()
 	d.invalidate()
 }
 
@@ -1279,6 +1849,11 @@ func (d *DesktopApp) layoutFrame(gtx layout.Context) {
 									d.lockEdits()
 									return
 								}
+								if act.ID == "desktop_passkey_enrol" {
+									clear(secretBytes)
+									d.startDesktopPasskeyEnrol()
+									return
+								}
 								if act.ConfirmText != "" {
 									cp := act
 									d.mu.Lock()
@@ -1402,7 +1977,7 @@ func (d *DesktopApp) layoutAuthModal(gtx layout.Context, th *Theme) layout.Dimen
 		}
 	}
 
-	if d.modalPrimaryBtn.Clicked(gtx) {
+	if !busy && d.modalPrimaryBtn.Clicked(gtx) {
 		switch mode {
 		case authModalSignIn:
 			if approveURL != "" {
@@ -1428,8 +2003,17 @@ func (d *DesktopApp) layoutAuthModal(gtx layout.Context, th *Theme) layout.Dimen
 				if isActionConfirm && confirmAction != "" {
 					retryAction = confirmAction
 				}
-				d.startUnlockFlow(retryAction, body, nil)
+				d.mu.Lock()
+				pend := d.pending
+				d.pending = nil
+				d.mu.Unlock()
+				d.startUnlockFlow(retryAction, body, pend)
 			}
+		case authModalDelegation:
+			d.startDelegationFlow(body)
+		case authModalEnrol:
+			d.closeAuthModal()
+			d.startDesktopPasskeyEnrol()
 		case authModalSendReview:
 			if approveURL != "" {
 				if err := d.openExternalURL(approveURL); err != nil {
@@ -1559,6 +2143,12 @@ func authModalButtonLabels(mode authModalMode, isActionConfirm bool, approveURL 
 		}
 	case authModalSendReview:
 		primaryLabel = "Review & sign in browser"
+		cancelLabel = "Cancel"
+	case authModalDelegation:
+		primaryLabel = "Try again"
+		cancelLabel = "Cancel"
+	case authModalEnrol:
+		primaryLabel = "Try again"
 		cancelLabel = "Cancel"
 	case authModalConfirmAction:
 		primaryLabel = "Confirm"
