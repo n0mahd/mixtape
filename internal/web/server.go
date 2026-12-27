@@ -251,6 +251,7 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/ui/csrf", s.handleAPICSRF)
 	mux.HandleFunc("GET /api/ui/screen", s.handleAPIScreen)
 	mux.HandleFunc("POST /api/ui/action", s.handleAPIAction)
+	mux.HandleFunc("GET /api/ui/send/review/{id}", s.handleAPISendReview)
 	mux.HandleFunc("GET /updates/status", s.handleUpdatesStatus)
 	mux.HandleFunc("GET /updates/version", s.handleUpdatesVersion)
 	mux.HandleFunc("POST /updates/check", s.handleUpdatesCheck)
