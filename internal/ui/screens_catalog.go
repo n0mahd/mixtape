@@ -1975,7 +1975,7 @@ func (c *buildContext) buildInstructionListRow(inst catalog.InstructionFile, scK
 	route := fmt.Sprintf("/instructions/%s/%s", url.PathEscape(scKey), url.PathEscape(inst.FileName))
 	sizeLbl, sizeDetail, sizeWarn := instructionSizeInfo(string(inst.Body.Raw()))
 	var badges []coreui.Badge
-	statusTone := coreui.ToneNeutral
+	var statusTone coreui.Tone
 	if sizeWarn {
 		badges = append(badges, coreui.Badge{Label: "> 32 KB (Codex limit)", Tone: coreui.ToneWarn})
 		statusTone = coreui.ToneWarn
@@ -3907,7 +3907,7 @@ func (c *buildContext) buildHooksList(normPath string) coreui.Screen {
 		if !hk.Manifest.Enabled {
 			badges = append(badges, coreui.Badge{Label: "Paused", Tone: coreui.ToneNeutral})
 		}
-		statusTone := coreui.ToneNeutral
+		var statusTone coreui.Tone
 		ackTarget := hubapi.AckTarget{Kind: hubapi.AckKindHook, Scope: hk.Scope, Name: hk.Name}
 		if len(hk.Flags) > 0 && !c.isFlagDismissed(ackTarget) {
 			badges = append(badges, coreui.Badge{Label: riskSummary(hk.Flags), Tone: coreui.ToneWarn})
@@ -4027,7 +4027,6 @@ func (c *buildContext) buildHooksList(normPath string) coreui.Screen {
 		ID:          "hooks-list",
 		Title:       "In Mixtape",
 		Count:       hooksCount,
-		Description: "Global hooks run for every project. A project's own live in its repo.",
 		Stripe:      "hooks",
 		Rows:        rows,
 		EmptyText:   "No hooks in Mixtape yet.",
@@ -4703,7 +4702,7 @@ func (c *buildContext) buildMCPList(normPath string) coreui.Screen {
 			}
 		}
 		badges := []coreui.Badge{{Label: "Local", Tone: coreui.ToneNeutral}}
-		statusTone := coreui.ToneNeutral
+		var statusTone coreui.Tone
 		if len(byHand) > 0 {
 			badges = append(badges, coreui.Badge{Label: "Also set up by hand", Tone: coreui.ToneWarn})
 			statusTone = coreui.ToneWarn
