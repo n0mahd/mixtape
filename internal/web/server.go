@@ -568,6 +568,9 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /settings/tokens", s.handleCreateToken)
 	mux.HandleFunc("POST /settings/tokens/{id}/remove", s.handleRemoveToken)
 	mux.HandleFunc("POST /settings/connected-apps/{id}/revoke", s.handleRevokeConnectedApp)
+	mux.HandleFunc("GET /settings/tunnel/status", s.handleSettingsTunnelStatus)
+	mux.HandleFunc("POST /settings/tunnel", s.handleSettingsTunnelApply)
+	mux.HandleFunc("POST /settings/tunnel/disconnect", s.handleSettingsTunnelDisconnect)
 }
 
 // ---------------------------------------------------------------- Middleware

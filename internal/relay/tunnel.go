@@ -23,6 +23,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"golang.org/x/sys/unix"
 )
@@ -54,6 +55,75 @@ const (
 	ProviderRelay TunnelProvider = "relay"
 )
 
+// TunnelState represents the live lifecycle state of an outbound tunnel.
+type TunnelState string
+
+const (
+	// TunnelStateStopped means no outbound tunnel is running.
+	TunnelStateStopped TunnelState = "stopped"
+	// TunnelStateConnecting means the tunnel is establishing its initial connection.
+	TunnelStateConnecting TunnelState = "connecting"
+	// TunnelStateConnected means the outbound tunnel is active and connected.
+	TunnelStateConnected TunnelState = "connected"
+	// TunnelStateReconnecting means the tunnel lost its connection and is retrying.
+	TunnelStateReconnecting TunnelState = "reconnecting"
+	// TunnelStateError means the tunnel encountered an error (e.g. auth rejected or startup failed).
+	TunnelStateError TunnelState = "error"
+)
+
+// TunnelStatus is a read-only, secret-free runtime telemetry snapshot of the
+// Hub's outbound tunnel. It never holds raw token material.
+type TunnelStatus struct {
+	Enabled          bool      `json:"enabled"`
+	Provider         string    `json:"provider"`
+	State            string    `json:"state"`
+	PublicURL        string    `json:"public_url"`
+	RelayURL         string    `json:"relay_url,omitempty"`
+	Subdomain        string    `json:"subdomain,omitempty"`
+	LastError        string    `json:"last_error,omitempty"`
+	LastConnectedAt  time.Time `json:"last_connected_at,omitzero"`
+	HasToken         bool      `json:"has_token"`
+	CloudflaredFound bool      `json:"cloudflared_found"`
+	CloudflaredPath  string    `json:"cloudflared_path,omitempty"`
+}
+
+// TunnelEvent describes a sanitized lifecycle state transition emitted by a
+// tunnel supervisor.
+type TunnelEvent struct {
+	State       TunnelState
+	ConnectedAt time.Time
+	Err         string
+}
+
+// TunnelObserver receives live tunnel lifecycle transitions.
+type TunnelObserver func(TunnelEvent)
+
+// StatusProviderName maps an internal TunnelProvider to the public status
+// provider identifier ("cloudflared", "relay", or "").
+func StatusProviderName(p TunnelProvider) string {
+	switch p {
+	case ProviderCloudflare:
+		return "cloudflared"
+	case ProviderRelay:
+		return "relay"
+	default:
+		return ""
+	}
+}
+
+// NormalizeTunnelProvider parses user/API provider strings ("cloudflared",
+// "cloudflare", or "relay") into a canonical TunnelProvider.
+func NormalizeTunnelProvider(raw string) (TunnelProvider, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "cloudflare", "cloudflared":
+		return ProviderCloudflare, true
+	case "relay":
+		return ProviderRelay, true
+	default:
+		return "", false
+	}
+}
+
 // TunnelConfig represents the `[tunnel]` section in hub.toml.
 // Plaintext tokens are never accepted in configuration.
 type TunnelConfig struct {
@@ -62,6 +132,7 @@ type TunnelConfig struct {
 	TokenEnv  string
 	RelayURL  string
 	Subdomain string
+	PublicURL string
 }
 
 // ParseTunnelConfigTOML strictly parses a `[tunnel]` TOML fragment (or a
@@ -102,6 +173,8 @@ func ParseTunnelConfigTOML(raw []byte) (TunnelConfig, error) {
 				cfg.TokenFile = v
 			case "token_env":
 				cfg.TokenEnv = v
+			case "public_url":
+				cfg.PublicURL = v
 			default:
 				return TunnelConfig{}, fmt.Errorf("[tunnel] unknown field %q for provider %q", k, provider)
 			}
@@ -116,6 +189,8 @@ func ParseTunnelConfigTOML(raw []byte) (TunnelConfig, error) {
 				cfg.Subdomain = v
 			case "token_file":
 				cfg.TokenFile = v
+			case "public_url":
+				cfg.PublicURL = v
 			default:
 				return TunnelConfig{}, fmt.Errorf("[tunnel] unknown field %q for provider %q", k, provider)
 			}
@@ -312,11 +387,168 @@ func ReadTokenFile(path string) (TunnelToken, error) {
 	trimmed := bytes.TrimSpace(raw)
 	cp := make([]byte, len(trimmed))
 	copy(cp, trimmed)
-	tok, err := AdoptTunnelToken(cp)
+	tok, err := AdoptTunnelTokenBytes(cp)
 	if err != nil {
 		return TunnelToken{}, fmt.Errorf("tunnel token file %s: %w", path, err)
 	}
 	return tok, nil
+}
+
+// ValidateTunnelTokenBytes validates raw tunnel token bytes in-place without
+// converting them to a Go string.
+func ValidateTunnelTokenBytes(raw []byte) error {
+	if len(raw) == 0 {
+		return errors.New("tunnel token cannot be empty")
+	}
+	if len(raw) > MaxTokenBytes {
+		return errors.New("tunnel token is too long")
+	}
+	if !utf8.Valid(raw) {
+		return errors.New("tunnel token is not valid UTF-8")
+	}
+	for _, b := range raw {
+		if b < 0x20 || b == 0x7f {
+			return errors.New("tunnel token contains invalid control characters")
+		}
+	}
+	return nil
+}
+
+// AdoptTunnelTokenBytes validates raw directly in bytes and adopts ownership
+// without converting to a Go string, zeroing raw on validation failure.
+func AdoptTunnelTokenBytes(raw []byte) (TunnelToken, error) {
+	if err := ValidateTunnelTokenBytes(raw); err != nil {
+		clear(raw)
+		return TunnelToken{}, err
+	}
+	return TunnelToken{raw: mcrypto.AdoptSecretBytes(raw)}, nil
+}
+
+// DetectCloudflared checks whether the `cloudflared` binary (or
+// MIXTAPE_CLOUDFLARED override) is available and executable.
+func DetectCloudflared() (found bool, resolvedPath string) {
+	if custom := strings.TrimSpace(os.Getenv("MIXTAPE_CLOUDFLARED")); custom != "" {
+		if ValidateCloudflaredBinary(custom) != nil {
+			return false, ""
+		}
+		if strings.ContainsRune(custom, '/') {
+			if abs, err := filepath.Abs(custom); err == nil {
+				return true, abs
+			}
+			return true, custom
+		}
+		if lp, err := exec.LookPath(custom); err == nil {
+			return true, lp
+		}
+		return false, ""
+	}
+	lp, err := exec.LookPath("cloudflared")
+	if err != nil {
+		return false, ""
+	}
+	if ValidateCloudflaredBinary(lp) != nil {
+		return false, ""
+	}
+	return true, lp
+}
+
+// SanitizeTunnelError removes raw token values, Bearer/TUNNEL_TOKEN fragments,
+// stack traces, and control characters from a supervisor error message so it is
+// safe to surface in TunnelStatus.LastError.
+func SanitizeTunnelError(raw string, token TunnelToken) string {
+	s := raw
+	if token.Len() > 0 {
+		tok := token.Expose()
+		if tok != "" {
+			s = strings.ReplaceAll(s, tok, "<redacted>")
+		}
+	}
+	s = scrubSecretAssignments(s)
+
+	var chosen string
+	for line := range strings.SplitSeq(s, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if isStackTraceLine(line) {
+			continue
+		}
+		chosen = line
+		break
+	}
+	if chosen == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(min(len(chosen), 200))
+	prevSpace := false
+	for i := 0; i < len(chosen); i++ {
+		c := chosen[i]
+		if c < 0x20 || c == 0x7f {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		if c == ' ' {
+			if prevSpace {
+				continue
+			}
+			prevSpace = true
+		} else {
+			prevSpace = false
+		}
+		if b.Len() >= 200 {
+			break
+		}
+		b.WriteByte(c)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func isStackTraceLine(line string) bool {
+	if strings.HasPrefix(line, "goroutine ") {
+		return true
+	}
+	if strings.HasPrefix(line, "panic:") || strings.HasPrefix(line, "runtime.") {
+		return true
+	}
+	if strings.Contains(line, ".go:") && (strings.Contains(line, "/") || strings.Contains(line, "+0x")) {
+		return true
+	}
+	return false
+}
+
+func scrubSecretAssignments(s string) string {
+	lower := strings.ToLower(s)
+	markers := []string{"tunnel_token=", "bearer ", "token="}
+	for _, m := range markers {
+		for {
+			idx := strings.Index(lower, m)
+			if idx < 0 {
+				break
+			}
+			start := idx + len(m)
+			end := start
+			for end < len(s) && s[end] > 0x20 && s[end] != '"' && s[end] != '\'' && s[end] != ',' && s[end] != ';' {
+				end++
+			}
+			if end == start {
+				break
+			}
+			// Avoid infinite loop if already redacted.
+			if s[start:end] == "<redacted>" {
+				// Advance past this occurrence by masking only in lower copy.
+				lower = lower[:idx] + strings.Repeat("_", len(m)) + lower[start:]
+				continue
+			}
+			s = s[:start] + "<redacted>" + s[end:]
+			lower = strings.ToLower(s)
+		}
+	}
+	return s
 }
 
 func sameStatDevIno(a, b os.FileInfo) bool {
@@ -388,18 +620,37 @@ func BuildCloudflaredCommand(ctx context.Context, binary string, token TunnelTok
 }
 
 type cappedBuffer struct {
-	mu  sync.Mutex
-	max int
-	buf bytes.Buffer
+	mu          sync.Mutex
+	max         int
+	buf         bytes.Buffer
+	linePending []byte
+	onLine      func(string)
 }
 
 func (b *cappedBuffer) Write(p []byte) (int, error) {
+	var lines []string
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	rem := b.max - b.buf.Len()
 	if rem > 0 {
 		take := min(len(p), rem)
 		_, _ = b.buf.Write(p[:take])
+	}
+	if b.onLine != nil {
+		for _, ch := range p {
+			if ch == '\n' {
+				lines = append(lines, string(b.linePending))
+				b.linePending = b.linePending[:0]
+			} else if len(b.linePending) < 1024 {
+				b.linePending = append(b.linePending, ch)
+			}
+		}
+	}
+	onLine := b.onLine
+	b.mu.Unlock()
+	if onLine != nil {
+		for _, line := range lines {
+			onLine(line)
+		}
 	}
 	return len(p), nil
 }
@@ -419,6 +670,7 @@ type PreparedTunnel struct {
 	Subdomain string
 	Token     TunnelToken
 	TLSConfig *tls.Config
+	Observer  TunnelObserver
 }
 
 // String redacts token material using a value receiver.
@@ -512,6 +764,16 @@ func PrepareTunnel(home string, cfg TunnelConfig) (*PreparedTunnel, error) {
 // Start spawns the supervised outbound tunnel goroutine targeting localAddr
 // and returns a channel closed when supervision exits cleanly after ctx is cancelled.
 func (p *PreparedTunnel) Start(ctx context.Context, localAddr string) <-chan struct{} {
+	var obs TunnelObserver
+	if p != nil {
+		obs = p.Observer
+	}
+	return p.StartWithObserver(ctx, localAddr, obs)
+}
+
+// StartWithObserver spawns the supervised outbound tunnel goroutine targeting
+// localAddr and reports sanitized lifecycle transitions to observer.
+func (p *PreparedTunnel) StartWithObserver(ctx context.Context, localAddr string, observer TunnelObserver) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -520,16 +782,34 @@ func (p *PreparedTunnel) Start(ctx context.Context, localAddr string) <-chan str
 		}
 		switch p.Provider {
 		case ProviderCloudflare:
-			superviseCloudflared(ctx, p.Binary, p.Token)
+			superviseCloudflared(ctx, p.Binary, p.Token, observer)
 		case ProviderRelay:
 			norm, err := normalizeLocalAddrString(localAddr)
 			if err != nil {
+				emitTunnelEvent(observer, TunnelEvent{
+					State: TunnelStateError,
+					Err:   SanitizeTunnelError(err.Error(), p.Token),
+				})
 				return
 			}
-			superviseRelay(ctx, p.RelayURL, p.Subdomain, p.Token, norm, p.TLSConfig)
+			superviseRelay(ctx, p.RelayURL, p.Subdomain, p.Token, norm, p.TLSConfig, observer)
 		}
 	}()
 	return done
+}
+
+func emitTunnelEvent(observer TunnelObserver, ev TunnelEvent) {
+	if observer != nil {
+		observer(ev)
+	}
+}
+
+func isCloudflaredConnectedLine(line string) bool {
+	lower := strings.ToLower(line)
+	if strings.Contains(lower, "registered tunnel connection") {
+		return true
+	}
+	return strings.Contains(lower, "connection ") && strings.Contains(lower, " registered")
 }
 
 func waitBackoff(ctx context.Context, delay time.Duration) bool {
@@ -546,51 +826,91 @@ func waitBackoff(ctx context.Context, delay time.Duration) bool {
 	}
 }
 
-func superviseCloudflared(ctx context.Context, binary string, token TunnelToken) {
+func superviseCloudflared(ctx context.Context, binary string, token TunnelToken, observer TunnelObserver) {
 	backoff := time.Second
 	maxBackoff := 30 * time.Second
+	attempt := 0
 
 	for ctx.Err() == nil {
+		state := TunnelStateConnecting
+		if attempt > 0 {
+			state = TunnelStateReconnecting
+		}
+		attempt++
+		emitTunnelEvent(observer, TunnelEvent{State: state})
+
 		started := time.Now()
-		_ = runCloudflaredOnce(ctx, binary, token)
+		var connectedOnce sync.Once
+		connected := false
+		output, runErr := runCloudflaredOnce(ctx, binary, token, func() {
+			connectedOnce.Do(func() {
+				connected = true
+				emitTunnelEvent(observer, TunnelEvent{
+					State:       TunnelStateConnected,
+					ConnectedAt: time.Now().UTC(),
+				})
+			})
+		})
 		if ctx.Err() != nil {
+			emitTunnelEvent(observer, TunnelEvent{State: TunnelStateStopped})
 			return
 		}
+		errMsg := SanitizeTunnelError(output, token)
+		if errMsg == "" && runErr != nil {
+			errMsg = SanitizeTunnelError(runErr.Error(), token)
+		}
+		if errMsg == "" {
+			errMsg = "cloudflared exited unexpectedly"
+		}
+		nextState := TunnelStateError
+		if connected {
+			nextState = TunnelStateReconnecting
+		}
+		emitTunnelEvent(observer, TunnelEvent{
+			State: nextState,
+			Err:   errMsg,
+		})
 		if time.Since(started) >= 30*time.Second {
 			backoff = time.Second
 		}
 		if waitBackoff(ctx, backoff) {
+			emitTunnelEvent(observer, TunnelEvent{State: TunnelStateStopped})
 			return
 		}
 		backoff = min(backoff*2, maxBackoff)
 	}
+	emitTunnelEvent(observer, TunnelEvent{State: TunnelStateStopped})
 }
 
 // runCloudflaredOnce spawns one cloudflared child with bounded output capture,
 // kills its process group cleanly on ctx cancellation, and always reaps the child.
-func runCloudflaredOnce(ctx context.Context, binary string, token TunnelToken) string {
+func runCloudflaredOnce(ctx context.Context, binary string, token TunnelToken, onConnected func()) (string, error) {
 	// Use background context for exec so we control graceful SIGTERM -> SIGKILL
 	// across the whole process group and always reap cleanly.
 	cmd := BuildCloudflaredCommand(context.Background(), binary, token)
-	outCap := &cappedBuffer{max: MaxCloudflaredOutputBytes}
+	outCap := &cappedBuffer{
+		max: MaxCloudflaredOutputBytes,
+		onLine: func(line string) {
+			if onConnected != nil && isCloudflaredConnectedLine(line) {
+				onConnected()
+			}
+		},
+	}
 	cmd.Stdout = outCap
 	cmd.Stderr = outCap
 
 	if err := cmd.Start(); err != nil {
-		return err.Error()
+		return "", err
 	}
 
-	waitCh := make(chan struct{})
+	waitCh := make(chan error, 1)
 	go func() {
-		defer close(waitCh)
-		if waitErr := cmd.Wait(); waitErr != nil {
-			_ = waitErr
-		}
+		waitCh <- cmd.Wait()
 	}()
 
 	select {
-	case <-waitCh:
-		return outCap.String()
+	case waitErr := <-waitCh:
+		return outCap.String(), waitErr
 	case <-ctx.Done():
 		if cmd.Process != nil {
 			pid := cmd.Process.Pid
@@ -602,8 +922,9 @@ func runCloudflaredOnce(ctx context.Context, binary string, token TunnelToken) s
 		}
 		timer := time.NewTimer(cloudflaredStopGrace)
 		select {
-		case <-waitCh:
+		case waitErr := <-waitCh:
 			timer.Stop()
+			return outCap.String(), waitErr
 		case <-timer.C:
 			if cmd.Process != nil {
 				pid := cmd.Process.Pid
@@ -613,9 +934,9 @@ func runCloudflaredOnce(ctx context.Context, binary string, token TunnelToken) s
 					}
 				}
 			}
-			<-waitCh
+			waitErr := <-waitCh
+			return outCap.String(), waitErr
 		}
-		return outCap.String()
 	}
 }
 
@@ -666,6 +987,18 @@ func RunRelayOnce(
 	localAddr string,
 	tlsCfg *tls.Config,
 ) error {
+	return runRelayOnce(ctx, relayURL, subdomain, token, localAddr, tlsCfg, nil)
+}
+
+func runRelayOnce(
+	ctx context.Context,
+	relayURL *url.URL,
+	subdomain string,
+	token TunnelToken,
+	localAddr string,
+	tlsCfg *tls.Config,
+	onConnected func(),
+) error {
 	normLocal, err := normalizeLocalAddrString(localAddr)
 	if err != nil {
 		return &ConnectError{Cause: err.Error()}
@@ -674,6 +1007,9 @@ func RunRelayOnce(
 	wsConn, err := ConnectWebSocket(ctx, relayURL, subdomain, token, tlsCfg)
 	if err != nil {
 		return err
+	}
+	if onConnected != nil {
+		onConnected()
 	}
 
 	sessCtx, sessCancel := context.WithCancel(ctx)
@@ -1071,26 +1407,67 @@ func superviseRelay(
 	token TunnelToken,
 	localAddr string,
 	tlsCfg *tls.Config,
+	observer TunnelObserver,
 ) {
 	backoff := 250 * time.Millisecond
 	maxBackoff := 30 * time.Second
+	attempt := 0
 
 	for ctx.Err() == nil {
+		state := TunnelStateConnecting
+		if attempt > 0 {
+			state = TunnelStateReconnecting
+		}
+		attempt++
+		emitTunnelEvent(observer, TunnelEvent{State: state})
+
 		started := time.Now()
-		err := RunRelayOnce(ctx, relayURL, subdomain, token, localAddr, tlsCfg)
+		connected := false
+		err := runRelayOnce(ctx, relayURL, subdomain, token, localAddr, tlsCfg, func() {
+			connected = true
+			emitTunnelEvent(observer, TunnelEvent{
+				State:       TunnelStateConnected,
+				ConnectedAt: time.Now().UTC(),
+			})
+		})
 		if ctx.Err() != nil {
+			emitTunnelEvent(observer, TunnelEvent{State: TunnelStateStopped})
 			return
 		}
 		var ce *ConnectError
-		if errors.As(err, &ce) && ce.Rejected {
+		rejected := errors.As(err, &ce) && ce.Rejected
+		errMsg := ""
+		if err != nil {
+			errMsg = SanitizeTunnelError(err.Error(), token)
+		} else {
+			errMsg = "relay closed connection"
+		}
+		switch {
+		case rejected:
+			emitTunnelEvent(observer, TunnelEvent{
+				State: TunnelStateError,
+				Err:   errMsg,
+			})
 			backoff = maxBackoff
+		case connected:
+			emitTunnelEvent(observer, TunnelEvent{
+				State: TunnelStateReconnecting,
+				Err:   errMsg,
+			})
+		default:
+			emitTunnelEvent(observer, TunnelEvent{
+				State: TunnelStateError,
+				Err:   errMsg,
+			})
 		}
 		if time.Since(started) >= 30*time.Second {
 			backoff = 250 * time.Millisecond
 		}
 		if waitBackoff(ctx, backoff) {
+			emitTunnelEvent(observer, TunnelEvent{State: TunnelStateStopped})
 			return
 		}
 		backoff = min(backoff*2, maxBackoff)
 	}
+	emitTunnelEvent(observer, TunnelEvent{State: TunnelStateStopped})
 }

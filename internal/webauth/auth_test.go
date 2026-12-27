@@ -141,6 +141,9 @@ func TestFailClosedAppConfirmSingleLockFreshTap(t *testing.T) {
 	if !auth.RequiresFreshTap(ConfirmHubUpdate) {
 		t.Fatal("ConfirmHubUpdate must always require a fresh tap")
 	}
+	if !auth.RequiresFreshTap(ConfirmTunnelConfig) {
+		t.Fatal("ConfirmTunnelConfig must always require a fresh tap")
+	}
 	if !auth.RequiresFreshTap("app_signin:missing") {
 		t.Fatal("app_signin:* must always require a fresh tap")
 	}

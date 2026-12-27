@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/hubapi"
@@ -123,17 +124,36 @@ func ResolveStateDir(home string, cfg Config) string {
 
 // ValidatePublicURL enforces WebAuthn-compatible stable domain rules:
 // requires https://... (or http://localhost[:port] for local testing),
-// rejecting bare IPs and ephemeral tunnel hosts.
+// rejecting control chars, embedded credentials, paths/queries/fragments,
+// bare IPs, and ephemeral tunnel hosts.
 func ValidatePublicURL(raw string) error {
-	u, err := url.Parse(strings.TrimSpace(raw))
+	for i := range len(raw) {
+		if raw[i] < 0x20 || raw[i] == 0x7f {
+			return errors.New("public_url must not contain control characters")
+		}
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return fmt.Errorf("public_url %q isn't a valid URL", raw)
+	}
+	u, err := url.Parse(trimmed)
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return fmt.Errorf("public_url %q isn't a valid URL", raw)
+	}
+	if u.User != nil {
+		return errors.New("public_url must not contain embedded credentials")
+	}
+	if u.Opaque != "" || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("public_url must be a bare origin (no path, query, or fragment)")
 	}
 	host := u.Hostname()
 	if host == "" {
 		return fmt.Errorf("public_url %q has no host", raw)
 	}
 	if net.ParseIP(host) != nil {
+		return errors.New("public_url must use a domain name, not an IP address (WebAuthn passkeys require a domain; use http://localhost:<port> for local testing)")
+	}
+	if _, ipErr := netip.ParseAddr(host); ipErr == nil {
 		return errors.New("public_url must use a domain name, not an IP address (WebAuthn passkeys require a domain; use http://localhost:<port> for local testing)")
 	}
 	if relay.IsEphemeralTunnelHost(host) {
@@ -144,6 +164,30 @@ func ValidatePublicURL(raw string) error {
 		return errors.New("public_url must be https://... (or http://localhost:<port> for local testing)")
 	}
 	return nil
+}
+
+// ValidateTunnelPublicURL enforces strict HTTPS origin rules for outbound
+// tunnels: must pass ValidatePublicURL, must use https:// (never http:// or
+// localhost), and returns the canonical lowercased origin ("https://<host>").
+func ValidateTunnelPublicURL(raw string) (string, error) {
+	if err := ValidatePublicURL(raw); err != nil {
+		return "", err
+	}
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "", fmt.Errorf("public_url %q isn't a valid URL", raw)
+	}
+	if !strings.EqualFold(u.Scheme, "https") {
+		return "", errors.New("outbound tunnel public_url must use https:// (plain http:// is refused)")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		return "", errors.New("outbound tunnel public_url must use a stable public domain, not localhost")
+	}
+	if !strings.Contains(host, ".") {
+		return "", fmt.Errorf("outbound tunnel public_url host %q must be a fully qualified domain name", host)
+	}
+	return "https://" + strings.ToLower(u.Host), nil
 }
 
 // ValidateConfig validates mode-specific invariants before opening state or binding sockets.
@@ -203,6 +247,17 @@ func ValidateConfig(cfg Config) (ListenPlan, error) {
 		if cfg.Tunnel != nil {
 			if tcpAddr == nil {
 				return ListenPlan{}, errors.New(`[tunnel] requires a TCP bind address (set bind = "127.0.0.1:7443" instead of socket-only)`)
+			}
+			if !tcpAddr.Addr().IsLoopback() {
+				return ListenPlan{}, fmt.Errorf(`[tunnel] requires a loopback bind address (127.0.0.1 or [::1]), refusing %s`, tcpAddr.Addr())
+			}
+			if _, err := ValidateTunnelPublicURL(cfg.PublicURL); err != nil {
+				return ListenPlan{}, err
+			}
+			if strings.TrimSpace(cfg.Tunnel.PublicURL) != "" {
+				if _, err := ValidateTunnelPublicURL(cfg.Tunnel.PublicURL); err != nil {
+					return ListenPlan{}, err
+				}
 			}
 			if err := relay.ValidateTunnelConfig(*cfg.Tunnel); err != nil {
 				return ListenPlan{}, err
@@ -482,6 +537,217 @@ func parseTOMLStringArray(raw string) ([]string, error) {
 		out = append(out, s)
 	}
 	return out, nil
+}
+
+// FormatConfigTOML serializes cfg into canonical hub.toml syntax (never writing
+// plaintext tunnel tokens).
+func FormatConfigTOML(cfg Config) string {
+	var b strings.Builder
+	mode := cfg.Auth
+	if mode == "" {
+		mode = AuthModeTailscale
+	}
+	fmt.Fprintf(&b, "auth = %s\n", strconv.Quote(string(mode)))
+	if strings.TrimSpace(cfg.Bind) != "" {
+		fmt.Fprintf(&b, "bind = %s\n", strconv.Quote(cfg.Bind))
+	}
+	if strings.TrimSpace(cfg.Socket) != "" {
+		fmt.Fprintf(&b, "socket = %s\n", strconv.Quote(cfg.Socket))
+	}
+	if strings.TrimSpace(cfg.HubName) != "" {
+		fmt.Fprintf(&b, "hub_name = %s\n", strconv.Quote(cfg.HubName))
+	}
+	if len(cfg.AllowedLogins) > 0 {
+		fmt.Fprintf(&b, "allowed_logins = %s\n", formatTOMLStringArray(cfg.AllowedLogins))
+	}
+	if cfg.ServeUID != nil {
+		fmt.Fprintf(&b, "serve_uid = %d\n", *cfg.ServeUID)
+	}
+	if strings.TrimSpace(cfg.Knowledge) != "" {
+		fmt.Fprintf(&b, "knowledge = %s\n", strconv.Quote(cfg.Knowledge))
+	}
+	if strings.TrimSpace(cfg.PublicSkills) != "" {
+		fmt.Fprintf(&b, "public_skills = %s\n", strconv.Quote(cfg.PublicSkills))
+	}
+	if strings.TrimSpace(cfg.ProjectsDir) != "" {
+		fmt.Fprintf(&b, "projects_dir = %s\n", strconv.Quote(cfg.ProjectsDir))
+	}
+	if len(cfg.Machines) > 0 {
+		fmt.Fprintf(&b, "machines = %s\n", formatTOMLStringArray(cfg.Machines))
+	}
+	if strings.TrimSpace(cfg.PublicURL) != "" {
+		fmt.Fprintf(&b, "public_url = %s\n", strconv.Quote(cfg.PublicURL))
+	}
+	if strings.TrimSpace(cfg.StateDir) != "" {
+		fmt.Fprintf(&b, "state_dir = %s\n", strconv.Quote(cfg.StateDir))
+	}
+	if cfg.FirstRunMinutes != nil {
+		fmt.Fprintf(&b, "first_run_minutes = %d\n", *cfg.FirstRunMinutes)
+	}
+	if strings.TrimSpace(cfg.ArtifactBind) != "" {
+		fmt.Fprintf(&b, "artifact_bind = %s\n", strconv.Quote(cfg.ArtifactBind))
+	}
+	if strings.TrimSpace(cfg.ArtifactPublicURL) != "" {
+		fmt.Fprintf(&b, "artifact_public_url = %s\n", strconv.Quote(cfg.ArtifactPublicURL))
+	}
+	if cfg.ArtifactQuotaMB != nil {
+		fmt.Fprintf(&b, "artifact_quota_mb = %d\n", *cfg.ArtifactQuotaMB)
+	}
+	if strings.TrimSpace(cfg.ArtifactDNSResolver) != "" {
+		fmt.Fprintf(&b, "artifact_dns_resolver = %s\n", strconv.Quote(cfg.ArtifactDNSResolver))
+	}
+	if cfg.Tunnel != nil {
+		b.WriteString("\n[tunnel]\n")
+		fmt.Fprintf(&b, "provider = %s\n", strconv.Quote(string(cfg.Tunnel.Provider)))
+		if strings.TrimSpace(cfg.Tunnel.PublicURL) != "" {
+			fmt.Fprintf(&b, "public_url = %s\n", strconv.Quote(cfg.Tunnel.PublicURL))
+		}
+		if cfg.Tunnel.Provider == relay.ProviderRelay {
+			if strings.TrimSpace(cfg.Tunnel.RelayURL) != "" {
+				fmt.Fprintf(&b, "relay_url = %s\n", strconv.Quote(cfg.Tunnel.RelayURL))
+			}
+			if strings.TrimSpace(cfg.Tunnel.Subdomain) != "" {
+				fmt.Fprintf(&b, "subdomain = %s\n", strconv.Quote(cfg.Tunnel.Subdomain))
+			}
+		}
+		if strings.TrimSpace(cfg.Tunnel.TokenFile) != "" {
+			fmt.Fprintf(&b, "token_file = %s\n", strconv.Quote(cfg.Tunnel.TokenFile))
+		} else if strings.TrimSpace(cfg.Tunnel.TokenEnv) != "" {
+			fmt.Fprintf(&b, "token_env = %s\n", strconv.Quote(cfg.Tunnel.TokenEnv))
+		}
+	}
+	return b.String()
+}
+
+func formatTOMLStringArray(items []string) string {
+	var b strings.Builder
+	b.WriteByte('[')
+	for i, s := range items {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		b.WriteString(strconv.Quote(s))
+	}
+	b.WriteByte(']')
+	return b.String()
+}
+
+var configFileMu sync.Mutex
+
+// UpdateConfigFileTunnel atomically updates `public_url` (when non-empty) and
+// the `[tunnel]` section in configPath under a file lock (mode 0600,
+// symlink-refused on ancestors and target). Returns the previous file bytes so
+// callers can roll back cleanly on downstream startup failure.
+func UpdateConfigFileTunnel(configPath, publicURL string, tunnel *relay.TunnelConfig) (prevBytes []byte, existed bool, err error) {
+	if strings.TrimSpace(configPath) == "" {
+		return nil, false, nil
+	}
+	configFileMu.Lock()
+	defer configFileMu.Unlock()
+
+	if symErr := safefs.CheckNoSymlinksAlong(configPath); symErr != nil {
+		return nil, false, fmt.Errorf("config file %s refused: %w", configPath, symErr)
+	}
+	parent := filepath.Dir(configPath)
+	base := filepath.Base(configPath)
+	if mkErr := os.MkdirAll(parent, 0o700); mkErr != nil {
+		return nil, false, fmt.Errorf("can't create config directory %s: %w", parent, mkErr)
+	}
+	root, rErr := safefs.OpenRootNoSymlinkAncestors(parent)
+	if rErr != nil {
+		return nil, false, fmt.Errorf("config directory %s refused: %w", parent, rErr)
+	}
+	defer func() { ignoreErr(root.Close()) }()
+
+	fl, lErr := safefs.OpenFileLockInRoot(root.Raw(), base+".lock")
+	if lErr != nil {
+		return nil, false, fmt.Errorf("can't lock %s: %w", configPath, lErr)
+	}
+	defer func() { ignoreErr(fl.Close()) }()
+	if lockErr := fl.LockExclusive(); lockErr != nil {
+		return nil, false, fmt.Errorf("can't lock %s: %w", configPath, lockErr)
+	}
+
+	if info, stErr := root.Lstat(base); stErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, false, fmt.Errorf("config file %s must not be a symlink: %w", configPath, safefs.ErrSymlink)
+		}
+		if !info.Mode().IsRegular() {
+			return nil, false, fmt.Errorf("config file %s must be a regular file: %w", configPath, safefs.ErrNotRegular)
+		}
+		raw, readErr := root.ReadFileCapped(base, maxConfigBytes)
+		if readErr != nil {
+			return nil, false, fmt.Errorf("can't read %s: %w", configPath, readErr)
+		}
+		prevBytes = raw
+		existed = true
+	} else if !errors.Is(stErr, os.ErrNotExist) {
+		return nil, false, fmt.Errorf("can't inspect %s: %w", configPath, stErr)
+	}
+
+	if !existed {
+		return nil, false, fmt.Errorf("config file %s does not exist", configPath)
+	}
+
+	parsed, pErr := ParseConfigTOML(prevBytes)
+	if pErr != nil {
+		return nil, false, fmt.Errorf("can't parse %s: %w", configPath, pErr)
+	}
+	if strings.TrimSpace(publicURL) != "" {
+		parsed.PublicURL = strings.TrimSpace(publicURL)
+	}
+	if tunnel != nil {
+		cp := *tunnel
+		parsed.Tunnel = &cp
+	} else {
+		parsed.Tunnel = nil
+	}
+	if _, vErr := ValidateConfig(parsed); vErr != nil {
+		return nil, false, vErr
+	}
+
+	rendered := []byte(FormatConfigTOML(parsed))
+	if _, rtErr := ParseConfigTOML(rendered); rtErr != nil {
+		return nil, false, fmt.Errorf("rendered hub.toml failed validation: %w", rtErr)
+	}
+	if wErr := root.WriteAtomic(base, rendered, 0o600); wErr != nil {
+		return nil, false, fmt.Errorf("can't write %s: %w", configPath, wErr)
+	}
+	return prevBytes, existed, nil
+}
+
+// RestoreConfigFileAtomic rolls back configPath to prevBytes (mode 0600,
+// symlink-refused) after a failed runtime tunnel transition.
+func RestoreConfigFileAtomic(configPath string, prevBytes []byte, existed bool) error {
+	if strings.TrimSpace(configPath) == "" || !existed {
+		return nil
+	}
+	configFileMu.Lock()
+	defer configFileMu.Unlock()
+
+	if symErr := safefs.CheckNoSymlinksAlong(configPath); symErr != nil {
+		return symErr
+	}
+	parent := filepath.Dir(configPath)
+	base := filepath.Base(configPath)
+	root, rErr := safefs.OpenRootNoSymlinkAncestors(parent)
+	if rErr != nil {
+		return rErr
+	}
+	defer func() { ignoreErr(root.Close()) }()
+
+	fl, lErr := safefs.OpenFileLockInRoot(root.Raw(), base+".lock")
+	if lErr != nil {
+		return lErr
+	}
+	defer func() { ignoreErr(fl.Close()) }()
+	if lockErr := fl.LockExclusive(); lockErr != nil {
+		return lockErr
+	}
+	if info, stErr := root.Lstat(base); stErr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return safefs.ErrSymlink
+	}
+	return root.WriteAtomic(base, prevBytes, 0o600)
 }
 
 // LoadLocalPairContext reads hub.toml and passkeys.json read-only for `mxtp hub pair-local`.

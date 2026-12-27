@@ -256,12 +256,13 @@ func runTokenCLI(home, name string, stdout, stderr io.Writer) int {
 
 // ServeOptions configures Serve programmatically (used by CLI and integration tests).
 type ServeOptions struct {
-	Home     string
-	Version  string
-	DevMode  bool
-	Stdout   io.Writer
-	Stderr   io.Writer
-	OnListen func(addr string)
+	Home       string
+	ConfigPath string
+	Version    string
+	DevMode    bool
+	Stdout     io.Writer
+	Stderr     io.Writer
+	OnListen   func(addr string)
 }
 
 type serveFlags struct {
@@ -333,8 +334,10 @@ func runServeCLI(ctx context.Context, home string, args []string, stdout, stderr
 	if cfgPath == "" {
 		cfgPath = ConfigPath(home)
 	}
+	loadedFromFile := false
 	if loaded, lErr := LoadConfig(cfgPath); lErr == nil {
 		cfg = loaded
+		loadedFromFile = true
 	} else if flags.dev {
 		bind := flags.bind
 		if bind == "" {
@@ -382,12 +385,17 @@ func runServeCLI(ctx context.Context, home string, args []string, stdout, stderr
 		cfg.ServeUID = nil
 	}
 
+	serveCfgPath := ""
+	if loadedFromFile {
+		serveCfgPath = cfgPath
+	}
 	restartPath, serveErr := Serve(ctx, cfg, ServeOptions{
-		Home:    home,
-		Version: opts.Version,
-		DevMode: flags.dev || os.Getenv("MIXTAPE_HUB_TEST_PASSKEY") != "",
-		Stdout:  stdout,
-		Stderr:  stderr,
+		Home:       home,
+		ConfigPath: serveCfgPath,
+		Version:    opts.Version,
+		DevMode:    flags.dev || os.Getenv("MIXTAPE_HUB_TEST_PASSKEY") != "",
+		Stdout:     stdout,
+		Stderr:     stderr,
 	})
 	if serveErr != nil {
 		writeLine(stderr, "mxtp hub: "+serveErr.Error())
@@ -428,7 +436,11 @@ func Serve(ctx context.Context, cfg Config, opts ServeOptions) (string, error) {
 			return "", tErr
 		}
 		preparedTunnel = pt
-		defer preparedTunnel.Close()
+		defer func() {
+			if preparedTunnel != nil {
+				preparedTunnel.Close()
+			}
+		}()
 	}
 
 	var projects []store.Project
@@ -515,6 +527,21 @@ func Serve(ctx context.Context, cfg Config, opts ServeOptions) (string, error) {
 		access = hubapi.TailscaleAccess(cfg.AllowedLogins, tailscale.NewServe(plan.ServeUID))
 	}
 
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	defer cancelServe()
+
+	tunMgr := NewTunnelManager(TunnelManagerOptions{
+		Home:         opts.Home,
+		ConfigPath:   opts.ConfigPath,
+		StateDir:     stateDir,
+		AuthMode:     plan.Mode,
+		ArtifactBind: cfg.ArtifactBind,
+		State:        state,
+		BaseCtx:      serveCtx,
+	})
+	state.WithTunnelManager(tunMgr)
+	defer tunMgr.Stop()
+
 	pubMgr := &publicListenerManager{}
 	artCfg := web.ArtifactConfig{
 		PublicURL:   cfg.ArtifactPublicURL,
@@ -547,9 +574,6 @@ func Serve(ctx context.Context, cfg Config, opts ServeOptions) (string, error) {
 	// Load signed MCP gateway servers and start background watchers.
 	state.LoadGateway(ctx)
 	state.Slices.Watch(sources, nil)
-
-	serveCtx, cancelServe := context.WithCancel(ctx)
-	defer cancelServe()
 
 	restartCh := make(chan string, 1)
 	if state.HubUpdater != nil {
@@ -653,10 +677,16 @@ func Serve(ctx context.Context, cfg Config, opts ServeOptions) (string, error) {
 		defer func() { ignoreErr(os.Remove(cleanupSck)) }()
 	}
 
-	var tunnelDone <-chan struct{}
+	if hasTCP {
+		tunMgr.SetBindAddr(boundTCP)
+	}
 	if preparedTunnel != nil && hasTCP {
-		localTarget := relay.NormalizeLocalAddr(boundTCP).String()
-		tunnelDone = preparedTunnel.Start(serveCtx, localTarget)
+		pt := preparedTunnel
+		preparedTunnel = nil
+		if tErr := tunMgr.StartBootTunnel(pt, *cfg.Tunnel, cfg.PublicURL); tErr != nil {
+			closeBound()
+			return "", tErr
+		}
 	}
 
 	errCh := make(chan error, len(bound))
@@ -693,13 +723,7 @@ func Serve(ctx context.Context, cfg Config, opts ServeOptions) (string, error) {
 		}
 	}
 	wg.Wait()
-
-	if tunnelDone != nil {
-		select {
-		case <-tunnelDone:
-		case <-time.After(3 * time.Second):
-		}
-	}
+	tunMgr.Stop()
 
 	var restartPath string
 	select {

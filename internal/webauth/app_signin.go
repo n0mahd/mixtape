@@ -31,7 +31,7 @@ func ConfirmActionForHandoff(id string) string {
 // ActionRequiresFreshTap reports whether action always requires a fresh
 // passkey tap, even when the owner's session verification window is unlocked.
 func ActionRequiresFreshTap(action string) bool {
-	return strings.HasPrefix(action, "app_signin:") || action == ConfirmHubUpdate
+	return strings.HasPrefix(action, "app_signin:") || action == ConfirmHubUpdate || action == ConfirmTunnelConfig
 }
 
 // PollStatus describes the outcome of polling a HandoffStore.
@@ -344,6 +344,8 @@ func DescribeAction(action string, keyName func(id string) (string, bool)) strin
 		return "Change the sensitive-action passkey verification window."
 	case ConfirmHubUpdate:
 		return "Confirm updating Mixtape Hub."
+	case ConfirmTunnelConfig:
+		return "Change outbound tunnel settings for Mixtape Hub."
 	case ConfirmUnlockEdit:
 		return "Unlock editing in Mixtape for your passkey verification window."
 	case ConfirmCreateToken:

@@ -66,6 +66,8 @@ const (
 	ConfirmImportAllSkills = "import_all_skills"
 	// ConfirmHubUpdate confirms applying a Mixtape Hub binary self-update.
 	ConfirmHubUpdate = "hub_update"
+	// ConfirmTunnelConfig confirms configuring or changing the outbound tunnel.
+	ConfirmTunnelConfig = "tunnel_config"
 	// ConfirmUnlockEdit confirms unlocking editing for the session's passkey verification window.
 	ConfirmUnlockEdit = "unlock_edit"
 )
