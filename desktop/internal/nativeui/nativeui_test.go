@@ -2049,3 +2049,188 @@ func TestValidateSendReviewURLRejectsControlCharsAndOpenModalValidatesDefensivel
 		t.Fatalf("openSendReviewModal off-origin toast = (%q, isErr=%v), want paired hub origin error", toast, isErr)
 	}
 }
+
+func TestCookiesParityPrimitivesAndLayout(t *testing.T) {
+	shaper, err := NewShaper()
+	if err != nil {
+		t.Fatalf("NewShaper: %v", err)
+	}
+	th := NewTheme(shaper, true)
+
+	// 1. Non-truncating WrapText ListRow expands vertically vs 1-line clipped row.
+	longSub := "Empties the hub's cookie vault, marks every synced site as blocked, and tells your agent machines to remove every cookie they were given."
+	var ops op.Ops
+	rowConstraints := layout.Constraints{Min: image.Pt(360, 0), Max: image.Pt(360, 400)}
+	gtxClip := layout.Context{
+		Ops:         &ops,
+		Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+		Constraints: rowConstraints,
+	}
+	dClip := ListRow{Title: "Revoke all", Subtitle: longSub, WrapText: false}.Layout(gtxClip, th)
+	ops.Reset()
+	gtxWrap := layout.Context{
+		Ops:         &ops,
+		Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+		Constraints: rowConstraints,
+	}
+	dWrap := ListRow{Title: "Revoke all", Subtitle: longSub, WrapText: true}.Layout(gtxWrap, th)
+	if dWrap.Size.Y <= dClip.Size.Y {
+		t.Fatalf("WrapText=true height (%d) must exceed 1-line clipped height (%d)", dWrap.Size.Y, dClip.Size.Y)
+	}
+
+	// 2. Section.Tabs, Section.SearchPlaceholder, Section.FormFirst, ListRow.Segmented,
+	//    ListRow.Select, and ListRow.InfoPopover render and dispatch cleanly.
+	scr := coreui.Screen{
+		Route:      "/cookies",
+		Kind:       "cookies",
+		Title:      "Cookies",
+		Stripe:     "cookies",
+		CountLabel: "1 domain · 2 cookies",
+		Sections: []coreui.Section{
+			{
+				ID:    "cookies-machines",
+				Title: "Machines",
+				Count: 1,
+				Rows: []coreui.ListRow{{
+					ID:       "m1",
+					Title:    "laptop",
+					Subtitle: "Shares sign-ins ✓",
+					WrapText: true,
+					Segmented: []coreui.RowSegmentOption{
+						{Value: "off", Label: "Off", Action: coreui.Action{ID: "cookies_machine_role", Kind: coreui.ActionMutate, Payload: map[string]string{"client_id": "m1", "role": "off"}}},
+						{Value: "source", Label: "Shares sign-ins", Active: true, Action: coreui.Action{ID: "cookies_machine_role", Kind: coreui.ActionMutate, Payload: map[string]string{"client_id": "m1", "role": "source"}}},
+						{Value: "sink", Label: "Receives sign-ins", Action: coreui.Action{ID: "cookies_machine_role", Kind: coreui.ActionMutate, Payload: map[string]string{"client_id": "m1", "role": "sink"}}},
+						{Value: "both", Label: "Both", Action: coreui.Action{ID: "cookies_machine_role", Kind: coreui.ActionMutate, Payload: map[string]string{"client_id": "m1", "role": "both"}}},
+					},
+					Select: &coreui.RowSelect{
+						Name:  "browser",
+						Value: "",
+						Options: []coreui.FieldOption{
+							{Value: "", Label: "Any browser"},
+							{Value: "chromium", Label: "Chrome"},
+							{Value: "firefox", Label: "Firefox"},
+						},
+						Action: coreui.Action{
+							ID:      "cookies_machine_role",
+							Kind:    coreui.ActionMutate,
+							Target:  "m1",
+							Payload: map[string]string{"client_id": "m1", "role": "source"},
+						},
+					},
+					Hint:    "Waiting for laptop.",
+					HintCLI: "mxtp cookies enable --source",
+				}},
+			},
+			{
+				ID:    "cookies-policy",
+				Title: "Policy",
+				Rows: []coreui.ListRow{
+					{
+						ID:          "cookies-sites-that-sync",
+						Title:       "Sites that sync",
+						InfoPopover: "Only allowed sites vs All except blocked.",
+						WrapText:    true,
+						Segmented: []coreui.RowSegmentOption{
+							{Value: "allowlist", Label: "Only allowed sites", Active: true, Action: coreui.Action{ID: "cookies_mode", Kind: coreui.ActionMutate, Payload: map[string]string{"mode": "allowlist"}}},
+							{Value: "blocklist", Label: "All except blocked", Action: coreui.Action{ID: "cookies_mode", Kind: coreui.ActionMutate, Payload: map[string]string{"mode": "blocklist"}}},
+						},
+					},
+					{
+						ID:          "cookies-never-synced",
+						Title:       "Never synced",
+						InfoPopover: "This hub's own address never syncs.",
+						Badges:      []coreui.Badge{{Label: "localhost", Tone: coreui.ToneNeutral, Icon: "lock"}},
+					},
+				},
+			},
+			{
+				ID:                "cookies-domains",
+				Title:             "Domains",
+				Count:             1,
+				SearchPlaceholder: "Filter domains or cookie names…",
+				FormFirst:         true,
+				Tabs: []coreui.Tab{
+					{ID: "kept", Label: "Synced", Route: "/cookies?show=kept", Count: 1, Active: true},
+					{ID: "revoked", Label: "Blocked", Route: "/cookies?show=revoked", Count: 1},
+					{ID: "all", Label: "All", Route: "/cookies?show=all", Count: 2},
+				},
+				Form: &coreui.Form{
+					ID:          "cookies-add-site",
+					SubmitLabel: "Allow website",
+					Action:      coreui.Action{ID: "cookies_site_add", Kind: coreui.ActionMutate},
+					Fields:      []coreui.Field{{Name: "domain", Label: "Website", Kind: coreui.FieldText}},
+				},
+				Rows: []coreui.ListRow{{ID: "site-example.com", Title: "example.com"}},
+			},
+		},
+	}
+
+	var sr ScreenRenderer
+	var navigated string
+	var dispatched []coreui.Action
+	cb := ScreenCallbacks{
+		OnNavigate: func(r string) { navigated = r },
+		OnAction:   func(act coreui.Action, _ string, _ []byte) { dispatched = append(dispatched, act) },
+	}
+
+	var router input.Router
+	renderFrame := func() layout.Dimensions {
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Source:      router.Source(),
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Constraints: layout.Exact(image.Pt(1040, 760)),
+		}
+		d := sr.Layout(gtx, th, scr, cb)
+		router.Frame(&ops)
+		return d
+	}
+
+	dims := renderFrame()
+	if dims.Size.X == 0 || dims.Size.Y == 0 {
+		t.Fatalf("expected non-zero render dimensions, got %v", dims.Size)
+	}
+
+	// Verify Section.Tabs SegmentedControl state was created for cookies-domains.
+	domTabSeg := sr.segments["sectabs:main:2:cookies-domains"]
+	if domTabSeg == nil || domTabSeg.Selected != 0 {
+		t.Fatalf("expected sectabs SegmentedControl at index 0, got %+v", domTabSeg)
+	}
+	// Simulate clicking "Blocked" tab (index 1).
+	domTabSeg.clicks[1].Click()
+	renderFrame()
+	if navigated != "/cookies?show=revoked" {
+		t.Fatalf("Section.Tabs click navigated = %q, want /cookies?show=revoked", navigated)
+	}
+
+	// Verify ListRow.Segmented role selector click dispatches cookies_machine_role.
+	roleSeg := sr.segments["rowseg:main:0:0:m1"]
+	if roleSeg == nil || roleSeg.Selected != 1 {
+		t.Fatalf("expected machine role SegmentedControl at index 1, got %+v", roleSeg)
+	}
+	roleSeg.clicks[2].Click()
+	renderFrame()
+	if len(dispatched) == 0 || dispatched[len(dispatched)-1].ID != "cookies_machine_role" || dispatched[len(dispatched)-1].Payload["role"] != "sink" {
+		t.Fatalf("role Segmented click dispatched = %+v, want cookies_machine_role role=sink", dispatched)
+	}
+
+	// Verify ListRow.Select opens inline browser options and dispatches browser payload.
+	selKey := "rowsel:main:0:0:m1"
+	sr.click(selKey).Click()
+	renderFrame()
+	if !sr.pickerOpen[selKey] {
+		t.Fatalf("expected RowSelect picker %q to open on click", selKey)
+	}
+	// Render once more so option clickables are materialized, then click "firefox" (index 2).
+	renderFrame()
+	sr.click(selKey + ":opt:2:firefox").Click()
+	renderFrame()
+	if sr.pickerOpen[selKey] {
+		t.Fatalf("expected RowSelect picker %q to close after selection", selKey)
+	}
+	lastAct := dispatched[len(dispatched)-1]
+	if lastAct.ID != "cookies_machine_role" || lastAct.Payload["browser"] != "firefox" || lastAct.Payload["client_id"] != "m1" {
+		t.Fatalf("RowSelect option click dispatched = %+v, want cookies_machine_role browser=firefox", lastAct)
+	}
+}

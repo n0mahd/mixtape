@@ -884,13 +884,17 @@ func TestT190aUIAPIParityAndDataLossFixes(t *testing.T) {
 		t.Fatalf("unmarshal cookies screen: %v", uErr)
 	}
 	foundActiveRevoked := false
-	for _, tab := range cScr.Tabs {
-		if tab.ID == "revoked" && tab.Active {
-			foundActiveRevoked = true
+	for _, sec := range cScr.Sections {
+		if sec.ID == "cookies-domains" {
+			for _, tab := range sec.Tabs {
+				if tab.ID == "revoked" && tab.Active {
+					foundActiveRevoked = true
+				}
+			}
 		}
 	}
 	if !foundActiveRevoked {
-		t.Fatalf("expected show=revoked query param forwarded to Cookies tabs, got %+v", cScr.Tabs)
+		t.Fatalf("expected show=revoked query param forwarded to Cookies Domains tabs, got sections=%+v", cScr.Sections)
 	}
 
 	// cookies_machine_role on a paired client.

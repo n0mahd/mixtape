@@ -894,21 +894,18 @@ func (c *buildContext) buildCookies(normPath string) coreui.Screen {
 	if idxErr != nil {
 		idx = cookies.NewCookieIndex()
 	}
-	hubHost := c.state.Cookies.HubHost()
-	var hardHosts []string
-	if hubHost != "" {
-		hardHosts = []string{hubHost}
-	}
-	blocklist := idx.Policy.EffectiveMode() == cookies.ModeBlocklist
-
 	var clients []hubapi.Client
 	if c.state.Writer != nil && c.state.Writer.Clients != nil {
 		clients = c.state.Writer.Clients.List()
 	}
-	nameCount := make(map[string]int, len(clients))
-	for _, cl := range clients {
-		nameCount[cl.Machine]++
-	}
+	proj := ProjectCookies(CookiesProjectionInput{
+		Index:   idx,
+		HubHost: c.state.Cookies.HubHost(),
+		Clients: clients,
+		Query:   c.query,
+		Show:    c.show,
+		NowUnix: c.nowUnix,
+	})
 
 	// Section 1: Machines FIRST (matching cookies.html).
 	roleOpts := []coreui.FieldOption{
@@ -917,171 +914,172 @@ func (c *buildContext) buildCookies(normPath string) coreui.Screen {
 		{Value: string(cookies.RoleSink), Label: "Receives sign-ins"},
 		{Value: string(cookies.RoleBoth), Label: "Both"},
 	}
-	mRows := make([]coreui.ListRow, 0, len(clients))
-	for _, cl := range clients {
-		rCfg := idx.Machines[cl.ID]
-		role := string(rCfg.Role)
-		if role == "" {
-			role = string(cookies.RoleOff)
-		}
-		displayName := cl.Machine
-		if nameCount[cl.Machine] > 1 {
-			displayName = fmt.Sprintf("%s · %s", cl.Machine, cl.User)
-		}
-		isSource := role == string(cookies.RoleSource) || role == string(cookies.RoleBoth)
-		isSink := role == string(cookies.RoleSink) || role == string(cookies.RoleBoth)
-
-		var badges []coreui.Badge
+	mRows := make([]coreui.ListRow, 0, len(proj.Machines))
+	for _, m := range proj.Machines {
 		var subParts []string
-		statusTone := coreui.ToneNeutral
-		if isSource {
-			if rCfg.Consent.Source {
-				badges = append(badges, coreui.Badge{Label: "Shares sign-ins ✓", Tone: coreui.ToneLive})
+		if m.IsSource {
+			if m.ConsentSource {
 				subParts = append(subParts, "Shares sign-ins ✓")
-				statusTone = coreui.ToneLive
 			} else {
-				badges = append(badges, coreui.Badge{Label: "Shares sign-ins —", Tone: coreui.ToneWarn})
 				subParts = append(subParts, "Shares sign-ins —")
-				statusTone = coreui.ToneWarn
 			}
 		}
-		if isSink {
-			badges = append(badges, coreui.Badge{Label: "Receiving sign-ins", Tone: coreui.ToneNeutral})
-			sinkLine := cookieSinkLineFor(rCfg.Sink, c.nowUnix)
-			if sinkLine != "" {
-				subParts = append(subParts, "Receiving sign-ins · "+sinkLine)
+		if m.IsSink {
+			if m.SinkLine != "" {
+				subParts = append(subParts, "Receiving sign-ins · "+m.SinkLine)
 			} else {
 				subParts = append(subParts, "Receiving sign-ins")
 			}
 		}
 
-		selectedBrowser := ""
-		if rCfg.Browser != nil {
-			selectedBrowser = rCfg.Browser.Slug()
+		row := coreui.ListRow{
+			ID:       m.ID,
+			Title:    m.Name,
+			Subtitle: strings.Join(subParts, " · "),
+			WrapText: true,
 		}
-		browserOpts := []coreui.FieldOption{{Value: "", Label: "Any browser"}}
-		seenB := map[cookies.Browser]bool{}
-		for _, b := range rCfg.Browsers {
-			if seenB[b] {
-				continue
+		if m.Hint != nil {
+			row.Hint = m.Hint.Text
+			row.HintWarn = m.Hint.Warn
+			row.HintCLI = m.Hint.Command
+		}
+		if c.auth.SignedIn {
+			segOpts := make([]coreui.RowSegmentOption, 0, len(roleOpts))
+			for _, opt := range roleOpts {
+				segOpts = append(segOpts, coreui.RowSegmentOption{
+					Value:  opt.Value,
+					Label:  opt.Label,
+					Active: opt.Value == m.Role,
+					Action: coreui.Action{
+						ID:     "cookies_machine_role",
+						Label:  opt.Label,
+						Kind:   coreui.ActionMutate,
+						Target: m.ID,
+						Payload: map[string]string{
+							"client_id": m.ID,
+							"role":      opt.Value,
+							"browser":   m.SelectedBrowser,
+						},
+						RequiresEditUnlock: true,
+					},
+				})
 			}
-			seenB[b] = true
-			browserOpts = append(browserOpts, coreui.FieldOption{Value: b.Slug(), Label: b.Name()})
-		}
-		if rCfg.Browser != nil && !seenB[*rCfg.Browser] {
-			browserOpts = append(browserOpts, coreui.FieldOption{Value: rCfg.Browser.Slug(), Label: rCfg.Browser.Name()})
-		}
+			row.Segmented = segOpts
 
-		// 4-way role actions directly on row.
-		var roleActs []coreui.Action
-		for _, opt := range roleOpts {
-			tone := coreui.ActionToneDefault
-			if opt.Value == role {
-				tone = coreui.ActionTonePrimary
-			}
-			roleActs = append(roleActs, coreui.Action{
-				ID:     "cookies_machine_role",
-				Label:  opt.Label,
-				Kind:   coreui.ActionMutate,
-				Target: cl.ID,
-				Payload: map[string]string{
-					"client_id": cl.ID,
-					"role":      opt.Value,
-					"browser":   selectedBrowser,
-				},
-				Tone:               tone,
-				RequiresEditUnlock: true,
-			})
-		}
-
-		// Hints & browser picker in Details.
-		var hintText, hintCLI string
-		if isSource && !rCfg.Consent.Source {
-			hintText = fmt.Sprintf("Waiting for %s to approve sharing. Open Mixtape Desktop on %s → This machine → Share this browser's sign-ins.", displayName, displayName)
-			hintCLI = "mxtp cookies enable --source"
-		} else if isSource && rCfg.Consent.Source && rCfg.Source != nil {
-			hintText, hintCLI = cookieSourceHintText(*rCfg.Source)
-		}
-		if hintText == "" && isSink {
-			if rCfg.Sink != nil && !rCfg.Sink.Open {
-				port := uint16(9223)
-				if rCfg.Sink.CDPPort != nil {
-					port = *rCfg.Sink.CDPPort
+			if m.IsSource {
+				if len(m.Browsers) > 1 {
+					browserOpts := make([]coreui.FieldOption, 0, len(m.Browsers))
+					for _, b := range m.Browsers {
+						browserOpts = append(browserOpts, coreui.FieldOption{Value: b.Value, Label: b.Label})
+					}
+					row.Select = &coreui.RowSelect{
+						Name:    "browser",
+						Label:   "Browser to read on " + m.Name,
+						Value:   m.SelectedBrowser,
+						Options: browserOpts,
+						Action: coreui.Action{
+							ID:                 "cookies_machine_role",
+							Label:              "Select browser",
+							Kind:               coreui.ActionMutate,
+							Target:             m.ID,
+							Payload:            map[string]string{"client_id": m.ID, "role": m.Role},
+							RequiresEditUnlock: true,
+						},
+					}
+				} else {
+					row.Meta = "Any browser"
 				}
-				hintText = fmt.Sprintf("No synced browser listening on %s (port %d). Open it in Mixtape Desktop → This machine on desktop, or run it headless on servers.", displayName, port)
-				hintCLI = "mxtp cookies launch"
-			} else if rCfg.Sink == nil {
-				hintText = fmt.Sprintf("Ready to receive on %s. Open a synced browser in Mixtape Desktop → This machine on desktop, or run it headless on servers.", displayName)
-				hintCLI = "mxtp cookies launch"
 			}
+		} else {
+			roleLbl := "Off"
+			for _, opt := range roleOpts {
+				if opt.Value == m.Role {
+					roleLbl = opt.Label
+					break
+				}
+			}
+			row.Badges = []coreui.Badge{{Label: roleLbl, Tone: coreui.ToneNeutral}}
 		}
-
-		var detailsSections []coreui.Section
-		detailsSections = append(detailsSections, coreui.Section{
-			ID:          "cookie-machine-cfg-" + cl.ID,
-			Title:       "Role & browser",
-			AdvancedCLI: hintCLI,
-			Description: hintText,
-			Form: &coreui.Form{
-				ID:                 "cookies-role-" + cl.ID,
-				SubmitLabel:        "Save role",
-				RequiresEditUnlock: true,
-				Action: coreui.Action{
-					ID:                 "cookies_machine_role",
-					Label:              "Save role",
-					Kind:               coreui.ActionMutate,
-					Target:             cl.ID,
-					Payload:            map[string]string{"client_id": cl.ID},
-					Tone:               coreui.ActionTonePrimary,
-					RequiresEditUnlock: true,
-				},
-				Fields: []coreui.Field{
-					{Name: "client_id", Label: "Machine ID", Kind: coreui.FieldText, Value: cl.ID, ReadOnly: true},
-					{Name: "role", Label: "Role", Kind: coreui.FieldSegmented, Value: role, Options: roleOpts},
-					{Name: "browser", Label: "Browser to read", Kind: coreui.FieldSelect, Value: selectedBrowser, Options: browserOpts},
-				},
-			},
-		})
-
-		mRows = append(mRows, coreui.ListRow{
-			ID:         cl.ID,
-			Title:      displayName,
-			Subtitle:   strings.Join(subParts, " · "),
-			StatusTone: statusTone,
-			Badges:     badges,
-			Actions:    roleActs,
-			Details: &coreui.RowDetails{
-				Summary:  hintText,
-				Sections: detailsSections,
-			},
-		})
+		mRows = append(mRows, row)
+	}
+	var sharedHintTexts []string
+	var sharedHintCLI string
+	for _, sh := range proj.SharedHints {
+		sharedHintTexts = append(sharedHintTexts, sh.Text)
+		if sharedHintCLI == "" && sh.Command != "" {
+			sharedHintCLI = sh.Command
+		}
 	}
 	s.Sections = append(s.Sections, coreui.Section{
 		ID:          "cookies-machines",
 		Title:       "Machines",
 		Count:       len(mRows),
 		Stripe:      "cookies",
+		Description: strings.Join(sharedHintTexts, " "),
 		InfoPopover: "A machine set to Shares sign-ins starts sharing once you approve it on that machine in Mixtape Desktop → This machine. A machine set to Receives sign-ins gets synced sign-ins automatically — open its synced browser from Mixtape Desktop → This machine, or run it headless on servers. (CLI fallback: mxtp cookies enable --source and mxtp cookies launch.)",
+		AdvancedCLI: sharedHintCLI,
 		Rows:        mRows,
 		EmptyText:   "No machines paired yet.",
 	})
 
-	// Section 2: Policy (mode segmented control, locked HubHost chip, Revoke all… row).
-	modeStr := string(idx.Policy.EffectiveMode())
-	var policyRows []coreui.ListRow
-	if hubHost != "" {
+	// Section 2: Policy in exact Web Hub order: Sites that sync -> Never synced -> Revoke all.
+	sitesRow := coreui.ListRow{
+		ID:          "cookies-sites-that-sync",
+		Title:       "Sites that sync",
+		InfoPopover: "Only allowed sites: only the websites you add here are read or synced; browsers aren't scanned for other sites. All except blocked: every site syncs except those you block.",
+		WrapText:    true,
+	}
+	if c.auth.SignedIn {
+		sitesRow.Segmented = []coreui.RowSegmentOption{
+			{
+				Value:  string(cookies.ModeAllowlist),
+				Label:  "Only allowed sites",
+				Active: !proj.Blocklist,
+				Action: coreui.Action{
+					ID:                 "cookies_mode",
+					Label:              "Only allowed sites",
+					Kind:               coreui.ActionMutate,
+					Payload:            map[string]string{"mode": string(cookies.ModeAllowlist)},
+					RequiresEditUnlock: true,
+				},
+			},
+			{
+				Value:  string(cookies.ModeBlocklist),
+				Label:  "All except blocked",
+				Active: proj.Blocklist,
+				Action: coreui.Action{
+					ID:                 "cookies_mode",
+					Label:              "All except blocked",
+					Kind:               coreui.ActionMutate,
+					Payload:            map[string]string{"mode": string(cookies.ModeBlocklist)},
+					RequiresEditUnlock: true,
+					ConfirmText:        "Sync every site except blocked ones?",
+				},
+			},
+		}
+	} else {
+		modeLbl := "Only allowed sites"
+		if proj.Blocklist {
+			modeLbl = "All except blocked"
+		}
+		sitesRow.Badges = []coreui.Badge{{Label: modeLbl, Tone: coreui.ToneNeutral}}
+	}
+	policyRows := []coreui.ListRow{sitesRow}
+	if proj.HubHost != "" {
 		policyRows = append(policyRows, coreui.ListRow{
-			ID:       "cookies-never-synced",
-			Title:    "Never synced",
-			Subtitle: "This hub's own address and its sign-in cookie never sync, in either mode, so no machine can carry your hub session.",
-			Badges:   []coreui.Badge{{Label: hubHost, Tone: coreui.ToneNeutral, Icon: "lock"}},
+			ID:          "cookies-never-synced",
+			Title:       "Never synced",
+			InfoPopover: "This hub's own address and its sign-in cookie never sync, in either mode, so no machine can carry your hub session.",
+			WrapText:    true,
+			Badges:      []coreui.Badge{{Label: proj.HubHost, Tone: coreui.ToneNeutral, Icon: "lock"}},
 		})
 	}
 	if c.auth.SignedIn {
 		policyRows = append(policyRows, coreui.ListRow{
-			ID:       "cookies-revoke-all-row",
-			Title:    "Revoke all",
-			Subtitle: "Empties the hub's cookie vault, marks every synced site as blocked, and tells your agent machines to remove every cookie they were given. Sessions stay valid at each site until you sign out there.",
+			ID:          "cookies-revoke-all-row",
+			Title:       "Revoke all",
+			InfoPopover: "Empties the hub's cookie vault, marks every synced site as blocked, and tells your agent machines to remove every cookie they were given. Sessions stay valid at each site until you sign out there.",
+			WrapText:    true,
 			Actions: []coreui.Action{{
 				ID:                 "cookies_revoke_all",
 				Label:              "Revoke all…",
@@ -1093,152 +1091,58 @@ func (c *buildContext) buildCookies(normPath string) coreui.Screen {
 		})
 	}
 	s.Sections = append(s.Sections, coreui.Section{
-		ID:          "cookies-policy",
-		Title:       "Policy",
-		Stripe:      "cookies",
-		InfoPopover: "Only allowed sites: only the websites you add here are read or synced; browsers aren't scanned for other sites. All except blocked: every site syncs except those you block.",
-		Rows:        policyRows,
-		Form: &coreui.Form{
-			ID:                 "cookies-mode-form",
-			SubmitLabel:        "Save policy",
-			RequiresEditUnlock: true,
-			Action: coreui.Action{
-				ID:                 "cookies_mode",
-				Label:              "Save policy",
-				Kind:               coreui.ActionMutate,
-				Tone:               coreui.ActionToneDefault,
-				RequiresEditUnlock: true,
-			},
-			Fields: []coreui.Field{{
-				Name:  "mode",
-				Label: "Sites that sync",
-				Kind:  coreui.FieldSegmented,
-				Value: modeStr,
-				Options: []coreui.FieldOption{
-					{Value: string(cookies.ModeAllowlist), Label: "Only allowed sites"},
-					{Value: string(cookies.ModeBlocklist), Label: "All except blocked"},
-				},
-			}},
-		},
+		ID:     "cookies-policy",
+		Title:  "Policy",
+		Stripe: "cookies",
+		Rows:   policyRows,
 	})
 
-	// Compute full domain rows across Domains ∪ Seen ∪ Policy.Rules.
-	sinkIDs := make([]string, 0, len(clients))
-	for _, cl := range clients {
-		m := idx.Machines[cl.ID]
-		if m.Role == cookies.RoleSink || m.Role == cookies.RoleBoth {
-			sinkIDs = append(sinkIDs, cl.ID)
-		}
-	}
-	sort.Strings(sinkIDs)
-	sinkNames := make([]string, 0, len(sinkIDs))
-	for _, id := range sinkIDs {
-		sinkNames = append(sinkNames, cookieMachineNameFor(clients, id))
-	}
-	sinksStr := strings.Join(sinkNames, ", ")
+	s.CountLabel = proj.Totals
 
-	domainNames := cookies.DomainUniverse(idx)
-	type domainEntry struct {
-		domain  string
-		status  cookies.Status
-		inVault bool
-		source  string
-		sinks   string
-		synced  string
-		isNew   bool
-		count   int
-		hasRule bool
-		row     coreui.ListRow
+	// Section 3: Domains with inline search + filter tabs (NOT screen-level s.Tabs above Machines).
+	tabRoute := func(val string) string {
+		q := url.Values{}
+		q.Set("show", val)
+		if proj.Query != "" {
+			q.Set("q", proj.Query)
+		}
+		return "/cookies?" + q.Encode()
 	}
-	keptCount, notSyncedCount, revokedCount, cookiesKept := 0, 0, 0, 0
-	allEntries := make([]domainEntry, 0, len(domainNames))
-	for _, domain := range domainNames {
-		st := idx.Policy.DomainStatus(domain, hardHosts)
-		entry, inVault := idx.Domains[domain]
-		seen, hasSeen := idx.Seen[domain]
-		switch st {
-		case cookies.StatusKept:
-			keptCount++
-			if inVault {
-				cookiesKept += len(entry.Cookies)
-			}
-		case cookies.StatusRevoked:
-			revokedCount++
-		case cookies.StatusNotSynced:
-			notSyncedCount++
-		default:
-			notSyncedCount++
-		}
-		isNew := blocklist && st == cookies.StatusNotSynced && hasSeen && !seen.Reviewed && len(seen.By) > 0
-		count := 0
-		source := ""
-		synced := ""
-		if inVault {
-			count = len(entry.Cookies)
-			source = cookieMachineNameFor(clients, entry.Source)
-			if entry.Updated > 0 {
-				synced = formatRelTime(uint64(entry.Updated), c.nowUnix)
-			}
-		} else if hasSeen {
-			var maxSeen uint32
-			ids := make([]string, 0, len(seen.By))
-			for id, n := range seen.By {
-				ids = append(ids, id)
-				if n > maxSeen {
-					maxSeen = n
-				}
-			}
-			sort.Strings(ids)
-			names := make([]string, 0, len(ids))
-			for _, id := range ids {
-				names = append(names, cookieMachineNameFor(clients, id))
-			}
-			count = int(maxSeen)
-			source = strings.Join(names, ", ")
-		}
+	domainTabs := make([]coreui.Tab, 0, len(proj.Tabs))
+	for _, tb := range proj.Tabs {
+		domainTabs = append(domainTabs, coreui.Tab{
+			ID:     tb.Value,
+			Label:  tb.Label,
+			Route:  tabRoute(tb.Value),
+			Count:  tb.Count,
+			Active: tb.Active,
+		})
+	}
 
-		hasRule := false
-		for _, rule := range idx.Policy.Rules {
-			if strings.EqualFold(rule.Pattern, domain) {
-				hasRule = true
-				break
-			}
-		}
-		if !hasRule {
-			for _, k := range idx.Policy.Revoked {
-				if strings.EqualFold(k.Domain, domain) {
-					hasRule = true
-					break
-				}
-			}
-		}
-		rowSinks := ""
-		if st == cookies.StatusKept {
-			rowSinks = sinksStr
-		}
-
+	siteRows := make([]coreui.ListRow, 0, len(proj.Domains))
+	for _, d := range proj.Domains {
 		subtitle := ""
 		switch {
-		case inVault:
-			subtitle = "from " + source
-			if rowSinks != "" {
-				subtitle += " → " + rowSinks
+		case d.InVault:
+			subtitle = "from " + d.Source
+			if d.Sinks != "" {
+				subtitle += " → " + d.Sinks
 			}
-			if synced != "" {
-				subtitle += " · synced " + synced
+			if d.Synced != "" {
+				subtitle += " · synced " + d.Synced
 			}
-		case st == cookies.StatusKept:
+		case d.Status == cookies.StatusKept:
 			subtitle = "Waiting for sharing browser to sync"
-			if rowSinks != "" {
-				subtitle += " → " + rowSinks
+			if d.Sinks != "" {
+				subtitle += " → " + d.Sinks
 			}
-		case source != "":
-			subtitle = fmt.Sprintf("seen on %s · stays on device", source)
+		case d.Source != "":
+			subtitle = fmt.Sprintf("seen on %s · stays on device", d.Source)
 		}
 
 		statusLabel := "Not synced"
 		statusTone := coreui.ToneNeutral
-		switch st {
+		switch d.Status {
 		case cookies.StatusKept:
 			statusLabel = "Synced"
 			statusTone = coreui.ToneLive
@@ -1248,42 +1152,42 @@ func (c *buildContext) buildCookies(normPath string) coreui.Screen {
 		case cookies.StatusNotSynced:
 		}
 		badges := []coreui.Badge{{Label: statusLabel, Tone: statusTone}}
-		if isNew {
+		if d.New {
 			badges = append(badges, coreui.Badge{Label: "New", Tone: coreui.ToneAccent})
 		}
 
 		var rowActions []coreui.Action
 		if c.auth.SignedIn {
-			if st != cookies.StatusKept {
+			if d.Status != cookies.StatusKept {
 				rowActions = append(rowActions, coreui.Action{
 					ID:                 "cookies_site_add",
 					Label:              "Allow",
 					Kind:               coreui.ActionMutate,
-					Target:             domain,
-					Payload:            map[string]string{"domain": domain},
+					Target:             d.Domain,
+					Payload:            map[string]string{"domain": d.Domain},
 					Tone:               coreui.ActionTonePrimary,
 					RequiresEditUnlock: true,
 				})
 			}
-			if st != cookies.StatusRevoked {
+			if d.Status != cookies.StatusRevoked {
 				rowActions = append(rowActions, coreui.Action{
 					ID:                 "cookies_site_revoke",
 					Label:              "Block",
 					Kind:               coreui.ActionMutate,
-					Target:             domain,
-					Payload:            map[string]string{"domain": domain},
+					Target:             d.Domain,
+					Payload:            map[string]string{"domain": d.Domain},
 					Tone:               coreui.ActionToneDanger,
 					RequiresEditUnlock: true,
-					ConfirmText:        fmt.Sprintf("Remove %s from Mixtape and your agent machines' browsers?", domain),
+					ConfirmText:        fmt.Sprintf("Remove %s from Mixtape and your agent machines' browsers?", d.Domain),
 				})
 			}
-			if hasRule {
+			if d.HasRule {
 				rowActions = append(rowActions, coreui.Action{
 					ID:                 "cookies_site_remove",
 					Label:              "Remove",
 					Kind:               coreui.ActionMutate,
-					Target:             domain,
-					Payload:            map[string]string{"domain": domain},
+					Target:             d.Domain,
+					Payload:            map[string]string{"domain": d.Domain},
 					RequiresEditUnlock: true,
 				})
 			}
@@ -1291,8 +1195,8 @@ func (c *buildContext) buildCookies(normPath string) coreui.Screen {
 
 		// Expandable Details: cookie metadata list (name, path, flags, expiry — NEVER values!).
 		var cookieRows []coreui.ListRow
-		if inVault {
-			for _, cm := range entry.Cookies {
+		if d.InVault {
+			for _, cm := range d.Cookies {
 				var cBadges []coreui.Badge
 				if cm.HTTPOnly {
 					cBadges = append(cBadges, coreui.Badge{Label: "HttpOnly", Tone: coreui.ToneNeutral})
@@ -1312,14 +1216,14 @@ func (c *buildContext) buildCookies(normPath string) coreui.Screen {
 						ID:                 "cookies_site_revoke",
 						Label:              "Block",
 						Kind:               coreui.ActionMutate,
-						Target:             domain + "/" + cm.Name,
-						Payload:            map[string]string{"domain": domain, "name": cm.Name, "path": cm.Path},
+						Target:             d.Domain + "/" + cm.Name,
+						Payload:            map[string]string{"domain": d.Domain, "name": cm.Name, "path": cm.Path},
 						Tone:               coreui.ActionToneDanger,
 						RequiresEditUnlock: true,
 					})
 				}
 				cookieRows = append(cookieRows, coreui.ListRow{
-					ID:       "cookie-" + domain + "-" + cm.Name + "-" + cm.Path,
+					ID:       "cookie-" + d.Domain + "-" + cm.Name + "-" + cm.Path,
 					Title:    cm.Name,
 					Subtitle: cm.Path,
 					Meta:     cookieExpiryLabelFor(cm, c.nowUnix),
@@ -1331,127 +1235,33 @@ func (c *buildContext) buildCookies(normPath string) coreui.Screen {
 		var detailSections []coreui.Section
 		if len(cookieRows) > 0 {
 			detailSections = append(detailSections, coreui.Section{
-				ID:    "cookies-list-" + domain,
+				ID:    "cookies-list-" + d.Domain,
 				Title: "Cookies",
 				Count: len(cookieRows),
 				Rows:  cookieRows,
 			})
 		}
 
-		allEntries = append(allEntries, domainEntry{
-			domain:  domain,
-			status:  st,
-			inVault: inVault,
-			source:  source,
-			sinks:   rowSinks,
-			synced:  synced,
-			isNew:   isNew,
-			count:   count,
-			hasRule: hasRule,
-			row: coreui.ListRow{
-				ID:         "site-" + domain,
-				Title:      domain,
-				Subtitle:   subtitle,
-				Meta:       fmt.Sprintf("%d", count),
-				Stripe:     "cookies",
-				StatusTone: statusTone,
-				Badges:     badges,
-				Actions:    rowActions,
-				Details: &coreui.RowDetails{
-					Summary:  "Opening shows each cookie's name, flags and expiry, never its value.",
-					Sections: detailSections,
-					Actions:  rowActions,
-				},
+		siteRows = append(siteRows, coreui.ListRow{
+			ID:         "site-" + d.Domain,
+			Title:      d.Domain,
+			Subtitle:   subtitle,
+			Meta:       fmt.Sprintf("%d", d.Count),
+			Stripe:     "cookies",
+			StatusTone: statusTone,
+			Badges:     badges,
+			Actions:    rowActions,
+			Details: &coreui.RowDetails{
+				Summary:  "Opening shows each cookie's name, flags and expiry, never its value.",
+				Sections: detailSections,
+				Actions:  rowActions,
 			},
 		})
 	}
 
-	sort.Slice(allEntries, func(i, j int) bool {
-		ri, rj := cookieStatusRankOf(allEntries[i].status), cookieStatusRankOf(allEntries[j].status)
-		if ri != rj {
-			return ri < rj
-		}
-		return allEntries[i].domain < allEntries[j].domain
-	})
-
-	s.CountLabel = fmt.Sprintf("%s · %s", countLabel(keptCount, "domain", "domains"), countLabel(cookiesKept, "cookie", "cookies"))
-
-	// Show filter tabs matching cookieShowChoices.
-	show := c.show
-	validShow := show == "all" || show == "kept" || show == "revoked" ||
-		(show == "not" && notSyncedCount > 0) ||
-		(show == "new" && blocklist)
-	if !validShow {
-		if c.query == "" && keptCount > 0 {
-			show = "kept"
-		} else {
-			show = "all"
-		}
-	}
-	tabRoute := func(val string) string {
-		q := url.Values{}
-		q.Set("show", val)
-		if c.query != "" {
-			q.Set("q", c.query)
-		}
-		return "/cookies?" + q.Encode()
-	}
-	tabs := []coreui.Tab{
-		{ID: "kept", Label: "Synced", Route: tabRoute("kept"), Count: keptCount, Active: show == "kept"},
-	}
-	if notSyncedCount > 0 {
-		tabs = append(tabs, coreui.Tab{ID: "not", Label: "Not synced", Route: tabRoute("not"), Count: notSyncedCount, Active: show == "not"})
-	}
-	tabs = append(tabs,
-		coreui.Tab{ID: "revoked", Label: "Blocked", Route: tabRoute("revoked"), Count: revokedCount, Active: show == "revoked"},
-		coreui.Tab{ID: "all", Label: "All", Route: tabRoute("all"), Count: len(allEntries), Active: show == "all"},
-	)
-	if blocklist && show == "new" {
-		tabs = append(tabs, coreui.Tab{ID: "new", Label: "New", Route: tabRoute("new"), Active: true})
-	}
-	s.Tabs = tabs
-
-	qLow := strings.ToLower(c.query)
-	var siteRows []coreui.ListRow
-	for _, de := range allEntries {
-		if qLow != "" && !strings.Contains(strings.ToLower(de.domain), qLow) {
-			matchedCookie := false
-			if entry, okE := idx.Domains[de.domain]; okE {
-				for _, cm := range entry.Cookies {
-					if strings.Contains(strings.ToLower(cm.Name), qLow) {
-						matchedCookie = true
-						break
-					}
-				}
-			}
-			if !matchedCookie {
-				continue
-			}
-		}
-		switch show {
-		case "kept":
-			if de.status != cookies.StatusKept {
-				continue
-			}
-		case "not":
-			if de.status != cookies.StatusNotSynced {
-				continue
-			}
-		case "revoked":
-			if de.status != cookies.StatusRevoked {
-				continue
-			}
-		case "new":
-			if !de.isNew {
-				continue
-			}
-		}
-		siteRows = append(siteRows, de.row)
-	}
-
 	var domainForm *coreui.Form
 	if c.auth.SignedIn {
-		if blocklist || show == "revoked" {
+		if proj.Blocklist || proj.EffectiveShow == "revoked" {
 			domainForm = &coreui.Form{
 				ID:                 "cookies-block-site",
 				Title:              "Block a website",
@@ -1496,156 +1306,62 @@ func (c *buildContext) buildCookies(normPath string) coreui.Screen {
 	}
 
 	s.Sections = append(s.Sections, coreui.Section{
-		ID:        "cookies-domains",
-		Title:     "Domains",
-		Count:     len(siteRows),
-		Stripe:    "cookies",
-		Rows:      siteRows,
-		EmptyText: "No domains match.",
-		Form:      domainForm,
+		ID:                "cookies-domains",
+		Title:             "Domains",
+		Count:             len(siteRows),
+		Stripe:            "cookies",
+		SearchPlaceholder: "Filter domains or cookie names…",
+		Tabs:              domainTabs,
+		FormFirst:         true,
+		Rows:              siteRows,
+		EmptyText:         "No domains match.",
+		Form:              domainForm,
 	})
 
 	// Section 4: Collapsible From your browsers (Discovered) in allowlist mode.
-	if !blocklist {
-		discRows := c.buildDiscoveredCookieRowsUI(idx, hubHost, clients, qLow)
-		if len(discRows) > 0 {
-			s.Sections = append(s.Sections, coreui.Section{
-				ID:          "cookies-discovered",
-				Title:       "From your browsers",
-				Count:       len(discRows),
-				Stripe:      "cookies",
-				InfoPopover: "Domain names read read-only from sharing machines' browsers without decrypting cookies or touching your OS keychain. Banking, password-manager, government, and blocked sites are excluded.",
-				AdvancedCLI: "mxtp cookies discover",
-				Rows:        discRows,
-				Collapsible: true,
+	if !proj.Blocklist && len(proj.Discovered) > 0 {
+		discRows := make([]coreui.ListRow, 0, len(proj.Discovered))
+		for _, d := range proj.Discovered {
+			badges := make([]coreui.Badge, 0, len(d.Machines)+len(d.Browsers))
+			for _, m := range d.Machines {
+				badges = append(badges, coreui.Badge{Label: m, Tone: coreui.ToneNeutral})
+			}
+			for _, b := range d.Browsers {
+				badges = append(badges, coreui.Badge{Label: b, Tone: coreui.ToneAccent})
+			}
+			var acts []coreui.Action
+			if c.auth.SignedIn {
+				acts = append(acts, coreui.Action{
+					ID:                 "cookies_site_add",
+					Label:              "Add",
+					Kind:               coreui.ActionMutate,
+					Target:             d.Domain,
+					Payload:            map[string]string{"domain": d.Domain},
+					Tone:               coreui.ActionTonePrimary,
+					RequiresEditUnlock: true,
+				})
+			}
+			discRows = append(discRows, coreui.ListRow{
+				ID:      "disc-" + d.Domain,
+				Title:   d.Domain,
+				Stripe:  "cookies",
+				Badges:  badges,
+				Actions: acts,
 			})
 		}
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "cookies-discovered",
+			Title:       "From your browsers",
+			Count:       len(discRows),
+			Stripe:      "cookies",
+			InfoPopover: "Domain names read read-only from sharing machines' browsers without decrypting cookies or touching your OS keychain. Banking, password-manager, government, and blocked sites are excluded.",
+			AdvancedCLI: "mxtp cookies discover",
+			Rows:        discRows,
+			Collapsible: true,
+		})
 	}
 
 	return s
-}
-
-func (c *buildContext) buildDiscoveredCookieRowsUI(idx cookies.CookieIndex, hubHost string, clients []hubapi.Client, qLow string) []coreui.ListRow {
-	var hard []string
-	if hubHost != "" {
-		hard = []string{hubHost}
-	}
-	type agg struct {
-		machines map[string]struct{}
-		browsers map[cookies.Browser]struct{}
-	}
-	grouped := make(map[string]*agg)
-	for _, cl := range clients {
-		if cl.Report == nil {
-			continue
-		}
-		for _, item := range cl.Report.CookieDomainsDiscovered {
-			domain, ok := cookies.NormalizeDiscoveredCookieDomain(item.Domain)
-			if !ok {
-				continue
-			}
-			if hubHost != "" && cookies.RuleMatches(hubHost, domain) {
-				continue
-			}
-			if idx.Policy.DomainStatus(domain, hard) != cookies.StatusNotSynced {
-				continue
-			}
-			if _, inVault := idx.Domains[domain]; inVault {
-				continue
-			}
-			ruled := false
-			for _, r := range idx.Policy.Rules {
-				if cookies.RuleMatches(r.Pattern, domain) {
-					ruled = true
-					break
-				}
-			}
-			if ruled {
-				continue
-			}
-			entry := grouped[domain]
-			if entry == nil {
-				entry = &agg{
-					machines: make(map[string]struct{}),
-					browsers: make(map[cookies.Browser]struct{}),
-				}
-				grouped[domain] = entry
-			}
-			entry.machines[cl.Machine] = struct{}{}
-			for _, b := range item.Browsers {
-				entry.browsers[b] = struct{}{}
-			}
-		}
-	}
-	domains := make([]string, 0, len(grouped))
-	for d := range grouped {
-		domains = append(domains, d)
-	}
-	sort.Strings(domains)
-	out := make([]coreui.ListRow, 0, len(domains))
-	for _, d := range domains {
-		entry := grouped[d]
-		if entry == nil {
-			continue
-		}
-		machines := make([]string, 0, len(entry.machines))
-		for m := range entry.machines {
-			machines = append(machines, m)
-		}
-		sort.Strings(machines)
-		browsers := make([]string, 0, len(entry.browsers))
-		for b := range entry.browsers {
-			browsers = append(browsers, b.Name())
-		}
-		sort.Strings(browsers)
-		if qLow != "" {
-			matched := strings.Contains(d, qLow)
-			for _, m := range machines {
-				if strings.Contains(strings.ToLower(m), qLow) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				for _, b := range browsers {
-					if strings.Contains(strings.ToLower(b), qLow) {
-						matched = true
-						break
-					}
-				}
-			}
-			if !matched {
-				continue
-			}
-		}
-		var badges []coreui.Badge
-		for _, m := range machines {
-			badges = append(badges, coreui.Badge{Label: m, Tone: coreui.ToneNeutral})
-		}
-		for _, b := range browsers {
-			badges = append(badges, coreui.Badge{Label: b, Tone: coreui.ToneNeutral})
-		}
-		var acts []coreui.Action
-		if c.auth.SignedIn {
-			acts = append(acts, coreui.Action{
-				ID:                 "cookies_site_add",
-				Label:              "Add",
-				Kind:               coreui.ActionMutate,
-				Target:             d,
-				Payload:            map[string]string{"domain": d},
-				Tone:               coreui.ActionTonePrimary,
-				RequiresEditUnlock: true,
-			})
-		}
-		out = append(out, coreui.ListRow{
-			ID:      "discovered-" + d,
-			Title:   d,
-			Stripe:  "cookies",
-			Badges:  badges,
-			Actions: acts,
-		})
-	}
-	return out
 }
 
 // ---------------------------------------------------------------- Machines (/machines)

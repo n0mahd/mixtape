@@ -1225,154 +1225,249 @@ func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, secKey st
 		TitleAccessory: titleAccessory,
 		HeaderExtra:    headerExtra,
 		Trailing:       trailing,
-		NoPad:          hasOnlyRows || embedTip != nil,
+		NoPad:          hasOnlyRows || embedTip != nil || (sec.FormFirst && len(sec.Rows) > 0),
 		Collapsible:    sec.Collapsible,
 		Collapsed:      collapsed,
 		CollapseClick:  collapseClk,
 	}
 
-	mainCard := card.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
-		var body []layout.FlexChild
-
-		if embedTip != nil {
-			body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return sr.layoutAgentTip(gtx, th, embedTip)
-			}))
-		}
-
-		if sec.Description != "" {
-			descInset := layout.Inset{Bottom: unit.Dp(10)}
+	renderFormBlock := func() layout.FlexChild {
+		return layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			if card.NoPad {
-				descInset = layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(10), Left: unit.Dp(14), Right: unit.Dp(14)}
-			}
-			body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return descInset.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return th.Text(gtx, FontUI(), unit.Sp(13), th.Palette.Muted, sec.Description)
+				return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return sr.layoutForm(gtx, th, sec.Form, cb)
 				})
-			}))
-		}
-
-		// Rows list with optional PageLimit pagination.
-		if len(sec.Rows) > 0 {
-			rowsToRender := sec.Rows
-			remaining := 0
-			if sec.PageLimit > 0 {
-				limit := sr.pageShown[sec.ID]
-				if limit <= 0 {
-					limit = sec.PageLimit
-				}
-				if len(sec.Rows) > limit {
-					rowsToRender = sec.Rows[:limit]
-					remaining = len(sec.Rows) - limit
-				}
 			}
-			for i, r := range rowsToRender {
-				row := r
-				rIdx := i
-				divider := rIdx < len(rowsToRender)-1 || remaining > 0
-				body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return sr.layoutListRow(gtx, th, secKey, sec.ID, rIdx, row, divider, cb)
-				}))
-			}
-			if remaining > 0 {
-				moreClk := sr.click("secmore:" + secKey + ":" + sec.ID)
-				if moreClk.Clicked(gtx) {
-					step := sec.PageLimit
-					if step <= 0 {
-						step = 20
-					}
-					sr.pageShown[sec.ID] = len(rowsToRender) + step
-				}
-				body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return HardwareButton{
-							Label:   "Show more (" + strconv.Itoa(remaining) + " remaining)",
-							Variant: ButtonSecondary,
-							Compact: true,
-						}.Layout(gtx, th, moreClk)
-					})
-				}))
-			}
-		} else if sec.Form == nil && len(sec.Markdown) == 0 && len(sec.Diff) == 0 && sec.EmptyText != "" {
-			emptyInset := layout.Inset{}
-			if card.NoPad {
-				emptyInset = layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12), Left: unit.Dp(14), Right: unit.Dp(14)}
-			}
-			body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return emptyInset.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return th.Text(gtx, FontUI(), unit.Sp(13), th.Palette.Muted, sec.EmptyText)
-				})
-			}))
-		}
-
-		// Markdown blocks.
-		if len(sec.Markdown) > 0 {
-			mv := sr.mdView("md:"+secKey+":"+sec.ID, sec.Markdown, cb.OnOpenExternal)
-			body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				if card.NoPad {
-					return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return mv.Layout(gtx, th)
-					})
-				}
-				return mv.Layout(gtx, th)
-			}))
-		}
-
-		// Diff hunks.
-		if len(sec.Diff) > 0 {
-			var lines []string
-			for _, h := range sec.Diff {
-				if h.Header != "" {
-					lines = append(lines, h.Header)
-				}
-				for _, ln := range h.Lines {
-					prefix := " "
-					if ln.Kind == coreui.DiffLineAdd {
-						prefix = "+"
-					} else if ln.Kind == coreui.DiffLineDel {
-						prefix = "-"
-					}
-					lines = append(lines, prefix+ln.Text)
-				}
-			}
-			body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return DiffView{Lines: lines}.Layout(gtx, th)
-			}))
-		}
-
-		// Form.
-		if sec.Form != nil {
-			if len(body) > 0 {
-				body = append(body, layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout))
-			}
-			body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				if card.NoPad {
-					return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(12), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return sr.layoutForm(gtx, th, sec.Form, cb)
-					})
-				}
-				return sr.layoutForm(gtx, th, sec.Form, cb)
-			}))
-		}
-
-		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, body...)
-	})
-
-	if sec.AdvancedCLI == "" {
-		return mainCard
+			return sr.layoutForm(gtx, th, sec.Form, cb)
+		})
 	}
-	disc := sr.disclosure("cli:"+secKey+":"+sec.ID, "Advanced / CLI")
-	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return mainCard }),
-		layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
-		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-			return disc.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
-				return SectionCard{}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
-					return th.Text(gtx, FontMono(), unit.Sp(12), th.Palette.Muted, sec.AdvancedCLI)
-				})
+
+	mainCard := func(gtx layout.Context) layout.Dimensions {
+		return card.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+			var body []layout.FlexChild
+
+			if embedTip != nil {
+				body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return sr.layoutAgentTip(gtx, th, embedTip)
+				}))
+			}
+
+			if sec.Description != "" {
+				descInset := layout.Inset{Bottom: unit.Dp(10)}
+				if card.NoPad {
+					descInset = layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(10), Left: unit.Dp(14), Right: unit.Dp(14)}
+				}
+				body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return descInset.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return th.Text(gtx, FontUI(), unit.Sp(13), th.Palette.Muted, sec.Description)
+					})
+				}))
+			}
+
+			// FormFirst: render form above rows (e.g. Domains add/block website form).
+			if sec.Form != nil && sec.FormFirst {
+				body = append(body, renderFormBlock())
+				if len(sec.Rows) > 0 {
+					body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						st := clip.Rect(image.Rect(0, 0, gtx.Constraints.Max.X, 1)).Push(gtx.Ops)
+						paint.Fill(gtx.Ops, th.Palette.Hair)
+						st.Pop()
+						return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 1)}
+					}))
+				}
+			}
+
+			// Rows list with optional PageLimit pagination.
+			if len(sec.Rows) > 0 {
+				rowsToRender := sec.Rows
+				remaining := 0
+				if sec.PageLimit > 0 {
+					limit := sr.pageShown[sec.ID]
+					if limit <= 0 {
+						limit = sec.PageLimit
+					}
+					if len(sec.Rows) > limit {
+						rowsToRender = sec.Rows[:limit]
+						remaining = len(sec.Rows) - limit
+					}
+				}
+				for i, r := range rowsToRender {
+					row := r
+					rIdx := i
+					divider := rIdx < len(rowsToRender)-1 || remaining > 0
+					body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return sr.layoutListRow(gtx, th, secKey, sec.ID, rIdx, row, divider, cb)
+					}))
+				}
+				if remaining > 0 {
+					moreClk := sr.click("secmore:" + secKey + ":" + sec.ID)
+					if moreClk.Clicked(gtx) {
+						step := sec.PageLimit
+						if step <= 0 {
+							step = 20
+						}
+						sr.pageShown[sec.ID] = len(rowsToRender) + step
+					}
+					body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return HardwareButton{
+								Label:   "Show more (" + strconv.Itoa(remaining) + " remaining)",
+								Variant: ButtonSecondary,
+								Compact: true,
+							}.Layout(gtx, th, moreClk)
+						})
+					}))
+				}
+			} else if sec.Form == nil && len(sec.Markdown) == 0 && len(sec.Diff) == 0 && sec.EmptyText != "" {
+				emptyInset := layout.Inset{}
+				if card.NoPad {
+					emptyInset = layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12), Left: unit.Dp(14), Right: unit.Dp(14)}
+				}
+				body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return emptyInset.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return th.Text(gtx, FontUI(), unit.Sp(13), th.Palette.Muted, sec.EmptyText)
+					})
+				}))
+			}
+
+			// Markdown blocks.
+			if len(sec.Markdown) > 0 {
+				mv := sr.mdView("md:"+secKey+":"+sec.ID, sec.Markdown, cb.OnOpenExternal)
+				body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					if card.NoPad {
+						return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return mv.Layout(gtx, th)
+						})
+					}
+					return mv.Layout(gtx, th)
+				}))
+			}
+
+			// Diff hunks.
+			if len(sec.Diff) > 0 {
+				var lines []string
+				for _, h := range sec.Diff {
+					if h.Header != "" {
+						lines = append(lines, h.Header)
+					}
+					for _, ln := range h.Lines {
+						prefix := " "
+						switch ln.Kind {
+						case coreui.DiffLineAdd:
+							prefix = "+"
+						case coreui.DiffLineDel:
+							prefix = "-"
+						case coreui.DiffLineContext:
+						}
+						lines = append(lines, prefix+ln.Text)
+					}
+				}
+				body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return DiffView{Lines: lines}.Layout(gtx, th)
+				}))
+			}
+
+			// Form (default position: after rows).
+			if sec.Form != nil && !sec.FormFirst {
+				if len(body) > 0 {
+					body = append(body, layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout))
+				}
+				body = append(body, renderFormBlock())
+			}
+
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, body...)
+		})
+	}
+
+	var outer []layout.FlexChild
+
+	// Optional section-attached inline toolbar (SearchPlaceholder + Tabs), matching Web Hub `.toolbar`.
+	if sec.SearchPlaceholder != "" || len(sec.Tabs) > 0 {
+		outer = append(outer, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return layout.Inset{Bottom: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return sr.layoutSectionToolbar(gtx, th, secKey, sec, cb)
 			})
-		}),
-	)
+		}))
+	}
+
+	outer = append(outer, layout.Rigid(mainCard))
+
+	if sec.AdvancedCLI != "" {
+		disc := sr.disclosure("cli:"+secKey+":"+sec.ID, "Advanced / CLI")
+		outer = append(outer,
+			layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return disc.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+					return SectionCard{}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+						return th.Text(gtx, FontMono(), unit.Sp(12), th.Palette.Muted, sec.AdvancedCLI)
+					})
+				})
+			}),
+		)
+	}
+
+	if len(outer) == 1 {
+		return mainCard(gtx)
+	}
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, outer...)
+}
+
+func (sr *ScreenRenderer) layoutSectionToolbar(gtx layout.Context, th *Theme, secKey string, sec coreui.Section, cb ScreenCallbacks) layout.Dimensions {
+	narrow := float32(gtx.Constraints.Max.X)/gtx.Metric.PxPerDp <= 640
+
+	var searchWidget layout.Widget
+	if sec.SearchPlaceholder != "" {
+		sr.search.Placeholder = sec.SearchPlaceholder
+		searchWidget = func(gtx layout.Context) layout.Dimensions {
+			return sr.search.Layout(gtx, th)
+		}
+	}
+
+	var tabsWidget layout.Widget
+	if len(sec.Tabs) > 0 {
+		segKey := "sectabs:" + secKey + ":" + sec.ID
+		seg := sr.segments[segKey]
+		if seg == nil {
+			seg = &SegmentedControl{}
+			sr.segments[segKey] = seg
+		}
+		opts := make([]SegmentOption, len(sec.Tabs))
+		for i, t := range sec.Tabs {
+			opts[i] = SegmentOption{Label: t.Label, Count: posCountStr(t.Count)}
+			if t.Active {
+				seg.Selected = i
+			}
+		}
+		tabsWidget = func(gtx layout.Context) layout.Dimensions {
+			dims, changed := seg.Layout(gtx, th, opts, false)
+			if changed && seg.Selected >= 0 && seg.Selected < len(sec.Tabs) && cb.OnNavigate != nil {
+				cb.OnNavigate(sec.Tabs[seg.Selected].Route)
+			}
+			return dims
+		}
+	}
+
+	if searchWidget != nil && tabsWidget != nil {
+		if narrow {
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+				layout.Rigid(searchWidget),
+				layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+				layout.Rigid(tabsWidget),
+			)
+		}
+		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+			layout.Flexed(1, searchWidget),
+			layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+			layout.Rigid(tabsWidget),
+		)
+	}
+	if searchWidget != nil {
+		return searchWidget(gtx)
+	}
+	if tabsWidget != nil {
+		return tabsWidget(gtx)
+	}
+	return layout.Dimensions{}
 }
 
 func (sr *ScreenRenderer) layoutListRow(gtx layout.Context, th *Theme, secKey, secID string, rIdx int, row coreui.ListRow, divider bool, cb ScreenCallbacks) layout.Dimensions {
@@ -1401,20 +1496,83 @@ func (sr *ScreenRenderer) layoutListRow(gtx layout.Context, th *Theme, secKey, s
 		}
 	}
 
+	var titleAccessory layout.Widget
+	var rowPop *InfoPopover
+	if row.InfoPopover != "" {
+		rowPop = sr.popover("rowpop:"+secKey+":"+strconv.Itoa(rIdx)+":"+row.ID, row.InfoPopover)
+		titleAccessory = func(gtx layout.Context) layout.Dimensions {
+			return rowPop.LayoutTrigger(gtx, th)
+		}
+	}
+
+	selectKey := "rowsel:" + secKey + ":" + strconv.Itoa(rIdx) + ":" + row.ID
+	selectOpen := row.Select != nil && len(row.Select.Options) > 0 && sr.pickerOpen[selectKey]
+
 	var trailing layout.Widget
-	if len(row.Badges) > 0 || len(row.Actions) > 0 || rowToggle != nil {
+	if len(row.Badges) > 0 || len(row.Segmented) > 0 || (row.Select != nil && len(row.Select.Options) > 0) || len(row.Actions) > 0 || rowToggle != nil {
 		trailing = func(gtx layout.Context) layout.Dimensions {
 			var ws []layout.Widget
 			for _, b := range row.Badges {
 				badge := b
 				ws = append(ws, func(gtx layout.Context) layout.Dimensions {
-					return th.Badge(gtx, badge.Label, badgeToneFromCore(badge.Tone))
+					icon := IconNone
+					if badge.Icon == "lock" {
+						icon = IconLock
+					}
+					return th.BadgeWithIcon(gtx, badge.Label, badgeToneFromCore(badge.Tone), icon)
 				})
 			}
 			if rowToggle != nil {
 				tg := rowToggle
 				ws = append(ws, func(gtx layout.Context) layout.Dimensions {
 					return PillSwitch{}.Layout(gtx, th, tg)
+				})
+			}
+			if len(row.Segmented) > 0 {
+				segKey := "rowseg:" + secKey + ":" + strconv.Itoa(rIdx) + ":" + row.ID
+				seg := sr.segments[segKey]
+				if seg == nil {
+					seg = &SegmentedControl{}
+					sr.segments[segKey] = seg
+				}
+				opts := make([]SegmentOption, len(row.Segmented))
+				for si, opt := range row.Segmented {
+					opts[si] = SegmentOption{Label: opt.Label}
+					if opt.Active {
+						seg.Selected = si
+					}
+				}
+				segOpts := row.Segmented
+				ws = append(ws, func(gtx layout.Context) layout.Dimensions {
+					dims, changed := seg.Layout(gtx, th, opts, len(opts) > 2)
+					if changed && seg.Selected >= 0 && seg.Selected < len(segOpts) {
+						sr.dispatchAction(segOpts[seg.Selected].Action, cb)
+					}
+					return dims
+				})
+			}
+			if row.Select != nil && len(row.Select.Options) > 0 {
+				sel := row.Select
+				selLabel := sel.Options[0].Label
+				for _, opt := range sel.Options {
+					if opt.Value == sel.Value && opt.Label != "" {
+						selLabel = opt.Label
+						break
+					}
+				}
+				selClk := sr.click(selectKey)
+				if selClk.Clicked(gtx) {
+					sr.pickerOpen[selectKey] = !sr.pickerOpen[selectKey]
+					selectOpen = sr.pickerOpen[selectKey]
+				}
+				ws = append(ws, func(gtx layout.Context) layout.Dimensions {
+					return HardwareButton{
+						Label:   selLabel,
+						Variant: ButtonSecondary,
+						Icon:    IconChevronDown,
+						Active:  selectOpen,
+						Compact: true,
+					}.Layout(gtx, th, selClk)
 				})
 			}
 			for j, act := range row.Actions {
@@ -1431,23 +1589,92 @@ func (sr *ScreenRenderer) layoutListRow(gtx layout.Context, th *Theme, secKey, s
 		}
 	}
 
+	var below layout.Widget
+	if (rowPop != nil && rowPop.Open) || selectOpen || row.Hint != "" {
+		below = func(gtx layout.Context) layout.Dimensions {
+			var parts []layout.FlexChild
+			if rowPop != nil && rowPop.Open {
+				parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return rowPop.LayoutPopover(gtx, th)
+				}))
+			}
+			if selectOpen && row.Select != nil {
+				sel := row.Select
+				parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					ws := make([]layout.Widget, 0, len(sel.Options))
+					for oi, opt := range sel.Options {
+						o := opt
+						optClk := sr.click(selectKey + ":opt:" + strconv.Itoa(oi) + ":" + o.Value)
+						if optClk.Clicked(gtx) {
+							sr.pickerOpen[selectKey] = false
+							act := sel.Action
+							payload := make(map[string]string, len(act.Payload)+1)
+							for k, v := range act.Payload {
+								payload[k] = v
+							}
+							payload[sel.Name] = o.Value
+							act.Payload = payload
+							sr.dispatchAction(act, cb)
+						}
+						ws = append(ws, func(gtx layout.Context) layout.Dimensions {
+							variant := ButtonSecondary
+							if o.Value == sel.Value {
+								variant = ButtonPrimary
+							}
+							return HardwareButton{Label: o.Label, Variant: variant, Compact: true}.Layout(gtx, th, optClk)
+						})
+					}
+					return SectionCard{}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+						return WrapRow(gtx, unit.Dp(6), unit.Dp(6), ws)
+					})
+				}))
+			}
+			if row.Hint != "" {
+				hintCol := th.Palette.Muted
+				if row.HintWarn {
+					hintCol = th.Palette.WarnInk
+				}
+				parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					if row.HintCLI == "" {
+						return th.Text(gtx, FontUI(), unit.Sp(12), hintCol, row.Hint)
+					}
+					disc := sr.disclosure("rowcli:"+secKey+":"+strconv.Itoa(rIdx)+":"+row.ID, "CLI")
+					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return th.Text(gtx, FontUI(), unit.Sp(12), hintCol, row.Hint)
+						}),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return disc.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+								return th.Text(gtx, FontMono(), unit.Sp(11.5), th.Palette.Muted, row.HintCLI)
+							})
+						}),
+					)
+				}))
+			}
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, parts...)
+		}
+	}
+
 	hasDetails := row.Details != nil
 	expandKey := secKey + ":rowexp:" + strconv.Itoa(rIdx) + ":" + row.ID
 	expanded := hasDetails && sr.rowExpanded[expandKey]
 
 	drawRowHeader := func(gtx layout.Context) layout.Dimensions {
 		return ListRow{
-			Title:        row.Title,
-			Subtitle:     row.Subtitle,
-			Meta:         row.Meta,
-			Stripe:       StripeColor(row.Stripe),
-			StatusTone:   ledToneFromCore(row.StatusTone),
-			HasStatusDot: row.StatusTone != "",
-			Muted:        row.Muted,
-			Divider:      divider && !expanded,
-			Expandable:   hasDetails,
-			Expanded:     expanded,
-			Trailing:     trailing,
+			Title:          row.Title,
+			Subtitle:       row.Subtitle,
+			Meta:           row.Meta,
+			TitleAccessory: titleAccessory,
+			Stripe:         StripeColor(row.Stripe),
+			StatusTone:     ledToneFromCore(row.StatusTone),
+			HasStatusDot:   row.StatusTone != "",
+			Muted:          row.Muted,
+			Divider:        divider && !expanded,
+			Expandable:     hasDetails,
+			Expanded:       expanded,
+			WrapText:       row.WrapText,
+			Trailing:       trailing,
+			Below:          below,
 		}.Layout(gtx, th)
 	}
 
