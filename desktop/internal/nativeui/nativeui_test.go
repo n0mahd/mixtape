@@ -2976,7 +2976,7 @@ func TestScreenRendererRouteStatePersistenceAndScrollReset(t *testing.T) {
 	sr.sectionFolded["extra-skills"] = true
 	sr.rowsFolded["extra-skills"] = true
 	sr.pageShown["extra-skills"] = 10
-	sr.search.Editor.SetText("ux-des")
+	sr.search.Editor.SetText("skill")
 
 	// 2. Same-route live refresh on /skills preserves scroll, expanded rows, section state, and filter.
 	sr.ScreenSeq = 2
@@ -2987,8 +2987,8 @@ func TestScreenRendererRouteStatePersistenceAndScrollReset(t *testing.T) {
 	if !sr.rowExpanded[expandKey] {
 		t.Fatalf("same-route refresh lost rowExpanded[%q]", expandKey)
 	}
-	if sr.search.Editor.Text() != "ux-des" {
-		t.Fatalf("same-route refresh lost search text: got %q, want %q", sr.search.Editor.Text(), "ux-des")
+	if sr.search.Editor.Text() != "skill" {
+		t.Fatalf("same-route refresh lost search text: got %q, want %q", sr.search.Editor.Text(), "skill")
 	}
 
 	// 3. Navigate forward to /skills/ux-designer -> starts cleanly at top ({0, 0}) with clean state.
@@ -3027,8 +3027,8 @@ func TestScreenRendererRouteStatePersistenceAndScrollReset(t *testing.T) {
 	if sr.pageShown["extra-skills"] != 10 {
 		t.Fatalf("Back to /skills pageShown = %d, want 10", sr.pageShown["extra-skills"])
 	}
-	if sr.search.Editor.Text() != "ux-des" {
-		t.Fatalf("Back to /skills search text = %q, want %q", sr.search.Editor.Text(), "ux-des")
+	if sr.search.Editor.Text() != "skill" {
+		t.Fatalf("Back to /skills search text = %q, want %q", sr.search.Editor.Text(), "skill")
 	}
 
 	// 5. Navigate forward a SECOND time to /skills/ux-designer -> must start cleanly at top ({0, 0}),
@@ -3056,7 +3056,7 @@ func TestScreenRendererRouteStatePersistenceAndScrollReset(t *testing.T) {
 	}
 	sr.ScreenSeq = 8
 	render(skillsScreen())
-	if sr.scroll.Position.Offset != 900 || !sr.rowExpanded[expandKey] || sr.search.Editor.Text() != "ux-des" {
+	if sr.scroll.Position.Offset != 900 || !sr.rowExpanded[expandKey] || sr.search.Editor.Text() != "skill" {
 		t.Fatalf("sidebar tab return to /skills lost state: scroll=%+v expanded=%v search=%q",
 			sr.scroll.Position, sr.rowExpanded[expandKey], sr.search.Editor.Text())
 	}
@@ -3192,7 +3192,7 @@ func TestToggleChipsPointerClickAndWrap(t *testing.T) {
 				Constraints: layout.Constraints{Max: image.Pt(tc.w, 760)},
 				Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
 			}
-			dims := sr.layoutSection(gtx, th, "sec:who", sec, nil, ScreenCallbacks{})
+			dims := sr.layoutSection(gtx, th, "sec:who", coreui.Screen{}, sec, "", nil, ScreenCallbacks{})
 			if dims.Size.X > tc.w {
 				t.Fatalf("width overflow: got %d > max %d", dims.Size.X, tc.w)
 			}
@@ -3221,7 +3221,7 @@ func TestToggleChipsPointerClickAndWrap(t *testing.T) {
 			Constraints: layout.Constraints{Max: image.Pt(960, 760)},
 			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
 		}
-		sr.layoutSection(gtx, th, "sec:who", sec, nil, cb)
+		sr.layoutSection(gtx, th, "sec:who", coreui.Screen{}, sec, "", nil, cb)
 		router.Frame(&ops)
 	}
 	clickAt := func(x, y float32) {
@@ -3461,5 +3461,214 @@ func TestSkillsMultiSelectAndRemoveGroup(t *testing.T) {
 	}
 	if len(dispatched) != 1 || dispatched[0].ID != "skills_bulk_delete" || dispatched[0].ConfirmText != "Remove all 2 skills from acme/pack?" {
 		t.Fatalf("unexpected Remove group dispatch: %+v", dispatched)
+	}
+}
+
+func TestSearchAutoExpandsCollapsedSectionWithoutOverwritingFoldState(t *testing.T) {
+	shaper, err := NewShaper()
+	if err != nil {
+		t.Fatalf("NewShaper: %v", err)
+	}
+	th := NewTheme(shaper, true)
+
+	const packSecID = "skills-source-firecrawl"
+	const otherSecID = "skills-source-other"
+
+	packRows := make([]coreui.ListRow, 0, 13)
+	for i := 0; i < 13; i++ {
+		name := "fire-tool-" + strconv.Itoa(i)
+		sub := "Firecrawl helper skill " + strconv.Itoa(i)
+		if i == 2 {
+			name = "firecrawl-crawl"
+			sub = "Crawl entire websites cleanly"
+		} else if i == 9 {
+			name = "firecrawl-map"
+			sub = "Map URLs before crawl"
+		}
+		packRows = append(packRows, coreui.ListRow{
+			ID:         "private/" + name,
+			Title:      name,
+			Subtitle:   sub,
+			Stripe:     "skills",
+			Selectable: true,
+			Route:      "/skills/private/" + name,
+		})
+	}
+
+	otherRows := []coreui.ListRow{
+		{ID: "private/alpha", Title: "alpha", Subtitle: "Unrelated local skill", Stripe: "skills", Selectable: true, Route: "/skills/private/alpha"},
+		{ID: "private/beta", Title: "beta", Subtitle: "Another unrelated skill", Stripe: "skills", Selectable: true, Route: "/skills/private/beta"},
+	}
+
+	scr := coreui.Screen{
+		Route:      "/skills",
+		Kind:       "list",
+		Title:      "Skills",
+		Stripe:     "skills",
+		CountLabel: "15 skills",
+		BulkSelect: &coreui.BulkSelectConfig{
+			ToggleLabel:  "Select",
+			DoneLabel:    "Done",
+			RemoveLabel:  "Remove selected",
+			RemoveAction: "skills_bulk_delete",
+			ItemSingular: "skill",
+			ItemPlural:   "skills",
+		},
+		Sections: []coreui.Section{
+			{
+				ID:          packSecID,
+				GroupLabel:  "Imported from GitHub",
+				Icon:        "github",
+				Title:       "From firecrawl/cli",
+				Count:       len(packRows),
+				Stripe:      "skills",
+				Collapsible: true,
+				Collapsed:   true,
+				Rows:        packRows,
+			},
+			{
+				ID:          otherSecID,
+				Title:       "Your skills",
+				Count:       len(otherRows),
+				Stripe:      "skills",
+				Collapsible: true,
+				Collapsed:   true,
+				Rows:        otherRows,
+			},
+		},
+	}
+
+	var sr ScreenRenderer
+	var navigated []string
+	cb := ScreenCallbacks{
+		OnNavigate: func(route string) {
+			navigated = append(navigated, route)
+		},
+	}
+	var router input.Router
+	var ops op.Ops
+
+	renderScreen := func(s coreui.Screen) {
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Now:         time.Now(),
+			Source:      router.Source(),
+			Constraints: layout.Exact(image.Pt(1040, 760)),
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+		}
+		sr.Layout(gtx, th, s, cb)
+		router.Frame(&ops)
+	}
+	measurePackSection := func(s coreui.Screen, query string) int {
+		var mOps op.Ops
+		gtx := layout.Context{
+			Ops:         &mOps,
+			Now:         time.Now(),
+			Source:      router.Source(),
+			Constraints: layout.Constraints{Max: image.Pt(960, 4000)},
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+		}
+		dims := sr.layoutSection(gtx, th, "main:0", s, s.Sections[0], query, nil, cb)
+		return dims.Size.Y
+	}
+
+	// 1. At rest: collapsible 13-row pack starts collapsed.
+	sr.ScreenSeq = 1
+	renderScreen(scr)
+	if !sr.sectionFolded[packSecID] {
+		t.Fatalf("expected %s to start collapsed (sectionFolded=true)", packSecID)
+	}
+	collapsedH := measurePackSection(scr, "")
+	if collapsedH > 72 {
+		t.Fatalf("collapsed pack height = %d, want header-only (<= 72)", collapsedH)
+	}
+
+	// 2. Typing a matching query ("crawl") auto-expands the pack and renders matching rows,
+	//    while hiding the non-matching section and keeping sr.sectionFolded[packSecID] == true.
+	sr.search.Editor.SetText("crawl")
+	renderScreen(scr)
+	if !sr.sectionFolded[packSecID] {
+		t.Fatalf("search must NOT overwrite persisted sectionFolded[%q]; got false, want true", packSecID)
+	}
+	filteredH := measurePackSection(scr, "crawl")
+	if filteredH <= collapsedH+60 {
+		t.Fatalf("filtered pack height = %d, want expanded (> %d)", filteredH, collapsedH+60)
+	}
+	if !sr.shouldHideSectionForFilter(scr, scr.Sections[1], "crawl") {
+		t.Fatalf("expected non-matching section %s to be hidden when filtering by 'crawl'", otherSecID)
+	}
+	// Verify matching row inside auto-expanded pack is actually interactive (clickable).
+	sr.click("row:main:0:2:private/firecrawl-crawl").Click()
+	renderScreen(scr)
+	if len(navigated) != 1 || navigated[0] != "/skills/private/firecrawl-crawl" {
+		t.Fatalf("clicking matching row inside auto-expanded section navigated=%v, want [/skills/private/firecrawl-crawl]", navigated)
+	}
+
+	// Verify collectSelectableRowIDs / Select all in multi-select mode only selects visible matching rows.
+	sr.click("tb:bulk-select-toggle").Click()
+	renderScreen(scr)
+	sr.click("bulk:select-all").Click()
+	renderScreen(scr)
+	if len(sr.selectedRows) != 13 {
+		// Note: "crawl" matches "From firecrawl/cli" in sec.Title so all 13 firecrawl rows match;
+		// narrow the query to "firecrawl-crawl" to verify exact row-level filtering!
+		t.Fatalf("expected 13 firecrawl rows selected for 'crawl', got %d (%+v)", len(sr.selectedRows), sr.selectedRows)
+	}
+	if sr.selectedRows["private/alpha"] || sr.selectedRows["private/beta"] {
+		t.Fatalf("Select all must not include non-matching section rows: %+v", sr.selectedRows)
+	}
+	clear(sr.selectedRows)
+	sr.search.Editor.SetText("firecrawl-crawl")
+	renderScreen(scr)
+	sr.click("bulk:select-all").Click()
+	renderScreen(scr)
+	if len(sr.selectedRows) != 1 || !sr.selectedRows["private/firecrawl-crawl"] {
+		t.Fatalf("Select all for 'firecrawl-crawl' = %+v, want only private/firecrawl-crawl", sr.selectedRows)
+	}
+	sr.click("bulk:done").Click()
+	renderScreen(scr)
+
+	narrowFilteredH := measurePackSection(scr, "firecrawl-crawl")
+	if narrowFilteredH <= collapsedH+30 {
+		t.Fatalf("single-match filtered pack height = %d, want expanded (> %d)", narrowFilteredH, collapsedH+30)
+	}
+
+	// 3. Clearing the search query restores the section to its collapsed state.
+	sr.search.Editor.SetText("")
+	renderScreen(scr)
+	if !sr.sectionFolded[packSecID] {
+		t.Fatalf("after clearing search, sectionFolded[%q] = false, want true", packSecID)
+	}
+	restoredCollapsedH := measurePackSection(scr, "")
+	if restoredCollapsedH != collapsedH {
+		t.Fatalf("after clearing search, pack height = %d, want collapsed height %d", restoredCollapsedH, collapsedH)
+	}
+
+	// 4. Manually expanding the section before searching and then clearing search keeps it expanded.
+	sr.click("secfold:main:0:" + packSecID).Click()
+	renderScreen(scr)
+	if sr.sectionFolded[packSecID] {
+		t.Fatalf("after manual expand, sectionFolded[%q] = true, want false", packSecID)
+	}
+	expandedAllH := measurePackSection(scr, "")
+	if expandedAllH <= narrowFilteredH {
+		t.Fatalf("expanded 13-row height = %d, want > single-match filtered height %d", expandedAllH, narrowFilteredH)
+	}
+
+	sr.search.Editor.SetText("firecrawl-crawl")
+	renderScreen(scr)
+	if sr.sectionFolded[packSecID] {
+		t.Fatalf("searching while manually expanded must keep sectionFolded[%q]=false", packSecID)
+	}
+
+	sr.search.Editor.SetText("")
+	renderScreen(scr)
+	if sr.sectionFolded[packSecID] {
+		t.Fatalf("after clearing search from manually expanded state, sectionFolded[%q] = true, want false", packSecID)
+	}
+	afterClearExpandedH := measurePackSection(scr, "")
+	if afterClearExpandedH != expandedAllH {
+		t.Fatalf("after clearing search from manually expanded state, height = %d, want %d", afterClearExpandedH, expandedAllH)
 	}
 }
