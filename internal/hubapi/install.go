@@ -104,7 +104,7 @@ func (s *State) HandleInstallScript(w http.ResponseWriter, _ *http.Request) {
 		ignoreErr(wErr)
 		return
 	}
-	origin := s.Writer.Origin
+	origin := s.Writer.CurrentOrigin()
 	body := installScriptText(origin, sums.String())
 	w.WriteHeader(http.StatusOK)
 	_, wErr := io.WriteString(w, body)

@@ -75,6 +75,8 @@ const (
 	ConfirmImportAllSkills = "import_all_skills"
 	// ConfirmHubUpdate confirms applying a Mixtape Hub binary self-update.
 	ConfirmHubUpdate = "hub_update"
+	// ConfirmTunnelConfig confirms configuring or changing the outbound tunnel.
+	ConfirmTunnelConfig = "tunnel_config"
 	// ConfirmRecoveryGenerate confirms generating a new set of one-time passkey recovery codes.
 	ConfirmRecoveryGenerate = "recovery_generate"
 	// ConfirmRecoveryRevoke confirms revoking all one-time passkey recovery codes.

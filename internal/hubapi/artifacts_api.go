@@ -1406,7 +1406,7 @@ func (s *State) artifactPublicOrigin() string {
 		}
 	}
 	if s.Writer != nil {
-		return strings.TrimRight(strings.TrimSpace(s.Writer.Origin), "/")
+		return strings.TrimRight(strings.TrimSpace(s.Writer.CurrentOrigin()), "/")
 	}
 	return ""
 }
@@ -1611,7 +1611,7 @@ func (s *State) artifactOwnHosts() []string {
 		}
 	}
 	if s.Writer != nil {
-		addHost(s.Writer.Origin)
+		addHost(s.Writer.CurrentOrigin())
 	}
 	addHost(s.artifactPublicOrigin())
 	return out

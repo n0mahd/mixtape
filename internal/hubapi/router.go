@@ -293,8 +293,10 @@ func NewRouter(s *State, access Access) http.Handler {
 	mux := http.NewServeMux()
 	RegisterRoutes(mux, s)
 
-	emitHSTS := s == nil || s.Writer == nil || !webauth.IsLocalHTTPOrigin(s.Writer.Origin)
+	emitHSTS := func() bool {
+		return s == nil || s.Writer == nil || !webauth.IsLocalHTTPOrigin(s.Writer.CurrentOrigin())
+	}
 	h := RequireLoginMiddleware(s, access)(mux)
-	h = webauth.SecurityHeadersMiddleware(emitHSTS)(h)
+	h = webauth.SecurityHeadersMiddlewareDynamic(emitHSTS)(h)
 	return h
 }

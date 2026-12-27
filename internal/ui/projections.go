@@ -519,7 +519,8 @@ func ProjectHome(in HomeProjectionInput) HomeProjection {
 
 func projectStartGuide(state *hubapi.State, cat *catalog.StoreCatalog, outside *store.Outside, signedIn bool, nowUnix int64) *StartGuideProjection {
 	wr := state.Writer
-	hasKey := wr.Signer != nil && wr.Signer.HasKeys()
+	sig := wr.CurrentSigner()
+	hasKey := sig != nil && sig.HasKeys()
 	nowU64 := uint64(max(nowUnix, 0))
 	syncSettled := wr.Delegation != nil && (wr.Delegation.IsActive(nowU64) || wr.Delegation.IsPaused())
 	paired := state.PairedMachines()
@@ -1166,7 +1167,11 @@ func BuildsWaitingLine(state *hubapi.State) string {
 // PasskeysDifferFromLatestRelease reports whether the Hub's enrolled owner keys
 // differ from the latest signed release manifest.
 func PasskeysDifferFromLatestRelease(state *hubapi.State) bool {
-	if state == nil || state.Writer == nil || state.Writer.Releases == nil || state.Writer.Signer == nil {
+	if state == nil || state.Writer == nil || state.Writer.Releases == nil {
+		return false
+	}
+	sig := state.Writer.CurrentSigner()
+	if sig == nil {
 		return false
 	}
 	latest := state.Writer.Releases.Latest()
@@ -1177,7 +1182,7 @@ func PasskeysDifferFromLatestRelease(state *hubapi.State) bool {
 	if !okM {
 		return false
 	}
-	cur := state.Writer.Signer.OwnerKeys()
+	cur := sig.OwnerKeys()
 	if len(cur) != len(m.OwnerKeys) {
 		return true
 	}
@@ -1251,7 +1256,8 @@ func ProjectSettingsUpdates(in SettingsUpdatesInput) SettingsUpdatesProjection {
 		}
 	}
 
-	hasKeys := wr.Signer != nil && wr.Signer.HasKeys()
+	sig := wr.CurrentSigner()
+	hasKeys := sig != nil && sig.HasKeys()
 	nowU64 := uint64(max(nowUnix, 0))
 	delegationOn := wr.Delegation != nil && !wr.Delegation.IsPaused() && wr.Delegation.IsActive(nowU64)
 	lastHeld := false
@@ -1274,8 +1280,8 @@ func ProjectSettingsUpdates(in SettingsUpdatesInput) SettingsUpdatesProjection {
 	// 3. Recent release history (newest first, up to 20).
 	if wr.Releases != nil {
 		keyNames := map[string]string{}
-		if wr.Signer != nil {
-			for _, okKey := range wr.Signer.OwnerKeys() {
+		if sig != nil {
+			for _, okKey := range sig.OwnerKeys() {
 				keyNames[okKey.CredentialID] = okKey.Name
 			}
 		}

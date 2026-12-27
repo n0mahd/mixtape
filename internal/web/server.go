@@ -173,7 +173,7 @@ func NewServer(state *hubapi.State, access hubapi.Access, opts ...Option) *Serve
 		}
 	}
 	if state != nil && state.Writer != nil && state.Artifacts != nil {
-		srv.artifacts.LoadPersistedSettings(state.Writer.StateDir, state.Writer.Origin, state.Artifacts)
+		srv.artifacts.LoadPersistedSettings(state.Writer.StateDir, state.Writer.CurrentOrigin(), state.Artifacts)
 	}
 
 	apiMux := http.NewServeMux()
@@ -213,11 +213,10 @@ func NewServer(state *hubapi.State, access hubapi.Access, opts ...Option) *Serve
 
 	srv.rootMux = dispatcher
 
-	emitHSTS := state == nil || state.Writer == nil || !webauth.IsLocalHTTPOrigin(state.Writer.Origin)
 	h := http.Handler(dispatcher)
 	h = webauth.CompressMiddleware(webauth.DefaultGzipEncoder())(h)
 	h = srv.requireLoginMiddleware(h)
-	h = srv.securityHeadersMiddleware(emitHSTS)(h)
+	h = srv.securityHeadersMiddleware()(h)
 	srv.handler = h
 	return srv
 }
@@ -569,6 +568,9 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /settings/tokens", s.handleCreateToken)
 	mux.HandleFunc("POST /settings/tokens/{id}/remove", s.handleRemoveToken)
 	mux.HandleFunc("POST /settings/connected-apps/{id}/revoke", s.handleRevokeConnectedApp)
+	mux.HandleFunc("GET /settings/tunnel/status", s.handleSettingsTunnelStatus)
+	mux.HandleFunc("POST /settings/tunnel", s.handleSettingsTunnelApply)
+	mux.HandleFunc("POST /settings/tunnel/disconnect", s.handleSettingsTunnelDisconnect)
 }
 
 // ---------------------------------------------------------------- Middleware
@@ -686,7 +688,11 @@ func markCustomCacheControl(w http.ResponseWriter, cacheControl string) {
 	}
 }
 
-func (s *Server) securityHeadersMiddleware(emitHSTS bool) func(http.Handler) http.Handler {
+func (s *Server) emitHSTS() bool {
+	return s.state == nil || s.state.Writer == nil || !webauth.IsLocalHTTPOrigin(s.state.Writer.CurrentOrigin())
+}
+
+func (s *Server) securityHeadersMiddleware() func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			isStatic := strings.HasPrefix(r.URL.Path, "/static/") ||
@@ -694,7 +700,7 @@ func (s *Server) securityHeadersMiddleware(emitHSTS bool) func(http.Handler) htt
 				r.URL.Path == "/manifest.webmanifest"
 			sw := &secRespWriter{
 				ResponseWriter: w,
-				emitHSTS:       emitHSTS,
+				emitHSTS:       s.emitHSTS(),
 				isStatic:       isStatic,
 			}
 			next.ServeHTTP(sw, r)
@@ -990,7 +996,7 @@ func (s *Server) requireOwnerForm(w http.ResponseWriter, r *http.Request) (url.V
 	if csrf == "" {
 		csrf = csrfHeader(r.Header)
 	}
-	sessKey, _, ok := s.state.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.state.Writer.Origin, csrf)
+	sessKey, _, ok := s.state.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.state.Writer.CurrentOrigin(), csrf)
 	if !ok {
 		s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Your session ended. Sign in again; nothing changed.")
 		return nil, "", false
@@ -1012,7 +1018,7 @@ func (s *Server) requireOwnerEditForm(w http.ResponseWriter, r *http.Request) (u
 	if csrf == "" {
 		csrf = csrfHeader(r.Header)
 	}
-	sessKey, _, ok := s.state.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.state.Writer.Origin, csrf)
+	sessKey, _, ok := s.state.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.state.Writer.CurrentOrigin(), csrf)
 	if !ok {
 		s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Sign in again; your text wasn't saved.")
 		return nil, "", false
@@ -1025,7 +1031,7 @@ func (s *Server) requireOwnerHeader(w http.ResponseWriter, r *http.Request) (str
 		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "This hub is read-only.")
 		return "", false
 	}
-	sessKey, _, ok := s.state.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.state.Writer.Origin, csrfHeader(r.Header))
+	sessKey, _, ok := s.state.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.state.Writer.CurrentOrigin(), csrfHeader(r.Header))
 	if !ok {
 		s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Your session ended. Sign in again; nothing changed.")
 		return "", false
@@ -1174,7 +1180,8 @@ func (s *Server) syncState() *webviews.SyncState {
 		return nil
 	}
 	w := s.state.Writer
-	if !w.Signer.HasKeys() {
+	sig := w.CurrentSigner()
+	if sig == nil || !sig.HasKeys() {
 		return nil
 	}
 	now := nowUnix()
@@ -1416,10 +1423,14 @@ func safeTailscaleLogin(h http.Header) string {
 }
 
 func allowCredentialsFor(w *hubapi.Writer) []map[string]string {
-	if w == nil || w.Signer == nil {
+	if w == nil {
 		return []map[string]string{}
 	}
-	keys := w.Signer.OwnerKeys()
+	sig := w.CurrentSigner()
+	if sig == nil {
+		return []map[string]string{}
+	}
+	keys := sig.OwnerKeys()
 	out := make([]map[string]string, 0, len(keys))
 	for _, k := range keys {
 		out = append(out, map[string]string{

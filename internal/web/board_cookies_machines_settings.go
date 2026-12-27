@@ -204,7 +204,7 @@ func (s *Server) handleBoardPageInner(w http.ResponseWriter, r *http.Request) {
 			page.Base = webviews.NormalizeBase(webviews.OverlayHubBoardBase)
 		}
 		if s.state != nil && s.state.Writer != nil {
-			hubBoardOrigin = webviews.NormalizeHubOrigin(s.state.Writer.Origin)
+			hubBoardOrigin = webviews.NormalizeHubOrigin(s.state.Writer.CurrentOrigin())
 		}
 	}
 
@@ -1502,7 +1502,7 @@ func (s *Server) handleMachinesPairCode(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	code := codeTok.Expose()
-	origin := wr.Origin
+	origin := wr.CurrentOrigin()
 	cmd := ""
 	if hubapi.HasBuilds(wr.StateDir) {
 		cmd = hubapi.InstallCommand(origin, code)
@@ -1676,7 +1676,7 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, flash st
 		if page.Sync != nil {
 			settingsSync = &webviews.SettingsSyncView{State: *page.Sync}
 		}
-		for _, k := range wr.Signer.Keys() {
+		for _, k := range wr.CurrentSigner().Keys() {
 			addedBy := ""
 			if k.AddedBy != nil {
 				addedBy = howAddedPasskey(*k.AddedBy)
@@ -1716,7 +1716,7 @@ func (s *Server) renderSettings(w http.ResponseWriter, r *http.Request, flash st
 				LastUsed:   app.LastUsed,
 			})
 		}
-		origin := strings.TrimRight(wr.Origin, "/")
+		origin := strings.TrimRight(wr.CurrentOrigin(), "/")
 		remoteMCPURL = origin + "/mcp"
 		oauthPRURL = origin + "/.well-known/oauth-protected-resource/mcp"
 		oauthASURL = origin + "/.well-known/oauth-authorization-server"
@@ -2007,7 +2007,7 @@ func (s *Server) handleCreateToken(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/settings?flash=token_failed#cli-tokens", http.StatusSeeOther)
 		return
 	}
-	s.state.Writer.StoreNewToken(sessKey, rec.Name, "mxtp login "+s.state.Writer.Origin, rawTok.Expose())
+	s.state.Writer.StoreNewToken(sessKey, rec.Name, "mxtp login "+s.state.Writer.CurrentOrigin(), rawTok.Expose())
 	http.Redirect(w, r, "/settings#cli-tokens", http.StatusSeeOther)
 }
 

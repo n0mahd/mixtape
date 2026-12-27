@@ -19,6 +19,7 @@ import (
 	coreroutines "github.com/n0mahd/mixtape/internal/core/routines"
 	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/git"
+	"github.com/n0mahd/mixtape/internal/relay"
 	"github.com/n0mahd/mixtape/internal/routines"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/signer"
@@ -85,6 +86,35 @@ func (a Access) AllowsTailscale(r *http.Request) (bool, error) {
 	return false, nil
 }
 
+// TunnelStatus is a read-only, secret-free telemetry snapshot of the Hub's
+// outbound tunnel state.
+type TunnelStatus = relay.TunnelStatus
+
+// TunnelApplyRequest describes a live runtime outbound tunnel update.
+// Tunnel tokens are passed separately in wiped []byte buffers and never stored here.
+type TunnelApplyRequest struct {
+	Provider  string
+	PublicURL string
+	RelayURL  string
+	Subdomain string
+}
+
+// TunnelApplyResult summarizes the outcome of a live TunnelManager.Apply call.
+type TunnelApplyResult struct {
+	Status         TunnelStatus `json:"status"`
+	Migrated       bool         `json:"migrated,omitempty"`
+	SetupLink      string       `json:"setup_link,omitempty"`
+	PreviousOrigin string       `json:"previous_origin,omitempty"`
+	NewOrigin      string       `json:"new_origin,omitempty"`
+}
+
+// TunnelManager controls the Hub's live outbound tunnel lifecycle at runtime.
+type TunnelManager interface {
+	Status() TunnelStatus
+	Apply(ctx context.Context, req TunnelApplyRequest, tokenBytes []byte) (TunnelApplyResult, error)
+	Disconnect(ctx context.Context) error
+}
+
 // Settings holds the owner's hub settings persisted in `<stateDir>/settings.json`.
 type Settings struct {
 	PushAfterSave bool `json:"push_after_save"`
@@ -99,6 +129,7 @@ type Writer struct {
 	Auth       *webauth.Auth
 	Origin     string
 	StateDir   string
+	originMu   sync.RWMutex
 	settings   *webauth.JSONStore[Settings]
 	GitLock    sync.Mutex
 	started    time.Time
@@ -301,7 +332,11 @@ func (w *Writer) SaveSettings(next Settings) error {
 // FirstRunOpen reports whether the first passkey can still be enrolled without
 // a setup link.
 func (w *Writer) FirstRunOpen() bool {
-	if w == nil || w.Signer == nil || w.Signer.HasKeys() || w.firstRun <= 0 {
+	if w == nil || w.firstRun <= 0 {
+		return false
+	}
+	sig := w.CurrentSigner()
+	if sig == nil || sig.HasKeys() {
 		return false
 	}
 	elapsed := webauth.Now().Sub(w.started)
@@ -339,13 +374,75 @@ func HoursMinutes(minutes uint64) string {
 	}
 }
 
+// CurrentOrigin returns the Hub's active canonical origin URL safely.
+func (w *Writer) CurrentOrigin() string {
+	if w == nil {
+		return ""
+	}
+	w.originMu.RLock()
+	defer w.originMu.RUnlock()
+	return w.Origin
+}
+
+// CurrentSigner returns the Hub's active WebAuthn Signer safely.
+func (w *Writer) CurrentSigner() *signer.Signer {
+	if w == nil {
+		return nil
+	}
+	w.originMu.RLock()
+	defer w.originMu.RUnlock()
+	return w.Signer
+}
+
+// MigrateOrigin atomically switches the Writer's runtime Origin, WebAuthn
+// Signer (RPID), and secure cookie policy to newOrigin (strict https://<host>)
+// and invalidates all existing sessions, grants, and confirmation hand-offs.
+func (w *Writer) MigrateOrigin(newOrigin string) (string, error) {
+	if w == nil {
+		return "", errors.New("read-only hub")
+	}
+	for i := range len(newOrigin) {
+		if newOrigin[i] < 0x20 || newOrigin[i] == 0x7f {
+			return "", errors.New("origin contains invalid control characters")
+		}
+	}
+	trimmed := strings.TrimSpace(newOrigin)
+	u, err := url.Parse(trimmed)
+	if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Host == "" || u.User != nil ||
+		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("origin must be a strict https://<host> URL without credentials, path, or query")
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" || net.ParseIP(host) != nil || strings.EqualFold(host, "localhost") ||
+		strings.HasSuffix(host, ".localhost") || relay.IsEphemeralTunnelHost(host) {
+		return "", fmt.Errorf("origin host %q is not a valid stable domain", host)
+	}
+	canonical := "https://" + strings.ToLower(u.Host)
+
+	nextSigner, err := signer.Open(canonical, w.StateDir)
+	if err != nil {
+		return "", fmt.Errorf("open signer for new origin: %w", err)
+	}
+
+	w.originMu.Lock()
+	prevOrigin := w.Origin
+	if w.Auth != nil {
+		w.Auth.EndAll()
+		w.Auth.WithSecureCookie(!webauth.IsLocalHTTPOrigin(canonical))
+	}
+	w.Origin = canonical
+	w.Signer = nextSigner
+	w.originMu.Unlock()
+	return prevOrigin, nil
+}
+
 // Authorised reports whether h carries a live passkey session and a valid
 // masked CSRF token from this hub's origin.
 func (w *Writer) Authorised(h http.Header, csrf string) bool {
 	if w == nil || w.Auth == nil {
 		return false
 	}
-	_, _, ok := w.Auth.ValidateSessionAndCSRF(h, w.Origin, csrf)
+	_, _, ok := w.Auth.ValidateSessionAndCSRF(h, w.CurrentOrigin(), csrf)
 	return ok
 }
 
@@ -366,10 +463,10 @@ func (w *Writer) RPID() string {
 	if w == nil {
 		return ""
 	}
-	if w.Signer != nil && w.Signer.RPID() != "" {
-		return w.Signer.RPID()
+	if sig := w.CurrentSigner(); sig != nil && sig.RPID() != "" {
+		return sig.RPID()
 	}
-	u, err := url.Parse(w.Origin)
+	u, err := url.Parse(w.CurrentOrigin())
 	if err != nil {
 		return ""
 	}
@@ -399,6 +496,7 @@ type State struct {
 	PasskeyOnly               bool
 	UIEvents                  *webauth.UIEvents
 	HubUpdater                *webauth.HubUpdater
+	Tunnel                    TunnelManager
 	GitHubAPIBase             string
 	HTTPClient                *http.Client
 	ArtifactPublicOrigin      string
@@ -433,12 +531,13 @@ func NewState(sources store.Sources, hubName string, others []string, writer *Wr
 	if writer != nil {
 		stateDir = writer.StateDir
 		writer.Machines.Seed(others)
+		origin := writer.CurrentOrigin()
 		if openedGW, err := gateway.Open(writer.StateDir, sources.Home); err == nil {
-			openedGW.SetHubOrigin(writer.Origin)
+			openedGW.SetHubOrigin(origin)
 			openedGW.SetGuard(NewGatewayGuard(sources))
 			gw = openedGW
 		}
-		if openedCookies, err := OpenCookieHub(writer.StateDir, writer.Origin, uiEvents); err == nil {
+		if openedCookies, err := OpenCookieHub(writer.StateDir, origin, uiEvents); err == nil {
 			cookieHub = openedCookies
 		}
 		if openedBoard, err := store.OpenFSBoardStore(writer.StateDir); err == nil {
@@ -538,6 +637,44 @@ func (s *State) WithArtifacts(st artifacts.ArtifactStore) *State {
 func (s *State) WithRoutineStates(st coreroutines.StateStore) *State {
 	s.RoutineStates = st
 	return s
+}
+
+// WithTunnelManager attaches a live runtime outbound TunnelManager to State.
+func (s *State) WithTunnelManager(m TunnelManager) *State {
+	s.Tunnel = m
+	return s
+}
+
+// TunnelStatus returns a read-only, secret-free snapshot of the Hub's outbound
+// tunnel telemetry.
+func (s *State) TunnelStatus() TunnelStatus {
+	if s != nil && s.Tunnel != nil {
+		return s.Tunnel.Status()
+	}
+	found, path := relay.DetectCloudflared()
+	return TunnelStatus{
+		State:            string(relay.TunnelStateStopped),
+		CloudflaredFound: found,
+		CloudflaredPath:  path,
+	}
+}
+
+// MigrateOrigin atomically switches the Hub's runtime origin and RPID to
+// newOrigin (strict https://<host>), updates gateway origin, invalidates all
+// old sessions, and bumps UI state.
+func (s *State) MigrateOrigin(newOrigin string) (string, error) {
+	if s == nil || s.Writer == nil {
+		return "", errors.New("read-only hub")
+	}
+	prev, err := s.Writer.MigrateOrigin(newOrigin)
+	if err != nil {
+		return "", err
+	}
+	if s.Gateway != nil {
+		s.Gateway.SetHubOrigin(s.Writer.CurrentOrigin())
+	}
+	s.Invalidate()
+	return prev, nil
 }
 
 // WithHubWalls configures bubblewrap isolation walls on the MCP gateway.

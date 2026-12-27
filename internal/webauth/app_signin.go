@@ -33,6 +33,7 @@ func ConfirmActionForHandoff(id string) string {
 func ActionRequiresFreshTap(action string) bool {
 	return strings.HasPrefix(action, "app_signin:") ||
 		action == ConfirmHubUpdate ||
+		action == ConfirmTunnelConfig ||
 		action == ConfirmRecoveryGenerate ||
 		action == ConfirmRecoveryRevoke
 }
@@ -347,6 +348,8 @@ func DescribeAction(action string, keyName func(id string) (string, bool)) strin
 		return "Change the sensitive-action passkey verification window."
 	case ConfirmHubUpdate:
 		return "Confirm updating Mixtape Hub."
+	case ConfirmTunnelConfig:
+		return "Change outbound tunnel settings for Mixtape Hub."
 	case ConfirmRecoveryGenerate:
 		return "Generate new one-time passkey recovery codes (replaces any existing codes)."
 	case ConfirmRecoveryRevoke:

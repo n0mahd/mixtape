@@ -118,7 +118,7 @@ func (s *Server) handleRecoveryRedeem(w http.ResponseWriter, r *http.Request, li
 		return
 	}
 	wr := s.state.Writer
-	if !webauth.SameOrigin(r.Header, wr.Origin) {
+	if !webauth.SameOrigin(r.Header, wr.CurrentOrigin()) {
 		s.renderRecoveryRedeemError(w, r, http.StatusForbidden, "Wrong origin.")
 		return
 	}

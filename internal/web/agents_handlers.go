@@ -73,7 +73,7 @@ func looksSensitiveInput(v string) bool {
 
 func (s *Server) remoteMCPURL() string {
 	if s.state != nil && s.state.Writer != nil {
-		if origin := strings.TrimRight(strings.TrimSpace(s.state.Writer.Origin), "/"); origin != "" {
+		if origin := strings.TrimRight(strings.TrimSpace(s.state.Writer.CurrentOrigin()), "/"); origin != "" {
 			return origin + "/mcp"
 		}
 	}
@@ -469,7 +469,7 @@ func (s *Server) handleAgentsSignInProbe(w http.ResponseWriter, r *http.Request)
 		if csrf == "" {
 			csrf = csrfHeader(r.Header)
 		}
-		if _, _, ok := s.state.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.state.Writer.Origin, csrf); !ok {
+		if _, _, ok := s.state.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.state.Writer.CurrentOrigin(), csrf); !ok {
 			s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Your session ended. Sign in again; nothing changed.")
 			return
 		}

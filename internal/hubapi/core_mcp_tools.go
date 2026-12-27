@@ -280,7 +280,7 @@ func (s *State) wrapWriteTool(res writeOpResult, ref *writeOpRefusal) ToolOutcom
 	}
 	origin := ""
 	if s.Writer != nil {
-		origin = s.Writer.Origin
+		origin = s.Writer.CurrentOrigin()
 	}
 	hubURL := "/"
 	reviewURL := "/send/review"
@@ -367,7 +367,7 @@ func (s *State) toolMixtapeStatus() ToolOutcome {
 	var latestUpdate *uint64
 	origin := ""
 	if s.Writer != nil {
-		origin = s.Writer.Origin
+		origin = s.Writer.CurrentOrigin()
 		pairedCount = len(s.Writer.Clients.List())
 		if nums := s.Writer.Releases.Numbers(); len(nums) > 0 {
 			n := nums[len(nums)-1]
@@ -2614,7 +2614,7 @@ func (s *State) stageEditProposal(machine string, args map[string]any) ToolOutco
 		"files":            fileNames,
 		"summary":          summary,
 		"scanner_warnings": warnings,
-		"review_url":       strings.TrimRight(s.Writer.Origin, "/") + "/proposals",
+		"review_url":       strings.TrimRight(s.Writer.CurrentOrigin(), "/") + "/proposals",
 		"next_step":        "Staged for owner approval on /proposals. Agents cannot self-approve staged proposals.",
 	})
 }
@@ -3201,7 +3201,7 @@ func (s *State) toolProposeHook(machine string, args map[string]any) ToolOutcome
 	if created {
 		s.UIEvents.Bump()
 	}
-	origin := strings.TrimRight(s.Writer.Origin, "/")
+	origin := strings.TrimRight(s.Writer.CurrentOrigin(), "/")
 	reviewURL := origin + "/hooks#hook-proposals"
 	proposalsURL := origin + "/proposals"
 	action := "create"
@@ -3666,7 +3666,7 @@ func (s *State) toolRequestSecretLink(machine string, args map[string]any) ToolO
 		return toolErr("missing target", "Pass either `key_name` (a keystore secret name) or `oauth_server` (an OAuth2 server slug).")
 	}
 	link := s.Gateway.OAuth.CreateConnectLink(kind, machine, note)
-	connectURL := fmt.Sprintf("%s/mcp/connect/%s", strings.TrimRight(s.Writer.Origin, "/"), link.ID)
+	connectURL := fmt.Sprintf("%s/mcp/connect/%s", strings.TrimRight(s.Writer.CurrentOrigin(), "/"), link.ID)
 	return toolOK(map[string]any{
 		"link_id":      link.ID,
 		"connect_url":  connectURL,
@@ -3749,7 +3749,7 @@ func pickArtifactVersion(a *artifacts.Artifact, requested *uint32) (artifacts.Ve
 func (s *State) artifactLinks(slug artifacts.SiteSlug, version *artifacts.VersionNo) map[string]any {
 	hub := ""
 	if s.Writer != nil {
-		hub = strings.TrimRight(s.Writer.Origin, "/")
+		hub = strings.TrimRight(s.Writer.CurrentOrigin(), "/")
 	}
 	out := map[string]any{
 		"page":           fmt.Sprintf("%s/artifacts/%s", hub, slug),

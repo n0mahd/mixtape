@@ -598,7 +598,7 @@ func (s *Server) handleMCPPageInner(w http.ResponseWriter, r *http.Request) {
 	metaURL := ""
 	const hubReach = "Runs on the hub. Can use the network, read what Mixtape shows, and reach other services on this machine."
 	if s.state.Writer != nil {
-		metaURL = strings.TrimRight(s.state.Writer.Origin, "/") + "/gateway/all"
+		metaURL = strings.TrimRight(s.state.Writer.CurrentOrigin(), "/") + "/gateway/all"
 	}
 
 	keyFlash := ""
@@ -2419,7 +2419,7 @@ func (s *Server) handleMCPTryTool(w http.ResponseWriter, r *http.Request) {
 	}
 	tryOut := ""
 	tryErr := ""
-	res, callErr := s.state.Gateway.InvokeToolAsOwner(r.Context(), name, toolName, args, s.state.Writer.Origin)
+	res, callErr := s.state.Gateway.InvokeToolAsOwner(r.Context(), name, toolName, args, s.state.Writer.CurrentOrigin())
 	if callErr != nil {
 		tryErr = callErr.Error()
 	} else if pretty, pErr := json.MarshalIndent(res, "", "  "); pErr == nil {
@@ -2466,7 +2466,7 @@ func (s *Server) handleMCPOAuthCallback(w http.ResponseWriter, r *http.Request) 
 			Path:     callbackPath,
 			MaxAge:   -1,
 			HttpOnly: true,
-			Secure:   !webauth.IsLocalHTTPOrigin(s.state.Writer.Origin),
+			Secure:   !webauth.IsLocalHTTPOrigin(s.state.Writer.CurrentOrigin()),
 			SameSite: http.SameSiteLaxMode,
 		})
 	}
