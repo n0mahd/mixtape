@@ -19,12 +19,14 @@ import (
 
 	"gioui.org/f32"
 	"gioui.org/io/input"
+	"gioui.org/io/key"
 	"gioui.org/io/pointer"
 	"gioui.org/layout"
 	"gioui.org/op"
 	"gioui.org/unit"
 	"gioui.org/widget"
 
+	"github.com/n0mahd/mixtape/desktop/internal/policy"
 	coreui "github.com/n0mahd/mixtape/internal/core/ui"
 )
 
@@ -1158,4 +1160,483 @@ func TestStripInlineMarkdownEmphasis(t *testing.T) {
 			}
 		})
 	}
+}
+
+func testParityShellNav() []coreui.NavItem {
+	return []coreui.NavItem{
+		{ID: "board", Label: "Board", Route: "/board", Stripe: "board", Count: 2, BadgeTone: coreui.ToneWarn, Group: coreui.NavGroupPrimary},
+		{ID: "skills", Label: "Skills", Route: "/skills", Stripe: "skills", Sep: true, Group: coreui.NavGroupPrimary},
+		{ID: "instructions", Label: "Instructions", Route: "/instructions", Stripe: "instructions", Group: coreui.NavGroupPrimary},
+		{ID: "memory", Label: "Memory", Route: "/memory", Stripe: "memory", Group: coreui.NavGroupPrimary},
+		{ID: "hooks", Label: "Hooks", Route: "/hooks", Stripe: "hooks", Group: coreui.NavGroupPrimary},
+		{ID: "mcp", Label: "MCP", Route: "/mcp", Stripe: "mcp", Group: coreui.NavGroupPrimary},
+		{ID: "cookies", Label: "Cookies", Route: "/cookies", Stripe: "cookies", Group: coreui.NavGroupPrimary},
+		{ID: "machines", Label: "Machines", Route: "/machines", Icon: "machines", Sep: true, Group: coreui.NavGroupSecondary},
+		{ID: "agents", Label: "Agents", Route: "/agents", Icon: "agents", Group: coreui.NavGroupSecondary},
+		{ID: "artifacts", Label: "Artifacts", Route: "/artifacts", Icon: "artifacts", Group: coreui.NavGroupSecondary},
+	}
+}
+
+func buildTestNavScreen(route string) coreui.Screen {
+	shell := coreui.Shell{
+		Nav: testParityShellNav(),
+		Auth: coreui.AuthState{
+			SignedIn:  true,
+			SyncState: coreui.SyncSynced,
+			SyncLabel: "Synced",
+		},
+	}
+	if route == "/board" {
+		return coreui.Screen{
+			Route: "/board",
+			Kind:  "board",
+			Title: "Board",
+			Shell: shell,
+			Board: &coreui.BoardScreen{
+				Tabs:       []coreui.Tab{{ID: "needs", Label: "Needs you", Count: 1, Active: true}},
+				SelectedID: "t1",
+				Threads: []coreui.BoardThreadSummary{
+					{ID: "t1", Title: "Check PR", Machine: "box", Project: "mixtape", Status: "Needs you"},
+				},
+			},
+		}
+	}
+	return coreui.Screen{
+		Route: route,
+		Kind:  "list",
+		Title: "Screen " + route,
+		Shell: shell,
+		Sections: []coreui.Section{
+			{
+				ID:    "sec-1",
+				Title: "Items",
+				Rows: []coreui.ListRow{
+					{ID: "r1", Title: "Row 1", Subtitle: "Sub"},
+				},
+			},
+		},
+	}
+}
+
+func TestLeftNavPointerClicks(t *testing.T) {
+	shaper, err := NewShaper()
+	if err != nil {
+		t.Fatalf("NewShaper: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/ui/screen":
+			route := r.URL.Query().Get("path")
+			if route == "" {
+				route = "/"
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if encErr := json.NewEncoder(w).Encode(buildTestNavScreen(route)); encErr != nil {
+				t.Errorf("encode screen: %v", encErr)
+			}
+		case "/auth/app/start":
+			w.Header().Set("Content-Type", "application/json")
+			if encErr := json.NewEncoder(w).Encode(map[string]string{
+				"poll":    "poll-signout",
+				"approve": "http://127.0.0.1/auth/app/approve/token12345678",
+				"code":    "111 222",
+			}); encErr != nil {
+				t.Errorf("encode sign-in start: %v", encErr)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	newTestApp := func(t *testing.T) (*DesktopApp, context.CancelFunc) {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		hc, hErr := NewHubClient(srv.URL, "c1", nil)
+		if hErr != nil {
+			cancel()
+			t.Fatalf("NewHubClient: %v", hErr)
+		}
+		t.Cleanup(func() {
+			cancel()
+			hc.Close()
+		})
+		d := &DesktopApp{
+			cfg: RunConfig{
+				WindowMode: policy.ModeHub,
+				HubOrigin:  srv.URL,
+			},
+			lightTh:   NewTheme(shaper, false),
+			darkTh:    NewTheme(shaper, true),
+			hub:       hc,
+			renderer:  &ScreenRenderer{},
+			machine:   NewThisMachineView(nil, "", "", false, nil),
+			route:     "/",
+			screen:    buildTestNavScreen("/"),
+			screenSeq: 1,
+			hasScreen: true,
+			themeMode: ThemeDark,
+			ctx:       ctx,
+			cancel:    cancel,
+			chrome: ChromeState{
+				ThemeMode: ThemeDark,
+				Sync:      SyncStatus{Tone: LEDLive, Label: "Synced"},
+			},
+		}
+		return d, cancel
+	}
+
+	for _, vp := range []image.Point{{X: 1280, Y: 760}, {X: 1522, Y: 802}} {
+		t.Run(vp.String(), func(t *testing.T) {
+			d, _ := newTestApp(t)
+			var router input.Router
+			var ops op.Ops
+
+			render := func() {
+				ops.Reset()
+				gtx := layout.Context{
+					Ops:         &ops,
+					Now:         time.Now(),
+					Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+					Constraints: layout.Exact(vp),
+					Source:      router.Source(),
+				}
+				d.layoutFrame(gtx)
+				router.Frame(&ops)
+			}
+
+			clickAt := func(pt f32.Point) {
+				router.Queue(
+					pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: pt},
+					pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: pt},
+					pointer.Event{Kind: pointer.Release, Source: pointer.Mouse, Position: pt},
+				)
+				render()
+			}
+
+			waitScreenRoute := func(want string) {
+				t.Helper()
+				deadline := time.Now().Add(2 * time.Second)
+				for time.Now().Before(deadline) {
+					d.mu.RLock()
+					gotRoute := d.route
+					gotScreen := d.screen.Route
+					d.mu.RUnlock()
+					if gotRoute == want && (want == policy.ThisMachinePath || gotScreen == want) {
+						return
+					}
+					time.Sleep(5 * time.Millisecond)
+				}
+				d.mu.RLock()
+				gotRoute := d.route
+				gotScreen := d.screen.Route
+				d.mu.RUnlock()
+				t.Fatalf("after click, route=%q screen.Route=%q, want %q", gotRoute, gotScreen, want)
+			}
+
+			// Initial frame registers all hit areas.
+			render()
+
+			// 1. Primary & secondary sidebar nav items (including leaving /board back to /skills!).
+			navTargets := []struct {
+				name  string
+				route string
+				pt    f32.Point
+			}{
+				{"Board", "/board", f32.Pt(100, 82)},
+				{"Skills", "/skills", f32.Pt(100, 135)},
+				{"Instructions", "/instructions", f32.Pt(100, 177)},
+				{"Memory", "/memory", f32.Pt(100, 219)},
+				{"Hooks", "/hooks", f32.Pt(100, 261)},
+				{"MCP", "/mcp", f32.Pt(100, 303)},
+				{"Cookies", "/cookies", f32.Pt(100, 345)},
+				{"Machines", "/machines", f32.Pt(100, 398)},
+				{"Agents", "/agents", f32.Pt(100, 440)},
+				{"Artifacts", "/artifacts", f32.Pt(100, 482)},
+			}
+			for _, tc := range navTargets {
+				clickAt(tc.pt)
+				if got := d.currentRoute(); got != tc.route {
+					t.Fatalf("click %s at %v: route = %q, want %q", tc.name, tc.pt, got, tc.route)
+				}
+				waitScreenRoute(tc.route)
+				render()
+			}
+
+			// 2. Brand MIXTAPE button navigates back to "/".
+			clickAt(f32.Pt(70, 30))
+			if got := d.currentRoute(); got != "/" {
+				t.Fatalf("click MIXTAPE brand: route = %q, want /", got)
+			}
+			waitScreenRoute("/")
+			render()
+
+			// 3. Footer buttons: Synced -> /settings, This machine -> /_desktop/this-machine, Settings -> /settings.
+			h := float32(vp.Y)
+			clickAt(f32.Pt(100, h-192)) // Synced
+			if got := d.currentRoute(); got != "/settings" {
+				t.Fatalf("click Synced footer button: route = %q, want /settings", got)
+			}
+			waitScreenRoute("/settings")
+			render()
+
+			clickAt(f32.Pt(100, h-150)) // This machine
+			if got := d.currentRoute(); got != policy.ThisMachinePath {
+				t.Fatalf("click This machine footer button: route = %q, want %q", got, policy.ThisMachinePath)
+			}
+			render()
+
+			clickAt(f32.Pt(100, h-108)) // Settings
+			if got := d.currentRoute(); got != "/settings" {
+				t.Fatalf("click Settings footer button: route = %q, want /settings", got)
+			}
+			waitScreenRoute("/settings")
+			render()
+
+			// 4. Theme switch icons: [Monitor (System) | Sun (Light) | Moon (Dark)].
+			clickAt(f32.Pt(101, h-26)) // Sun -> ThemeLight
+			d.mu.RLock()
+			gotMode := d.themeMode
+			d.mu.RUnlock()
+			if gotMode != ThemeLight {
+				t.Fatalf("click Sun theme icon: themeMode = %v, want ThemeLight", gotMode)
+			}
+			render()
+
+			clickAt(f32.Pt(42, h-26)) // Monitor -> ThemeSystem
+			d.mu.RLock()
+			gotMode = d.themeMode
+			d.mu.RUnlock()
+			if gotMode != ThemeSystem {
+				t.Fatalf("click Monitor theme icon: themeMode = %v, want ThemeSystem", gotMode)
+			}
+			render()
+
+			clickAt(f32.Pt(160, h-26)) // Moon -> ThemeDark
+			d.mu.RLock()
+			gotMode = d.themeMode
+			d.mu.RUnlock()
+			if gotMode != ThemeDark {
+				t.Fatalf("click Moon theme icon: themeMode = %v, want ThemeDark", gotMode)
+			}
+			render()
+
+			// 5. Sign out footer button triggers sign-in modal & clears session.
+			clickAt(f32.Pt(100, h-66)) // Sign out
+			d.mu.RLock()
+			gotModal := d.modalMode
+			d.mu.RUnlock()
+			if gotModal != authModalSignIn {
+				t.Fatalf("click Sign out footer button: modalMode = %v, want authModalSignIn", gotModal)
+			}
+			render()
+
+			// While modal is open, scrim must block left-nav clicks underneath, and Esc closes the modal.
+			clickAt(f32.Pt(100, 135)) // Skills behind modal scrim
+			if got := d.currentRoute(); got != "/settings" {
+				t.Fatalf("click behind modal scrim changed route to %q, want /settings", got)
+			}
+			router.Queue(key.Event{Name: key.NameEscape, State: key.Press})
+			render()
+			d.mu.RLock()
+			gotModal = d.modalMode
+			d.mu.RUnlock()
+			if gotModal != authModalNone {
+				t.Fatalf("Escape did not dismiss auth modal: modalMode = %v", gotModal)
+			}
+		})
+	}
+
+	// 6. Narrow 720x760: hamburger toggle opens drawer -> drawer nav click closes drawer & navigates,
+	// plus scrim tap, mobile brand, and mobile sync pill.
+	t.Run("narrow-720x760-drawer", func(t *testing.T) {
+		d, _ := newTestApp(t)
+		vp := image.Pt(720, 760)
+		var router input.Router
+		var ops op.Ops
+
+		render := func() {
+			ops.Reset()
+			gtx := layout.Context{
+				Ops:         &ops,
+				Now:         time.Now(),
+				Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+				Constraints: layout.Exact(vp),
+				Source:      router.Source(),
+			}
+			d.layoutFrame(gtx)
+			router.Frame(&ops)
+		}
+
+		clickAt := func(pt f32.Point) {
+			router.Queue(
+				pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: pt},
+				pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: pt},
+				pointer.Event{Kind: pointer.Release, Source: pointer.Mouse, Position: pt},
+			)
+			render()
+		}
+
+		render()
+
+		// Click hamburger button in sticky 48dp mobile top bar.
+		clickAt(f32.Pt(30, 27))
+		if !d.chrome.DrawerOpen {
+			t.Fatal("click hamburger toggle: DrawerOpen = false, want true")
+		}
+		render()
+
+		// Click Skills inside the open slide-over drawer.
+		clickAt(f32.Pt(100, 138))
+		if d.chrome.DrawerOpen {
+			t.Fatal("click Skills in drawer: DrawerOpen = true, want false")
+		}
+		if got := d.currentRoute(); got != "/skills" {
+			t.Fatalf("click Skills in drawer: route = %q, want /skills", got)
+		}
+		render()
+
+		// Mobile brand navigates back to "/".
+		clickAt(f32.Pt(95, 27))
+		if got := d.currentRoute(); got != "/" {
+			t.Fatalf("click mobile brand: route = %q, want /", got)
+		}
+		render()
+
+		// Mobile sync pill navigates to "/settings".
+		clickAt(f32.Pt(670, 27))
+		if got := d.currentRoute(); got != "/settings" {
+			t.Fatalf("click mobile sync pill: route = %q, want /settings", got)
+		}
+		render()
+
+		// Verify Escape closes an open drawer, and scrim tap closes an open drawer.
+		clickAt(f32.Pt(30, 27))
+		if !d.chrome.DrawerOpen {
+			t.Fatal("re-open drawer: DrawerOpen = false, want true")
+		}
+		render()
+		router.Queue(key.Event{Name: key.NameEscape, State: key.Press})
+		render()
+		if d.chrome.DrawerOpen {
+			t.Fatal("Escape key did not close mobile drawer")
+		}
+		clickAt(f32.Pt(30, 27))
+		render()
+		clickAt(f32.Pt(500, 300)) // scrim outside 256dp drawer
+		if d.chrome.DrawerOpen {
+			t.Fatal("scrim tap did not close mobile drawer")
+		}
+	})
+
+	// 7. Short height 1280x520: pinned footer remains unclipped & clickable while nav scrolls.
+	t.Run("short-1280x520-pinned-footer", func(t *testing.T) {
+		d, _ := newTestApp(t)
+		vp := image.Pt(1280, 520)
+		var router input.Router
+		var ops op.Ops
+
+		render := func() {
+			ops.Reset()
+			gtx := layout.Context{
+				Ops:         &ops,
+				Now:         time.Now(),
+				Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+				Constraints: layout.Exact(vp),
+				Source:      router.Source(),
+			}
+			d.layoutFrame(gtx)
+			router.Frame(&ops)
+		}
+		clickAt := func(pt f32.Point) {
+			router.Queue(
+				pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: pt},
+				pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: pt},
+				pointer.Event{Kind: pointer.Release, Source: pointer.Mouse, Position: pt},
+			)
+			render()
+		}
+
+		render()
+		clickAt(f32.Pt(100, 520-150)) // This machine
+		if got := d.currentRoute(); got != policy.ThisMachinePath {
+			t.Fatalf("short viewport click This machine: route = %q, want %q", got, policy.ThisMachinePath)
+		}
+		render()
+		clickAt(f32.Pt(100, 520-108)) // Settings
+		if got := d.currentRoute(); got != "/settings" {
+			t.Fatalf("short viewport click Settings: route = %q, want /settings", got)
+		}
+	})
+
+	// 8. CodeEditor inside a SectionCard must not block sibling buttons above it, and Cmd+S still saves.
+	t.Run("code-editor-does-not-block-siblings", func(t *testing.T) {
+		th := NewTheme(shaper, true)
+		var topBtn widget.Clickable
+		topClicked := false
+		var saved string
+		ce := &CodeEditor{
+			OnSave: func(content string) { saved = content },
+		}
+		ce.SetContent("hook.toml", "command = 'echo hi'")
+
+		var router input.Router
+		var ops op.Ops
+		vp := image.Pt(800, 500)
+		render := func() {
+			ops.Reset()
+			gtx := layout.Context{
+				Ops:         &ops,
+				Now:         time.Now(),
+				Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+				Constraints: layout.Exact(vp),
+				Source:      router.Source(),
+			}
+			if topBtn.Clicked(gtx) {
+				topClicked = true
+			}
+			SectionCard{Title: "Edit"}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return HardwareButton{Label: "Top Action", Variant: ButtonSecondary}.Layout(gtx, th, &topBtn)
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return ce.Layout(gtx, th)
+					}),
+				)
+			})
+			router.Frame(&ops)
+		}
+
+		render()
+		// Locate topBtn via hover to click it accurately.
+		var btnPt f32.Point
+		for y := 40; y < 120; y += 4 {
+			pt := f32.Pt(50, float32(y))
+			router.Queue(pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: pt})
+			render()
+			if topBtn.Hovered() {
+				btnPt = pt
+				break
+			}
+		}
+		if btnPt == (f32.Point{}) {
+			t.Fatal("topBtn above CodeEditor was not hoverable (pointer blocked)")
+		}
+		router.Queue(
+			pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: btnPt},
+			pointer.Event{Kind: pointer.Release, Source: pointer.Mouse, Position: btnPt},
+		)
+		render()
+		if !topClicked {
+			t.Fatal("topBtn above CodeEditor did not receive click")
+		}
+		router.Queue(key.Event{Name: "S", Modifiers: key.ModShortcut, State: key.Press})
+		render()
+		if saved != "command = 'echo hi'" {
+			t.Fatalf("Cmd+S on CodeEditor saved = %q, want %q", saved, "command = 'echo hi'")
+		}
+	})
 }

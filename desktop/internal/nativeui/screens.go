@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"gioui.org/io/clipboard"
-	"gioui.org/io/event"
 	"gioui.org/io/key"
 	"gioui.org/layout"
 	"gioui.org/op"
@@ -549,7 +548,8 @@ func (sr *ScreenRenderer) Layout(gtx layout.Context, th *Theme, scr coreui.Scree
 	}
 
 	// Cmd/Ctrl+S saves the primary form on this screen if present.
-	event.Op(gtx.Ops, sr)
+	// Global key.Filter subscriptions must NOT register an unclipped event.Op,
+	// which would create an opaque root-area pointer hit node over the left rail.
 	for {
 		ev, ok := gtx.Event(key.Filter{Name: "S", Required: key.ModShortcut})
 		if !ok {

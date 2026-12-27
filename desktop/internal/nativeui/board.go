@@ -5,7 +5,6 @@ import (
 	"strconv"
 	"strings"
 
-	"gioui.org/io/event"
 	"gioui.org/io/key"
 	"gioui.org/layout"
 	"gioui.org/op"
@@ -328,7 +327,6 @@ func (wb *WorkBoardState) Layout(gtx layout.Context, th *Theme) layout.Dimension
 	// Keyboard shortcuts: Cmd/Ctrl+Enter (send), Esc (back to list / close filter),
 	// Left/Right (prev/next thread when reply editor not focused), 1..9 (quick-select / quick-reply).
 	editorFocused := gtx.Focused(&wb.replyEditor)
-	event.Op(gtx.Ops, wb)
 	for {
 		ev, ok := gtx.Event(
 			key.Filter{Name: key.NameReturn, Required: key.ModShortcut},
