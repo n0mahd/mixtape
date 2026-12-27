@@ -369,6 +369,7 @@ type SectionCard struct {
 	Collapsible    bool
 	Collapsed      bool
 	CollapseClick  *widget.Clickable
+	ChevronClick   *widget.Clickable
 }
 
 // Layout renders the section card wrapping body.
@@ -381,6 +382,35 @@ func (c SectionCard) Layout(gtx layout.Context, th *Theme, body layout.Widget) l
 			if c.Title == "" && c.Trailing == nil && c.TitleAccessory == nil {
 				return layout.Dimensions{}
 			}
+			titleAndCount := func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return th.Text(gtx, FontUISemiBold(), unit.Sp(14), th.Palette.Ink, c.Title)
+					}),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if c.Count == "" {
+							return layout.Dimensions{}
+						}
+						return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return th.Badge(gtx, c.Count, BadgeNeutral)
+						})
+					}),
+				)
+			}
+			drawChevron := func(gtx layout.Context) layout.Dimensions {
+				if !c.Collapsible {
+					return layout.Dimensions{}
+				}
+				icon := IconChevronDown
+				if c.Collapsed {
+					icon = IconChevronRight
+				}
+				return layout.Inset{Top: unit.Dp(3), Bottom: unit.Dp(3), Left: unit.Dp(8), Right: unit.Dp(2)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return DrawIcon(gtx, icon, unit.Dp(13), th.Palette.Muted)
+				})
+			}
+
+			isolateControls := c.Collapsible && c.CollapseClick != nil && (c.TitleAccessory != nil || c.Trailing != nil)
 			renderHead := func(gtx layout.Context) layout.Dimensions {
 				hm := op.Record(gtx.Ops)
 				hDims := layout.Inset{
@@ -389,22 +419,66 @@ func (c SectionCard) Layout(gtx layout.Context, th *Theme, body layout.Widget) l
 					Left:   unit.Dp(14),
 					Right:  unit.Dp(14),
 				}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					if !isolateControls {
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(titleAndCount),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								if c.TitleAccessory == nil {
+									return layout.Dimensions{}
+								}
+								return layout.Inset{Left: unit.Dp(7)}.Layout(gtx, c.TitleAccessory)
+							}),
+							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+								return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 0)}
+							}),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								if c.Trailing == nil {
+									return layout.Dimensions{}
+								}
+								return c.Trailing(gtx)
+							}),
+							layout.Rigid(drawChevron),
+						)
+					}
+
+					chevronSibling := drawChevron
+					if c.ChevronClick != nil {
+						chevronSibling = func(gtx layout.Context) layout.Dimensions {
+							return c.ChevronClick.Layout(gtx, drawChevron)
+						}
+					}
+
+					if c.TitleAccessory == nil {
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+								return c.CollapseClick.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+									return layout.Inset{Top: unit.Dp(3), Bottom: unit.Dp(3)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+										return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+											layout.Rigid(titleAndCount),
+											layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+												return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 0)}
+											}),
+										)
+									})
+								})
+							}),
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								if c.Trailing == nil {
+									return layout.Dimensions{}
+								}
+								return c.Trailing(gtx)
+							}),
+							layout.Rigid(chevronSibling),
+						)
+					}
+
 					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return th.Text(gtx, FontUISemiBold(), unit.Sp(14), th.Palette.Ink, c.Title)
-						}),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							if c.Count == "" {
-								return layout.Dimensions{}
-							}
-							return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								return th.Badge(gtx, c.Count, BadgeNeutral)
+							return c.CollapseClick.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return layout.Inset{Top: unit.Dp(3), Bottom: unit.Dp(3)}.Layout(gtx, titleAndCount)
 							})
 						}),
 						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							if c.TitleAccessory == nil {
-								return layout.Dimensions{}
-							}
 							return layout.Inset{Left: unit.Dp(7)}.Layout(gtx, c.TitleAccessory)
 						}),
 						layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
@@ -416,18 +490,7 @@ func (c SectionCard) Layout(gtx layout.Context, th *Theme, body layout.Widget) l
 							}
 							return c.Trailing(gtx)
 						}),
-						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							if !c.Collapsible {
-								return layout.Dimensions{}
-							}
-							icon := IconChevronDown
-							if c.Collapsed {
-								icon = IconChevronRight
-							}
-							return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-								return DrawIcon(gtx, icon, unit.Dp(13), th.Palette.Muted)
-							})
-						}),
+						layout.Rigid(chevronSibling),
 					)
 				})
 				hCall := hm.Stop()
@@ -446,7 +509,7 @@ func (c SectionCard) Layout(gtx layout.Context, th *Theme, body layout.Widget) l
 				hCall.Add(gtx.Ops)
 				return layout.Dimensions{Size: headRect.Max}
 			}
-			if c.Collapsible && c.CollapseClick != nil {
+			if c.Collapsible && c.CollapseClick != nil && !isolateControls {
 				return c.CollapseClick.Layout(gtx, renderHead)
 			}
 			return renderHead(gtx)
@@ -992,6 +1055,8 @@ func (cb Checkbox) Layout(gtx layout.Context, th *Theme, b *widget.Bool) layout.
 
 // ListRow renders an item row inside a SectionCard with an optional 3px left
 // stripe bar, status dot, title, subtitle, mono metadata, and trailing action widget.
+// Click wraps only the non-interactive text region (never Trailing, TitleAccessory,
+// or Below) so interactive sibling controls never bubble pointer clicks to the row.
 type ListRow struct {
 	Title          string
 	Subtitle       string
@@ -1006,6 +1071,8 @@ type ListRow struct {
 	Expandable     bool
 	Expanded       bool
 	WrapText       bool
+	Click          *widget.Clickable
+	ChevronClick   *widget.Clickable
 	Trailing       layout.Widget
 	Below          layout.Widget
 }
@@ -1020,13 +1087,20 @@ func (r ListRow) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 	}
 
 	titleRow := func(gtx layout.Context) layout.Dimensions {
-		if r.TitleAccessory == nil {
+		drawTitle := func(gtx layout.Context) layout.Dimensions {
 			return th.Text(gtx, FontUISemiBold(), unit.Sp(13.5), titleCol, r.Title)
 		}
+		if r.TitleAccessory == nil {
+			return drawTitle(gtx)
+		}
+		titleWidget := drawTitle
+		if r.Click != nil {
+			titleWidget = func(gtx layout.Context) layout.Dimensions {
+				return r.Click.Layout(gtx, drawTitle)
+			}
+		}
 		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return th.Text(gtx, FontUISemiBold(), unit.Sp(13.5), titleCol, r.Title)
-			}),
+			layout.Rigid(titleWidget),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				return layout.Inset{Left: unit.Dp(7)}.Layout(gtx, r.TitleAccessory)
 			}),
@@ -1085,17 +1159,30 @@ func (r ListRow) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 		)
 	}
 
+	clickableMainBlock := mainBlock
+	if r.Click != nil && r.TitleAccessory == nil {
+		clickableMainBlock = func(gtx layout.Context) layout.Dimensions {
+			return r.Click.Layout(gtx, mainBlock)
+		}
+	}
+
 	chevronBlock := func(gtx layout.Context) layout.Dimensions {
 		if !r.Expandable {
 			return layout.Dimensions{}
 		}
-		icon := IconChevronRight
-		if r.Expanded {
-			icon = IconChevronDown
+		drawChevron := func(gtx layout.Context) layout.Dimensions {
+			icon := IconChevronRight
+			if r.Expanded {
+				icon = IconChevronDown
+			}
+			return layout.Inset{Top: unit.Dp(3), Bottom: unit.Dp(3), Left: unit.Dp(8), Right: unit.Dp(2)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return DrawIcon(gtx, icon, unit.Dp(12), th.Palette.Muted)
+			})
 		}
-		return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-			return DrawIcon(gtx, icon, unit.Dp(12), th.Palette.Muted)
-		})
+		if r.ChevronClick != nil {
+			return r.ChevronClick.Layout(gtx, drawChevron)
+		}
+		return drawChevron(gtx)
 	}
 
 	m := op.Record(gtx.Ops)
@@ -1111,7 +1198,7 @@ func (r ListRow) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-							layout.Flexed(1, mainBlock),
+							layout.Flexed(1, clickableMainBlock),
 							layout.Rigid(chevronBlock),
 						)
 					}),
@@ -1122,7 +1209,7 @@ func (r ListRow) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 		} else {
 			rowBody = func(gtx layout.Context) layout.Dimensions {
 				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-					layout.Flexed(1, mainBlock),
+					layout.Flexed(1, clickableMainBlock),
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						if r.Trailing == nil {
 							return layout.Dimensions{}
@@ -1330,63 +1417,125 @@ func DrawScrollbarIndicator(gtx layout.Context, th *Theme, pos layout.Position) 
 	FillRoundedRect(gtx.Ops, rect, barW/2, thumbCol)
 }
 
+const (
+	diffInlineMaxLines    = 14
+	codeInlineMaxLines    = 14
+	virtualBlockMaxHeight = unit.Dp(360)
+)
+
 // DiffView renders unified diff lines on dark CodeBg in IBM Plex Mono.
+// Short diffs (<= 14 lines) size naturally inline; larger diffs virtualize
+// through a bounded-height scrollable widget.List so only visible lines are shaped.
 type DiffView struct {
-	Lines []string
+	Lines     []string
+	List      *widget.List
+	MaxHeight unit.Dp
 }
 
 // Layout draws the diff block.
 func (d DiffView) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 	rad := gtx.Dp(unit.Dp(6))
-	m := op.Record(gtx.Ops)
-	dims := layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-		children := make([]layout.FlexChild, len(d.Lines))
-		for i, line := range d.Lines {
-			ln := line
-			children[i] = layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				var bg color.NRGBA
-				fg := th.Palette.CodeFg
-				switch {
-				case strings.HasPrefix(ln, "@@"):
-					fg = th.Palette.DiffHunk
-				case strings.HasPrefix(ln, "+"):
-					fg = th.Palette.DiffAdd
-					bg = th.Palette.DiffAddBg
-				case strings.HasPrefix(ln, "-"):
-					fg = th.Palette.DiffDel
-					bg = th.Palette.DiffDelBg
-				}
-				lm := op.Record(gtx.Ops)
-				lDims := layout.Inset{
-					Top:    unit.Dp(2),
-					Bottom: unit.Dp(2),
-					Left:   unit.Dp(12),
-					Right:  unit.Dp(12),
-				}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return th.Text(gtx, FontMono(), unit.Sp(12), fg, ln)
-				})
-				lCall := lm.Stop()
-				w := gtx.Constraints.Max.X
-				if bg.A > 0 {
-					st := clip.Rect(image.Rect(0, 0, w, lDims.Size.Y)).Push(gtx.Ops)
-					paint.Fill(gtx.Ops, bg)
-					st.Pop()
-				}
-				lCall.Add(gtx.Ops)
-				return layout.Dimensions{Size: image.Pt(w, lDims.Size.Y)}
-			})
+	rightPad := unit.Dp(12)
+	virtualized := len(d.Lines) > diffInlineMaxLines
+	if virtualized {
+		rightPad = unit.Dp(14)
+	}
+
+	renderLine := func(gtx layout.Context, ln string) layout.Dimensions {
+		var bg color.NRGBA
+		fg := th.Palette.CodeFg
+		switch {
+		case strings.HasPrefix(ln, "@@"):
+			fg = th.Palette.DiffHunk
+		case strings.HasPrefix(ln, "+"):
+			fg = th.Palette.DiffAdd
+			bg = th.Palette.DiffAddBg
+		case strings.HasPrefix(ln, "-"):
+			fg = th.Palette.DiffDel
+			bg = th.Palette.DiffDelBg
 		}
-		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
-	})
+		display := ln
+		if display == "" {
+			display = " "
+		}
+		lm := op.Record(gtx.Ops)
+		lDims := layout.Inset{
+			Top:    unit.Dp(2),
+			Bottom: unit.Dp(2),
+			Left:   unit.Dp(12),
+			Right:  rightPad,
+		}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return th.Text(gtx, FontMono(), unit.Sp(12), fg, display)
+		})
+		lCall := lm.Stop()
+		w := gtx.Constraints.Max.X
+		if bg.A > 0 {
+			st := clip.Rect(image.Rect(0, 0, w, lDims.Size.Y)).Push(gtx.Ops)
+			paint.Fill(gtx.Ops, bg)
+			st.Pop()
+		}
+		lCall.Add(gtx.Ops)
+		return layout.Dimensions{Size: image.Pt(w, lDims.Size.Y)}
+	}
+
+	var list *widget.List
+	m := op.Record(gtx.Ops)
+	var dims layout.Dimensions
+	if !virtualized {
+		dims = layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			children := make([]layout.FlexChild, len(d.Lines))
+			for i, line := range d.Lines {
+				ln := line
+				children[i] = layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return renderLine(gtx, ln)
+				})
+			}
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
+		})
+	} else {
+		list = d.List
+		if list == nil {
+			list = &widget.List{}
+		}
+		list.Axis = layout.Vertical
+		maxH := d.MaxHeight
+		if maxH <= 0 {
+			maxH = virtualBlockMaxHeight
+		}
+		maxHPx := gtx.Dp(maxH)
+		if gtx.Constraints.Max.Y > 0 && gtx.Constraints.Max.Y < maxHPx {
+			maxHPx = gtx.Constraints.Max.Y
+		}
+		padY := gtx.Dp(unit.Dp(8))
+		innerMaxY := max(maxHPx-padY*2, gtx.Dp(unit.Dp(40)))
+		dims = layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			listGtx := gtx
+			listGtx.Constraints.Min.Y = 0
+			listGtx.Constraints.Max.Y = innerMaxY
+			return list.Layout(listGtx, len(d.Lines), func(gtx layout.Context, idx int) layout.Dimensions {
+				return renderLine(gtx, d.Lines[idx])
+			})
+		})
+	}
 	call := m.Stop()
 
 	rect := image.Rectangle{Max: image.Pt(gtx.Constraints.Max.X, dims.Size.Y)}
 	FillRoundedRect(gtx.Ops, rect, rad, th.Palette.CodeBg)
 	cl := clip.Rect(rect).Push(gtx.Ops)
 	call.Add(gtx.Ops)
+	if list != nil {
+		sbGtx := gtx
+		sbGtx.Constraints = layout.Exact(rect.Max)
+		DrawScrollbarIndicator(sbGtx, th, list.Position)
+	}
 	cl.Pop()
 	StrokeRoundedRect(gtx.Ops, rect, rad, 1, th.Palette.Hair)
 	return layout.Dimensions{Size: rect.Max}
+}
+
+type cachedCodeLines struct {
+	raw   string
+	lines []string
 }
 
 // MarkdownView renders lightweight Markdown blocks (headings, paragraphs,
@@ -1398,6 +1547,37 @@ type MarkdownView struct {
 	Blocks     []coreui.MarkdownBlock
 	OnOpenLink func(url string)
 	linkClicks []widget.Clickable
+	codeLists  map[int]*widget.List
+	codeLines  map[int]cachedCodeLines
+}
+
+func (mv *MarkdownView) codeList(idx int) *widget.List {
+	if mv.codeLists == nil {
+		mv.codeLists = make(map[int]*widget.List)
+	}
+	l, ok := mv.codeLists[idx]
+	if !ok {
+		l = &widget.List{List: layout.List{Axis: layout.Vertical}}
+		mv.codeLists[idx] = l
+	}
+	l.Axis = layout.Vertical
+	return l
+}
+
+func (mv *MarkdownView) splitCodeLines(idx int, raw string) []string {
+	if mv.codeLines == nil {
+		mv.codeLines = make(map[int]cachedCodeLines)
+	}
+	if cached, ok := mv.codeLines[idx]; ok && cached.raw == raw {
+		return cached.lines
+	}
+	trimmed := strings.TrimSuffix(raw, "\n")
+	lines := strings.Split(trimmed, "\n")
+	for i, ln := range lines {
+		lines[i] = strings.TrimSuffix(ln, "\r")
+	}
+	mv.codeLines[idx] = cachedCodeLines{raw: raw, lines: lines}
+	return lines
 }
 
 // Layout draws the parsed Markdown blocks.
@@ -1405,6 +1585,16 @@ func (mv *MarkdownView) Layout(gtx layout.Context, th *Theme) layout.Dimensions 
 	blocks := mv.Blocks
 	if len(blocks) == 0 && strings.TrimSpace(mv.Source) != "" {
 		blocks = coreui.ParseMarkdown(mv.Source)
+	}
+	for k := range mv.codeLists {
+		if k >= len(blocks) {
+			delete(mv.codeLists, k)
+		}
+	}
+	for k := range mv.codeLines {
+		if k >= len(blocks) {
+			delete(mv.codeLines, k)
+		}
 	}
 	var children []layout.FlexChild
 	linkIdx := 0
@@ -1429,6 +1619,7 @@ func (mv *MarkdownView) Layout(gtx layout.Context, th *Theme) layout.Dimensions 
 
 	for i, blk := range blocks {
 		b := blk
+		blkIdx := i
 		if i > 0 {
 			gap := unit.Dp(7)
 			if b.Kind == coreui.MarkdownHeading {
@@ -1477,24 +1668,70 @@ func (mv *MarkdownView) Layout(gtx layout.Context, th *Theme) layout.Dimensions 
 				}))
 			}
 		case coreui.MarkdownCode:
-			children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				m := op.Record(gtx.Ops)
-				dims := layout.Inset{
-					Top:    unit.Dp(10),
-					Bottom: unit.Dp(10),
-					Left:   unit.Dp(12),
-					Right:  unit.Dp(12),
-				}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return th.Text(gtx, FontMono(), unit.Sp(12), th.Palette.CodeFg, b.Text)
-				})
-				call := m.Stop()
-				rect := image.Rectangle{Max: image.Pt(gtx.Constraints.Max.X, dims.Size.Y)}
-				rad := gtx.Dp(unit.Dp(6))
-				FillRoundedRect(gtx.Ops, rect, rad, th.Palette.CodeBg)
-				StrokeRoundedRect(gtx.Ops, rect, rad, 1, th.Palette.Hair)
-				call.Add(gtx.Ops)
-				return layout.Dimensions{Size: rect.Max}
-			}))
+			lines := mv.splitCodeLines(blkIdx, b.Text)
+			if len(lines) <= codeInlineMaxLines {
+				children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					m := op.Record(gtx.Ops)
+					dims := layout.Inset{
+						Top:    unit.Dp(10),
+						Bottom: unit.Dp(10),
+						Left:   unit.Dp(12),
+						Right:  unit.Dp(12),
+					}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return th.Text(gtx, FontMono(), unit.Sp(12), th.Palette.CodeFg, b.Text)
+					})
+					call := m.Stop()
+					rect := image.Rectangle{Max: image.Pt(gtx.Constraints.Max.X, dims.Size.Y)}
+					rad := gtx.Dp(unit.Dp(6))
+					FillRoundedRect(gtx.Ops, rect, rad, th.Palette.CodeBg)
+					StrokeRoundedRect(gtx.Ops, rect, rad, 1, th.Palette.Hair)
+					call.Add(gtx.Ops)
+					return layout.Dimensions{Size: rect.Max}
+				}))
+			} else {
+				list := mv.codeList(blkIdx)
+				codeLines := lines
+				children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					maxHPx := gtx.Dp(virtualBlockMaxHeight)
+					if gtx.Constraints.Max.Y > 0 && gtx.Constraints.Max.Y < maxHPx {
+						maxHPx = gtx.Constraints.Max.Y
+					}
+					padY := gtx.Dp(unit.Dp(8))
+					innerMaxY := max(maxHPx-padY*2, gtx.Dp(unit.Dp(40)))
+					m := op.Record(gtx.Ops)
+					dims := layout.Inset{Top: unit.Dp(8), Bottom: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						listGtx := gtx
+						listGtx.Constraints.Min.Y = 0
+						listGtx.Constraints.Max.Y = innerMaxY
+						return list.Layout(listGtx, len(codeLines), func(gtx layout.Context, idx int) layout.Dimensions {
+							ln := codeLines[idx]
+							if ln == "" {
+								ln = " "
+							}
+							return layout.Inset{
+								Top:    unit.Dp(1),
+								Bottom: unit.Dp(1),
+								Left:   unit.Dp(12),
+								Right:  unit.Dp(14),
+							}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return th.Text(gtx, FontMono(), unit.Sp(12), th.Palette.CodeFg, ln)
+							})
+						})
+					})
+					call := m.Stop()
+					rect := image.Rectangle{Max: image.Pt(gtx.Constraints.Max.X, dims.Size.Y)}
+					rad := gtx.Dp(unit.Dp(6))
+					FillRoundedRect(gtx.Ops, rect, rad, th.Palette.CodeBg)
+					cl := clip.Rect(rect).Push(gtx.Ops)
+					call.Add(gtx.Ops)
+					sbGtx := gtx
+					sbGtx.Constraints = layout.Exact(rect.Max)
+					DrawScrollbarIndicator(sbGtx, th, list.Position)
+					cl.Pop()
+					StrokeRoundedRect(gtx.Ops, rect, rad, 1, th.Palette.Hair)
+					return layout.Dimensions{Size: rect.Max}
+				}))
+			}
 		case coreui.MarkdownQuote:
 			children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				m := op.Record(gtx.Ops)

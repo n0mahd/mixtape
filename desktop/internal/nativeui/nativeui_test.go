@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2462,5 +2463,393 @@ func TestSectionFormFirstWithCollapsibleRowsToggle(t *testing.T) {
 	}
 	if sr.pageShown["dreaming"] < 2 {
 		t.Fatalf("pageShown[dreaming] = %d, want >= 2 after Show more click", sr.pageShown["dreaming"])
+	}
+}
+
+func TestPointerClickIsolationListRowAndSectionCard(t *testing.T) {
+	shaper, err := NewShaper()
+	if err != nil {
+		t.Fatalf("NewShaper: %v", err)
+	}
+	th := NewTheme(shaper, true)
+
+	scr := coreui.Screen{
+		Route: "/hooks",
+		Kind:  "hooks",
+		Title: "Hooks",
+		Sections: []coreui.Section{
+			{
+				ID:          "hook-proposals",
+				Title:       "Proposed hooks",
+				Count:       1,
+				Collapsible: true,
+				Collapsed:   false,
+				InfoPopover: "Proposed hooks stay inactive until approved.",
+				Actions: []coreui.Action{
+					{ID: "check_updates", Label: "Check for updates", Kind: coreui.ActionMutate},
+				},
+				Rows: []coreui.ListRow{
+					{
+						ID:          "prop-1",
+						Title:       "pre-commit-lint",
+						Subtitle:    "Proposed from workstation · 5 files",
+						Meta:        "Claude",
+						InfoPopover: "Runs lint checks before commit.",
+						Actions: []coreui.Action{
+							{ID: "proposal_approve", Label: "Approve & Enable", Kind: coreui.ActionMutate, Tone: coreui.ActionTonePrimary, Payload: map[string]string{"id": "prop-1", "mode": "enable"}},
+							{ID: "proposal_pause", Label: "Approve Paused", Kind: coreui.ActionMutate, Payload: map[string]string{"id": "prop-1", "mode": "paused"}},
+							{ID: "proposal_reject", Label: "Reject", Kind: coreui.ActionMutate, Tone: coreui.ActionToneDanger, Payload: map[string]string{"id": "prop-1"}},
+						},
+						Details: &coreui.RowDetails{
+							Summary: "Adds pre-commit hook script.",
+						},
+					},
+					{
+						ID:       "nav-row",
+						Title:    "audit-hook",
+						Subtitle: "Enabled on all machines",
+						Route:    "/hooks/audit-hook",
+						Actions: []coreui.Action{
+							{ID: "hook_delete", Label: "Delete", Kind: coreui.ActionMutate, Tone: coreui.ActionToneDanger},
+						},
+					},
+				},
+			},
+			{
+				ID:          "skill-pack-github",
+				Title:       "GitHub skill pack",
+				Count:       3,
+				Collapsible: true,
+				Collapsed:   false,
+				Actions: []coreui.Action{
+					{ID: "skill_pack_check_updates", Label: "Check for updates", Kind: coreui.ActionMutate},
+				},
+				Rows: []coreui.ListRow{
+					{ID: "sk-1", Title: "deploy-helper", Subtitle: "Synced from pack"},
+				},
+			},
+		},
+	}
+
+	var sr ScreenRenderer
+	var dispatched []coreui.Action
+	var navigated []string
+	cb := ScreenCallbacks{
+		OnAction:   func(act coreui.Action, _ string, _ []byte) { dispatched = append(dispatched, act) },
+		OnNavigate: func(route string) { navigated = append(navigated, route) },
+	}
+
+	var router input.Router
+	var ops op.Ops
+	vp := image.Pt(1040, 760)
+	render := func() {
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Now:         time.Now(),
+			Source:      router.Source(),
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Constraints: layout.Exact(vp),
+		}
+		sr.Layout(gtx, th, scr, cb)
+		router.Frame(&ops)
+	}
+
+	locateClickable := func(clk *widget.Clickable, name string) f32.Point {
+		t.Helper()
+		if clk == nil {
+			t.Fatalf("clickable %s is nil", name)
+		}
+		// Coarse pass first (hits wide titles/buttons immediately), then finer passes
+		// for compact 14-20px targets like (i) popovers and chevrons.
+		for _, step := range [][2]int{{40, 20}, {12, 12}, {6, 6}} {
+			dx, dy := step[0], step[1]
+			for y := 60; y < 520; y += dy {
+				for x := 20; x < vp.X-10; x += dx {
+					pt := f32.Pt(float32(x), float32(y))
+					router.Queue(pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: pt})
+					render()
+					if clk.Hovered() {
+						return pt
+					}
+				}
+			}
+		}
+		t.Fatalf("could not locate hover point for clickable %s", name)
+		return f32.Point{}
+	}
+
+	clickAt := func(pt f32.Point) {
+		router.Queue(
+			pointer.Event{Kind: pointer.Move, Source: pointer.Mouse, Position: pt},
+			pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: pt},
+			pointer.Event{Kind: pointer.Release, Source: pointer.Mouse, Position: pt},
+		)
+		render()
+	}
+
+	render()
+
+	expandKey := "main:0:rowexp:0:prop-1"
+	approveClk := sr.clicks["rowact:main:0:0:0:proposal_approve"]
+	titleClk := sr.clicks[expandKey]
+	chevClk := sr.clicks[expandKey+":chev"]
+	rowPop := sr.popovers["rowpop:main:0:0:prop-1"]
+	if rowPop == nil {
+		t.Fatal("expected row InfoPopover to be materialized")
+	}
+
+	// 1. Clicking Approve & Enable via real pointer Press/Release dispatches proposal_approve
+	//    and MUST NOT expand the row.
+	approvePt := locateClickable(approveClk, "Approve & Enable")
+	clickAt(approvePt)
+	if len(dispatched) != 1 || dispatched[0].ID != "proposal_approve" {
+		t.Fatalf("Approve & Enable click dispatched = %+v, want [proposal_approve]", dispatched)
+	}
+	if sr.rowExpanded[expandKey] {
+		t.Fatalf("clicking Approve & Enable bubbled to row expand: rowExpanded[%q] = true, want false", expandKey)
+	}
+
+	// 2. Clicking the (i) TitleAccessory popover opens the popover without expanding the row or dispatching actions.
+	rowPopPt := locateClickable(&rowPop.click, "row InfoPopover")
+	clickAt(rowPopPt)
+	if !rowPop.Open {
+		t.Fatal("clicking row (i) popover did not open it")
+	}
+	if sr.rowExpanded[expandKey] {
+		t.Fatalf("clicking row (i) popover bubbled to row expand: rowExpanded[%q] = true, want false", expandKey)
+	}
+	if len(dispatched) != 1 {
+		t.Fatalf("clicking row (i) popover unexpectedly dispatched action: %+v", dispatched)
+	}
+	// Close popover so coordinates stay compact for subsequent clicks.
+	clickAt(rowPopPt)
+
+	// 3. Clicking the row title expands the row without dispatching proposal_approve.
+	titlePt := locateClickable(titleClk, "proposal row title")
+	clickAt(titlePt)
+	if !sr.rowExpanded[expandKey] {
+		t.Fatalf("clicking proposal row title did not expand row: rowExpanded[%q] = false", expandKey)
+	}
+	if len(dispatched) != 1 {
+		t.Fatalf("clicking row title unexpectedly dispatched action: %+v", dispatched)
+	}
+
+	// 4. Clicking the far-right chevron collapses the row without dispatching proposal_approve.
+	chevPt := locateClickable(chevClk, "proposal row chevron")
+	clickAt(chevPt)
+	if sr.rowExpanded[expandKey] {
+		t.Fatalf("clicking proposal row chevron did not collapse row: rowExpanded[%q] = true", expandKey)
+	}
+	if len(dispatched) != 1 {
+		t.Fatalf("clicking row chevron unexpectedly dispatched action: %+v", dispatched)
+	}
+
+	// 5. Clicking a trailing action on a navigable row dispatches the action without navigating,
+	//    while clicking the row title navigates without dispatching the action.
+	navDeleteClk := sr.clicks["rowact:main:0:1:0:hook_delete"]
+	navRowClk := sr.clicks["row:main:0:1:nav-row"]
+	navDeletePt := locateClickable(navDeleteClk, "nav row Delete")
+	clickAt(navDeletePt)
+	if len(dispatched) != 2 || dispatched[1].ID != "hook_delete" {
+		t.Fatalf("nav row Delete click dispatched = %+v, want hook_delete", dispatched)
+	}
+	if len(navigated) != 0 {
+		t.Fatalf("clicking nav row Delete unexpectedly navigated: %v", navigated)
+	}
+	navTitlePt := locateClickable(navRowClk, "nav row title")
+	clickAt(navTitlePt)
+	if len(navigated) != 1 || navigated[0] != "/hooks/audit-hook" {
+		t.Fatalf("clicking nav row title navigated = %v, want [/hooks/audit-hook]", navigated)
+	}
+
+	// 6. Collapsible SectionCard with Trailing button ("Check for updates", no TitleAccessory):
+	//    clicking Check for updates dispatches skill_pack_check_updates without collapsing the section.
+	packCheckClk := sr.clicks["secact:main:1:0:skill_pack_check_updates"]
+	packFoldClk := sr.clicks["secfold:main:1:skill-pack-github"]
+	packChevClk := sr.clicks["secfoldchev:main:1:skill-pack-github"]
+	packCheckPt := locateClickable(packCheckClk, "GitHub skill pack Check for updates")
+	clickAt(packCheckPt)
+	if len(dispatched) != 3 || dispatched[2].ID != "skill_pack_check_updates" {
+		t.Fatalf("Check for updates dispatched = %+v, want skill_pack_check_updates", dispatched)
+	}
+	if sr.sectionFolded["skill-pack-github"] {
+		t.Fatal("clicking Check for updates bubbled to collapsible SectionCard toggle")
+	}
+
+	// Clicking the section header title collapses it; clicking the far-right chevron expands it again.
+	packTitlePt := locateClickable(packFoldClk, "GitHub skill pack title")
+	clickAt(packTitlePt)
+	if !sr.sectionFolded["skill-pack-github"] {
+		t.Fatal("clicking collapsible SectionCard title did not collapse it")
+	}
+	packChevPt := locateClickable(packChevClk, "GitHub skill pack chevron")
+	clickAt(packChevPt)
+	if sr.sectionFolded["skill-pack-github"] {
+		t.Fatal("clicking collapsible SectionCard chevron did not expand it")
+	}
+
+	// 7. Collapsible SectionCard with BOTH InfoPopover and Trailing button:
+	//    neither button collapses the section.
+	sec0Pop := sr.popovers["pop:main:0:hook-proposals"]
+	sec0CheckClk := sr.clicks["secact:main:0:0:check_updates"]
+	sec0CheckPt := locateClickable(sec0CheckClk, "hook-proposals Check for updates")
+	clickAt(sec0CheckPt)
+	if sr.sectionFolded["hook-proposals"] {
+		t.Fatal("clicking Check for updates on SectionCard with InfoPopover collapsed the section")
+	}
+	sec0PopPt := locateClickable(&sec0Pop.click, "hook-proposals InfoPopover")
+	clickAt(sec0PopPt)
+	if !sec0Pop.Open || sr.sectionFolded["hook-proposals"] {
+		t.Fatalf("clicking section InfoPopover: Open=%v folded=%v, want Open=true folded=false", sec0Pop.Open, sr.sectionFolded["hook-proposals"])
+	}
+}
+
+func TestVirtualizedDiffAndCodePerfAndSizing(t *testing.T) {
+	shaper, err := NewShaper()
+	if err != nil {
+		t.Fatalf("NewShaper: %v", err)
+	}
+	th := NewTheme(shaper, true)
+
+	// 1. Short 3-line DiffView and MarkdownCode size naturally (never a 360dp box).
+	var ops op.Ops
+	unbounded := layout.Constraints{Min: image.Pt(640, 0), Max: image.Pt(640, 1_000_000)}
+	shortDiff := DiffView{
+		Lines: []string{"@@ -1,2 +1,3 @@", " line one", "+line two"},
+		List:  &widget.List{},
+	}.Layout(layout.Context{
+		Ops:         &ops,
+		Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+		Constraints: unbounded,
+	}, th)
+	if shortDiff.Size.Y <= 0 || shortDiff.Size.Y >= 140 {
+		t.Fatalf("short 3-line DiffView height = %dpx, want compact natural height (< 140px)", shortDiff.Size.Y)
+	}
+
+	ops.Reset()
+	shortMV := &MarkdownView{
+		Blocks: []coreui.MarkdownBlock{{Kind: coreui.MarkdownCode, Text: "echo one\necho two\necho three"}},
+	}
+	shortCode := shortMV.Layout(layout.Context{
+		Ops:         &ops,
+		Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+		Constraints: unbounded,
+	}, th)
+	if shortCode.Size.Y <= 0 || shortCode.Size.Y >= 140 {
+		t.Fatalf("short 3-line MarkdownCode height = %dpx, want compact natural height (< 140px)", shortCode.Size.Y)
+	}
+
+	// 2. Large 1,000-line DiffView and MarkdownCode stay bounded to <= 360dp inside Max.Y = inf.
+	longDiffLines := make([]string, 1000)
+	var codeBuilder strings.Builder
+	for i := range longDiffLines {
+		longDiffLines[i] = "+diff line " + strconv.Itoa(i) + " payload=0123456789abcdef"
+		codeBuilder.WriteString("const value_" + strconv.Itoa(i) + " = \"line_" + strconv.Itoa(i) + "\"\n")
+	}
+	ops.Reset()
+	longDiffDims := DiffView{
+		Lines: longDiffLines,
+		List:  &widget.List{},
+	}.Layout(layout.Context{
+		Ops:         &ops,
+		Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+		Constraints: unbounded,
+	}, th)
+	if longDiffDims.Size.Y > 360 || longDiffDims.Size.Y < 200 {
+		t.Fatalf("1,000-line DiffView height = %dpx, want bounded in [200, 360]", longDiffDims.Size.Y)
+	}
+
+	ops.Reset()
+	longMV := &MarkdownView{
+		Blocks: []coreui.MarkdownBlock{{Kind: coreui.MarkdownCode, Text: codeBuilder.String()}},
+	}
+	longCodeDims := longMV.Layout(layout.Context{
+		Ops:         &ops,
+		Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+		Constraints: unbounded,
+	}, th)
+	if longCodeDims.Size.Y > 360 || longCodeDims.Size.Y < 200 {
+		t.Fatalf("1,000-line MarkdownCode height = %dpx, want bounded in [200, 360]", longCodeDims.Size.Y)
+	}
+
+	// 3. Expanded hook proposal drawer containing 5 files x 1,000 diff lines +
+	//    5 x 1,000-line code blocks (10,000 total lines) across 10 consecutive frames.
+	nestedSections := make([]coreui.Section, 5)
+	for f := range nestedSections {
+		diffLines := make([]coreui.DiffLine, 1000)
+		var cb strings.Builder
+		for i := range diffLines {
+			kind := coreui.DiffLineAdd
+			switch i % 3 {
+			case 0:
+				kind = coreui.DiffLineContext
+			case 1:
+				kind = coreui.DiffLineDel
+			}
+			diffLines[i] = coreui.DiffLine{
+				Kind: kind,
+				Text: "file" + strconv.Itoa(f) + "_diff_line_" + strconv.Itoa(i) + "_unique_text",
+			}
+			cb.WriteString("file" + strconv.Itoa(f) + "_code_line_" + strconv.Itoa(i) + "()\n")
+		}
+		nestedSections[f] = coreui.Section{
+			ID:    "file-" + strconv.Itoa(f),
+			Title: "scripts/hook_" + strconv.Itoa(f) + ".sh",
+			Diff: []coreui.DiffHunk{{
+				Header: "@@ -1,500 +1,500 @@",
+				Lines:  diffLines,
+			}},
+			Markdown: []coreui.MarkdownBlock{{
+				Kind: coreui.MarkdownCode,
+				Text: cb.String(),
+			}},
+		}
+	}
+
+	scr := coreui.Screen{
+		Route: "/hooks",
+		Kind:  "hooks",
+		Title: "Hooks",
+		Sections: []coreui.Section{{
+			ID:    "proposals",
+			Title: "Proposed hooks",
+			Rows: []coreui.ListRow{{
+				ID:       "huge-hook",
+				Title:    "massive-proposed-hook",
+				Subtitle: "5 files · 10,000 lines",
+				Details: &coreui.RowDetails{
+					Summary:  "Large hook proposal with 5 files.",
+					Sections: nestedSections,
+				},
+			}},
+		}},
+	}
+
+	var sr ScreenRenderer
+	sr.ensureMaps()
+	sr.rowExpanded["main:0:rowexp:0:huge-hook"] = true
+
+	var router input.Router
+	vp := image.Pt(1040, 760)
+	for frame := 0; frame < 10; frame++ {
+		start := time.Now()
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Now:         start,
+			Source:      router.Source(),
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Constraints: layout.Exact(vp),
+		}
+		dims := sr.Layout(gtx, th, scr, ScreenCallbacks{})
+		router.Frame(&ops)
+		elapsed := time.Since(start)
+		if dims.Size.X == 0 || dims.Size.Y == 0 {
+			t.Fatalf("frame %d rendered empty dimensions: %v", frame, dims.Size)
+		}
+		if elapsed > 100*time.Millisecond {
+			t.Fatalf("frame %d took %v (> 100ms limit) on 10,000-line expanded hook drawer", frame, elapsed)
+		}
 	}
 }
