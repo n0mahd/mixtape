@@ -307,40 +307,13 @@ func (s *Server) handleBoardAction(w http.ResponseWriter, r *http.Request) {
 }
 
 func cookieDomainUniverse(idx cookies.CookieIndex) []string {
-	domainNamesSet := make(map[string]struct{}, len(idx.Domains)+len(idx.Seen)+len(idx.Policy.Rules))
-	for domain := range idx.Domains {
-		domainNamesSet[domain] = struct{}{}
-	}
-	for domain := range idx.Seen {
-		domainNamesSet[domain] = struct{}{}
-	}
-	for _, rule := range idx.Policy.Rules {
-		if !strings.HasPrefix(rule.Pattern, "*") {
-			domainNamesSet[rule.Pattern] = struct{}{}
-		}
-	}
-	domainNames := make([]string, 0, len(domainNamesSet))
-	for d := range domainNamesSet {
-		domainNames = append(domainNames, d)
-	}
-	sort.Strings(domainNames)
-	return domainNames
+	return cookies.DomainUniverse(idx)
 }
 
 // countSyncedCookieDomains computes the exact same synced/kept domain count shown
 // on /cookies ("Synced (N)" and "N domains") so Home and /cookies always agree.
 func countSyncedCookieDomains(idx cookies.CookieIndex, hubHost string) int {
-	var hardHosts []string
-	if hubHost != "" {
-		hardHosts = []string{hubHost}
-	}
-	kept := 0
-	for _, domain := range cookieDomainUniverse(idx) {
-		if cookieDomainStatusFromCore(idx.Policy.DomainStatus(domain, hardHosts)) == webviews.CookieStatusKept {
-			kept++
-		}
-	}
-	return kept
+	return cookies.CountSyncedDomains(idx, hubHost)
 }
 
 // ---------------------------------------------------------------- Cookies

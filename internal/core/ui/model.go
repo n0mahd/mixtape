@@ -60,6 +60,7 @@ type NavItem struct {
 	Count     int      `json:"count,omitempty"`
 	BadgeTone Tone     `json:"badge_tone,omitempty"`
 	Active    bool     `json:"active,omitempty"`
+	Sep       bool     `json:"sep,omitempty"`
 	Group     NavGroup `json:"group"`
 }
 
@@ -126,20 +127,45 @@ type Tile struct {
 	Attention int    `json:"attention,omitempty"`
 }
 
+// RowToggle represents an inline switch or toggle control attached to a ListRow.
+type RowToggle struct {
+	Checked bool   `json:"checked"`
+	Action  Action `json:"action"`
+}
+
+// Fact is a single key/value metadata entry inside an expandable RowDetails drawer.
+type Fact struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+	Mono  bool   `json:"mono,omitempty"`
+}
+
+// RowDetails holds expandable drawer content for a ListRow (summary, key/value facts,
+// markdown notes, nested sections/forms, and footer actions).
+type RowDetails struct {
+	Summary  string          `json:"summary,omitempty"`
+	Facts    []Fact          `json:"facts,omitempty"`
+	Markdown []MarkdownBlock `json:"markdown,omitempty"`
+	Sections []Section       `json:"sections,omitempty"`
+	Actions  []Action        `json:"actions,omitempty"`
+}
+
 // ListRow is a single row inside a Section list.
 type ListRow struct {
-	ID          string   `json:"id"`
-	Title       string   `json:"title"`
-	Subtitle    string   `json:"subtitle,omitempty"`
-	Meta        string   `json:"meta,omitempty"`
-	Icon        string   `json:"icon,omitempty"`
-	AvatarColor string   `json:"avatar_color,omitempty"`
-	Stripe      string   `json:"stripe,omitempty"`
-	Badges      []Badge  `json:"badges,omitempty"`
-	StatusTone  Tone     `json:"status_tone,omitempty"`
-	Route       string   `json:"route,omitempty"`
-	Actions     []Action `json:"actions,omitempty"`
-	Muted       bool     `json:"muted,omitempty"`
+	ID          string      `json:"id"`
+	Title       string      `json:"title"`
+	Subtitle    string      `json:"subtitle,omitempty"`
+	Meta        string      `json:"meta,omitempty"`
+	Icon        string      `json:"icon,omitempty"`
+	AvatarColor string      `json:"avatar_color,omitempty"`
+	Stripe      string      `json:"stripe,omitempty"`
+	Badges      []Badge     `json:"badges,omitempty"`
+	StatusTone  Tone        `json:"status_tone,omitempty"`
+	Route       string      `json:"route,omitempty"`
+	Actions     []Action    `json:"actions,omitempty"`
+	Toggle      *RowToggle  `json:"toggle,omitempty"`
+	Details     *RowDetails `json:"details,omitempty"`
+	Muted       bool        `json:"muted,omitempty"`
 }
 
 // FieldKind identifies the input widget type for a Form field.
@@ -147,16 +173,17 @@ type FieldKind string
 
 // Supported FieldKind values.
 const (
-	FieldText      FieldKind = "text"
-	FieldTextarea  FieldKind = "textarea"
-	FieldCode      FieldKind = "code"
-	FieldToggle    FieldKind = "toggle"
-	FieldSelect    FieldKind = "select"
-	FieldSegmented FieldKind = "segmented"
-	FieldSecret    FieldKind = "secret"
+	FieldText       FieldKind = "text"
+	FieldTextarea   FieldKind = "textarea"
+	FieldCode       FieldKind = "code"
+	FieldToggle     FieldKind = "toggle"
+	FieldSelect     FieldKind = "select"
+	FieldSegmented  FieldKind = "segmented"
+	FieldSecret     FieldKind = "secret"
+	FieldCheckboxes FieldKind = "checkboxes"
 )
 
-// FieldOption is a selectable choice in a select or segmented Field.
+// FieldOption is a selectable choice in a select, segmented, or checkbox Field.
 type FieldOption struct {
 	Value string `json:"value"`
 	Label string `json:"label"`
@@ -168,6 +195,7 @@ type Field struct {
 	Label       string        `json:"label"`
 	Kind        FieldKind     `json:"kind"`
 	Value       string        `json:"value,omitempty"`
+	Values      []string      `json:"values,omitempty"`
 	Placeholder string        `json:"placeholder,omitempty"`
 	Help        string        `json:"help,omitempty"`
 	Options     []FieldOption `json:"options,omitempty"`
@@ -224,6 +252,9 @@ type Section struct {
 	Diff        []DiffHunk      `json:"diff,omitempty"`
 	Actions     []Action        `json:"actions,omitempty"`
 	EmptyText   string          `json:"empty_text,omitempty"`
+	PageLimit   int             `json:"page_limit,omitempty"`
+	Collapsible bool            `json:"collapsible,omitempty"`
+	Collapsed   bool            `json:"collapsed,omitempty"`
 }
 
 // Tab is a navigation or filter tab within a Screen or BoardScreen.
@@ -268,41 +299,82 @@ type BoardMessage struct {
 	HTMLPreviewURL string          `json:"html_preview_url,omitempty"`
 }
 
+// AgentTip is a dismissible prompt card inviting the user to let a connected
+// coding agent tidy outside items and flags.
+type AgentTip struct {
+	Title      string `json:"title"`
+	Body       string `json:"body"`
+	Prompt     string `json:"prompt"`
+	CopyLabel  string `json:"copy_label,omitempty"`
+	DismissKey string `json:"dismiss_key,omitempty"`
+}
+
+// SelectPicker describes a compact scope, host, or machine selector in a Screen header or toolbar.
+type SelectPicker struct {
+	Name     string        `json:"name"`
+	Label    string        `json:"label,omitempty"`
+	Selected string        `json:"selected,omitempty"`
+	Options  []FieldOption `json:"options,omitempty"`
+	Route    string        `json:"route,omitempty"`
+}
+
 // BoardReader holds the full-viewport thread view for the selected board thread.
 type BoardReader struct {
-	ThreadID string         `json:"thread_id"`
-	Title    string         `json:"title"`
-	Machine  string         `json:"machine,omitempty"`
-	Project  string         `json:"project,omitempty"`
-	Status   string         `json:"status,omitempty"`
-	Messages []BoardMessage `json:"messages"`
-	Actions  []Action       `json:"actions,omitempty"`
+	ThreadID             string         `json:"thread_id"`
+	Title                string         `json:"title"`
+	Machine              string         `json:"machine,omitempty"`
+	MachineID            string         `json:"machine_id,omitempty"`
+	Project              string         `json:"project,omitempty"`
+	Branch               string         `json:"branch,omitempty"`
+	PRURL                string         `json:"pr_url,omitempty"`
+	Kind                 string         `json:"kind,omitempty"`
+	Status               string         `json:"status,omitempty"`
+	Messages             []BoardMessage `json:"messages"`
+	EarlierMessages      []BoardMessage `json:"earlier_messages,omitempty"`
+	Actions              []Action       `json:"actions,omitempty"`
+	RemoteActionsEnabled bool           `json:"remote_actions_enabled,omitempty"`
+	WorkflowRunID        string         `json:"workflow_run_id,omitempty"`
+	WaitName             string         `json:"wait_name,omitempty"`
 }
 
 // BoardScreen holds the split-pane Live Work Board state.
 type BoardScreen struct {
 	Tabs             []Tab                `json:"tabs"`
 	SelectedID       string               `json:"selected_id,omitempty"`
+	SelectedProject  string               `json:"selected_project,omitempty"`
+	SelectedMachine  string               `json:"selected_machine,omitempty"`
+	ProjectOptions   []FieldOption        `json:"project_options,omitempty"`
+	MachineOptions   []FieldOption        `json:"machine_options,omitempty"`
 	Threads          []BoardThreadSummary `json:"threads"`
+	RunningGroups    []Section            `json:"running_groups,omitempty"`
+	RecentResults    []ListRow            `json:"recent_results,omitempty"`
+	Machines         []ListRow            `json:"machines,omitempty"`
 	Reader           *BoardReader         `json:"reader,omitempty"`
 	ReplyPlaceholder string               `json:"reply_placeholder,omitempty"`
 }
 
 // Screen is the top-level declarative view model rendered by both Web and Desktop.
 type Screen struct {
-	Route           string       `json:"route"`
-	Kind            string       `json:"kind"`
-	Title           string       `json:"title"`
-	IsDetailTitle   bool         `json:"is_detail_title,omitempty"`
-	Stripe          string       `json:"stripe,omitempty"`
-	CountLabel      string       `json:"count_label,omitempty"`
-	BackRoute       string       `json:"back_route,omitempty"`
-	SearchQuery     string       `json:"search_query,omitempty"`
-	Tabs            []Tab        `json:"tabs,omitempty"`
-	HeaderActions   []Action     `json:"header_actions,omitempty"`
-	Banners         []Banner     `json:"banners,omitempty"`
-	Sections        []Section    `json:"sections,omitempty"`
-	Board           *BoardScreen `json:"board,omitempty"`
-	Shell           Shell        `json:"shell"`
-	GeneratedAtUnix int64        `json:"generated_at_unix,omitempty"`
+	Route           string        `json:"route"`
+	Kind            string        `json:"kind"`
+	Title           string        `json:"title"`
+	HideMasthead    bool          `json:"hide_masthead,omitempty"`
+	IsDetailTitle   bool          `json:"is_detail_title,omitempty"`
+	Stripe          string        `json:"stripe,omitempty"`
+	CountLabel      string        `json:"count_label,omitempty"`
+	BackRoute       string        `json:"back_route,omitempty"`
+	SearchQuery     string        `json:"search_query,omitempty"`
+	ScopePicker     *SelectPicker `json:"scope_picker,omitempty"`
+	MachinePicker   *SelectPicker `json:"machine_picker,omitempty"`
+	Tabs            []Tab         `json:"tabs,omitempty"`
+	FilterChips     []Tab         `json:"filter_chips,omitempty"`
+	ToolbarActions  []Action      `json:"toolbar_actions,omitempty"`
+	HeaderActions   []Action      `json:"header_actions,omitempty"`
+	Banners         []Banner      `json:"banners,omitempty"`
+	AgentTip        *AgentTip     `json:"agent_tip,omitempty"`
+	Sections        []Section     `json:"sections,omitempty"`
+	Aside           []Section     `json:"aside,omitempty"`
+	Board           *BoardScreen  `json:"board,omitempty"`
+	Shell           Shell         `json:"shell"`
+	GeneratedAtUnix int64         `json:"generated_at_unix,omitempty"`
 }

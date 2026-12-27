@@ -48,6 +48,13 @@ func TestDefaultTokensAndHexColor(t *testing.T) {
 		}
 	}
 
+	if tok.Light.Well != "#EAE5DA" {
+		t.Fatalf("Light.Well = %q, want #EAE5DA", tok.Light.Well)
+	}
+	if tok.Dark.Bevel != "#FFF4DC16" {
+		t.Fatalf("Dark.Bevel = %q, want #FFF4DC16", tok.Dark.Bevel)
+	}
+
 	if tok.PaletteFor(ThemeLight, true).Ground != "#F5F2EB" {
 		t.Fatalf("PaletteFor(ThemeLight) returned wrong ground")
 	}
@@ -94,10 +101,13 @@ func TestHexColorParsing(t *testing.T) {
 }
 
 func TestRoutesSafetyAndRegistry(t *testing.T) {
-	if len(CanonicalRoutes) != 14 {
-		t.Fatalf("len(CanonicalRoutes) = %d, want 14", len(CanonicalRoutes))
+	if len(CanonicalRoutes) != 13 {
+		t.Fatalf("len(CanonicalRoutes) = %d, want 13", len(CanonicalRoutes))
 	}
 	for _, r := range CanonicalRoutes {
+		if r.ID == "routines" {
+			t.Errorf("routines must not appear in CanonicalRoutes nav rail")
+		}
 		if !IsSafeRoute(r.Path) {
 			t.Errorf("canonical route %q reported unsafe", r.Path)
 		}
@@ -105,6 +115,9 @@ func TestRoutesSafetyAndRegistry(t *testing.T) {
 		if !ok || got.ID != r.ID {
 			t.Errorf("RouteByPath(%q) = (%+v, %v), want ID %q", r.Path, got, ok, r.ID)
 		}
+	}
+	if !IsSafeRoute("/routines") {
+		t.Errorf("/routines must remain directly routable")
 	}
 
 	if got, ok := RouteByPath("/skills/private/demo?scope=global#top"); !ok || got.ID != "skills" {
@@ -139,16 +152,28 @@ func TestRoutesSafetyAndRegistry(t *testing.T) {
 
 func TestScreenJSONRoundTrip(t *testing.T) {
 	in := Screen{
-		Route:         "/board",
-		Kind:          "board",
-		Title:         "Board",
-		Stripe:        "board",
-		CountLabel:    "2 threads",
-		BackRoute:     "/",
-		SearchQuery:   "sync",
-		Tabs:          []Tab{{ID: "needs-you", Label: "Needs you", Route: "/board?tab=needs-you", Count: 1, Active: true}},
-		HeaderActions: []Action{{ID: "refresh", Label: "Refresh", Kind: ActionMutate, Method: "POST", Route: "/board/refresh", Tone: ActionTonePrimary}},
-		Banners:       []Banner{{Tone: ToneWarn, Title: "Sync paused", Body: "Resume background sync in Settings."}},
+		Route:          "/board",
+		Kind:           "board",
+		Title:          "Board",
+		HideMasthead:   true,
+		Stripe:         "board",
+		CountLabel:     "2 threads",
+		BackRoute:      "/",
+		SearchQuery:    "sync",
+		ScopePicker:    &SelectPicker{Name: "scope", Label: "Scope", Selected: "global", Options: []FieldOption{{Value: "global", Label: "Global"}}},
+		MachinePicker:  &SelectPicker{Name: "machine", Label: "Machine", Selected: "mini", Options: []FieldOption{{Value: "mini", Label: "mini"}}},
+		Tabs:           []Tab{{ID: "needs-you", Label: "Needs you", Route: "/board?tab=needs-you", Count: 1, Active: true}},
+		FilterChips:    []Tab{{ID: "all", Label: "All", Route: "/board", Active: true}},
+		ToolbarActions: []Action{{ID: "select", Label: "Select", Kind: ActionNavigate, Route: "/board?select=1"}},
+		HeaderActions:  []Action{{ID: "refresh", Label: "Refresh", Kind: ActionMutate, Method: "POST", Route: "/board/refresh", Tone: ActionTonePrimary}},
+		Banners:        []Banner{{Tone: ToneWarn, Title: "Sync paused", Body: "Resume background sync in Settings."}},
+		AgentTip: &AgentTip{
+			Title:      "Let your coding agent clean this up",
+			Body:       "Ask any connected agent.",
+			Prompt:     "Use $mixtape",
+			CopyLabel:  "Copy prompt",
+			DismissKey: "mixtape.homeAgentTipDismissed",
+		},
 		Sections: []Section{
 			{
 				ID:          "overview",
@@ -156,33 +181,64 @@ func TestScreenJSONRoundTrip(t *testing.T) {
 				Count:       1,
 				Stripe:      "skills",
 				AdvancedCLI: "mxtp status",
+				PageLimit:   15,
+				Collapsible: true,
+				Collapsed:   false,
 				Tiles:       []Tile{{Title: "Skills", Count: 12, Route: "/skills", Stripe: "skills"}},
 				Rows: []ListRow{{
 					ID:     "demo",
 					Title:  "demo",
 					Badges: []Badge{{Label: "Synced", Tone: ToneLive}},
 					Route:  "/skills/private/demo",
+					Toggle: &RowToggle{Checked: true, Action: Action{ID: "toggle", Label: "Toggle", Kind: ActionMutate}},
+					Details: &RowDetails{
+						Summary: "Details",
+						Facts:   []Fact{{Key: "Runs", Value: "npx demo", Mono: true}},
+					},
 				}},
 				Form: &Form{
 					ID:                 "edit",
 					SubmitLabel:        "Save",
 					Action:             Action{ID: "save", Label: "Save", Kind: ActionMutate, Method: "POST", Route: "/skills/private/demo", RequiresEditUnlock: true},
-					Fields:             []Field{{Name: "body", Label: "Body", Kind: FieldTextarea, Value: "hello", Required: true}},
+					Fields:             []Field{{Name: "body", Label: "Body", Kind: FieldTextarea, Value: "hello", Required: true}, {Name: "harnesses", Label: "Agents", Kind: FieldCheckboxes, Values: []string{"claude-code"}, Options: []FieldOption{{Value: "claude-code", Label: "Claude Code"}}}},
 					RequiresEditUnlock: true,
 				},
 				Markdown: ParseMarkdown("# Heading\n\nBody text."),
 				Diff:     []DiffHunk{{Header: "@@ -1 +1 @@", Lines: []DiffLine{{Kind: DiffLineDel, Text: "-old"}, {Kind: DiffLineAdd, Text: "+new"}}}},
 			},
 		},
+		Aside: []Section{{ID: "aside-1", Title: "Aside"}},
 		Board: &BoardScreen{
-			Tabs:             []Tab{{ID: "needs-you", Label: "Needs you", Route: "/board", Count: 1, Active: true}},
-			SelectedID:       "t-1",
-			Threads:          []BoardThreadSummary{{ID: "t-1", Title: "Deploy hub", Machine: "mini", StatusTone: ToneWarn}},
-			Reader:           &BoardReader{ThreadID: "t-1", Title: "Deploy hub", Messages: []BoardMessage{{ID: "m-1", Role: "assistant", HTMLPreviewURL: "https://hub.example/a/preview/"}}},
+			Tabs:            []Tab{{ID: "needs-you", Label: "Needs you", Route: "/board", Count: 1, Active: true}},
+			SelectedID:      "t-1",
+			SelectedProject: "mixtape",
+			SelectedMachine: "mach-1",
+			ProjectOptions:  []FieldOption{{Value: "", Label: "All projects"}},
+			MachineOptions:  []FieldOption{{Value: "", Label: "All machines"}},
+			Threads:         []BoardThreadSummary{{ID: "t-1", Title: "Deploy hub", Machine: "mini", StatusTone: ToneWarn}},
+			RunningGroups:   []Section{{ID: "working", Title: "Working now"}},
+			RecentResults:   []ListRow{{ID: "r-1", Title: "Reply delivered"}},
+			Machines:        []ListRow{{ID: "m-1", Title: "mini"}},
+			Reader: &BoardReader{
+				ThreadID:             "t-1",
+				Title:                "Deploy hub",
+				MachineID:            "mach-1",
+				Branch:               "feat/demo",
+				PRURL:                "https://github.com/n0mahd/mixtape/pull/1",
+				Kind:                 "Question",
+				RemoteActionsEnabled: true,
+				WorkflowRunID:        "run-1",
+				WaitName:             "approval",
+				Messages:             []BoardMessage{{ID: "m-2", Role: "assistant", HTMLPreviewURL: "https://hub.example/a/preview/"}},
+				EarlierMessages:      []BoardMessage{{ID: "m-1", Role: "user"}},
+			},
 			ReplyPlaceholder: "Reply to thread…",
 		},
 		Shell: Shell{
-			Nav: []NavItem{{ID: "board", Label: "Board", Route: "/board", Stripe: "board", Active: true, Group: NavGroupPrimary}},
+			Nav: []NavItem{
+				{ID: "board", Label: "Board", Route: "/board", Stripe: "board", Count: 2, BadgeTone: ToneWarn, Active: true, Group: NavGroupPrimary},
+				{ID: "skills", Label: "Skills", Route: "/skills", Stripe: "skills", Sep: true, Group: NavGroupPrimary},
+			},
 			Auth: AuthState{
 				SignedIn:        true,
 				EditUnlocked:    true,

@@ -16,7 +16,9 @@ type RouteMeta struct {
 	OptIn  bool     `json:"opt_in,omitempty"`
 }
 
-// CanonicalRoutes lists the 14 canonical Mixtape surfaces in navigation order.
+// CanonicalRoutes lists the canonical top-level Mixtape surfaces in navigation order.
+// Standalone /routines remains directly routable (with BackRoute: "/settings")
+// rather than appearing in the sidebar nav rail.
 var CanonicalRoutes = []RouteMeta{
 	{Path: "/", ID: "home", Title: "Home", Icon: "home", Group: NavGroupPrimary},
 	{Path: "/board", ID: "board", Title: "Board", Stripe: "board", Icon: "board", Group: NavGroupPrimary},
@@ -28,7 +30,6 @@ var CanonicalRoutes = []RouteMeta{
 	{Path: "/cookies", ID: "cookies", Title: "Cookies", Stripe: "cookies", Icon: "cookies", Group: NavGroupPrimary, OptIn: true},
 	{Path: "/machines", ID: "machines", Title: "Machines", Icon: "machines", Group: NavGroupSecondary},
 	{Path: "/agents", ID: "agents", Title: "Agents", Icon: "agents", Group: NavGroupSecondary},
-	{Path: "/routines", ID: "routines", Title: "Routines", Icon: "routines", Group: NavGroupSecondary},
 	{Path: "/artifacts", ID: "artifacts", Title: "Artifacts", Icon: "artifacts", Group: NavGroupSecondary, OptIn: true},
 	{Path: "/settings", ID: "settings", Title: "Settings", Icon: "settings", Group: NavGroupFooter},
 	{Path: "/_desktop/this-machine", ID: "this-machine", Title: "This machine", Icon: "this-machine", Group: NavGroupFooter},

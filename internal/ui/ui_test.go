@@ -14,8 +14,10 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	coreroutines "github.com/n0mahd/mixtape/internal/core/routines"
+	"github.com/n0mahd/mixtape/internal/core/scan"
 	coreui "github.com/n0mahd/mixtape/internal/core/ui"
 	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
+	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/git"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/store"
@@ -390,24 +392,36 @@ func TestT187aAuditFixes(t *testing.T) {
 
 	snap := &hubapi.Snapshot{Catalog: sampleCatalog()}
 
-	// 2. Board has no duplicate cyan stripe in nav or masthead.
+	// 2. Board has cyan stripe and amber badge (when >0), and non-Board nav items have zero count pills.
 	boardSc, err := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: snap, NowUnix: 1700000000}, "/board", "")
 	if err != nil {
 		t.Fatalf("BuildHubScreen(/board): %v", err)
 	}
-	if boardSc.Stripe != "" {
-		t.Fatalf("board screen Stripe = %q, want empty", boardSc.Stripe)
+	if boardSc.Stripe != "board" {
+		t.Fatalf("board screen Stripe = %q, want board", boardSc.Stripe)
 	}
 	for _, n := range boardSc.Shell.Nav {
+		if n.ID == "routines" {
+			t.Fatalf("routines must not appear in Shell.Nav")
+		}
 		if n.ID == "board" {
-			if n.Stripe != "" || n.Icon != "board" {
-				t.Fatalf("board nav item = %+v, want empty Stripe and Icon=board", n)
+			if n.Stripe != "board" || n.Icon != "board" {
+				t.Fatalf("board nav item = %+v, want Stripe=board and Icon=board", n)
 			}
+		} else if n.Count != 0 {
+			t.Fatalf("non-board nav item %q must have zero count pill, got %d", n.ID, n.Count)
+		}
+		if n.ID == "skills" && !n.Sep {
+			t.Fatalf("skills nav item must have Sep=true after board")
+		}
+		if n.ID == "machines" && !n.Sep {
+			t.Fatalf("machines nav item must have Sep=true before secondary group")
 		}
 	}
 
-	// 3. Disabled opt-in routes (/cookies, /artifacts): rail stays consistent and screen shows Banner with 1-click CTA.
-	cookiesSc, err := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: snap, NowUnix: 1700000000}, "/cookies", "")
+	// 3. Disabled opt-in routes (/cookies, /artifacts): rail stays consistent; /cookies renders Web off-state parity.
+	signedInAuth := coreui.AuthState{SignedIn: true, SyncState: coreui.SyncSynced, SyncLabel: "Synced"}
+	cookiesSc, err := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: snap, Auth: &signedInAuth, NowUnix: 1700000000}, "/cookies", "")
 	if err != nil {
 		t.Fatalf("BuildHubScreen(/cookies): %v", err)
 	}
@@ -416,20 +430,18 @@ func TestT187aAuditFixes(t *testing.T) {
 			t.Fatalf("disabled cookies route must not be injected into Shell.Nav")
 		}
 	}
-	if cookiesSc.CountLabel != "0 sites" {
-		t.Fatalf("cookies CountLabel = %q, want 0 sites", cookiesSc.CountLabel)
+	if len(cookiesSc.Sections) != 1 || cookiesSc.Sections[0].ID != "cookies-off" || cookiesSc.Sections[0].Title != "Cookies are off" {
+		t.Fatalf("expected single cookies-off section when off, got %+v", cookiesSc.Sections)
 	}
-	if len(cookiesSc.Banners) == 0 || len(cookiesSc.Banners[0].Actions) == 0 ||
-		cookiesSc.Banners[0].Actions[0].ID != "cookies_toggle" || cookiesSc.Banners[0].Actions[0].Label != "Turn on" {
-		t.Fatalf("expected disabled-feature banner with Turn on cookies_toggle CTA, got %+v", cookiesSc.Banners)
+	if cookiesSc.Sections[0].InfoPopover == "" {
+		t.Fatalf("expected InfoPopover on cookies-off section")
 	}
-	for _, act := range cookiesSc.HeaderActions {
-		if act.ID == "cookies_toggle" {
-			t.Fatalf("Turn on must not be duplicated in HeaderActions when cookies is off: %+v", cookiesSc.HeaderActions)
-		}
-		if act.ID == "cookies_revoke_all" {
-			t.Fatalf("Revoke all must be omitted when cookies is off and 0 sites exist")
-		}
+	if len(cookiesSc.Sections[0].Rows) != 1 || len(cookiesSc.Sections[0].Rows[0].Actions) != 1 ||
+		cookiesSc.Sections[0].Rows[0].Actions[0].ID != "cookies_toggle" || cookiesSc.Sections[0].Rows[0].Actions[0].Label != "Turn on…" {
+		t.Fatalf("expected Turn on… cookies_toggle action in cookies-off section, got %+v", cookiesSc.Sections[0].Rows)
+	}
+	if len(cookiesSc.HeaderActions) != 0 {
+		t.Fatalf("HeaderActions must be empty on /cookies off-state, got %+v", cookiesSc.HeaderActions)
 	}
 	origSettings := wr.Settings()
 	enabledSettings := origSettings
@@ -437,7 +449,7 @@ func TestT187aAuditFixes(t *testing.T) {
 	if saveErr := wr.SaveSettings(enabledSettings); saveErr != nil {
 		t.Fatalf("SaveSettings(Cookies=true): %v", saveErr)
 	}
-	cookiesOnSc, err := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: snap, NowUnix: 1700000000}, "/cookies", "")
+	cookiesOnSc, err := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: snap, Auth: &signedInAuth, NowUnix: 1700000000}, "/cookies", "")
 	if err != nil {
 		t.Fatalf("BuildHubScreen(/cookies, enabled): %v", err)
 	}
@@ -447,23 +459,11 @@ func TestT187aAuditFixes(t *testing.T) {
 	if len(cookiesOnSc.Banners) != 0 {
 		t.Fatalf("expected no disabled banner when cookies is on, got %+v", cookiesOnSc.Banners)
 	}
-	var gotTurnOff bool
-	for _, act := range cookiesOnSc.HeaderActions {
-		if act.ID == "cookies_toggle" && act.Label == "Turn off" && act.Payload["enabled"] == "false" {
-			gotTurnOff = true
-		}
+	if len(cookiesOnSc.HeaderActions) != 0 {
+		t.Fatalf("expected no HeaderActions (no Turn off) on /cookies on-state, got %+v", cookiesOnSc.HeaderActions)
 	}
-	if !gotTurnOff {
-		t.Fatalf("expected Turn off in HeaderActions when cookies is on, got %+v", cookiesOnSc.HeaderActions)
-	}
-	for _, sec := range cookiesSc.Sections {
-		if sec.ID == "cookies-mode" && sec.Form != nil {
-			for _, f := range sec.Form.Fields {
-				if f.Name == "enabled" {
-					t.Fatalf("duplicate enabled toggle must be removed from cookies-mode-form")
-				}
-			}
-		}
+	if len(cookiesOnSc.Sections) < 3 || cookiesOnSc.Sections[0].ID != "cookies-machines" || cookiesOnSc.Sections[1].ID != "cookies-policy" || cookiesOnSc.Sections[2].ID != "cookies-domains" {
+		t.Fatalf("expected Machines -> Policy -> Domains section order on /cookies, got %+v", cookiesOnSc.Sections)
 	}
 
 	artSc, err := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: snap, NowUnix: 1700000000}, "/artifacts", "")
@@ -556,13 +556,16 @@ func TestT187aAuditFixes(t *testing.T) {
 		t.Fatalf("expected create_instruction form on /instructions/new, got err=%v", err)
 	}
 
-	// 8. Memory: deduplicated counts + primary New note action + /memory/new form.
+	// 8. Memory: Dreaming bar + deduplicated counts + PageLimit=15 + primary New note action + /memory/new form.
 	memSc, err := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: snap, NowUnix: 1700000000}, "/memory", "")
 	if err != nil {
 		t.Fatalf("BuildHubScreen(/memory): %v", err)
 	}
-	if memSc.Tabs[0].Count != 0 || memSc.Sections[0].Count != 0 {
-		t.Fatalf("memory counts not deduplicated: tab=%d section=%d", memSc.Tabs[0].Count, memSc.Sections[0].Count)
+	if len(memSc.Sections) < 2 || memSc.Sections[0].ID != "dreaming" || memSc.Sections[1].ID != "memory-list" {
+		t.Fatalf("expected dreaming then memory-list sections, got %+v", memSc.Sections)
+	}
+	if memSc.Tabs[0].Count != 0 || memSc.Sections[1].Count != 0 || memSc.Sections[1].PageLimit != 15 {
+		t.Fatalf("memory counts/pageLimit mismatch: tab=%d section=%d pageLimit=%d", memSc.Tabs[0].Count, memSc.Sections[1].Count, memSc.Sections[1].PageLimit)
 	}
 	if len(memSc.HeaderActions) == 0 || memSc.HeaderActions[0].Route != "/memory/new" {
 		t.Fatalf("expected New note header action, got %+v", memSc.HeaderActions)
@@ -570,5 +573,296 @@ func TestT187aAuditFixes(t *testing.T) {
 	memNewSc, err := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: snap, NowUnix: 1700000000}, "/memory/new", "")
 	if err != nil || memNewSc.Sections[0].Form == nil || memNewSc.Sections[0].Form.Action.ID != "create_memory" {
 		t.Fatalf("expected create_memory form on /memory/new, got err=%v", err)
+	}
+}
+
+func TestT190aWebHubParity(t *testing.T) {
+	root := t.TempDir()
+	knowledge := filepath.Join(root, "Knowledge")
+	repo, err := git.InitStarter(knowledge)
+	if err != nil {
+		t.Fatalf("InitStarter: %v", err)
+	}
+	if closeErr := repo.Close(); closeErr != nil {
+		t.Fatalf("close repo: %v", closeErr)
+	}
+	stateDir := filepath.Join(root, "state")
+	wr, err := hubapi.OpenWriter("https://hub.example.test", stateDir, 30*time.Minute)
+	if err != nil {
+		t.Fatalf("OpenWriter: %v", err)
+	}
+	st := hubapi.NewState(store.Sources{Home: root, Knowledge: knowledge}, "test-hub", []string{"workstation"}, wr)
+	t.Cleanup(st.Close)
+
+	// Enable cookies and seed vault + seen + rules so CountSyncedDomains != len(Rules).
+	ch, err := hubapi.OpenCookieHub(stateDir, "https://hub.example.test", st.UIEvents)
+	if err != nil {
+		t.Fatalf("OpenCookieHub: %v", err)
+	}
+	st.Cookies = ch
+	if onErr := ch.On(); onErr != nil {
+		t.Fatalf("ch.On: %v", onErr)
+	}
+	if keepErr := ch.Keep("github.com", nil); keepErr != nil {
+		t.Fatalf("ch.Keep: %v", keepErr)
+	}
+	if keepErr2 := ch.Keep("linear.app", nil); keepErr2 != nil {
+		t.Fatalf("ch.Keep linear.app: %v", keepErr2)
+	}
+	if revErr := ch.Revoke("bank.example.com", nil); revErr != nil {
+		t.Fatalf("ch.Revoke: %v", revErr)
+	}
+	settings := wr.Settings()
+	settings.Cookies = true
+	if saveErr := wr.SaveSettings(settings); saveErr != nil {
+		t.Fatalf("SaveSettings: %v", saveErr)
+	}
+
+	// Board report with 0 quick choices + workflow wait + running workstream + done item.
+	wfRun := "run-42"
+	wfWait := "deploy-approval"
+	branch := "feat/parity"
+	prURL := "https://github.com/n0mahd/mixtape/pull/300"
+	if _, upErr := st.Board.UpsertReport(board.MachineReport{
+		SchemaVersion:        board.SchemaVersion,
+		MachineID:            "mach-1",
+		MachineName:          "workstation",
+		CollectedAt:          1700000000,
+		RemoteActionsEnabled: true,
+		Projects:             []board.Project{{ProjectID: "p1", Title: "Mixtape"}},
+		Threads: []board.Thread{{
+			ThreadID:     "thr-1",
+			ProjectID:    "p1",
+			Title:        "Build **parity**",
+			Status:       board.ThreadActive,
+			Branch:       &branch,
+			PullRequests: []board.PR{{Number: 300, URL: prURL}},
+		}},
+		WaitingOnYou: []board.NeedItem{{
+			ID:               "need-wf",
+			MachineID:        "mach-1",
+			MachineName:      "workstation",
+			ProjectTitle:     "Mixtape",
+			ThreadID:         "thr-1",
+			Headline:         "Approve **deploy** now",
+			ContextSnippet:   "Waiting for approval",
+			Kind:             board.BlockerWorkflowWait,
+			WorkflowRunID:    &wfRun,
+			WorkflowWaitName: &wfWait,
+			UpdatedAt:        "2026-12-26T01:00:00Z",
+		}},
+	}); upErr != nil {
+		t.Fatalf("UpsertReport: %v", upErr)
+	}
+
+	// Build catalog with flagged skill (1 dismissed, 1 active), nested memory note, remote MCP with unset secret.
+	cat := sampleCatalog()
+	cat.Skills = append(cat.Skills,
+		catalog.Skill{
+			Name:  kernel.Slug("flagged-active"),
+			Home:  catalog.PrivateHome(),
+			Flags: []scan.Flag{{Label: "Shell command", Reason: "runs curl"}},
+		},
+		catalog.Skill{
+			Name:  kernel.Slug("flagged-dismissed"),
+			Home:  catalog.PrivateHome(),
+			Flags: []scan.Flag{{Label: "Shell command", Reason: "acknowledged"}},
+		},
+	)
+	cat.Memory = append(cat.Memory, catalog.MemoryPage{
+		Name: "devbox",
+		File: "memory/hosts/devbox.md",
+		Host: "devbox",
+		Body: kernel.NewUntrusted(kernel.Markdown("# Devbox\n")),
+	})
+	unsetKey := "missing_api_key"
+	cat.MCPGateway = append(cat.MCPGateway, catalog.GatewayServer{
+		Name: kernel.Slug("search"),
+		Kind: catalog.GatewayRemote{
+			URL: "https://mcp.example.test/mcp",
+			Key: &unsetKey,
+		},
+	})
+	dismissedKey := (hubapi.AckTarget{
+		Kind:      hubapi.AckKindSkill,
+		SkillHome: catalog.PrivateHome(),
+		Name:      kernel.Slug("flagged-dismissed"),
+	}).Key()
+	snap := &hubapi.Snapshot{
+		Catalog: cat,
+		Outside: store.Outside{
+			Skills: []store.OutsideSkill{{Name: "local-sk", Path: "/tmp/local-sk"}},
+		},
+		DismissedFlags: map[string]struct{}{dismissedKey: {}},
+	}
+
+	signedIn := coreui.AuthState{SignedIn: true, SyncState: coreui.SyncSynced, SyncLabel: "Synced"}
+
+	// 1. Home screen parity.
+	homeSc, err := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: snap, Auth: &signedIn, NowUnix: 1700000000}, "/", "")
+	if err != nil {
+		t.Fatalf("BuildHubScreen(/): %v", err)
+	}
+	if !homeSc.HideMasthead {
+		t.Fatalf("Home must set HideMasthead=true")
+	}
+	if len(homeSc.Banners) == 0 || homeSc.Banners[0].Tone != coreui.ToneWarn || homeSc.Banners[0].Title != "1 item needs you" {
+		t.Fatalf("expected top amber Work Board banner, got %+v", homeSc.Banners)
+	}
+	if strings.Contains(homeSc.Banners[0].Body, "**") || !strings.Contains(homeSc.Banners[0].Body, "Approve deploy now · Mixtape · workstation") {
+		t.Fatalf("expected stripped headline + context in banner body, got %q", homeSc.Banners[0].Body)
+	}
+	if homeSc.AgentTip == nil || homeSc.AgentTip.DismissKey != "mixtape.homeAgentTipDismissed" {
+		t.Fatalf("expected AgentTip on Home when signed in with To review items, got %+v", homeSc.AgentTip)
+	}
+	// Verify tile order & subtitles (no Routines tile, no Attention).
+	var libSec *coreui.Section
+	var revSec *coreui.Section
+	for i := range homeSc.Sections {
+		if homeSc.Sections[i].ID == "library" {
+			libSec = &homeSc.Sections[i]
+		}
+		if homeSc.Sections[i].ID == "to-review" {
+			revSec = &homeSc.Sections[i]
+		}
+	}
+	if libSec == nil {
+		t.Fatalf("missing library section on Home")
+	}
+	wantTitles := []string{"Skills", "Instructions", "Memory", "Hooks", "MCP", "Agents", "Cookies"}
+	if len(libSec.Tiles) != len(wantTitles) {
+		t.Fatalf("Home tiles len = %d, want %d (%+v)", len(libSec.Tiles), len(wantTitles), libSec.Tiles)
+	}
+	for i, wt := range wantTitles {
+		if libSec.Tiles[i].Title != wt {
+			t.Fatalf("tile[%d] = %q, want %q", i, libSec.Tiles[i].Title, wt)
+		}
+		if libSec.Tiles[i].Attention != 0 {
+			t.Fatalf("tile %q must not set Attention (got %d)", wt, libSec.Tiles[i].Attention)
+		}
+	}
+	if libSec.Tiles[0].Subtitle != "Reusable agent playbooks" {
+		t.Fatalf("Skills subtitle = %q", libSec.Tiles[0].Subtitle)
+	}
+	if libSec.Tiles[6].Count != 2 {
+		t.Fatalf("Cookies tile count = %d, want 2 (github.com + linear.app kept; revoked bank.example.com excluded)", libSec.Tiles[6].Count)
+	}
+	// Verify To review includes active flag & outside summary, excludes dismissed flag.
+	if revSec == nil || revSec.Count != 2 {
+		t.Fatalf("expected 2 To review rows (1 active flag + 1 outside skills summary), got %+v", revSec)
+	}
+
+	// 2. Board screen parity (0 quick choices still has MachineID + workflow fields + options).
+	boardSc, err := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: snap, Auth: &signedIn, NowUnix: 1700000000}, "/board", "")
+	if err != nil {
+		t.Fatalf("BuildHubScreen(/board): %v", err)
+	}
+	if boardSc.Board == nil || boardSc.Board.Reader == nil {
+		t.Fatalf("expected BoardReader")
+	}
+	r := boardSc.Board.Reader
+	if r.MachineID != "mach-1" || r.Branch != branch || r.PRURL != prURL || r.WorkflowRunID != wfRun || r.WaitName != wfWait || !r.RemoteActionsEnabled {
+		t.Fatalf("BoardReader parity fields mismatch: %+v", r)
+	}
+	if len(boardSc.Board.ProjectOptions) < 2 || len(boardSc.Board.MachineOptions) < 2 || len(boardSc.Board.Machines) != 1 {
+		t.Fatalf("expected ProjectOptions, MachineOptions, Machines on BoardScreen: %+v", boardSc.Board)
+	}
+
+	// 3. Nested memory route resolution.
+	nestedMem, err := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: snap, Auth: &signedIn, NowUnix: 1700000000}, "/memory/hosts/devbox", "")
+	if err != nil {
+		t.Fatalf("BuildHubScreen(/memory/hosts/devbox): %v", err)
+	}
+	if nestedMem.Title != "devbox" {
+		t.Fatalf("nested memory title = %q, want devbox", nestedMem.Title)
+	}
+
+	// 4. Routines directly routable with BackRoute=/settings.
+	routSc, err := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: snap, Auth: &signedIn, NowUnix: 1700000000}, "/routines", "")
+	if err != nil {
+		t.Fatalf("BuildHubScreen(/routines): %v", err)
+	}
+	if routSc.BackRoute != "/settings" {
+		t.Fatalf("/routines BackRoute = %q, want /settings", routSc.BackRoute)
+	}
+
+	// 5. MCP section ordering (Secrets FIRST with unset key warning -> In Mixtape SECOND) + activity filter.
+	mcpSc, err := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: snap, Auth: &signedIn, NowUnix: 1700000000}, "/mcp", "")
+	if err != nil {
+		t.Fatalf("BuildHubScreen(/mcp): %v", err)
+	}
+	if len(mcpSc.Sections) < 2 || mcpSc.Sections[0].ID != "mcp-secrets" || mcpSc.Sections[1].ID != "mcp-servers" {
+		t.Fatalf("expected Secrets first then In Mixtape on /mcp, got %+v", mcpSc.Sections)
+	}
+	foundUnset := false
+	for _, row := range mcpSc.Sections[0].Rows {
+		if row.Title == unsetKey && row.StatusTone == coreui.ToneWarn && strings.Contains(row.Subtitle, "Used by search") {
+			foundUnset = true
+		}
+	}
+	if !foundUnset {
+		t.Fatalf("expected referenced-but-unset secret warning row for %s, got %+v", unsetKey, mcpSc.Sections[0].Rows)
+	}
+	dur := uint64(42)
+	vAllowed := gateway.VerdictAllowed
+	st.Gateway.Log.Record(gateway.LogEntry{
+		At:         1700000000,
+		Server:     "search",
+		Tool:       "query",
+		Machine:    "workstation",
+		Allowed:    true,
+		Verdict:    &vAllowed,
+		DurationMs: &dur,
+		CallRef:    "call_1234567890abcd",
+	})
+	actSc, err := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: snap, Auth: &signedIn, NowUnix: 1700000000}, "/mcp/activity", "verdict=allowed&q=search")
+	if err != nil {
+		t.Fatalf("BuildHubScreen(/mcp/activity): %v", err)
+	}
+	if len(actSc.FilterChips) < 5 || len(actSc.Sections[0].Rows) != 1 || !strings.Contains(actSc.Sections[0].Rows[0].Meta, "42 ms") {
+		t.Fatalf("unexpected /mcp/activity screen: %+v", actSc)
+	}
+
+	// 6. Nit #3: buildMemoryDetail / buildMemoryEdit preserve ?scope= on routes and mutation payloads.
+	cat.Memory = append(cat.Memory, catalog.MemoryPage{
+		Name:        "arch-notes",
+		Scope:       kernel.ProjectScope(kernel.Slug("demo-app")),
+		Description: "Project architecture",
+		File:        "memory/arch-notes.md",
+		Body:        kernel.NewUntrusted(kernel.Markdown("# Arch\n")),
+	})
+	memDet, err := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: snap, Auth: &signedIn, NowUnix: 1700000000}, "/memory/arch-notes", "scope=demo-app")
+	if err != nil {
+		t.Fatalf("BuildHubScreen(/memory/arch-notes?scope=demo-app): %v", err)
+	}
+	if memDet.BackRoute != "/memory?scope=demo-app" {
+		t.Fatalf("memory detail BackRoute = %q, want /memory?scope=demo-app", memDet.BackRoute)
+	}
+	if len(memDet.HeaderActions) < 3 {
+		t.Fatalf("expected 3 header actions on project memory detail, got %+v", memDet.HeaderActions)
+	}
+	if memDet.HeaderActions[0].Route != "/memory/arch-notes/edit?scope=demo-app" {
+		t.Fatalf("edit route = %q, want /memory/arch-notes/edit?scope=demo-app", memDet.HeaderActions[0].Route)
+	}
+	if memDet.HeaderActions[1].Payload["scope"] != "demo-app" || memDet.HeaderActions[2].Payload["scope"] != "demo-app" {
+		t.Fatalf("expected scope=demo-app in duplicate/delete payloads, got dup=%+v del=%+v", memDet.HeaderActions[1].Payload, memDet.HeaderActions[2].Payload)
+	}
+
+	memEdit, err := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: snap, Auth: &signedIn, NowUnix: 1700000000}, "/memory/arch-notes/edit", "scope=demo-app")
+	if err != nil {
+		t.Fatalf("BuildHubScreen(/memory/arch-notes/edit?scope=demo-app): %v", err)
+	}
+	if memEdit.BackRoute != "/memory/arch-notes?scope=demo-app" {
+		t.Fatalf("memory edit BackRoute = %q, want /memory/arch-notes?scope=demo-app", memEdit.BackRoute)
+	}
+	if len(memEdit.Sections) == 0 || memEdit.Sections[0].Form == nil {
+		t.Fatalf("expected memory edit form")
+	}
+	form := memEdit.Sections[0].Form
+	if form.Action.Payload["scope"] != "demo-app" {
+		t.Fatalf("expected scope=demo-app in save_memory Action.Payload, got %+v", form.Action.Payload)
+	}
+	if len(form.SecondaryActions) == 0 || form.SecondaryActions[0].Payload["scope"] != "demo-app" {
+		t.Fatalf("expected scope=demo-app in edit delete_memory payload, got %+v", form.SecondaryActions)
 	}
 }

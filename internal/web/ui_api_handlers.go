@@ -7,7 +7,10 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -22,9 +25,12 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/cookies"
 	"github.com/n0mahd/mixtape/internal/core/dream"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
+	"github.com/n0mahd/mixtape/internal/core/secret"
 	coreui "github.com/n0mahd/mixtape/internal/core/ui"
 	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
+	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/hubapi"
+	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/ui"
 	"github.com/n0mahd/mixtape/internal/webauth"
@@ -90,7 +96,7 @@ func (s *Server) handleAPICSRF(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleAPIScreen serves GET /api/ui/screen?path=/...&q=...&tab=...&thread=...
+// handleAPIScreen serves GET /api/ui/screen?path=/...&q=...&tab=...&thread=...&show=...&project=...&machine=...&scope=...&host=...
 func (s *Server) handleAPIScreen(w http.ResponseWriter, r *http.Request) {
 	sessKey, sess, ok := s.requireUISession(w, r)
 	if !ok {
@@ -107,13 +113,20 @@ func (s *Server) handleAPIScreen(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	fwdQ := url.Values{}
+	for k, vals := range q {
+		if k == "path" {
+			continue
+		}
+		fwdQ[k] = append([]string(nil), vals...)
+	}
 	screen, err := ui.BuildHubScreen(ui.HubSource{
 		State:      s.state,
 		SessionKey: sessKey,
 		Tab:        strings.TrimSpace(q.Get("tab")),
 		ThreadID:   strings.TrimSpace(q.Get("thread")),
 		NowUnix:    nowUnixSigned(),
-	}, rawPath, strings.TrimSpace(q.Get("q")))
+	}, rawPath, fwdQ.Encode())
 	if err != nil {
 		status := http.StatusInternalServerError
 		if errors.Is(err, ui.ErrInvalidRoute) {
@@ -431,40 +444,114 @@ func parseHex4(b []byte) (rune, bool) {
 	return v, true
 }
 
+func payloadHas(m map[string]json.RawMessage, key string) bool {
+	if m == nil {
+		return false
+	}
+	_, ok := m[key]
+	return ok
+}
+
+func payloadStringSlice(m map[string]json.RawMessage, key string) []string {
+	raw, ok := m[key]
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	var arr []string
+	if err := json.Unmarshal(raw, &arr); err == nil {
+		var out []string
+		for _, s := range arr {
+			if t := strings.TrimSpace(s); t != "" {
+				out = append(out, t)
+			}
+		}
+		return out
+	}
+	s := payloadString(m, key)
+	if strings.TrimSpace(s) == "" {
+		return nil
+	}
+	var out []string
+	for _, part := range strings.FieldsFunc(s, func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r'
+	}) {
+		if t := strings.TrimSpace(part); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 func (s *Server) handleUIBoardAction(w http.ResponseWriter, sessKey string, req uiActionRequest) {
 	if s.state.Board == nil {
 		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Work Board is unavailable."})
 		return
 	}
 	machineID := strings.TrimSpace(payloadString(req.Payload, "machine_id"))
-	threadID := strings.TrimSpace(payloadString(req.Payload, "thread_id"))
-	if threadID == "" {
-		threadID = strings.TrimSpace(req.Target)
+	if machineID == "" {
+		machineID = strings.TrimSpace(payloadString(req.Payload, "machine"))
 	}
-	message := strings.TrimSpace(payloadString(req.Payload, "message"))
-	now := nowUnix()
-	actionReq := board.ActionRequest{
-		ID:              "ui-" + webauth.Token()[:16],
-		TargetMachineID: machineID,
-		Action: board.Action{
-			Value: board.ActionReplyThread{
-				ThreadID: threadID,
-				Message:  message,
-			},
-		},
-		CreatedAt: now,
-		ExpiresAt: now + 300,
+	actionType := strings.TrimSpace(payloadString(req.Payload, "action_type"))
+	var act board.Action
+	switch actionType {
+	case "signal_workflow":
+		runID := strings.TrimSpace(payloadString(req.Payload, "run_id"))
+		if runID == "" {
+			runID = strings.TrimSpace(req.Target)
+		}
+		valJSON := strings.TrimSpace(payloadString(req.Payload, "value_json"))
+		if valJSON == "" {
+			msg := strings.TrimSpace(payloadString(req.Payload, "message"))
+			valJSON = fmt.Sprintf("%q", msg)
+		}
+		act.Value = board.ActionSignalWorkflow{
+			RunID:     runID,
+			WaitName:  strings.TrimSpace(payloadString(req.Payload, "wait_name")),
+			ValueJSON: valJSON,
+		}
+	case "resume_workflow":
+		runID := strings.TrimSpace(payloadString(req.Payload, "run_id"))
+		if runID == "" {
+			runID = strings.TrimSpace(req.Target)
+		}
+		act.Value = board.ActionResumeWorkflow{
+			RunID: runID,
+		}
+	case "withdraw_workflow":
+		runID := strings.TrimSpace(payloadString(req.Payload, "run_id"))
+		if runID == "" {
+			runID = strings.TrimSpace(req.Target)
+		}
+		var reason *string
+		if rStr := strings.TrimSpace(payloadString(req.Payload, "reason")); rStr != "" {
+			reason = &rStr
+		}
+		act.Value = board.ActionWithdrawWorkflow{
+			RunID:    runID,
+			WaitName: strings.TrimSpace(payloadString(req.Payload, "wait_name")),
+			Reason:   reason,
+		}
+	default:
+		threadID := strings.TrimSpace(payloadString(req.Payload, "thread_id"))
+		if threadID == "" {
+			threadID = strings.TrimSpace(req.Target)
+		}
+		act.Value = board.ActionReplyThread{
+			ThreadID: threadID,
+			Message:  strings.TrimSpace(payloadString(req.Payload, "message")),
+		}
 	}
-	if err := s.state.Board.EnqueueAction(actionReq); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	resp, status, err := hubapi.EnqueueBoardAction(s.state, machineID, act)
+	if err != nil {
+		s.writeUINoStoreJSON(w, status, map[string]string{"error": err.Error()})
 		return
 	}
-	s.state.UIEvents.Bump()
+	s.state.UIEvents.BumpTopic(webauth.UITopicBoard)
 	s.writeUINoStoreJSON(w, http.StatusOK, uiActionResponse{
 		OK:      true,
 		Message: "Sent to board.",
 		Auth:    ui.BuildAuthState(s.state, sessKey, nowUnixSigned()),
-		Data:    map[string]any{"action_id": actionReq.ID},
+		Data:    map[string]any{"action_id": resp.ID},
 	})
 }
 
@@ -484,10 +571,16 @@ func (s *Server) dispatchUnlockedUIAction(w http.ResponseWriter, r *http.Request
 		s.uiCreateMemory(w, r, sessKey, req)
 	case "save_memory":
 		s.uiSaveMemory(w, r, sessKey, req)
+	case "delete_memory":
+		s.uiDeleteMemory(w, r, sessKey, req)
+	case "duplicate_memory":
+		s.uiDuplicateMemory(w, r, sessKey, req)
 	case "save_hook":
 		s.uiSaveHook(w, r, sessKey, req)
 	case "toggle_hook":
 		s.uiToggleHook(w, r, sessKey, req)
+	case "delete_hook":
+		s.uiDeleteHook(w, r, sessKey, req)
 	case "save_mcp":
 		s.uiSaveMCP(w, r, sessKey, req)
 	case "delete_mcp":
@@ -496,6 +589,12 @@ func (s *Server) dispatchUnlockedUIAction(w http.ResponseWriter, r *http.Request
 		s.uiSetMCPSecret(w, sessKey, req)
 	case "drop_mcp_secret":
 		s.uiDropMCPSecret(w, sessKey, req)
+	case "mcp_probe":
+		s.uiMCPProbe(w, r, sessKey, req)
+	case "mcp_oauth_start":
+		s.uiMCPOAuthStart(w, r, sessKey, req)
+	case "mcp_approve":
+		s.uiMCPApprove(w, sessKey, req)
 	case "proposal_approve":
 		s.uiDecideProposal(w, r, sessKey, req, catalog.ProposalApproved)
 	case "proposal_reject":
@@ -504,8 +603,12 @@ func (s *Server) dispatchUnlockedUIAction(w http.ResponseWriter, r *http.Request
 		s.uiCookiesToggle(w, sessKey, req)
 	case "cookies_mode":
 		s.uiCookiesMode(w, sessKey, req)
+	case "cookies_machine_role":
+		s.uiCookiesMachineRole(w, sessKey, req)
 	case "cookies_site_add":
 		s.uiCookiesSiteAdd(w, sessKey, req)
+	case "cookies_site_revoke":
+		s.uiCookiesSiteRevoke(w, sessKey, req)
 	case "cookies_site_remove":
 		s.uiCookiesSiteRemove(w, sessKey, req)
 	case "cookies_revoke_all":
@@ -894,12 +997,40 @@ func (s *Server) uiCreateMemory(w http.ResponseWriter, r *http.Request, sessKey 
 	s.uiOK(w, sessKey, "Memory note created.", "/memory/"+string(slug), nil)
 }
 
+func (s *Server) resolveStoreMemoryRelPath(name string) (string, string, bool) {
+	if strings.Contains(name, "..") || strings.Contains(name, "/") || strings.Contains(name, "\\") || name == "" {
+		return "", "", false
+	}
+	if cat, err := s.state.Catalog(); err == nil && cat != nil {
+		for _, n := range cat.Memory {
+			if n.Name != name || n.File == "" || !n.InStore() {
+				continue
+			}
+			rel := filepath.ToSlash(filepath.Clean(n.File))
+			if strings.HasPrefix(rel, "memory/") && !strings.HasPrefix(rel, "..") {
+				return rel, filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel)), true
+			}
+		}
+	}
+	rel := "memory/" + name + ".md"
+	full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel))
+	if _, err := os.Lstat(full); err == nil { // #nosec G703 -- name validated under Knowledge/memory
+		return rel, full, true
+	}
+	return "", "", false
+}
+
 func (s *Server) uiSaveMemory(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
 	name := strings.TrimSpace(payloadString(req.Payload, "name"))
 	if name == "" {
 		name = strings.TrimSpace(req.Target)
 	}
-	if name == "" || strings.ContainsAny(name, "/\\") || name == ".." {
+	scopeParam := strings.TrimSpace(payloadString(req.Payload, "scope"))
+	if strings.HasPrefix(name, "agent:") || strings.HasPrefix(scopeParam, "agent:") {
+		s.writeUINoStoreJSON(w, http.StatusForbidden, map[string]string{"error": "Agent workspace memory notes are read-only."})
+		return
+	}
+	if name == "" || strings.Contains(name, "..") || strings.Contains(name, "/") || strings.Contains(name, "\\") {
 		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid memory note name."})
 		return
 	}
@@ -908,73 +1039,312 @@ func (s *Server) uiSaveMemory(w http.ResponseWriter, r *http.Request, sessKey st
 		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
 	}
-	loc, ok := store.LocateEdit(s.state.Sources, catalog.EditMemory{Name: name, File: "memory/" + name + ".md"})
+	rel, _, ok := s.resolveStoreMemoryRelPath(name)
 	if !ok {
 		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Memory note not found."})
 		return
 	}
 	_, err := hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-		Kind:    loc.Kind,
-		Root:    loc.Root,
-		Paths:   []string{loc.Rel},
+		Kind:    catalog.RepoKnowledge{},
+		Root:    s.state.Sources.Knowledge,
+		Paths:   []string{rel},
 		Message: "Update memory " + name,
 	}}, func() error {
-		return store.WriteFile(loc.Root, loc.Rel, []byte(body))
+		return store.WriteFile(s.state.Sources.Knowledge, rel, []byte(body))
 	})
 	if err != nil {
 		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
 	}
 	hubapi.NudgeSync(s.state)
-	s.uiOK(w, sessKey, "Memory note saved.", "/memory/"+name, nil)
+	redirect := "/memory/" + url.PathEscape(name)
+	if scopeParam != "" && scopeParam != "global" {
+		redirect += "?scope=" + url.QueryEscape(scopeParam)
+	}
+	s.uiOK(w, sessKey, "Memory note saved.", redirect, nil)
+}
+
+func (s *Server) uiDeleteMemory(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
+	name := strings.TrimSpace(payloadString(req.Payload, "name"))
+	if name == "" {
+		name = strings.TrimSpace(req.Target)
+	}
+	scopeParam := strings.TrimSpace(payloadString(req.Payload, "scope"))
+	if strings.HasPrefix(name, "agent:") || strings.HasPrefix(scopeParam, "agent:") {
+		s.writeUINoStoreJSON(w, http.StatusForbidden, map[string]string{"error": "Agent workspace memory notes are read-only."})
+		return
+	}
+	rel, _, ok := s.resolveStoreMemoryRelPath(name)
+	if !ok {
+		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Memory note not found."})
+		return
+	}
+	_, err := hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
+		Kind:    catalog.RepoKnowledge{},
+		Root:    s.state.Sources.Knowledge,
+		Paths:   []string{rel},
+		Message: "Delete memory " + name,
+	}}, func() error {
+		return store.RemoveFile(s.state.Sources.Knowledge, rel)
+	})
+	if err != nil {
+		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	hubapi.NudgeSync(s.state)
+	redirect := "/memory"
+	if scopeParam != "" && scopeParam != "global" {
+		redirect += "?scope=" + url.QueryEscape(scopeParam)
+	}
+	s.uiOK(w, sessKey, "Memory note deleted.", redirect, nil)
+}
+
+func (s *Server) uiDuplicateMemory(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
+	name := strings.TrimSpace(payloadString(req.Payload, "name"))
+	if name == "" {
+		name = strings.TrimSpace(req.Target)
+	}
+	scopeParam := strings.TrimSpace(payloadString(req.Payload, "scope"))
+	if strings.HasPrefix(name, "agent:") || strings.HasPrefix(scopeParam, "agent:") {
+		s.writeUINoStoreJSON(w, http.StatusForbidden, map[string]string{"error": "Agent workspace memory notes are read-only."})
+		return
+	}
+	rel, src, ok := s.resolveStoreMemoryRelPath(name)
+	if !ok {
+		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Memory note not found."})
+		return
+	}
+	raw, err := safefs.ReadBoundedRegular(src, 1024*1024)
+	if err != nil {
+		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Memory note not found."})
+		return
+	}
+	dstName := strings.TrimSpace(payloadString(req.Payload, "new_name"))
+	if dstName == "" {
+		dstName = name + "-copy"
+	}
+	dstSlug, sErr := kernel.NewSlug(dstName)
+	if sErr != nil {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Memory note name must be a lowercase slug."})
+		return
+	}
+	dstName = dstSlug.String()
+	dstDir := filepath.ToSlash(filepath.Dir(filepath.FromSlash(rel)))
+	dstRel := filepath.ToSlash(filepath.Clean(dstDir + "/" + dstName + ".md"))
+	if !strings.HasPrefix(dstRel, "memory/") {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid memory note path."})
+		return
+	}
+	dstFull := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(dstRel))
+	if _, statErr := os.Lstat(dstFull); statErr == nil { // #nosec G703 -- dstName validated as slug under Knowledge/memory
+		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": "A memory note with that name already exists."})
+		return
+	}
+	body := string(raw)
+	if strings.HasPrefix(body, "---\n") {
+		if endIdx := strings.Index(body[4:], "\n---"); endIdx >= 0 {
+			fm := body[4 : 4+endIdx]
+			rest := body[4+endIdx:]
+			lines := strings.Split(fm, "\n")
+			for i, l := range lines {
+				if strings.HasPrefix(strings.TrimSpace(l), "name:") {
+					lines[i] = "name: " + dstName
+					break
+				}
+			}
+			body = "---\n" + strings.Join(lines, "\n") + rest
+		}
+	}
+	if secErr := hubapi.NoSecret(dstRel, body); secErr != nil {
+		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
+		return
+	}
+	_, err = hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
+		Kind:    catalog.RepoKnowledge{},
+		Root:    s.state.Sources.Knowledge,
+		Paths:   []string{dstRel},
+		Message: fmt.Sprintf("Duplicate memory %s as %s", name, dstName),
+	}}, func() error {
+		return store.WriteFile(s.state.Sources.Knowledge, dstRel, []byte(body))
+	})
+	if err != nil {
+		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return
+	}
+	hubapi.NudgeSync(s.state)
+	redirect := "/memory/" + url.PathEscape(dstName)
+	if scopeParam != "" && scopeParam != "global" {
+		redirect += "?scope=" + url.QueryEscape(scopeParam)
+	}
+	s.uiOK(w, sessKey, "Memory note duplicated.", redirect, map[string]any{"name": dstName})
 }
 
 func (s *Server) uiSaveHook(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
+	scope := strings.TrimSpace(payloadString(req.Payload, "scope"))
 	nameRaw := strings.TrimSpace(payloadString(req.Payload, "name"))
-	if nameRaw == "" && strings.Contains(req.Target, "/") {
+	if strings.Contains(req.Target, "/") {
 		parts := strings.SplitN(req.Target, "/", 2)
-		nameRaw = parts[1]
+		if scope == "" {
+			scope = strings.TrimSpace(parts[0])
+		}
+		if nameRaw == "" {
+			nameRaw = strings.TrimSpace(parts[1])
+		}
+	} else if scope == "" && strings.TrimSpace(req.Target) != "" {
+		scope = strings.TrimSpace(req.Target)
+	}
+	if scope == "" {
+		scope = "global"
 	}
 	slug, err := kernel.NewSlug(nameRaw)
 	if err != nil {
 		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid hook name."})
 		return
 	}
-	evRaw := strings.TrimSpace(payloadString(req.Payload, "event"))
-	if evRaw == "" {
-		evRaw = catalog.HookPreToolUse.ID()
-	}
-	ev, err := catalog.ParseHookEvent(evRaw)
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	repoKind, repoRoot, hooksDir, scopeErrMsg := s.resolveHookRepoScope(scope)
+	if scopeErrMsg != "" {
+		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": scopeErrMsg})
 		return
 	}
+
+	// Preserve existing hook manifest fields when editing if not explicitly overridden.
+	var existing *store.LoadedHook
+	if loaded, rErr := store.ReadHookIn(repoRoot, hooksDir, slug); rErr == nil {
+		existing = &loaded
+	}
+
+	var fields store.HookFields
+	if existing != nil {
+		fields = store.HookFieldsOf(existing.Manifest)
+	} else {
+		fields = store.HookFields{
+			Mode:    catalog.HookModeStandard,
+			Event:   catalog.HookPreToolUse,
+			Run:     store.HookScriptName,
+			Enabled: true,
+		}
+	}
+
+	if payloadHas(req.Payload, "description") {
+		fields.Description = strings.TrimSpace(payloadString(req.Payload, "description"))
+	}
+	if payloadHas(req.Payload, "hook_mode") || payloadHas(req.Payload, "mode") {
+		rawHM := strings.TrimSpace(payloadString(req.Payload, "hook_mode"))
+		if rawHM == "" {
+			rawHM = strings.TrimSpace(payloadString(req.Payload, "mode"))
+		}
+		if rawHM != "" {
+			parsedHM, hmErr := catalog.ParseHookMode(rawHM)
+			if hmErr != nil {
+				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Pick standard or custom hook mode."})
+				return
+			}
+			fields.Mode = parsedHM
+		}
+	}
+	if fields.Mode == catalog.HookModeCustom {
+		if payloadHas(req.Payload, "events") {
+			rawEvs := payloadStringSlice(req.Payload, "events")
+			seenEv := map[catalog.HookEvent]struct{}{}
+			customEvs := make([]catalog.HookEvent, 0, len(rawEvs))
+			for _, re := range rawEvs {
+				parsedEv, pErr := catalog.ParseHookEvent(re)
+				if pErr != nil {
+					s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": pErr.Error()})
+					return
+				}
+				if _, dup := seenEv[parsedEv]; !dup {
+					seenEv[parsedEv] = struct{}{}
+					customEvs = append(customEvs, parsedEv)
+				}
+			}
+			fields.Events = customEvs
+		}
+		fields.Replaces = nil
+	} else {
+		if payloadHas(req.Payload, "event") {
+			evRaw := strings.TrimSpace(payloadString(req.Payload, "event"))
+			if evRaw == "" {
+				evRaw = catalog.HookPreToolUse.ID()
+			}
+			ev, evErr := catalog.ParseHookEvent(evRaw)
+			if evErr != nil {
+				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": evErr.Error()})
+				return
+			}
+			fields.Event = ev
+		}
+	}
+	if payloadHas(req.Payload, "matcher") {
+		if m := strings.TrimSpace(payloadString(req.Payload, "matcher")); m != "" {
+			fields.Matcher = &m
+		} else {
+			fields.Matcher = nil
+		}
+	}
+	if payloadHas(req.Payload, "timeout") {
+		rawT := strings.TrimSpace(payloadString(req.Payload, "timeout"))
+		if rawT == "" {
+			fields.Timeout = nil
+		} else {
+			n, tErr := strconv.ParseUint(rawT, 10, 32)
+			if tErr != nil || n == 0 || n > uint64(store.MaxHookTimeout) {
+				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("Timeout must be between 1 and %d seconds.", store.MaxHookTimeout)})
+				return
+			}
+			v := uint32(n)
+			fields.Timeout = &v
+		}
+	}
+	if payloadHas(req.Payload, "harnesses") {
+		rawH := payloadStringSlice(req.Payload, "harnesses")
+		seenH := map[kernel.HarnessKind]struct{}{}
+		chosen := make([]kernel.HarnessKind, 0, len(rawH))
+		for _, h := range rawH {
+			hk, hErr := kernel.ParseHarnessKind(h)
+			if hErr != nil {
+				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("Unknown harness %q.", h)})
+				return
+			}
+			if _, dup := seenH[hk]; !dup {
+				seenH[hk] = struct{}{}
+				chosen = append(chosen, hk)
+			}
+		}
+		fields.Harnesses = chosen
+	}
+	if payloadHas(req.Payload, "run") && existing == nil {
+		runFile := strings.TrimSpace(payloadString(req.Payload, "run"))
+		if runFile != "" {
+			if runErr := store.CheckHookRun(runFile); runErr != nil {
+				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": runErr.Error()})
+				return
+			}
+			fields.Run = runFile
+		}
+	}
+	if fields.Run == "" {
+		fields.Run = store.HookScriptName
+	}
+	if b, has := payloadBool(req.Payload, "enabled"); has {
+		fields.Enabled = b
+	}
+
+	folder := store.HookFolderRelIn(hooksDir, slug)
 	script := payloadString(req.Payload, "script")
+	if !payloadHas(req.Payload, "script") && existing != nil {
+		scriptFull := filepath.Join(repoRoot, filepath.FromSlash(folder), fields.Run)
+		if rawScript, sErr := safefs.ReadBoundedRegular(scriptFull, store.MaxHookBytes); sErr == nil {
+			script = string(rawScript)
+		}
+	}
+	script = strings.ReplaceAll(script, "\r\n", "\n")
 	if strings.TrimSpace(script) == "" {
 		script = "#!/bin/sh\n"
 	}
 	if chkErr := store.CheckHookScript(script); chkErr != nil {
 		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": chkErr.Error()})
 		return
-	}
-	if secErr := hubapi.NoSecret("run.sh", script); secErr != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
-		return
-	}
-	enabled := true
-	if b, has := payloadBool(req.Payload, "enabled"); has {
-		enabled = b
-	}
-	var matcherPtr *string
-	if m := strings.TrimSpace(payloadString(req.Payload, "matcher")); m != "" {
-		matcherPtr = &m
-	}
-	fields := store.HookFields{
-		Description: strings.TrimSpace(payloadString(req.Payload, "description")),
-		Event:       ev,
-		Matcher:     matcherPtr,
-		Run:         store.HookScriptName,
-		Enabled:     enabled,
 	}
 	manifestText, err := store.HookManifestText(fields)
 	if err != nil {
@@ -985,40 +1355,68 @@ func (s *Server) uiSaveHook(w http.ResponseWriter, r *http.Request, sessKey stri
 		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
 		return
 	}
-	folder := store.HookFolderRel(slug)
+	if secErr := hubapi.NoSecret(fields.Run, script); secErr != nil {
+		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
+		return
+	}
+	if secErr := hubapi.NoSecret("description", fields.Description); secErr != nil {
+		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
+		return
+	}
+	if fields.Matcher != nil {
+		if secErr := hubapi.NoSecret("matcher", *fields.Matcher); secErr != nil {
+			s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
+			return
+		}
+	}
+
 	manifestRel := folder + "/hook.toml"
-	scriptRel := folder + "/" + store.HookScriptName
+	scriptRel := folder + "/" + fields.Run
 	_, err = hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
+		Kind:    repoKind,
+		Root:    repoRoot,
 		Paths:   []string{manifestRel, scriptRel},
 		Message: "Save hook " + string(slug),
 	}}, func() error {
-		if wErr := store.WriteFile(s.state.Sources.Knowledge, manifestRel, []byte(manifestText)); wErr != nil {
+		if wErr := store.WriteFile(repoRoot, manifestRel, []byte(manifestText)); wErr != nil {
 			return wErr
 		}
-		return store.WriteFileMode(s.state.Sources.Knowledge, scriptRel, []byte(script), true)
+		return store.WriteFileMode(repoRoot, scriptRel, []byte(script), true)
 	})
 	if err != nil {
 		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
 	}
 	hubapi.NudgeSync(s.state)
-	s.uiOK(w, sessKey, "Hook saved.", "/hooks/global/"+string(slug), nil)
+	s.uiOK(w, sessKey, "Hook saved.", "/hooks/"+url.PathEscape(scope)+"/"+string(slug), nil)
 }
 
 func (s *Server) uiToggleHook(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
+	scope := strings.TrimSpace(payloadString(req.Payload, "scope"))
 	nameRaw := strings.TrimSpace(payloadString(req.Payload, "name"))
-	if nameRaw == "" && strings.Contains(req.Target, "/") {
+	if strings.Contains(req.Target, "/") {
 		parts := strings.SplitN(req.Target, "/", 2)
-		nameRaw = parts[1]
+		if scope == "" {
+			scope = strings.TrimSpace(parts[0])
+		}
+		if nameRaw == "" {
+			nameRaw = strings.TrimSpace(parts[1])
+		}
+	}
+	if scope == "" {
+		scope = "global"
 	}
 	slug, err := kernel.NewSlug(nameRaw)
 	if err != nil {
 		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid hook name."})
 		return
 	}
-	loaded, err := store.ReadHook(s.state.Sources.Knowledge, slug)
+	repoKind, repoRoot, hooksDir, scopeErrMsg := s.resolveHookRepoScope(scope)
+	if scopeErrMsg != "" {
+		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": scopeErrMsg})
+		return
+	}
+	loaded, err := store.ReadHookIn(repoRoot, hooksDir, slug)
 	if err != nil {
 		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Hook not found."})
 		return
@@ -1038,14 +1436,14 @@ func (s *Server) uiToggleHook(w http.ResponseWriter, r *http.Request, sessKey st
 		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
 		return
 	}
-	manifestRel := store.HookFolderRel(slug) + "/hook.toml"
+	manifestRel := store.HookFolderRelIn(hooksDir, slug) + "/hook.toml"
 	_, err = hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
+		Kind:    repoKind,
+		Root:    repoRoot,
 		Paths:   []string{manifestRel},
 		Message: "Toggle hook " + string(slug),
 	}}, func() error {
-		return store.WriteFile(s.state.Sources.Knowledge, manifestRel, []byte(manifestText))
+		return store.WriteFile(repoRoot, manifestRel, []byte(manifestText))
 	})
 	if err != nil {
 		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
@@ -1055,49 +1453,581 @@ func (s *Server) uiToggleHook(w http.ResponseWriter, r *http.Request, sessKey st
 	s.uiOK(w, sessKey, "Hook updated.", "/hooks", nil)
 }
 
-func (s *Server) uiSaveMCP(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
+func (s *Server) uiDeleteHook(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
+	scope := strings.TrimSpace(payloadString(req.Payload, "scope"))
 	nameRaw := strings.TrimSpace(payloadString(req.Payload, "name"))
-	if nameRaw == "" {
-		nameRaw = strings.TrimSpace(req.Target)
+	if strings.Contains(req.Target, "/") {
+		parts := strings.SplitN(req.Target, "/", 2)
+		if scope == "" {
+			scope = strings.TrimSpace(parts[0])
+		}
+		if nameRaw == "" {
+			nameRaw = strings.TrimSpace(parts[1])
+		}
 	}
-	kindRaw := strings.TrimSpace(payloadString(req.Payload, "kind"))
-	if kindRaw == "" {
-		kindRaw = "local"
-	}
-	var args []string
-	if rawArgs := strings.TrimSpace(payloadString(req.Payload, "args")); rawArgs != "" {
-		args = strings.Fields(rawArgs)
-	}
-	in := store.ServerInput{
-		Name:        nameRaw,
-		Kind:        catalog.MCPKind(kindRaw),
-		Command:     strings.TrimSpace(payloadString(req.Payload, "command")),
-		Args:        args,
-		URL:         strings.TrimSpace(payloadString(req.Payload, "url")),
-		Description: strings.TrimSpace(payloadString(req.Payload, "description")),
-	}
-	if err := store.CheckMCPServer(in); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	if scope != "" && scope != "global" {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Only global hooks can be deleted here."})
 		return
 	}
-	current, readErr := store.ReadMCPFile(s.state.Sources.Knowledge)
-	if readErr != nil {
-		current = ""
+	slug, err := kernel.NewSlug(nameRaw)
+	if err != nil {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid hook name."})
+		return
 	}
-	updated, err := store.UpsertMCPServer(current, in)
+	folderRel := store.HookFolderRel(slug)
+	_, err = hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
+		Kind:    catalog.RepoKnowledge{},
+		Root:    s.state.Sources.Knowledge,
+		Paths:   []string{folderRel},
+		Message: "Delete hook " + string(slug),
+	}}, func() error {
+		return store.RemoveTree(s.state.Sources.Knowledge, folderRel)
+	})
 	if err != nil {
 		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
 	}
-	if secErr := hubapi.NoSecret(catalog.MCPFile, updated); secErr != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
+	hubapi.NudgeSync(s.state)
+	s.uiOK(w, sessKey, "Hook deleted.", "/hooks", nil)
+}
+
+func serverInputFromExisting(parsed store.MCPList, name string) (store.ServerInput, bool) {
+	for _, srv := range parsed.Servers {
+		if srv.Name.String() != name {
+			continue
+		}
+		desc := ""
+		if srv.Description != nil {
+			desc = *srv.Description
+		}
+		envCopy := make(map[string]string, len(srv.Env))
+		for k, v := range srv.Env {
+			envCopy[k] = v
+		}
+		machines := make([]string, 0, len(srv.Machines))
+		for m := range srv.Machines {
+			machines = append(machines, m)
+		}
+		slices.Sort(machines)
+		return store.ServerInput{
+			Name:        name,
+			Kind:        catalog.MCPKindLocal,
+			Command:     srv.Command,
+			Args:        slices.Clone(srv.Args),
+			Env:         envCopy,
+			Requires:    slices.Clone(srv.Requires),
+			Machines:    machines,
+			Harnesses:   srv.Harnesses,
+			Description: desc,
+		}, true
+	}
+	for _, gs := range parsed.Gateway {
+		if gs.Name.String() != name {
+			continue
+		}
+		desc := ""
+		if gs.Description != nil {
+			desc = *gs.Description
+		}
+		tools := make([]string, 0, len(gs.Tools))
+		for t := range gs.Tools {
+			tools = append(tools, t)
+		}
+		slices.Sort(tools)
+		approveTools := make([]string, 0, len(gs.ApproveTools))
+		for t := range gs.ApproveTools {
+			approveTools = append(approveTools, t)
+		}
+		slices.Sort(approveTools)
+		machines := make([]string, 0, len(gs.Machines))
+		for m := range gs.Machines {
+			machines = append(machines, m)
+		}
+		slices.Sort(machines)
+		in := store.ServerInput{
+			Name:               name,
+			Tools:              tools,
+			ApproveTools:       approveTools,
+			ApproveDestructive: gs.ApproveDestructive,
+			Machines:           machines,
+			Harnesses:          gs.Harnesses,
+			Description:        desc,
+		}
+		switch k := gs.Kind.(type) {
+		case catalog.GatewayHub:
+			in.Kind = catalog.MCPKindHub
+			in.Command = k.Command
+			in.Args = slices.Clone(k.Args)
+			netCopy := k.Network
+			in.Network = &netCopy
+			envCopy := make(map[string]string, len(k.Env))
+			for ek, ev := range k.Env {
+				switch v := ev.(type) {
+				case catalog.EnvPlain:
+					envCopy[ek] = v.Value
+				case catalog.EnvSecret:
+					envCopy[ek] = fmt.Sprintf("{secret:%s}", v.KeyName)
+				}
+			}
+			in.Env = envCopy
+		case catalog.GatewayRemote:
+			in.Kind = catalog.MCPKindRemote
+			in.URL = k.URL
+			if k.OAuth != nil {
+				auth := store.RemoteAuth{
+					OAuth:       true,
+					Key:         k.OAuth.TokenKey,
+					OAuthScopes: slices.Clone(k.OAuth.Scopes),
+				}
+				if k.OAuth.ClientID != nil {
+					auth.OAuthClientID = *k.OAuth.ClientID
+				}
+				if k.OAuth.ClientSecretKey != nil {
+					auth.OAuthClientSecret = *k.OAuth.ClientSecretKey
+				}
+				if k.OAuth.AuthorizeURL != nil {
+					auth.OAuthAuthorizeURL = *k.OAuth.AuthorizeURL
+				}
+				if k.OAuth.TokenURL != nil {
+					auth.OAuthTokenURL = *k.OAuth.TokenURL
+				}
+				in.Auth = auth
+			} else if k.Key != nil {
+				headerName := ""
+				if named, okN := k.Header.(catalog.KeyHeaderNamed); okN {
+					headerName = named.Name
+				}
+				in.Auth = store.RemoteAuth{
+					Key:    *k.Key,
+					Header: headerName,
+				}
+			}
+		}
+		return in, true
+	}
+	return store.ServerInput{}, false
+}
+
+func parseUIArgs(m map[string]json.RawMessage) []string {
+	raw, ok := m["args"]
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	var arr []string
+	if err := json.Unmarshal(raw, &arr); err == nil {
+		var out []string
+		for _, a := range arr {
+			if t := strings.TrimSpace(a); t != "" {
+				out = append(out, t)
+			}
+		}
+		return out
+	}
+	rawStr := payloadString(m, "args")
+	if strings.TrimSpace(rawStr) == "" {
+		return nil
+	}
+	if strings.Contains(rawStr, "\n") {
+		return parseLineList(rawStr)
+	}
+	return strings.Fields(rawStr)
+}
+
+func mcpPayloadHasSecret(m map[string]json.RawMessage, target string) bool {
+	hasSecretText := func(v string) bool {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return false
+		}
+		return secret.LooksLikeSecret(v) || hubapi.NoSecret(catalog.MCPFile, v) != nil
+	}
+	if hasSecretText(target) {
+		return true
+	}
+	for _, field := range []string{
+		"name",
+		"old",
+		"description",
+		"url",
+		"key",
+		"key_select",
+		"key_custom",
+		"header_name",
+		"oauth_token_key",
+		"oauth_client_id",
+		"oauth_client_secret",
+		"oauth_authorize_url",
+		"oauth_token_url",
+		"machines_extra",
+	} {
+		if hasSecretText(payloadString(m, field)) {
+			return true
+		}
+	}
+	for _, field := range []string{"machines", "machine"} {
+		for _, item := range payloadStringSlice(m, field) {
+			if hasSecretText(item) {
+				return true
+			}
+		}
+	}
+	for _, part := range strings.FieldsFunc(payloadString(m, "machines_extra"), func(r rune) bool {
+		return r == ',' || r == '\n' || r == '\r'
+	}) {
+		if hasSecretText(part) {
+			return true
+		}
+	}
+	cmd := strings.TrimSpace(payloadString(m, "command"))
+	args := parseUIArgs(m)
+	if hasSecretText(cmd) {
+		return true
+	}
+	checkCmd := cmd
+	if checkCmd == "" {
+		checkCmd = "mcp"
+	}
+	if secret.InCommand(checkCmd, args) {
+		return true
+	}
+	for _, a := range args {
+		if hasSecretText(a) {
+			return true
+		}
+	}
+	for _, line := range strings.Split(payloadString(m, "env"), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if k, v, ok := strings.Cut(line, "="); ok {
+			k = strings.TrimSpace(k)
+			if secret.KeyLikeName(k) || secret.LooksLikeSecret(k) {
+				return true
+			}
+			if ref, isRef := catalog.SecretRef(v); isRef {
+				if secret.LooksLikeSecret(ref) {
+					return true
+				}
+				continue
+			}
+			if secret.InEnv(k, v) || hasSecretText(v) {
+				return true
+			}
+		} else if hasSecretText(line) {
+			return true
+		}
+	}
+	for _, field := range []string{"requires", "tools", "approve_tools"} {
+		for _, item := range parseLineList(payloadString(m, field)) {
+			if hasSecretText(item) {
+				return true
+			}
+		}
+		for _, item := range payloadStringSlice(m, field) {
+			if hasSecretText(item) {
+				return true
+			}
+		}
+	}
+	for _, scope := range parseOAuthScopes(payloadString(m, "oauth_scopes")) {
+		if hasSecretText(scope) {
+			return true
+		}
+	}
+	for _, scope := range payloadStringSlice(m, "oauth_scopes") {
+		if hasSecretText(scope) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) uiSaveMCP(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
+	if mcpPayloadHasSecret(req.Payload, req.Target) {
+		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": mcpSecretRefusalMsg})
+		return
+	}
+	nameRaw := strings.TrimSpace(payloadString(req.Payload, "name"))
+	if nameRaw == "" {
+		nameRaw = strings.TrimSpace(req.Target)
+	}
+	oldName := strings.TrimSpace(payloadString(req.Payload, "old"))
+	if oldName == "" {
+		oldName = strings.TrimSpace(req.Target)
+	}
+	slug, err := kernel.NewSlug(nameRaw)
+	if err != nil {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Server name must be a lowercase slug."})
+		return
+	}
+
+	current, readErr := store.ReadMCPFile(s.state.Sources.Knowledge)
+	if readErr != nil {
+		current = ""
+	}
+	parsedCurrent := store.ParseMCP(current)
+	var in store.ServerInput
+	var existed bool
+	if oldName == "" {
+		if mcpServerExistsInText(current, slug.String()) {
+			s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("server named %s is already in Mixtape", slug.String())})
+			return
+		}
+		in.Kind = catalog.MCPKindLocal
+	} else {
+		in, existed = serverInputFromExisting(parsedCurrent, oldName)
+		if !existed {
+			in.Kind = catalog.MCPKindLocal
+		}
+	}
+	in.Name = slug.String()
+
+	if payloadHas(req.Payload, "kind") {
+		if kRaw := strings.TrimSpace(payloadString(req.Payload, "kind")); kRaw != "" {
+			in.Kind = catalog.MCPKind(kRaw)
+		}
+	}
+	if payloadHas(req.Payload, "description") {
+		in.Description = strings.TrimSpace(payloadString(req.Payload, "description"))
+	}
+	if payloadHas(req.Payload, "command") {
+		in.Command = strings.TrimSpace(payloadString(req.Payload, "command"))
+	}
+	if payloadHas(req.Payload, "args") {
+		in.Args = parseUIArgs(req.Payload)
+	}
+	if payloadHas(req.Payload, "url") {
+		in.URL = strings.TrimSpace(payloadString(req.Payload, "url"))
+	}
+	if payloadHas(req.Payload, "env") {
+		envMap, eErrMsg := parseEnvLinesStrict(payloadString(req.Payload, "env"))
+		if eErrMsg != "" {
+			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": eErrMsg})
+			return
+		}
+		in.Env = envMap
+	}
+	if payloadHas(req.Payload, "requires") {
+		in.Requires = parseLineList(payloadString(req.Payload, "requires"))
+	}
+	if b, okB := payloadBool(req.Payload, "network"); okB {
+		netCopy := b
+		in.Network = &netCopy
+	}
+	if payloadHas(req.Payload, "tools") {
+		in.Tools = parseLineList(payloadString(req.Payload, "tools"))
+	}
+	if payloadHas(req.Payload, "approve_tools") {
+		in.ApproveTools = parseLineList(payloadString(req.Payload, "approve_tools"))
+	}
+	if b, okB := payloadBool(req.Payload, "approve_destructive"); okB {
+		in.ApproveDestructive = b
+	}
+
+	// Remote auth preservation & updates.
+	if in.Kind == catalog.MCPKindRemote && (payloadHas(req.Payload, "auth_mode") || payloadHas(req.Payload, "key") || payloadHas(req.Payload, "key_select") || payloadHas(req.Payload, "key_custom") || payloadHas(req.Payload, "header_mode") || payloadHas(req.Payload, "header_name") || payloadHas(req.Payload, "oauth_token_key") || payloadHas(req.Payload, "oauth_scopes") || payloadHas(req.Payload, "oauth_client_id") || payloadHas(req.Payload, "oauth_client_secret") || payloadHas(req.Payload, "oauth_authorize_url") || payloadHas(req.Payload, "oauth_token_url")) {
+		authMode := strings.TrimSpace(payloadString(req.Payload, "auth_mode"))
+		if authMode == "" {
+			switch {
+			case in.Auth.OAuth:
+				authMode = "oauth2"
+			case in.Auth.Key != "":
+				authMode = "key"
+			default:
+				authMode = "none"
+			}
+		}
+		switch authMode {
+		case "none":
+			in.Auth = store.RemoteAuth{}
+		case "key":
+			keyName := strings.TrimSpace(payloadString(req.Payload, "key"))
+			if keyName == "" {
+				sel := strings.TrimSpace(payloadString(req.Payload, "key_select"))
+				if sel != "" && sel != "__custom__" {
+					keyName = sel
+				} else {
+					keyName = strings.TrimSpace(payloadString(req.Payload, "key_custom"))
+				}
+			}
+			if keyName == "" && !payloadHas(req.Payload, "key") && !payloadHas(req.Payload, "key_select") && !payloadHas(req.Payload, "key_custom") {
+				if !in.Auth.OAuth {
+					keyName = in.Auth.Key
+				}
+			}
+			if keyName == "" {
+				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Specify a secret key name or choose None for Remote auth."})
+				return
+			}
+			headerMode := strings.TrimSpace(payloadString(req.Payload, "header_mode"))
+			headerName := strings.TrimSpace(payloadString(req.Payload, "header_name"))
+			if headerMode == "bearer" {
+				headerName = ""
+			} else if headerMode == "custom" && headerName == "" {
+				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Give the custom header name or choose Authorization: Bearer."})
+				return
+			} else if headerMode == "" && !payloadHas(req.Payload, "header_name") {
+				headerName = in.Auth.Header
+			}
+			in.Auth = store.RemoteAuth{Key: keyName, Header: headerName}
+		case "oauth2":
+			var auth store.RemoteAuth
+			if in.Auth.OAuth {
+				auth = in.Auth
+			}
+			auth.OAuth = true
+			auth.Header = ""
+			if payloadHas(req.Payload, "oauth_token_key") {
+				auth.Key = strings.TrimSpace(payloadString(req.Payload, "oauth_token_key"))
+			}
+			if payloadHas(req.Payload, "oauth_scopes") {
+				auth.OAuthScopes = parseOAuthScopes(payloadString(req.Payload, "oauth_scopes"))
+			}
+			if payloadHas(req.Payload, "oauth_client_id") {
+				auth.OAuthClientID = strings.TrimSpace(payloadString(req.Payload, "oauth_client_id"))
+			}
+			if payloadHas(req.Payload, "oauth_client_secret") {
+				auth.OAuthClientSecret = strings.TrimSpace(payloadString(req.Payload, "oauth_client_secret"))
+			}
+			if payloadHas(req.Payload, "oauth_authorize_url") {
+				auth.OAuthAuthorizeURL = strings.TrimSpace(payloadString(req.Payload, "oauth_authorize_url"))
+			}
+			if payloadHas(req.Payload, "oauth_token_url") {
+				auth.OAuthTokenURL = strings.TrimSpace(payloadString(req.Payload, "oauth_token_url"))
+			}
+			in.Auth = auth
+		default:
+			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Choose none, key, or oauth2 for auth_mode."})
+			return
+		}
+	}
+
+	// Harnesses filter preservation & updates.
+	if payloadHas(req.Payload, "harnesses_mode") || payloadHas(req.Payload, "harnesses") {
+		hMode := strings.TrimSpace(payloadString(req.Payload, "harnesses_mode"))
+		rawHs := payloadStringSlice(req.Payload, "harnesses")
+		if hMode == "" {
+			if len(rawHs) > 0 {
+				hMode = "only"
+			} else {
+				hMode = "all"
+			}
+		}
+		switch hMode {
+		case "all":
+			in.Harnesses = nil
+		case "only", "except":
+			chosen := make([]kernel.HarnessKind, 0, len(rawHs))
+			for _, h := range rawHs {
+				hk, hErr := kernel.ParseHarnessKind(h)
+				if hErr != nil {
+					s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("Unknown agent %q.", h)})
+					return
+				}
+				chosen = append(chosen, hk)
+			}
+			if len(chosen) == 0 {
+				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Pick at least one agent, or choose Every agent."})
+				return
+			}
+			if hMode == "only" {
+				hf := catalog.HarnessFilter{Value: catalog.HarnessFilterOnly{Harnesses: chosen}}
+				in.Harnesses = &hf
+			} else {
+				hf := catalog.HarnessFilter{Value: catalog.HarnessFilterExcept{Harnesses: chosen}}
+				in.Harnesses = &hf
+			}
+		default:
+			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid harnesses_mode."})
+			return
+		}
+	}
+
+	// Machines filter preservation & updates.
+	if payloadHas(req.Payload, "machines_mode") || payloadHas(req.Payload, "machines") {
+		mMode := strings.TrimSpace(payloadString(req.Payload, "machines_mode"))
+		rawMs := payloadStringSlice(req.Payload, "machines")
+		if mMode == "" {
+			if len(rawMs) > 0 {
+				mMode = "only"
+			} else {
+				mMode = "all"
+			}
+		}
+		switch mMode {
+		case "all":
+			in.Machines = nil
+		case "only":
+			if len(rawMs) == 0 {
+				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Pick at least one machine, or choose All machines."})
+				return
+			}
+			for _, m := range rawMs {
+				if secret.LooksLikeSecret(m) {
+					s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": mcpSecretRefusalMsg})
+					return
+				}
+			}
+			in.Machines = rawMs
+		default:
+			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid machines_mode."})
+			return
+		}
+	}
+
+	// Clear irrelevant fields when switching kinds cleanly.
+	switch in.Kind {
+	case catalog.MCPKindLocal:
+		in.URL = ""
+		in.Auth = store.RemoteAuth{}
+		in.Tools = nil
+		in.ApproveTools = nil
+		in.ApproveDestructive = false
+		in.Network = nil
+	case catalog.MCPKindHub:
+		in.URL = ""
+		in.Auth = store.RemoteAuth{}
+		in.Requires = nil
+	case catalog.MCPKindRemote:
+		in.Command = ""
+		in.Args = nil
+		in.Env = nil
+		in.Requires = nil
+		in.Network = nil
+	}
+
+	for _, v := range in.Env {
+		if _, isRef := catalog.SecretRef(v); isRef {
+			continue
+		}
+		if sErr := hubapi.NoSecret(catalog.MCPFile, v); sErr != nil {
+			s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": mcpSecretRefusalMsg})
+			return
+		}
+	}
+	if valErr := validateMCPServerInput(in); valErr != nil {
+		status := http.StatusBadRequest
+		if isMCPSecretErr(valErr) {
+			status = http.StatusConflict
+		}
+		s.writeUINoStoreJSON(w, status, map[string]string{"error": valErr.Error()})
+		return
+	}
+	saveOld := ""
+	if existed {
+		saveOld = oldName
+	}
+	updated, err := applyMCPServerSave(current, saveOld, in)
+	if err != nil {
+		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		return
 	}
 	_, err = hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
 		Kind:    catalog.RepoKnowledge{},
 		Root:    s.state.Sources.Knowledge,
 		Paths:   []string{catalog.MCPFile},
-		Message: "Save MCP server " + nameRaw,
+		Message: "Save MCP server " + slug.String(),
 	}}, func() error {
 		return store.WriteFile(s.state.Sources.Knowledge, catalog.MCPFile, []byte(updated))
 	})
@@ -1188,6 +2118,155 @@ func (s *Server) uiDropMCPSecret(w http.ResponseWriter, sessKey string, req uiAc
 	s.uiOK(w, sessKey, "Secret removed.", "/mcp", map[string]any{"name": name})
 }
 
+func (s *Server) uiMCPProbe(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
+	if s.state.Gateway == nil {
+		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "MCP gateway is unavailable."})
+		return
+	}
+	name := strings.TrimSpace(payloadString(req.Payload, "name"))
+	if name == "" {
+		name = strings.TrimSpace(req.Target)
+	}
+	if name == "" {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Server name is required."})
+		return
+	}
+	if _, ok := s.state.Gateway.Servers()[name]; !ok {
+		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Gateway server not found."})
+		return
+	}
+	s.state.Gateway.ProbeServer(r.Context(), name)
+	data := map[string]any{"name": name}
+	if s.state.Gateway.Catalog != nil {
+		if cached, ok := s.state.Gateway.Catalog.Snapshot(name); ok {
+			data["health"] = cached.Health.Status.Label()
+			data["tool_count"] = len(cached.Tools)
+			if cached.Health.Error != "" {
+				data["health_error"] = cached.Health.Error
+			}
+		}
+	}
+	s.uiOK(w, sessKey, "Server tested.", "/mcp", data)
+}
+
+func (s *Server) uiMCPOAuthStart(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
+	if s.state.Gateway == nil || s.state.Gateway.OAuth == nil || s.state.Gateway.Keystore() == nil {
+		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "MCP OAuth is unavailable."})
+		return
+	}
+	name := strings.TrimSpace(payloadString(req.Payload, "name"))
+	if name == "" {
+		name = strings.TrimSpace(req.Target)
+	}
+	sv, ok := s.state.Gateway.Servers()[name]
+	if !ok || sv == nil {
+		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Gateway server not found."})
+		return
+	}
+	if sv.Kind != gateway.ServerKindRemote || sv.Remote == nil || sv.Remote.OAuth == nil {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": `This server isn't configured with auth = "oauth2".`})
+		return
+	}
+	spec := sv.Remote.OAuth
+	discovered, dErr := gateway.DiscoverOAuth(r.Context(), s.state.Gateway.HTTPClient(), sv.Remote.URL, spec)
+	if dErr != nil {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": dErr.Error()})
+		return
+	}
+	callbackPath := "/mcp/" + url.PathEscape(name) + "/oauth/callback"
+	origin := strings.TrimRight(s.state.Gateway.HubOrigin(), "/")
+	if origin == "" && s.state.Writer != nil {
+		origin = strings.TrimRight(s.state.Writer.Origin, "/")
+	}
+	redirectURI := origin + callbackPath
+	clientID := spec.ClientID
+	if clientID == "" {
+		if discovered.RegistrationURL != "" {
+			regID, regErr := gateway.RegisterDynamicClient(r.Context(), s.state.Gateway.HTTPClient(), discovered.RegistrationURL, redirectURI)
+			if regErr != nil {
+				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": regErr.Error()})
+				return
+			}
+			clientID = regID
+		} else {
+			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Server does not advertise dynamic client registration; set its OAuth Client ID in Edit."})
+			return
+		}
+	}
+	verifier, challenge, pErr := gateway.PKCEPair()
+	if pErr != nil {
+		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": "Could not start OAuth sign-in."})
+		return
+	}
+	state := gateway.NewOAuthState()
+	authURL := gateway.BuildAuthorizeURL(discovered.AuthorizeURL, clientID, redirectURI, state, challenge, discovered.Scopes)
+	s.state.Gateway.OAuth.SavePending(gateway.PendingOAuth{
+		State:           state,
+		Server:          name,
+		TokenKey:        spec.TokenKey,
+		Verifier:        verifier,
+		TokenURL:        discovered.TokenURL,
+		ClientID:        clientID,
+		ClientSecretKey: spec.ClientSecretKey,
+		RedirectURI:     redirectURI,
+		ExpiresAt:       nowUnix() + gateway.OAuthStateTTLSecs,
+	})
+	http.SetCookie(w, &http.Cookie{ // #nosec G124 -- Secure is true on all non-loopback origins; HttpOnly and SameSite=Lax are always set
+		Name:     mcpOAuthStateCookie,
+		Value:    state,
+		Path:     callbackPath,
+		MaxAge:   int(gateway.OAuthStateTTLSecs),
+		HttpOnly: true,
+		Secure:   s.state.Writer == nil || !webauth.IsLocalHTTPOrigin(s.state.Writer.Origin),
+		SameSite: http.SameSiteLaxMode,
+	})
+	s.uiOK(w, sessKey, "OAuth sign-in started.", "/mcp", map[string]any{
+		"auth_url":        authURL,
+		"oauth_tools_url": origin + "/mcp/" + url.PathEscape(name) + "/tools",
+	})
+}
+
+func (s *Server) uiMCPApprove(w http.ResponseWriter, sessKey string, req uiActionRequest) {
+	if s.state.Gateway == nil || s.state.Gateway.Approvals == nil {
+		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Tool approvals unavailable."})
+		return
+	}
+	id := strings.TrimSpace(payloadString(req.Payload, "id"))
+	if id == "" {
+		id = strings.TrimSpace(req.Target)
+	}
+	if id == "" {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Approval ID is required."})
+		return
+	}
+	approve := false
+	if dec := strings.ToLower(strings.TrimSpace(payloadString(req.Payload, "decision"))); dec != "" {
+		switch dec {
+		case "approve", "approved", "allow":
+			approve = true
+		case "deny", "decline", "declined", "reject":
+			approve = false
+		default:
+			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Decision must be approve or deny."})
+			return
+		}
+	} else if b, okB := payloadBool(req.Payload, "approve"); okB {
+		approve = b
+	} else {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Decision must be approve or deny."})
+		return
+	}
+	if _, err := s.state.Gateway.Approvals.Decide(id, approve); err != nil {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	msg := "Tool call denied."
+	if approve {
+		msg = "Tool call approved."
+	}
+	s.uiOK(w, sessKey, msg, "/mcp", map[string]any{"id": id, "approved": approve})
+}
+
 func (s *Server) uiDecideProposal(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest, state catalog.ProposalState) {
 	if s.state.Writer.Proposals == nil {
 		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Proposals unavailable."})
@@ -1238,12 +2317,6 @@ func (s *Server) uiCookiesToggle(w http.ResponseWriter, sessKey string, req uiAc
 	if !ok {
 		enabled = !s.state.Writer.Settings().Cookies
 	}
-	st := s.state.Writer.Settings()
-	st.Cookies = enabled
-	if err := s.state.Writer.SaveSettings(st); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
 	if s.state.Cookies != nil {
 		var cErr error
 		if enabled {
@@ -1255,6 +2328,12 @@ func (s *Server) uiCookiesToggle(w http.ResponseWriter, sessKey string, req uiAc
 			s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": cErr.Error()})
 			return
 		}
+	}
+	st := s.state.Writer.Settings()
+	st.Cookies = enabled
+	if err := s.state.Writer.SaveSettings(st); err != nil {
+		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		return
 	}
 	s.uiOK(w, sessKey, "Browser sign-ins updated.", "/cookies", nil)
 }
@@ -1276,17 +2355,91 @@ func (s *Server) uiCookiesMode(w http.ResponseWriter, sessKey string, req uiActi
 	s.uiOK(w, sessKey, "Cookie sync mode saved.", "/cookies", nil)
 }
 
+func uiCookieTarget(m map[string]json.RawMessage) *cookies.CookieTarget {
+	name := strings.TrimSpace(payloadString(m, "name"))
+	if name == "" {
+		return nil
+	}
+	p := strings.TrimSpace(payloadString(m, "path"))
+	if p == "" {
+		p = "/"
+	}
+	return &cookies.CookieTarget{Name: name, Path: p}
+}
+
+func (s *Server) uiCookiesMachineRole(w http.ResponseWriter, sessKey string, req uiActionRequest) {
+	if s.state.Cookies == nil {
+		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Cookies unavailable."})
+		return
+	}
+	clientID := strings.TrimSpace(payloadString(req.Payload, "client_id"))
+	if clientID == "" {
+		clientID = strings.TrimSpace(req.Target)
+	}
+	if s.state.Writer == nil || !s.state.Writer.Clients.Knows(clientID) {
+		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Machine not found."})
+		return
+	}
+	var role cookies.Role
+	switch strings.TrimSpace(payloadString(req.Payload, "role")) {
+	case "off":
+		role = cookies.RoleOff
+	case "source":
+		role = cookies.RoleSource
+	case "sink":
+		role = cookies.RoleSink
+	case "both":
+		role = cookies.RoleBoth
+	default:
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Choose Off, Shares sign-ins, Receives sign-ins, or Both."})
+		return
+	}
+	var browser *cookies.Browser
+	if rawBrowser := strings.TrimSpace(payloadString(req.Payload, "browser")); rawBrowser != "" {
+		b, okB := cookies.BrowserFromSlug(rawBrowser)
+		if !okB {
+			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "That browser isn't one Mixtape reads."})
+			return
+		}
+		browser = &b
+	}
+	if err := s.state.Cookies.SetRole(clientID, role, browser); err != nil {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	s.uiOK(w, sessKey, "Machine cookie role saved.", "/cookies", nil)
+}
+
 func (s *Server) uiCookiesSiteAdd(w http.ResponseWriter, sessKey string, req uiActionRequest) {
 	if s.state.Cookies == nil {
 		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Cookies unavailable."})
 		return
 	}
 	domain := strings.TrimSpace(payloadString(req.Payload, "domain"))
-	if err := s.state.Cookies.Keep(domain, nil); err != nil {
+	if domain == "" {
+		domain = strings.TrimSpace(req.Target)
+	}
+	if err := s.state.Cookies.Keep(domain, uiCookieTarget(req.Payload)); err != nil {
 		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 		return
 	}
 	s.uiOK(w, sessKey, "Site added.", "/cookies", nil)
+}
+
+func (s *Server) uiCookiesSiteRevoke(w http.ResponseWriter, sessKey string, req uiActionRequest) {
+	if s.state.Cookies == nil {
+		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Cookies unavailable."})
+		return
+	}
+	domain := strings.TrimSpace(payloadString(req.Payload, "domain"))
+	if domain == "" {
+		domain = strings.TrimSpace(req.Target)
+	}
+	if err := s.state.Cookies.Revoke(domain, uiCookieTarget(req.Payload)); err != nil {
+		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	s.uiOK(w, sessKey, "Site blocked.", "/cookies", nil)
 }
 
 func (s *Server) uiCookiesSiteRemove(w http.ResponseWriter, sessKey string, req uiActionRequest) {
