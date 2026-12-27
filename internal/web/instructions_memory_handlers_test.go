@@ -16,6 +16,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/harness"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/store"
+	"github.com/n0mahd/mixtape/internal/ui"
 )
 
 func wbSessionKey(t *testing.T, st *hubapi.State, cookie string) string {
@@ -585,7 +586,7 @@ func TestProposalDedupeKeyAndConsistentWaitingCounts(t *testing.T) {
 	pGlobal := mkProposal("p-global", 100, nil, nil, nil, false, false)
 	pProjA := mkProposal("p-proj-a", 101, &projA, nil, nil, false, false)
 	pProjB := mkProposal("p-proj-b", 102, &projB, nil, nil, false, false)
-	gotProj := dedupePendingProposals([]hubapi.StoredProposal{pGlobal, pProjA, pProjB})
+	gotProj := ui.DedupePendingProposals([]hubapi.StoredProposal{pGlobal, pProjA, pProjB})
 	if len(gotProj) != 3 {
 		t.Fatalf("proposals differing only in Project collapsed: got %d want 3", len(gotProj))
 	}
@@ -593,7 +594,7 @@ func TestProposalDedupeKeyAndConsistentWaitingCounts(t *testing.T) {
 	// 2. Two proposals differing ONLY in f.Executable must NOT collapse.
 	pNonExec := mkProposal("p-non-exec", 100, nil, nil, nil, false, false)
 	pExec := mkProposal("p-exec", 101, nil, nil, nil, false, true)
-	gotExec := dedupePendingProposals([]hubapi.StoredProposal{pNonExec, pExec})
+	gotExec := ui.DedupePendingProposals([]hubapi.StoredProposal{pNonExec, pExec})
 	if len(gotExec) != 2 {
 		t.Fatalf("proposals differing only in f.Executable collapsed: got %d want 2", len(gotExec))
 	}
@@ -601,24 +602,24 @@ func TestProposalDedupeKeyAndConsistentWaitingCounts(t *testing.T) {
 	// 3. Proposals differing ONLY in EditTarget, HookBase, or IsAgent() must NOT collapse.
 	pEditK := mkProposal("p-edit-k", 100, nil, &targetKnowledge, nil, false, false)
 	pEditP := mkProposal("p-edit-p", 101, nil, &targetPublic, nil, false, false)
-	if len(dedupePendingProposals([]hubapi.StoredProposal{pEditK, pEditP})) != 2 {
+	if len(ui.DedupePendingProposals([]hubapi.StoredProposal{pEditK, pEditP})) != 2 {
 		t.Fatalf("proposals differing only in EditTarget must not collapse")
 	}
 	pHook1 := mkProposal("p-hook-1", 100, nil, nil, &baseOne, false, false)
 	pHook2 := mkProposal("p-hook-2", 101, nil, nil, &baseTwo, false, false)
-	if len(dedupePendingProposals([]hubapi.StoredProposal{pHook1, pHook2})) != 2 {
+	if len(ui.DedupePendingProposals([]hubapi.StoredProposal{pHook1, pHook2})) != 2 {
 		t.Fatalf("proposals differing only in HookBase must not collapse")
 	}
 	pHuman := mkProposal("p-human", 100, nil, nil, nil, false, false)
 	pAgent := mkProposal("p-agent", 101, nil, nil, nil, true, false)
-	if len(dedupePendingProposals([]hubapi.StoredProposal{pHuman, pAgent})) != 2 {
+	if len(ui.DedupePendingProposals([]hubapi.StoredProposal{pHuman, pAgent})) != 2 {
 		t.Fatalf("proposals differing only in IsAgent() must not collapse")
 	}
 
 	// 4. True identical duplicates collapse to the newest entry, and Home notices count matches!
 	dupOld := mkProposal("p-dup-old", 100, &projA, nil, nil, false, false)
 	dupNew := mkProposal("p-dup-new", 200, &projA, nil, nil, false, false)
-	deduped := dedupePendingProposals([]hubapi.StoredProposal{dupOld, dupNew})
+	deduped := ui.DedupePendingProposals([]hubapi.StoredProposal{dupOld, dupNew})
 	if len(deduped) != 1 {
 		t.Fatalf("identical duplicates did not collapse: got %d want 1", len(deduped))
 	}

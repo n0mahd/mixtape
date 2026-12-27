@@ -22,6 +22,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/cookies"
 	coreui "github.com/n0mahd/mixtape/internal/core/ui"
+	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/git"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/webauth"
@@ -48,14 +49,8 @@ func TestWebDesktopParityContract(t *testing.T) {
 		"/artifacts",
 	}
 
-	var homeDoc *html.Node
-	var homeScr coreui.Screen
-	var cookiesDoc *html.Node
-	var cookiesScr coreui.Screen
-	var hooksDoc *html.Node
-	var hooksScr coreui.Screen
-	var settingsDoc *html.Node
-	var settingsScr coreui.Screen
+	docs := make(map[string]*html.Node, len(routes))
+	scrs := make(map[string]coreui.Screen, len(routes))
 
 	for _, route := range routes {
 		t.Run(route, func(t *testing.T) {
@@ -92,37 +87,33 @@ func TestWebDesktopParityContract(t *testing.T) {
 
 			assertNavParity(t, route, doc, scr)
 
-			switch route {
-			case "/":
-				homeDoc = doc
-				homeScr = scr
-			case "/cookies":
-				cookiesDoc = doc
-				cookiesScr = scr
-			case "/hooks":
-				hooksDoc = doc
-				hooksScr = scr
-			case "/settings":
-				settingsDoc = doc
-				settingsScr = scr
-			}
+			docs[route] = doc
+			scrs[route] = scr
 		})
 	}
 
 	t.Run("home-parity", func(t *testing.T) {
-		assertHomeParity(t, homeDoc, homeScr)
+		assertHomeParity(t, docs["/"], scrs["/"])
 	})
 
 	t.Run("cookies-on-parity", func(t *testing.T) {
-		assertCookiesOnParity(t, cookiesDoc, cookiesScr)
+		assertCookiesOnParity(t, docs["/cookies"], scrs["/cookies"])
 	})
 
 	t.Run("hooks-edit-proposal-parity", func(t *testing.T) {
-		assertHooksEditProposalParity(t, hooksDoc, hooksScr)
+		assertHooksEditProposalParity(t, docs["/hooks"], scrs["/hooks"])
 	})
 
 	t.Run("settings-updates-parity", func(t *testing.T) {
-		assertSettingsUpdatesParity(t, settingsDoc, settingsScr)
+		assertSettingsUpdatesParity(t, docs["/settings"], scrs["/settings"])
+	})
+
+	t.Run("all-12-routes-rows-and-labels-parity", func(t *testing.T) {
+		assertRemainingRoutesParity(t, docs, scrs)
+	})
+
+	t.Run("paused-sync-and-attention-parity", func(t *testing.T) {
+		assertPausedSyncAndAttentionParity(t, env)
 	})
 }
 
@@ -929,4 +920,203 @@ func collapseText(n *html.Node) string {
 		}
 	})
 	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+func assertRemainingRoutesParity(t *testing.T, docs map[string]*html.Node, scrs map[string]coreui.Screen) {
+	t.Helper()
+
+	type routeExpectation struct {
+		route      string
+		wantTitle  string
+		wantLabels []string
+		minRows    int
+	}
+	checks := []routeExpectation{
+		{route: "/skills", wantTitle: "Skills", wantLabels: []string{"code-review"}, minRows: 1},
+		{route: "/hooks", wantTitle: "Hooks", wantLabels: []string{"lint-check"}, minRows: 2}, // 1 live hook + 1 pending edit proposal
+		{route: "/mcp", wantTitle: "MCP", wantLabels: []string{"fs"}, minRows: 1},
+		{route: "/machines", wantTitle: "Machines", wantLabels: []string{"cookie-source", "cookie-sink", "faulty-box"}, minRows: 3},
+		{route: "/memory", wantTitle: "Memory", wantLabels: []string{"prefs"}, minRows: 1},
+		{route: "/instructions", wantTitle: "Instructions", wantLabels: []string{"AGENTS.md"}, minRows: 1},
+		{route: "/agents", wantTitle: "Agents", wantLabels: []string{"Helper Bot"}, minRows: 1},
+		{route: "/artifacts", wantTitle: "Artifacts", wantLabels: []string{"Demo Site"}, minRows: 1},
+	}
+
+	for _, tc := range checks {
+		doc := docs[tc.route]
+		scr := scrs[tc.route]
+		if doc == nil {
+			t.Fatalf("%s: missing parsed HTML doc", tc.route)
+		}
+		if !strings.EqualFold(strings.TrimSpace(scr.Title), tc.wantTitle) {
+			t.Fatalf("%s: JSON Screen.Title = %q, want %q", tc.route, scr.Title, tc.wantTitle)
+		}
+		htmlBodyText := collapseText(doc)
+		var jsonAllText strings.Builder
+		totalJSONRows := 0
+		for _, sec := range scr.Sections {
+			jsonAllText.WriteString(" " + sec.Title + " " + sec.Description)
+			totalJSONRows += len(sec.Rows)
+			for _, r := range sec.Rows {
+				jsonAllText.WriteString(" " + r.Title + " " + r.Subtitle + " " + r.Meta)
+			}
+		}
+		if totalJSONRows < tc.minRows {
+			t.Fatalf("%s: JSON total rows = %d, want >= %d", tc.route, totalJSONRows, tc.minRows)
+		}
+		jsonJoined := jsonAllText.String()
+		for _, lbl := range tc.wantLabels {
+			if !strings.Contains(htmlBodyText, lbl) {
+				t.Fatalf("%s: HTML missing expected label %q", tc.route, lbl)
+			}
+			if !strings.Contains(jsonJoined, lbl) {
+				t.Fatalf("%s: JSON Screen missing expected label %q", tc.route, lbl)
+			}
+		}
+	}
+
+	// /board uses scr.Board instead of scr.Sections rows.
+	boardDoc := docs["/board"]
+	boardScr := scrs["/board"]
+	if boardScr.Board == nil || len(boardScr.Board.Threads) != 1 || boardScr.Board.Threads[0].Title != "Approve deploy plan" {
+		t.Fatalf("/board JSON Board.Threads mismatch: %+v", boardScr.Board)
+	}
+	if !strings.Contains(collapseText(boardDoc), "Approve deploy plan") {
+		t.Fatalf("/board HTML missing 'Approve deploy plan'")
+	}
+}
+
+func assertPausedSyncAndAttentionParity(t *testing.T, env *testHubEnv) {
+	t.Helper()
+
+	// 1. Paused sync with unsent changes: HTML / and JSON /api/ui/screen?path=/ must show identical paused copy.
+	if err := env.state.Writer.Delegation.Pause(); err != nil {
+		t.Fatalf("Delegation.Pause: %v", err)
+	}
+	env.state.Invalidate()
+
+	htmlResp, htmlBody := env.do(http.MethodGet, "/", nil, map[string]string{"Accept": "text/html"})
+	if htmlResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / paused HTML status=%d", htmlResp.StatusCode)
+	}
+	apiResp, apiBody := env.do(http.MethodGet, "/api/ui/screen?path="+url.QueryEscape("/"), nil, map[string]string{"Accept": "application/json"})
+	if apiResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / paused JSON status=%d", apiResp.StatusCode)
+	}
+	var pausedScr coreui.Screen
+	if err := json.Unmarshal([]byte(apiBody), &pausedScr); err != nil {
+		t.Fatalf("unmarshal paused Home: %v", err)
+	}
+	if pausedScr.Shell.Auth.SyncState != coreui.SyncPaused {
+		t.Fatalf("paused JSON SyncState = %q, want %q", pausedScr.Shell.Auth.SyncState, coreui.SyncPaused)
+	}
+	pausedDoc, pErr := html.Parse(strings.NewReader(htmlBody))
+	if pErr != nil {
+		t.Fatalf("parse paused HTML: %v", pErr)
+	}
+	htmlSyncNotice := findFirst(pausedDoc, func(n *html.Node) bool {
+		return n.Type == html.ElementNode && attrVal(n, "data-sync-notice") == "paused"
+	})
+	if htmlSyncNotice == nil {
+		t.Fatalf("paused HTML / missing [data-sync-notice=paused]")
+	}
+	htmlSyncDescNode := findFirst(htmlSyncNotice, func(n *html.Node) bool {
+		return n.Type == html.ElementNode && hasClass(n, "row-desc")
+	})
+	htmlPausedDesc := strings.TrimSpace(collapseText(htmlSyncDescNode))
+	if !strings.Contains(htmlPausedDesc, "on your machines yet.") {
+		t.Fatalf("paused HTML / expected unsent-changes copy, got %q", htmlPausedDesc)
+	}
+	jsonPausedDesc := ""
+	for _, sec := range pausedScr.Sections {
+		if sec.ID == "to-review" {
+			for _, r := range sec.Rows {
+				if r.ID == "sync-notice-paused" {
+					jsonPausedDesc = strings.TrimSpace(r.Subtitle)
+				}
+			}
+		}
+	}
+	if jsonPausedDesc == "" || jsonPausedDesc != htmlPausedDesc {
+		t.Fatalf("paused-sync copy mismatch: HTML=%q JSON=%q", htmlPausedDesc, jsonPausedDesc)
+	}
+
+	// 2. Active delegation + AutoReleaseFailed -> SyncAttention parity between HTML / and JSON /.
+	sessKey, okS := env.state.Writer.Auth.SessionKey(http.Header{"Cookie": []string{env.cookie}})
+	if !okS {
+		t.Fatalf("SessionKey missing")
+	}
+	nowU64 := uint64(max(time.Now().Unix(), 1)) // #nosec G115 -- non-negative unix timestamp
+	cid, chal, _, err := env.state.Writer.Delegation.StartCeremony(env.origin, sessKey, nowU64, nil)
+	if err != nil {
+		t.Fatalf("StartCeremony: %v", err)
+	}
+	assertCred, err := env.passkey.AssertChallenge(chal[:])
+	if err != nil {
+		t.Fatalf("AssertChallenge: %v", err)
+	}
+	res, err := env.state.Writer.Delegation.FinishCeremony(cid, sessKey, mcrypto.Assertion{
+		CredentialID:      assertCred.ID,
+		AuthenticatorData: assertCred.Response.AuthenticatorData,
+		ClientDataJSON:    assertCred.Response.ClientDataJSON,
+		Signature:         assertCred.Response.Signature,
+	}, env.origin, env.state.Writer.Signer, nowU64, true)
+	if err != nil || !res.Activated {
+		t.Fatalf("FinishCeremony: activated=%v err=%v", res.Activated, err)
+	}
+
+	// Commit a secret-shaped mcp.toml so TryAutoRelease records AutoReleaseFailed.
+	fakeKey := "sk-ant-" + "api03-" + strings.Repeat("A", 64) // pre-commit:allow-secret (synthetic test key)
+	badMCP := "[servers.bad]\nkind = \"remote\"\nurl = \"https://mcp.example.test\"\n[servers.bad.env]\nAPI_KEY = \"" + fakeKey + "\"\n"
+	if wErr := os.WriteFile(filepath.Join(env.state.Sources.Knowledge, "mcp.toml"), []byte(badMCP), 0o600); wErr != nil {
+		t.Fatalf("write bad mcp.toml: %v", wErr)
+	}
+	repo, rErr := git.Open(env.state.Sources.Knowledge)
+	if rErr != nil {
+		t.Fatalf("git.Open: %v", rErr)
+	}
+	if _, cErr := repo.CommitPaths([]string{"mcp.toml"}, "Seed blocked mcp.toml", ""); cErr != nil {
+		t.Fatalf("CommitPaths: %v", cErr)
+	}
+	if cErr := repo.Close(); cErr != nil {
+		t.Fatalf("repo.Close: %v", cErr)
+	}
+	out := hubapi.TryAutoRelease(context.Background(), env.state)
+	if out.Status != hubapi.AutoReleaseFailed {
+		t.Fatalf("expected AutoReleaseFailed, got %+v", out)
+	}
+	env.state.Invalidate()
+
+	attHTMLResp, attHTMLBody := env.do(http.MethodGet, "/", nil, map[string]string{"Accept": "text/html"})
+	if attHTMLResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / held HTML status=%d", attHTMLResp.StatusCode)
+	}
+	attAPIResp, attAPIBody := env.do(http.MethodGet, "/api/ui/screen?path="+url.QueryEscape("/"), nil, map[string]string{"Accept": "application/json"})
+	if attAPIResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / held JSON status=%d", attAPIResp.StatusCode)
+	}
+	var attScr coreui.Screen
+	if err := json.Unmarshal([]byte(attAPIBody), &attScr); err != nil {
+		t.Fatalf("unmarshal attention Home: %v", err)
+	}
+	if attScr.Shell.Auth.SyncState != coreui.SyncAttention {
+		t.Fatalf("held JSON SyncState = %q, want %q", attScr.Shell.Auth.SyncState, coreui.SyncAttention)
+	}
+	wantHeld := "Some changes need your passkey before they reach your machines."
+	if !strings.Contains(attHTMLBody, wantHeld) {
+		t.Fatalf("held HTML / missing %q", wantHeld)
+	}
+	foundJSONHeld := false
+	for _, sec := range attScr.Sections {
+		if sec.ID == "to-review" {
+			for _, r := range sec.Rows {
+				if r.ID == "sync-notice-needs-tap" && strings.Contains(r.Title, wantHeld) {
+					foundJSONHeld = true
+				}
+			}
+		}
+	}
+	if !foundJSONHeld {
+		t.Fatalf("held JSON / missing sync-notice-needs-tap with %q, got %+v", wantHeld, attScr.Sections)
+	}
 }

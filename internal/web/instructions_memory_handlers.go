@@ -2,9 +2,6 @@ package web
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"html/template"
@@ -22,10 +19,12 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/dream"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/core/scan"
+	coreui "github.com/n0mahd/mixtape/internal/core/ui"
 	"github.com/n0mahd/mixtape/internal/harness"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
+	"github.com/n0mahd/mixtape/internal/ui"
 	"github.com/n0mahd/mixtape/internal/webauth"
 	"github.com/n0mahd/mixtape/internal/webviews"
 )
@@ -692,7 +691,7 @@ func (s *Server) remoteOwnInstructionRows(snap *hubapi.Snapshot) ([]webviews.Rem
 		globalText = string(raw)
 	}
 	var waiting []hubapi.StoredProposal
-	for _, p := range dedupePendingProposals(s.state.Writer.Proposals.Waiting()) {
+	for _, p := range ui.DedupePendingProposals(s.state.Writer.Proposals.Waiting()) {
 		if p.Proposal.Kind != catalog.ProposalInstruction {
 			continue
 		}
@@ -2162,7 +2161,7 @@ func (s *Server) buildRemoteOutsideNotes(snap *hubapi.Snapshot, projectSlug stri
 		return nil, 0, 0
 	}
 	keepItems := snap.Catalog.Placements.Keep.Items
-	waiting := dedupePendingProposals(s.state.Writer.Proposals.Waiting())
+	waiting := ui.DedupePendingProposals(s.state.Writer.Proposals.Waiting())
 	type seenKey struct {
 		machine string
 		shown   string
@@ -2751,18 +2750,6 @@ func (s *Server) handleSaveDreamSettings(w http.ResponseWriter, r *http.Request)
 	s.saveDreamFormValues(w, r, form, sessKey, "/settings#dreaming")
 }
 
-func parseDreamScopeField(raw string, current dream.ScopeMode, label string) (dream.ScopeMode, string) {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return current, ""
-	}
-	mode, ok := dream.ParseScopeMode(trimmed)
-	if !ok {
-		return current, fmt.Sprintf("%s mode must be Off, Suggest, or On.", label)
-	}
-	return mode, ""
-}
-
 func (s *Server) saveDreamFormValues(w http.ResponseWriter, r *http.Request, form url.Values, sessKey, defaultNext string) {
 	wantEnabled, validBool := parseDreamBoolField(form.Get("enabled"))
 	if !validBool {
@@ -2770,32 +2757,24 @@ func (s *Server) saveDreamFormValues(w http.ResponseWriter, r *http.Request, for
 		return
 	}
 
-	prev := hubapi.ReadDreamConfig(s.state.Sources.Knowledge)
-	next := prev
+	req := hubapi.DreamUpdateRequest{
+		Enabled: &wantEnabled,
+	}
 	if wantEnabled {
-		verified := s.state.Writer.Auth.IsVerified(sessKey) ||
-			s.state.Writer.Auth.UseGrant(form.Get("grant"), sessKey, confirmDream)
-		if !verified {
+		if !s.evaluatePasskeyGate(sessKey, form.Get("grant"), confirmDream, passkeyGateWindowOrGrant).Allowed {
 			s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Confirm with your passkey to turn on or change Dreaming.")
 			return
 		}
-		next.Enabled = true
-
-		if rawCad := strings.TrimSpace(form.Get("cadence")); rawCad != "" {
-			cad, okCad := dream.ParseCadence(rawCad)
-			if !okCad {
-				s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Pick a valid Dreaming schedule.")
-				return
-			}
-			next.Cadence = cad
-		}
+		req.FullUpdate = strings.TrimSpace(form.Get("update")) == "1"
+		req.Cadence = form.Get("cadence")
 		if rawThresh := strings.TrimSpace(form.Get("session_threshold")); rawThresh != "" {
 			n, pErr := strconv.ParseUint(rawThresh, 10, 32)
 			if pErr != nil {
 				s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Session count must be a whole number.")
 				return
 			}
-			next.SessionThreshold = uint32(n)
+			v := uint32(n)
+			req.SessionThreshold = &v
 		}
 		if rawDeep := strings.TrimSpace(form.Get("deep_interval_days")); rawDeep != "" {
 			n, pErr := strconv.ParseUint(rawDeep, 10, 32)
@@ -2803,85 +2782,18 @@ func (s *Server) saveDreamFormValues(w http.ResponseWriter, r *http.Request, for
 				s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Deep audit interval must be a whole number of days.")
 				return
 			}
-			next.DeepIntervalDays = uint32(n)
+			v := uint32(n)
+			req.DeepIntervalDays = &v
 		}
-
-		paired := s.state.Writer.Clients.List()
-		findPaired := func(name string) (string, bool) {
-			for _, cl := range paired {
-				if strings.EqualFold(cl.Machine, name) {
-					return cl.Machine, true
-				}
-			}
-			return "", false
-		}
-		isFullUpdate := strings.TrimSpace(form.Get("update")) == "1"
-
-		rawMachine := strings.TrimSpace(form.Get("machine"))
-		switch {
-		case rawMachine == "__none__" || (isFullUpdate && rawMachine == ""):
-			next.Machine = nil
-		case rawMachine == "":
-			if prev.Machine != nil {
-				if matched, found := findPaired(*prev.Machine); found {
-					mCopy := matched
-					next.Machine = &mCopy
-				} else {
-					next.Machine = nil
-				}
-			}
-		default:
-			matched, found := findPaired(rawMachine)
-			if !found {
-				s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Pick a paired machine for Dreaming.")
-				return
-			}
-			mCopy := matched
-			next.Machine = &mCopy
-		}
-
-		rawAgent := strings.TrimSpace(form.Get("agent"))
-		switch {
-		case rawAgent == "__none__" || (isFullUpdate && rawAgent == ""):
-			next.Agent = nil
-		case rawAgent == "":
-			next.Agent = prev.Agent
-		default:
-			if rawAgent == "claude" {
-				rawAgent = "claude-code"
-			}
-			a, okA := dream.ParseAgent(rawAgent)
-			if !okA {
-				s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Pick a supported Dreaming agent.")
-				return
-			}
-			next.Agent = &a
-		}
-
-		var scMsg string
-		if next.Scopes.Memory, scMsg = parseDreamScopeField(form.Get("scope_memory"), prev.Scopes.Memory, "Memory"); scMsg != "" {
-			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, scMsg)
-			return
-		}
-		if next.Scopes.Instructions, scMsg = parseDreamScopeField(form.Get("scope_instructions"), prev.Scopes.Instructions, "Instructions"); scMsg != "" {
-			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, scMsg)
-			return
-		}
-		if next.Scopes.Skills, scMsg = parseDreamScopeField(form.Get("scope_skills"), prev.Scopes.Skills, "Skills"); scMsg != "" {
-			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, scMsg)
-			return
-		}
-	} else {
-		// Stopping is always 1-click without passkey re-verification; keep saved choices.
-		next.Enabled = false
+		req.Machine = form.Get("machine")
+		req.Agent = form.Get("agent")
+		req.MemoryScope = form.Get("scope_memory")
+		req.InstructionsScope = form.Get("scope_instructions")
+		req.SkillsScope = form.Get("scope_skills")
 	}
 
-	if vErr := next.Validate(); vErr != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, vErr.Error())
-		return
-	}
-	if _, err := hubapi.SaveDreamConfig(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), next, prev.Enabled); err != nil {
-		hubapi.WriteChangeError(w, r, err)
+	if _, err := hubapi.UpdateDreamConfig(s.state, hubapi.OwnerActor(r.Header, resolvedFormCSRF(form, r.Header)), req); err != nil {
+		s.writeOpsError(w, r, err)
 		return
 	}
 	back := strings.TrimSpace(form.Get("back"))
@@ -3361,13 +3273,15 @@ func proposalProvenanceLabel(p hubapi.StoredProposal) string {
 	return p.Machine
 }
 
-// buildHookProposalDetails parses a staged hook proposal's manifest, checks
-// whether hooks/<slug>/hook.toml already exists in Knowledge, computes file
-// diffs against the live hook when editing, and returns a non-nil
-// HookProposalDetails plus fallback description and any blocking error.
-func (s *Server) buildHookProposalDetails(p hubapi.StoredProposal, files []hubapi.DecodedProposalFile, decodeErr error) (*webviews.HookProposalDetails, string, string) {
+// hookProposalDetailsFromProjection adapts the shared ui.HookProposalProjection
+// (canonical Edit-vs-New classification, decoded files, and live-hook diff
+// hunks) into Web Hub's HookProposalDetails template struct and validates
+// manifest/script/HookBase integrity for HTML display.
+func (s *Server) hookProposalDetailsFromProjection(hp ui.HookProposalProjection, decodeErr error) (*webviews.HookProposalDetails, string, string) {
+	p := hp.Proposal
 	details := &webviews.HookProposalDetails{
 		Provenance: proposalProvenanceLabel(p),
+		IsEdit:     hp.IsEdit,
 	}
 	if decodeErr != nil {
 		return details, "", "Proposal files could not be decoded."
@@ -3377,33 +3291,17 @@ func (s *Server) buildHookProposalDetails(p hubapi.StoredProposal, files []hubap
 		return details, "", "Hook name isn't a valid slug."
 	}
 
-	var (
-		liveRoot *safefs.Root
-		blocked  string
-	)
-	if s.state != nil && s.state.Sources.Knowledge != "" {
-		hooksRoot := filepath.Join(s.state.Sources.Knowledge, store.HooksDir)
-		candDir := filepath.Join(hooksRoot, string(slug))
-		if store.IsRealDir(hooksRoot) && store.IsRealDir(candDir) {
-			if root, rErr := safefs.OpenRootNoSymlinkAncestors(candDir); rErr == nil {
-				if _, mErr := root.ReadFileCapped(store.HookManifestName, store.MaxHookBytes); mErr == nil {
-					details.IsEdit = true
-					liveRoot = root
-				} else {
-					ignoreErr(root.Close())
-				}
-			}
-		}
-	}
-	if liveRoot != nil {
-		defer func() { ignoreErr(liveRoot.Close()) }()
-	}
+	var blocked string
 	if p.HookBase != nil && *p.HookBase != "" {
 		details.IsEdit = true
-		if liveRoot == nil {
+		if s.state == nil || s.state.Sources.Knowledge == "" {
 			blocked = fmt.Sprintf("hooks/%s no longer exists in Mixtape.", slug)
 		} else if cur, rErr := store.ReadHook(s.state.Sources.Knowledge, slug); rErr != nil {
-			blocked = rErr.Error()
+			if errors.Is(rErr, os.ErrNotExist) {
+				blocked = fmt.Sprintf("hooks/%s no longer exists in Mixtape.", slug)
+			} else {
+				blocked = rErr.Error()
+			}
 		} else if cur.Base != *p.HookBase {
 			blocked = fmt.Sprintf("hooks/%s changed since this proposal was staged. Reject it and ask again, or edit the hook directly.", slug)
 		}
@@ -3413,8 +3311,8 @@ func (s *Server) buildHookProposalDetails(p hubapi.StoredProposal, files []hubap
 		manifestBytes []byte
 		hasManifest   bool
 	)
-	fileByPath := make(map[string]hubapi.DecodedProposalFile, len(files))
-	for _, f := range files {
+	fileByPath := make(map[string]hubapi.DecodedProposalFile, len(hp.Files))
+	for _, f := range hp.Files {
 		if pErr := catalog.CheckProposalPath(f.Path); pErr != nil && blocked == "" {
 			blocked = pErr.Error()
 		}
@@ -3460,46 +3358,35 @@ func (s *Server) buildHookProposalDetails(p hubapi.StoredProposal, files []hubap
 		details.Machines = strings.Join(manifest.Machines, ", ")
 	}
 
-	if details.IsEdit && liveRoot != nil {
-		for _, f := range files {
-			if !utf8.Valid(f.Data) || catalog.CheckProposalPath(f.Path) != nil {
-				continue
-			}
-			oldBytes, rErr := liveRoot.ReadFileCapped(f.Path, int64(catalog.ProposalMaxBytes))
-			var oldText string
-			isNew := false
-			switch {
-			case rErr == nil:
-				if bytes.Equal(oldBytes, f.Data) || !utf8.Valid(oldBytes) {
-					continue
-				}
-				oldText = string(oldBytes)
-			case errors.Is(rErr, os.ErrNotExist):
-				isNew = true
+	for _, h := range hp.Diffs {
+		var lines []webviews.DiffLine
+		added, removed, ctxCount := 0, 0, 0
+		for _, ln := range h.Lines {
+			switch ln.Kind {
+			case coreui.DiffLineAdd:
+				added++
+				lines = append(lines, webviews.DiffLine{Class: "add", Text: "+" + ln.Text})
+			case coreui.DiffLineDel:
+				removed++
+				lines = append(lines, webviews.DiffLine{Class: "del", Text: "-" + ln.Text})
+			case coreui.DiffLineContext:
+				ctxCount++
+				lines = append(lines, webviews.DiffLine{Class: "ctx", Text: " " + ln.Text})
 			default:
-				continue
+				ctxCount++
+				lines = append(lines, webviews.DiffLine{Class: "ctx", Text: " " + ln.Text})
 			}
-			diffLines := interleavedLineDiff(oldText, string(f.Data))
-			added, removed := 0, 0
-			for _, ln := range diffLines {
-				switch ln.Class {
-				case "add":
-					added++
-				case "del":
-					removed++
-				}
-			}
-			if added == 0 && removed == 0 {
-				continue
-			}
-			details.Diffs = append(details.Diffs, webviews.ProposalDiffBlock{
-				Path:    f.Path,
-				IsNew:   isNew,
-				Added:   added,
-				Removed: removed,
-				Lines:   diffLines,
-			})
 		}
+		if added == 0 && removed == 0 {
+			continue
+		}
+		details.Diffs = append(details.Diffs, webviews.ProposalDiffBlock{
+			Path:    h.Header,
+			IsNew:   removed == 0 && ctxCount == 0 && added > 0,
+			Added:   added,
+			Removed: removed,
+			Lines:   lines,
+		})
 	}
 
 	if blocked == "" {
@@ -3546,95 +3433,15 @@ func summarizeInstructionProposal(text string) string {
 	return fmt.Sprintf("%s · %s", webviews.Plural(nonEmpty, "line", "lines"), firstLine)
 }
 
-func proposalDedupeKey(p hubapi.StoredProposal, files []hubapi.DecodedProposalFile) string {
-	h := sha256.New()
-	var lenBuf [8]byte
-	writeBytes := func(b []byte) {
-		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(b)))
-		_, _ = h.Write(lenBuf[:])
-		_, _ = h.Write(b)
-	}
-	writeStr := func(s string) {
-		writeBytes([]byte(s))
-	}
-	writeBool := func(v bool) {
-		if v {
-			_, _ = h.Write([]byte{1})
-		} else {
-			_, _ = h.Write([]byte{0})
-		}
-	}
-
-	writeStr(string(p.Proposal.Kind))
-	writeStr(p.Machine)
-	writeStr(p.Proposal.Name)
-	writeStr(p.Proposal.Found)
-	if p.Proposal.Project != nil {
-		writeBool(true)
-		writeStr(string(*p.Proposal.Project))
-	} else {
-		writeBool(false)
-	}
-	if p.EditTarget != nil {
-		writeBool(true)
-		writeStr(p.EditTarget.Repo)
-		writeStr(string(p.EditTarget.Project))
-	} else {
-		writeBool(false)
-	}
-	if p.HookBase != nil {
-		writeBool(true)
-		writeStr(*p.HookBase)
-	} else {
-		writeBool(false)
-	}
-	writeBool(p.IsAgent())
-
-	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(files)))
-	_, _ = h.Write(lenBuf[:])
-	for _, f := range files {
-		writeStr(f.Path)
-		writeBytes(f.Data)
-		writeBool(f.Executable)
-	}
-	return hex.EncodeToString(h.Sum(nil))
-}
-
-// dedupePendingProposals sorts waiting proposals newest-first and collapses
-// identical duplicates (same kind, machine, name, found path, project, edit
-// target, hook base, agent origin, and decoded file paths/contents/exec bits).
-// Used consistently by Home notices and section proposal lists so waiting counts
-// always match rendered rows.
-func dedupePendingProposals(waiting []hubapi.StoredProposal) []hubapi.StoredProposal {
-	if len(waiting) == 0 {
-		return nil
-	}
-	sorted := make([]hubapi.StoredProposal, len(waiting))
-	copy(sorted, waiting)
-	sort.SliceStable(sorted, func(i, j int) bool {
-		return sorted[i].ReceivedAt > sorted[j].ReceivedAt
-	})
-	out := make([]hubapi.StoredProposal, 0, len(sorted))
-	seen := make(map[string]struct{}, len(sorted))
-	for _, p := range sorted {
-		files, dErr := p.DecodeFiles()
-		if dErr == nil {
-			dKey := proposalDedupeKey(p, files)
-			if _, dup := seen[dKey]; dup {
-				continue
-			}
-			seen[dKey] = struct{}{}
-		}
-		out = append(out, p)
-	}
-	return out
-}
-
 func (s *Server) proposalsSectionFor(_ http.Header, filterKind, back string) webviews.ProposalsSection {
 	if s.state == nil || s.state.Writer == nil {
 		return webviews.ProposalsSection{All: filterKind == "", Back: back}
 	}
-	waiting := dedupePendingProposals(s.state.Writer.Proposals.Waiting())
+	waiting := ui.DedupePendingProposals(s.state.Writer.Proposals.Waiting())
+	hookProjByID := make(map[string]ui.HookProposalProjection)
+	for _, hp := range ui.ProjectHookProposals(s.state, waiting) {
+		hookProjByID[hp.Proposal.ID] = hp
+	}
 	rows := make([]webviews.ProposalRow, 0, len(waiting))
 	want := strings.ToLower(filterKind)
 	if want == "memory" {
@@ -3783,7 +3590,11 @@ func (s *Server) proposalsSectionFor(_ http.Header, filterKind, back string) web
 				dest = filepath.ToSlash(filepath.Join("hooks", p.Proposal.Name))
 			}
 			var hookDesc string
-			hookDetails, hookDesc, blocked = s.buildHookProposalDetails(p, files, dErr)
+			hp, okHP := hookProjByID[p.ID]
+			if !okHP {
+				hp = ui.HookProposalProjection{Proposal: p, Files: files}
+			}
+			hookDetails, hookDesc, blocked = s.hookProposalDetailsFromProjection(hp, dErr)
 			if desc == "" {
 				desc = hookDesc
 			}
@@ -3857,7 +3668,7 @@ func (s *Server) handleProposalApprove(w http.ResponseWriter, r *http.Request) {
 	}
 	id := r.PathValue("id")
 	if prop, exists := s.state.Writer.Proposals.Get(id); exists && prop.State == catalog.ProposalWaiting && proposalNeedsConfirmGrant(prop) {
-		if !s.state.Writer.Auth.UseGrant(form.Get("grant"), sessKey, confirmApprovePrefix+id) {
+		if !s.evaluatePasskeyGate(sessKey, form.Get("grant"), confirmApprovePrefix+id, passkeyGateGrantOnly).Allowed {
 			s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Confirm with a passkey to approve this proposal.")
 			return
 		}

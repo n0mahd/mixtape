@@ -41,6 +41,7 @@ func (c *buildContext) buildHome() coreui.Screen {
 		HubName:             c.hubName,
 		SignedIn:            c.auth.SignedIn,
 		SyncState:           c.auth.SyncState,
+		UnsentCount:         c.unsentCount,
 		CookiesOn:           c.cookiesOn,
 		ArtifactsOn:         c.artifactsOn,
 		LocalArtifactCount:  len(c.localArts),

@@ -2456,3 +2456,46 @@ func TestHubAgentsDotConnectCardDetailAndMicroCache(t *testing.T) {
 		t.Fatalf("GET /agents/dot-personal/bundle.zip = %d ct=%q len=%d", zipResp.StatusCode, zipResp.Header.Get("Content-Type"), len(zipBody))
 	}
 }
+
+func TestHubAgentDisconnectParityDeletesStateAndRefusesSymlink(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+	sessKey, ok := env.state.Writer.Auth.SessionKey(http.Header{"Cookie": []string{env.cookie}})
+	if !ok {
+		t.Fatalf("expected live session key")
+	}
+	env.state.Writer.Auth.MarkVerified(sessKey)
+
+	// 1. Web POST /agents/{slug}/remove deletes AgentStates.
+	seedAgentWorkspace(t, env, "web-rem-bot", "Web Rem Bot", map[string]string{"INSTRUCTIONS.md": "# Web\n"})
+	if err := env.state.AgentStates.Save(coreagents.SyncState{
+		Slug:       kernel.Slug("web-rem-bot"),
+		Provider:   coreagents.ProviderOpenBot,
+		LastSyncAt: 100,
+	}); err != nil {
+		t.Fatalf("AgentStates.Save web: %v", err)
+	}
+	if resp, body := env.postForm("/agents/web-rem-bot/remove", url.Values{}); resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusSeeOther {
+		t.Fatalf("Web remove agent failed: %d %s", resp.StatusCode, body)
+	}
+	if _, found, lErr := env.state.AgentStates.Load(kernel.Slug("web-rem-bot")); lErr != nil || found {
+		t.Fatalf("expected AgentStates deleted by Web remove, found=%v err=%v", found, lErr)
+	}
+
+	// 2. UI POST /api/ui/action agent_disconnect deletes AgentStates identically.
+	seedAgentWorkspace(t, env, "ui-rem-bot", "UI Rem Bot", map[string]string{"INSTRUCTIONS.md": "# UI\n"})
+	if err := env.state.AgentStates.Save(coreagents.SyncState{
+		Slug:       kernel.Slug("ui-rem-bot"),
+		Provider:   coreagents.ProviderOpenBot,
+		LastSyncAt: 200,
+	}); err != nil {
+		t.Fatalf("AgentStates.Save ui: %v", err)
+	}
+	if code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"agent_disconnect","target":"ui-rem-bot"}`, true, true); code != http.StatusOK {
+		t.Fatalf("UI agent_disconnect failed: %d %s", code, raw)
+	}
+	if _, found, lErr := env.state.AgentStates.Load(kernel.Slug("ui-rem-bot")); lErr != nil || found {
+		t.Fatalf("expected AgentStates deleted by UI agent_disconnect, found=%v err=%v", found, lErr)
+	}
+}

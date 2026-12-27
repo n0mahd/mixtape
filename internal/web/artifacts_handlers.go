@@ -19,7 +19,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -30,7 +29,6 @@ import (
 	"golang.org/x/crypto/pbkdf2"
 
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
-	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/safefs"
@@ -2228,21 +2226,11 @@ func (s *Server) handleArtifactVisibility(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	st := s.state.ArtifactsActive()
-	slug, err := artifacts.NewSiteSlug(r.PathValue("slug"))
-	if st == nil || err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Artifact not found.")
+	slug, vis, err := s.setArtifactVisibility(r.PathValue("slug"), form.Get("visibility"))
+	if err != nil {
+		s.writeOpsError(w, r, err)
 		return
 	}
-	vis := artifacts.VisibilityPrivate
-	if form.Get("visibility") == "public" {
-		vis = artifacts.VisibilityPublic
-	}
-	if _, err := st.SetVisibility(artifacts.OwnerPublisher(), slug, vis); err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
-		return
-	}
-	s.state.UIEvents.Bump()
 	flashVis := "private"
 	if vis == artifacts.VisibilityPublic {
 		flashVis = "public"
@@ -2255,23 +2243,11 @@ func (s *Server) handleArtifactPromote(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	st := s.state.ArtifactsActive()
-	slug, err := artifacts.NewSiteSlug(r.PathValue("slug"))
-	if st == nil || err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Artifact not found.")
+	slug, err := s.promoteArtifactVersion(r.PathValue("slug"), form.Get("version"))
+	if err != nil {
+		s.writeOpsError(w, r, err)
 		return
 	}
-	vNum, pErr := strconv.ParseUint(form.Get("version"), 10, 32)
-	vNo, okV := artifacts.NewVersionNo(uint32(vNum))
-	if pErr != nil || !okV {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Invalid version number.")
-		return
-	}
-	if _, err := st.Promote(artifacts.OwnerPublisher(), slug, vNo); err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
-		return
-	}
-	s.state.UIEvents.Bump()
 	s.finishSave(w, r, "/artifacts/"+slug.String()+"?tab=versions&flash=promoted")
 }
 
@@ -2280,37 +2256,11 @@ func (s *Server) handleArtifactCommentAdd(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	st := s.state.ArtifactsActive()
-	slug, err := artifacts.NewSiteSlug(r.PathValue("slug"))
-	if st == nil || err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Artifact not found.")
+	slug, err := s.addArtifactComment(r.PathValue("slug"), form.Get("version"), form.Get("path"), form.Get("body"))
+	if err != nil {
+		s.writeOpsError(w, r, err)
 		return
 	}
-	body := strings.TrimSpace(form.Get("body"))
-	if body == "" {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Comment cannot be empty.")
-		return
-	}
-	vNum, pErr := strconv.ParseUint(form.Get("version"), 10, 32)
-	var vNo artifacts.VersionNo = 1
-	if pErr == nil {
-		if parsed, okV := artifacts.NewVersionNo(uint32(vNum)); okV {
-			vNo = parsed
-		}
-	}
-	var pathPtr *string
-	if p := strings.TrimSpace(form.Get("path")); p != "" {
-		pathPtr = &p
-	}
-	if _, err := st.AddComment(artifacts.OwnerPublisher(), slug, artifacts.NewComment{
-		Version: vNo,
-		Path:    pathPtr,
-		Body:    body,
-	}); err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
-		return
-	}
-	s.state.UIEvents.Bump()
 	s.finishSave(w, r, "/artifacts/"+slug.String()+"?tab=comments&flash=comment")
 }
 
@@ -2319,18 +2269,12 @@ func (s *Server) handleArtifactCommentResolve(w http.ResponseWriter, r *http.Req
 	if !ok {
 		return
 	}
-	st := s.state.ArtifactsActive()
-	slug, err := artifacts.NewSiteSlug(r.PathValue("slug"))
-	if st == nil || err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Artifact not found.")
-		return
-	}
 	resolved := form.Get("resolved") != "0"
-	if err := st.ResolveComment(artifacts.OwnerPublisher(), slug, r.PathValue("id"), resolved); err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
+	slug, err := s.resolveArtifactComment(r.PathValue("slug"), r.PathValue("id"), resolved)
+	if err != nil {
+		s.writeOpsError(w, r, err)
 		return
 	}
-	s.state.UIEvents.Bump()
 	s.finishSave(w, r, "/artifacts/"+slug.String()+"?tab=comments")
 }
 
@@ -2414,17 +2358,11 @@ func (s *Server) handleArtifactShareRevoke(w http.ResponseWriter, r *http.Reques
 	if !ok {
 		return
 	}
-	st := s.state.ArtifactsActive()
-	slug, err := artifacts.NewSiteSlug(r.PathValue("slug"))
-	if st == nil || err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Artifact not found.")
+	slug, err := s.revokeArtifactShare(r.PathValue("slug"), r.PathValue("id"))
+	if err != nil {
+		s.writeOpsError(w, r, err)
 		return
 	}
-	if err := st.RevokeShare(artifacts.OwnerPublisher(), slug, r.PathValue("id")); err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
-		return
-	}
-	s.state.UIEvents.Bump()
 	s.finishSave(w, r, "/artifacts/"+slug.String()+"?tab=sharing&flash=revoked")
 }
 
@@ -2433,17 +2371,10 @@ func (s *Server) handleArtifactDelete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	st := s.state.ArtifactsActive()
-	slug, err := artifacts.NewSiteSlug(r.PathValue("slug"))
-	if st == nil || err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Artifact not found.")
+	if _, err := s.deleteArtifact(r.PathValue("slug")); err != nil {
+		s.writeOpsError(w, r, err)
 		return
 	}
-	if err := st.Delete(artifacts.OwnerPublisher(), slug); err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
-		return
-	}
-	s.state.UIEvents.Bump()
 	s.finishSave(w, r, "/artifacts")
 }
 
@@ -2452,17 +2383,11 @@ func (s *Server) handleArtifactRestore(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	st := s.state.ArtifactsActive()
-	slug, err := artifacts.NewSiteSlug(r.PathValue("slug"))
-	if st == nil || err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Artifact not found.")
+	slug, err := s.restoreArtifact(r.PathValue("slug"))
+	if err != nil {
+		s.writeOpsError(w, r, err)
 		return
 	}
-	if err := st.Restore(artifacts.OwnerPublisher(), slug); err != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
-		return
-	}
-	s.state.UIEvents.Bump()
 	s.finishSave(w, r, "/artifacts/"+slug.String())
 }
 
@@ -2476,21 +2401,10 @@ func (s *Server) handleSettingsArtifacts(w http.ResponseWriter, r *http.Request)
 		raw = strings.TrimSpace(form.Get("enabled"))
 	}
 	enabled := raw == "1" || raw == "on" || raw == "true"
-	rel := artifacts.ArtifactsFile
-	full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel))
-	tomlText := store.ArtifactConfigTOML(artifacts.Settings{Enabled: enabled})
-	if _, err := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
-		Paths:   []string{rel},
-		Message: "Toggle Artifacts setting",
-	}}, func() error {
-		if mkErr := os.MkdirAll(filepath.Dir(full), 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree mixtape dir
-			return mkErr
-		}
-		return safefs.WriteAtomicPath(full, []byte(tomlText), 0o644)
+	if err := hubapi.SaveHubSettings(s.state, hubapi.OwnerActor(r.Header, resolvedFormCSRF(form, r.Header)), hubapi.HubSettingsRequest{
+		Artifacts: &enabled,
 	}); err != nil {
-		hubapi.WriteChangeError(w, r, err)
+		s.writeOpsError(w, r, err)
 		return
 	}
 	s.finishSave(w, r, "/settings#artifacts")
@@ -2600,131 +2514,16 @@ func (s *Server) handleSettingsArtifactsPublic(w http.ResponseWriter, r *http.Re
 	if !ok {
 		return
 	}
-	bindLocked, pubLocked := s.artifacts.FileLocks()
-	if bindLocked && pubLocked {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Public listener settings are set in hub.toml. Edit hub.toml and restart the hub to change them.")
+	res, err := s.saveArtifactsPublicListener(r.Context(), artifactPublicSaveReq{
+		Action:    form.Get("action"),
+		Listener:  form.Get("listener"),
+		Bind:      form.Get("bind"),
+		PublicURL: form.Get("public_url"),
+	})
+	if err != nil {
+		s.writeOpsError(w, r, err)
 		return
 	}
-	prevCfg := s.artifacts.Config()
-	wasListening := prevCfg.Listener()
-	var prevAddr *netip.AddrPort
-	if prevCfg.Bind != "" {
-		if ap, pErr := netip.ParseAddrPort(prevCfg.Bind); pErr == nil {
-			prevAddr = &ap
-		}
-	}
-
-	action := strings.TrimSpace(form.Get("action"))
-	if action == "" && form.Get("listener") == "off" && strings.TrimSpace(form.Get("bind")) == "" {
-		action = "disable"
-	}
-
-	nextCfg := prevCfg
-	var nextAddr *netip.AddrPort
-	var updateKind string
-
-	switch action {
-	case "disable", "off":
-		if bindLocked {
-			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "The public listener address is set in hub.toml and cannot be turned off from the web UI.")
-			return
-		}
-		nextCfg.Bind = ""
-		nextAddr = nil
-		updateKind = "disabled"
-	case "", "enable", "save":
-		if bindLocked {
-			if rawBind := strings.TrimSpace(form.Get("bind")); rawBind != "" && rawBind != prevCfg.Bind {
-				s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "The public listener address is set in hub.toml and cannot be changed from the web UI.")
-				return
-			}
-			nextAddr = prevAddr
-		} else {
-			ap, vMsg := validateUIArtifactBind(form.Get("bind"))
-			if vMsg != "" {
-				s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, vMsg)
-				return
-			}
-			nextCfg.Bind = ap.String()
-			nextAddr = &ap
-		}
-		if pubLocked {
-			rawPub := strings.TrimRight(strings.TrimSpace(form.Get("public_url")), "/")
-			curPub := strings.TrimRight(strings.TrimSpace(prevCfg.PublicURL), "/")
-			if rawPub != "" && rawPub != curPub {
-				s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "The share-link address is set in hub.toml and cannot be changed from the web UI.")
-				return
-			}
-		} else {
-			var hubHost string
-			if s.state.Writer != nil {
-				if u, uErr := url.Parse(strings.TrimSpace(s.state.Writer.Origin)); uErr == nil {
-					hubHost = strings.ToLower(u.Hostname())
-				}
-			}
-			existingDomains, dErr := s.state.Artifacts.Domains()
-			if dErr != nil {
-				s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Could not load custom domains.")
-				return
-			}
-			pub, vMsg := validateUIArtifactPublicURL(form.Get("public_url"), hubHost, existingDomains)
-			if vMsg != "" {
-				s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, vMsg)
-				return
-			}
-			nextCfg.PublicURL = pub
-		}
-		if wasListening {
-			updateKind = "saved"
-		} else {
-			updateKind = "enabled"
-		}
-	default:
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Unknown public listener action.")
-		return
-	}
-
-	ctrl := s.artifacts.ListenerControl()
-	if !bindLocked && ctrl != nil {
-		if err := ctrl.Apply(r.Context(), nextAddr); err != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
-			return
-		}
-	}
-	if s.state.Writer != nil {
-		saved := persistedArtifactPublic{}
-		if !bindLocked {
-			saved.Bind = nextCfg.Bind
-		}
-		if !pubLocked {
-			saved.PublicURL = nextCfg.PublicURL
-		}
-		raw, mErr := json.Marshal(saved)
-		if mErr != nil {
-			if !bindLocked && ctrl != nil {
-				ignoreErr(ctrl.Apply(r.Context(), prevAddr))
-			}
-			s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Could not encode public listener settings.")
-			return
-		}
-		p := filepath.Join(s.state.Writer.StateDir, "artifacts", "public.json")
-		if mkErr := os.MkdirAll(filepath.Dir(p), 0o700); mkErr != nil { // #nosec G301,G703 -- hub state artifacts dir
-			if !bindLocked && ctrl != nil {
-				ignoreErr(ctrl.Apply(r.Context(), prevAddr))
-			}
-			s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Could not save public listener settings.")
-			return
-		}
-		if wErr := safefs.WriteAtomicPath(p, raw, 0o600); wErr != nil {
-			if !bindLocked && ctrl != nil {
-				ignoreErr(ctrl.Apply(r.Context(), prevAddr))
-			}
-			s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Could not save public listener settings.")
-			return
-		}
-	}
-	s.artifacts.SetConfig(nextCfg)
-	s.state.UIEvents.Bump()
 
 	baseNext := "/settings#artifacts"
 	if rawNext := strings.TrimSpace(form.Get("next")); rawNext != "" {
@@ -2733,7 +2532,7 @@ func (s *Server) handleSettingsArtifactsPublic(w http.ResponseWriter, r *http.Re
 	var next string
 	if strings.HasPrefix(baseNext, "/artifacts/domains") {
 		flash := "listener_saved"
-		switch updateKind {
+		switch res.UpdateKind {
 		case "enabled":
 			flash = "listener_on"
 		case "disabled":

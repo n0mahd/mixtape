@@ -27,6 +27,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/git"
 	"github.com/n0mahd/mixtape/internal/hubapi"
+	"github.com/n0mahd/mixtape/internal/signer"
 	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/ui"
 	"github.com/n0mahd/mixtape/internal/webauth"
@@ -2085,5 +2086,131 @@ func TestProjectCookiesSharedProjection(t *testing.T) {
 	})
 	if len(projSearch.Domains) != 1 || projSearch.Domains[0].Domain != "example.com" {
 		t.Fatalf("cookie-name search failed: %+v", projSearch.Domains)
+	}
+}
+
+func TestBuildAuthStateSyncAttentionAndHomeUnsentCount(t *testing.T) {
+	root := t.TempDir()
+	knowledge := filepath.Join(root, "Knowledge")
+	repo, err := git.InitStarter(knowledge)
+	if err != nil {
+		t.Fatalf("InitStarter: %v", err)
+	}
+	if closeErr := repo.Close(); closeErr != nil {
+		t.Fatalf("close repo: %v", closeErr)
+	}
+	const origin = "https://hub.example.test"
+	stateDir := filepath.Join(root, "state")
+	wr, err := hubapi.OpenWriter(origin, stateDir, 30*time.Minute)
+	if err != nil {
+		t.Fatalf("OpenWriter: %v", err)
+	}
+	state := hubapi.NewState(store.Sources{Home: root, Knowledge: knowledge}, "test-hub", []string{"laptop"}, wr)
+	t.Cleanup(state.Close)
+
+	pk, err := webauth.NewTestPasskey(7, webauth.TestPasskeyES256, origin)
+	if err != nil {
+		t.Fatalf("NewTestPasskey: %v", err)
+	}
+	opts, enrolState, err := wr.Signer.StartEnrol()
+	if err != nil {
+		t.Fatalf("StartEnrol: %v", err)
+	}
+	waOpts := &webauth.CreationChallengeResponse{
+		PublicKey: webauth.PublicKeyCredentialCreationOptions{
+			Challenge: opts.PublicKey.Challenge,
+		},
+	}
+	regCred, err := pk.Register(waOpts)
+	if err != nil {
+		t.Fatalf("pk.Register: %v", err)
+	}
+	enrolKey, err := wr.Signer.FinishEnrol(signer.RegisterPublicKeyCredential{
+		ID:    regCred.ID,
+		RawID: regCred.RawID,
+		Type:  regCred.Type,
+		Response: signer.AuthenticatorAttestationResp{
+			AttestationObject: regCred.Response.AttestationObject,
+			ClientDataJSON:    regCred.Response.ClientDataJSON,
+		},
+	}, enrolState, "test-key", "")
+	if err != nil {
+		t.Fatalf("FinishEnrol: %v", err)
+	}
+	sessTok := wr.Auth.SignIn(enrolKey.ID, "")
+	sessKey := webauth.SHA256Hex(sessTok.Expose())
+	now := time.Now().Unix()
+
+	// 1. Paused sync + UnsentCount passed via HubSource renders exact paused-sync copy on Home.
+	if pErr := wr.Delegation.Pause(); pErr != nil {
+		t.Fatalf("Delegation.Pause: %v", pErr)
+	}
+	scr, err := ui.BuildHubScreen(ui.HubSource{
+		State:       state,
+		SessionKey:  sessKey,
+		NowUnix:     now,
+		UnsentCount: 3,
+	}, "/", "")
+	if err != nil {
+		t.Fatalf("BuildHubScreen(/): %v", err)
+	}
+	foundPaused := false
+	for _, sec := range scr.Sections {
+		if sec.ID == "to-review" {
+			for _, row := range sec.Rows {
+				if strings.HasPrefix(row.ID, "sync-notice-") && strings.Contains(row.Subtitle, "3 changes aren't on your machines yet.") {
+					foundPaused = true
+				}
+			}
+		}
+	}
+	if !foundPaused {
+		t.Fatalf("expected paused-sync notice with 3 unsent changes on Home, got sections=%+v", scr.Sections)
+	}
+
+	// 2. Active delegation + AutoReleaseFailed sets SyncAttention in BuildAuthState (matching Web Hub SyncStateHeld).
+	nowU64 := uint64(max(now, 1)) // #nosec G115 -- non-negative unix timestamp
+	cid, chal, _, err := wr.Delegation.StartCeremony(wr.Origin, sessKey, nowU64, nil)
+	if err != nil {
+		t.Fatalf("StartCeremony: %v", err)
+	}
+	assertCred, err := pk.AssertChallenge(chal[:])
+	if err != nil {
+		t.Fatalf("AssertChallenge: %v", err)
+	}
+	res, err := wr.Delegation.FinishCeremony(cid, sessKey, mcrypto.Assertion{
+		CredentialID:      assertCred.ID,
+		AuthenticatorData: assertCred.Response.AuthenticatorData,
+		ClientDataJSON:    assertCred.Response.ClientDataJSON,
+		Signature:         assertCred.Response.Signature,
+	}, wr.Origin, wr.Signer, nowU64, true)
+	if err != nil || !res.Activated {
+		t.Fatalf("FinishCeremony: activated=%v err=%v", res.Activated, err)
+	}
+
+	// Commit a synthetic secret into mcp.toml so TryAutoRelease records AutoReleaseFailed.
+	fakeKey := "sk-ant-" + "api03-" + strings.Repeat("A", 64) // pre-commit:allow-secret (synthetic test key)
+	badMCP := "[servers.bad]\nkind = \"remote\"\nurl = \"https://mcp.example.test\"\n[servers.bad.env]\nAPI_KEY = \"" + fakeKey + "\"\n"
+	if wErr := os.WriteFile(filepath.Join(state.Sources.Knowledge, "mcp.toml"), []byte(badMCP), 0o600); wErr != nil {
+		t.Fatalf("write bad mcp.toml: %v", wErr)
+	}
+	kRepo, rErr := git.Open(state.Sources.Knowledge)
+	if rErr != nil {
+		t.Fatalf("git.Open: %v", rErr)
+	}
+	if _, cErr := kRepo.CommitPaths([]string{"mcp.toml"}, "Seed blocked mcp.toml", ""); cErr != nil {
+		t.Fatalf("CommitPaths: %v", cErr)
+	}
+	if cErr := kRepo.Close(); cErr != nil {
+		t.Fatalf("repo.Close: %v", cErr)
+	}
+	out := hubapi.TryAutoRelease(context.Background(), state)
+	if out.Status != hubapi.AutoReleaseFailed {
+		t.Fatalf("expected AutoReleaseFailed, got %+v", out)
+	}
+
+	auth := ui.BuildAuthState(state, sessKey, now)
+	if auth.SyncState != coreui.SyncAttention {
+		t.Fatalf("BuildAuthState with active delegation + AutoReleaseFailed = %q, want %q", auth.SyncState, coreui.SyncAttention)
 	}
 }

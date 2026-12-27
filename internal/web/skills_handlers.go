@@ -20,6 +20,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
+	"github.com/n0mahd/mixtape/internal/ui"
 	"github.com/n0mahd/mixtape/internal/webauth"
 	"github.com/n0mahd/mixtape/internal/webviews"
 )
@@ -1060,7 +1061,7 @@ func (s *Server) handleSkillsPageInner(w http.ResponseWriter, r *http.Request) {
 	remoteImportable := 0
 	if s.state.Writer != nil {
 		keepItems := snap.Catalog.Placements.Keep.Items
-		waitingSkills := dedupePendingProposals(s.state.Writer.Proposals.Waiting())
+		waitingSkills := ui.DedupePendingProposals(s.state.Writer.Proposals.Waiting())
 		for _, cl := range s.state.Writer.Clients.List() {
 			if cl.Report == nil || strings.EqualFold(cl.Machine, s.state.HubName) {
 				continue

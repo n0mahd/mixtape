@@ -755,3 +755,64 @@ func TestHubRoutinesCSRFHeaderFallback(t *testing.T) {
 		t.Fatalf("expected routine folder removed via X-Mixtape-CSRF, stat err=%v", statErr)
 	}
 }
+
+func TestHubRoutineRemoveParityPrunesStateAndRefusesSymlink(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+	sessKey, ok := env.state.Writer.Auth.SessionKey(http.Header{"Cookie": []string{env.cookie}})
+	if !ok {
+		t.Fatalf("expected live session key")
+	}
+	env.state.Writer.Auth.MarkVerified(sessKey)
+
+	slug := kernel.Slug("ui-parity-task-222222")
+	seedGlobalRoutine(t, env, coreroutines.RoutineConfig{
+		Schema:     coreroutines.SchemaVersion,
+		Slug:       slug,
+		Source:     coreroutines.SourceT3,
+		Machine:    "box-ui",
+		ExternalID: "ext-222",
+		Title:      "UI Parity Task",
+		Enabled:    true,
+		Schedule:   coreroutines.ScheduleSpec{Type: coreroutines.ScheduleInterval, EveryMS: 60000},
+	}, "Check UI remove parity.\n", "")
+	srcKey := hubapi.RoutineSourceKey(coreroutines.SourceT3, "box-ui")
+	if err := env.state.RoutineStates.Save(coreroutines.SyncState{
+		SourceKey: srcKey,
+		Source:    coreroutines.SourceT3,
+		Machine:   "box-ui",
+		Routines: map[kernel.Slug]coreroutines.RoutineSyncEntry{
+			slug: {Slug: slug, ExternalID: "ext-222"},
+		},
+	}); err != nil {
+		t.Fatalf("RoutineStates.Save: %v", err)
+	}
+
+	// Remove via /api/ui/action routine_remove -> removes dir and prunes RoutineStates.
+	code, _, raw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"routine_remove","target":"ui-parity-task-222222"}`, true, true)
+	if code != http.StatusOK {
+		t.Fatalf("UI routine_remove failed: %d %s", code, raw)
+	}
+	if _, stErr := os.Stat(filepath.Join(env.state.Sources.Knowledge, "routines", string(slug))); !os.IsNotExist(stErr) {
+		t.Fatalf("expected routine dir removed, err=%v", stErr)
+	}
+	if st, found, lErr := env.state.RoutineStates.Load(srcKey); lErr == nil && found {
+		if _, exists := st.Routines[slug]; exists {
+			t.Fatalf("expected routine slug pruned from RoutineStates after UI routine_remove")
+		}
+	}
+
+	// Symlinked routine dir refused with 400 on both Web and UI.
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(env.state.Sources.Knowledge, "routines", "sym-task-333333")); err != nil {
+		t.Fatalf("symlink sym-task: %v", err)
+	}
+	if symCode, _, symRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"routine_remove","target":"sym-task-333333"}`, true, true); symCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 refusing symlink in UI routine_remove, got %d %s", symCode, symRaw)
+	}
+	if webResp, webBody := env.postForm("/routines/sym-task-333333/remove", url.Values{}); webResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 refusing symlink in Web routine remove, got %d %s", webResp.StatusCode, webBody)
+	}
+}

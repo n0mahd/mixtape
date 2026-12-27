@@ -7,10 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/netip"
 	"net/url"
-	"os"
-	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -22,13 +19,9 @@ import (
 	"unicode/utf8"
 
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
-	"github.com/n0mahd/mixtape/internal/core/artifacts"
-	"github.com/n0mahd/mixtape/internal/core/board"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/cookies"
-	"github.com/n0mahd/mixtape/internal/core/dream"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
-	coreroutines "github.com/n0mahd/mixtape/internal/core/routines"
 	coreui "github.com/n0mahd/mixtape/internal/core/ui"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/safefs"
@@ -147,12 +140,20 @@ func (s *Server) handleAPIScreen(w http.ResponseWriter, r *http.Request) {
 		s.skillUpdates.mu.Unlock()
 	}
 
+	nowUnixVal := nowUnixSigned()
+	auth := ui.BuildAuthState(s.state, sessKey, nowUnixVal)
+	unsentCount := 0
+	if auth.SignedIn && ((rawPath == "/" && auth.SyncState == coreui.SyncPaused) || rawPath == "/settings") {
+		unsentCount = s.unsentChangeCount()
+	}
+
 	screen, err := ui.BuildHubScreen(ui.HubSource{
 		State:                 s.state,
 		SessionKey:            sessKey,
+		Auth:                  &auth,
 		Tab:                   strings.TrimSpace(q.Get("tab")),
 		ThreadID:              strings.TrimSpace(q.Get("thread")),
-		NowUnix:               nowUnixSigned(),
+		NowUnix:               nowUnixVal,
 		HubVersion:            s.hubVersion,
 		ArtifactPublicBind:    artCfg.Bind,
 		ArtifactPublicURL:     artCfg.PublicURL,
@@ -160,6 +161,7 @@ func (s *Server) handleAPIScreen(w http.ResponseWriter, r *http.Request) {
 		ArtifactPubLocked:     pubLocked,
 		SkillUpdatesCheckedAt: skillUpdatesCheckedAt,
 		SkillUpdateStatuses:   skillStatuses,
+		UnsentCount:           unsentCount,
 	}, rawPath, fwdQ.Encode())
 	if err != nil {
 		status := http.StatusInternalServerError
@@ -245,21 +247,21 @@ func (s *Server) handleAPIAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 4. All other mutations require passkey edit-unlock (or a single-use
-	// passkey grant when verifyTTL == 0 / locked, and ALWAYS a fresh-tap grant
-	// for high-impact actions).
+	// 4. Hub self-update enforces its own atomic fresh-tap grant consumption
+	// inside HubUpdater.ConfirmApply (shared with Web POST /updates/apply).
+	if req.Action == "apply_updates" {
+		s.uiApplyUpdates(w, r, sessKey, req)
+		return
+	}
+
+	// 5. All other mutations enforce the shared passkey gate policy (always
+	// requiring UseGrant for fresh-tap actions, and allowing either an active
+	// verification window or single-use grant otherwise).
 	confirmAction := s.uiConfirmActionFor(req)
-	freshTap := webauth.ActionRequiresFreshTap(confirmAction)
-	if freshTap {
-		if !wr.Auth.UseGrant(req.Grant, sessKey, confirmAction) {
-			s.writePasskeyRequired(w, confirmAction, true)
-			return
-		}
-	} else if !wr.Auth.IsVerified(sessKey) {
-		if !wr.Auth.UseGrant(req.Grant, sessKey, confirmAction) {
-			s.writePasskeyRequired(w, confirmAction, false)
-			return
-		}
+	gate := s.evaluatePasskeyGate(sessKey, req.Grant, confirmAction, passkeyGateWindowOrGrant)
+	if !gate.Allowed {
+		s.writePasskeyRequired(w, gate.Action, gate.FreshTap)
+		return
 	}
 
 	s.dispatchUnlockedUIAction(w, r, sessKey, req)
@@ -334,6 +336,9 @@ func (s *Server) uiConfirmActionFor(req uiActionRequest) string {
 	case "passkey_window_save":
 		return webauth.ConfirmPasskeyWindow
 	case "dream_save":
+		if en, ok := payloadBool(req.Payload, "enabled"); ok && !en {
+			return webauth.ConfirmUnlockEdit
+		}
 		return confirmDream
 	case "set_mcp_secret":
 		return confirmSetKey
@@ -561,56 +566,16 @@ func (s *Server) handleUIBoardAction(w http.ResponseWriter, sessKey string, req 
 	if machineID == "" {
 		machineID = strings.TrimSpace(payloadString(req.Payload, "machine"))
 	}
-	actionType := strings.TrimSpace(payloadString(req.Payload, "action_type"))
-	var act board.Action
-	switch actionType {
-	case "signal_workflow":
-		runID := strings.TrimSpace(payloadString(req.Payload, "run_id"))
-		if runID == "" {
-			runID = strings.TrimSpace(req.Target)
-		}
-		valJSON := strings.TrimSpace(payloadString(req.Payload, "value_json"))
-		if valJSON == "" {
-			msg := strings.TrimSpace(payloadString(req.Payload, "message"))
-			valJSON = fmt.Sprintf("%q", msg)
-		}
-		act.Value = board.ActionSignalWorkflow{
-			RunID:     runID,
-			WaitName:  strings.TrimSpace(payloadString(req.Payload, "wait_name")),
-			ValueJSON: valJSON,
-		}
-	case "resume_workflow":
-		runID := strings.TrimSpace(payloadString(req.Payload, "run_id"))
-		if runID == "" {
-			runID = strings.TrimSpace(req.Target)
-		}
-		act.Value = board.ActionResumeWorkflow{
-			RunID: runID,
-		}
-	case "withdraw_workflow":
-		runID := strings.TrimSpace(payloadString(req.Payload, "run_id"))
-		if runID == "" {
-			runID = strings.TrimSpace(req.Target)
-		}
-		var reason *string
-		if rStr := strings.TrimSpace(payloadString(req.Payload, "reason")); rStr != "" {
-			reason = &rStr
-		}
-		act.Value = board.ActionWithdrawWorkflow{
-			RunID:    runID,
-			WaitName: strings.TrimSpace(payloadString(req.Payload, "wait_name")),
-			Reason:   reason,
-		}
-	default:
-		threadID := strings.TrimSpace(payloadString(req.Payload, "thread_id"))
-		if threadID == "" {
-			threadID = strings.TrimSpace(req.Target)
-		}
-		act.Value = board.ActionReplyThread{
-			ThreadID: threadID,
-			Message:  strings.TrimSpace(payloadString(req.Payload, "message")),
-		}
-	}
+	act := hubapi.BuildBoardAction(hubapi.BoardActionInput{
+		ActionType: payloadString(req.Payload, "action_type"),
+		Target:     req.Target,
+		ThreadID:   payloadString(req.Payload, "thread_id"),
+		RunID:      payloadString(req.Payload, "run_id"),
+		WaitName:   payloadString(req.Payload, "wait_name"),
+		ValueJSON:  payloadString(req.Payload, "value_json"),
+		Message:    payloadString(req.Payload, "message"),
+		Reason:     payloadString(req.Payload, "reason"),
+	})
 	resp, status, err := hubapi.EnqueueBoardAction(s.state, machineID, act)
 	if err != nil {
 		s.writeUINoStoreJSON(w, status, map[string]string{"error": err.Error()})
@@ -775,8 +740,6 @@ func (s *Server) dispatchUnlockedUIAction(w http.ResponseWriter, r *http.Request
 		s.uiDreamSave(w, r, sessKey, req)
 	case "check_updates":
 		s.uiCheckUpdates(w, r, sessKey)
-	case "apply_updates":
-		s.uiApplyUpdates(w, r, sessKey)
 	case "pair_code_create":
 		s.uiPairCodeCreate(w, sessKey)
 	case "import_item":
@@ -1837,39 +1800,16 @@ func (s *Server) uiCookiesToggle(w http.ResponseWriter, sessKey string, req uiAc
 	if !ok {
 		enabled = !s.state.Writer.Settings().Cookies
 	}
-	if s.state.Cookies != nil {
-		var cErr error
-		if enabled {
-			cErr = s.state.Cookies.On()
-		} else {
-			cErr = s.state.Cookies.Off()
-		}
-		if cErr != nil {
-			s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": cErr.Error()})
-			return
-		}
-	}
-	st := s.state.Writer.Settings()
-	st.Cookies = enabled
-	if err := s.state.Writer.SaveSettings(st); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	if err := hubapi.ToggleCookies(s.state, enabled); err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
 	s.uiOK(w, sessKey, "Browser sign-ins updated.", "/cookies", nil)
 }
 
 func (s *Server) uiCookiesMode(w http.ResponseWriter, sessKey string, req uiActionRequest) {
-	if s.state.Cookies == nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Cookies unavailable."})
-		return
-	}
-	mode := cookies.Mode(strings.TrimSpace(payloadString(req.Payload, "mode")))
-	if mode != cookies.ModeAllowlist && mode != cookies.ModeBlocklist {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid cookie sync mode."})
-		return
-	}
-	if err := s.state.Cookies.SetMode(mode); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	if _, err := hubapi.SetCookiesMode(s.state, payloadString(req.Payload, "mode")); err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
 	s.uiOK(w, sessKey, "Cookie sync mode saved.", "/cookies", nil)
@@ -1888,103 +1828,56 @@ func uiCookieTarget(m map[string]json.RawMessage) *cookies.CookieTarget {
 }
 
 func (s *Server) uiCookiesMachineRole(w http.ResponseWriter, sessKey string, req uiActionRequest) {
-	if s.state.Cookies == nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Cookies unavailable."})
-		return
-	}
 	clientID := strings.TrimSpace(payloadString(req.Payload, "client_id"))
 	if clientID == "" {
 		clientID = strings.TrimSpace(req.Target)
 	}
-	if s.state.Writer == nil || !s.state.Writer.Clients.Knows(clientID) {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Machine not found."})
-		return
-	}
-	var role cookies.Role
-	switch strings.TrimSpace(payloadString(req.Payload, "role")) {
-	case "off":
-		role = cookies.RoleOff
-	case "source":
-		role = cookies.RoleSource
-	case "sink":
-		role = cookies.RoleSink
-	case "both":
-		role = cookies.RoleBoth
-	default:
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Choose Off, Shares sign-ins, Receives sign-ins, or Both."})
-		return
-	}
-	var browser *cookies.Browser
-	if rawBrowser := strings.TrimSpace(payloadString(req.Payload, "browser")); rawBrowser != "" {
-		b, okB := cookies.BrowserFromSlug(rawBrowser)
-		if !okB {
-			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "That browser isn't one Mixtape reads."})
-			return
-		}
-		browser = &b
-	}
-	if err := s.state.Cookies.SetRole(clientID, role, browser); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	if err := hubapi.SetCookiesMachineRole(s.state, clientID, payloadString(req.Payload, "role"), payloadString(req.Payload, "browser")); err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
 	s.uiOK(w, sessKey, "Machine cookie role saved.", "/cookies", nil)
 }
 
 func (s *Server) uiCookiesSiteAdd(w http.ResponseWriter, sessKey string, req uiActionRequest) {
-	if s.state.Cookies == nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Cookies unavailable."})
-		return
-	}
 	domain := strings.TrimSpace(payloadString(req.Payload, "domain"))
 	if domain == "" {
 		domain = strings.TrimSpace(req.Target)
 	}
-	if err := s.state.Cookies.Keep(domain, uiCookieTarget(req.Payload)); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	if err := hubapi.KeepCookieSite(s.state, domain, uiCookieTarget(req.Payload)); err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
 	s.uiOK(w, sessKey, "Site added.", "/cookies", nil)
 }
 
 func (s *Server) uiCookiesSiteRevoke(w http.ResponseWriter, sessKey string, req uiActionRequest) {
-	if s.state.Cookies == nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Cookies unavailable."})
-		return
-	}
 	domain := strings.TrimSpace(payloadString(req.Payload, "domain"))
 	if domain == "" {
 		domain = strings.TrimSpace(req.Target)
 	}
-	if err := s.state.Cookies.Revoke(domain, uiCookieTarget(req.Payload)); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	if err := hubapi.RevokeCookieSite(s.state, domain, uiCookieTarget(req.Payload)); err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
 	s.uiOK(w, sessKey, "Site blocked.", "/cookies", nil)
 }
 
 func (s *Server) uiCookiesSiteRemove(w http.ResponseWriter, sessKey string, req uiActionRequest) {
-	if s.state.Cookies == nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Cookies unavailable."})
-		return
-	}
 	domain := strings.TrimSpace(payloadString(req.Payload, "domain"))
 	if domain == "" {
 		domain = strings.TrimSpace(req.Target)
 	}
-	if _, err := s.state.Cookies.Remove(domain); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	if err := hubapi.RemoveCookieSite(s.state, domain); err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
 	s.uiOK(w, sessKey, "Site removed.", "/cookies", nil)
 }
 
 func (s *Server) uiCookiesRevokeAll(w http.ResponseWriter, sessKey string) {
-	if s.state.Cookies == nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Cookies unavailable."})
-		return
-	}
-	if _, err := s.state.Cookies.RevokeAll(); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	if err := hubapi.RevokeAllCookies(s.state); err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
 	s.uiOK(w, sessKey, "All synced cookies revoked.", "/cookies", nil)
@@ -2039,17 +1932,8 @@ func (s *Server) uiAgentDisconnect(w http.ResponseWriter, r *http.Request, sessK
 		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid agent slug."})
 		return
 	}
-	wsRel := filepath.ToSlash(filepath.Join(coreagents.WorkspacesDir, string(slug)))
-	_, err = hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
-		Paths:   []string{wsRel},
-		Message: "Disconnect agent workspace " + string(slug),
-	}}, func() error {
-		return store.RemoveTree(s.state.Sources.Knowledge, wsRel)
-	})
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+	if remErr := hubapi.RemoveAgentWorkspace(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), slug); remErr != nil {
+		s.writeUIChangeError(w, remErr)
 		return
 	}
 	hubapi.NudgeSync(s.state)
@@ -2057,12 +1941,8 @@ func (s *Server) uiAgentDisconnect(w http.ResponseWriter, r *http.Request, sessK
 }
 
 func (s *Server) uiSyncPause(w http.ResponseWriter, sessKey string) {
-	if s.state == nil || s.state.Writer == nil || s.state.Writer.Delegation == nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Background sync delegation is unavailable."})
-		return
-	}
-	if err := s.state.Writer.Delegation.Pause(); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	if err := hubapi.PauseSyncDelegation(s.state); err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
 	s.uiOK(w, sessKey, "Background sync paused.", "/settings", nil)
@@ -2088,45 +1968,19 @@ func (s *Server) uiSyncResume(w http.ResponseWriter, sessKey string) {
 }
 
 func (s *Server) uiSettingsSave(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
-	st := s.state.Writer.Settings()
-	prevCookies := st.Cookies
+	var settingsReq hubapi.HubSettingsRequest
 	if v, ok := payloadBool(req.Payload, "push_after_save"); ok {
-		st.PushAfterSave = v
+		settingsReq.PushAfterSave = &v
 	}
-	cookiesVal, cookiesProvided := payloadBool(req.Payload, "cookies")
-	if cookiesProvided {
-		st.Cookies = cookiesVal
+	if v, ok := payloadBool(req.Payload, "cookies"); ok {
+		settingsReq.Cookies = &v
 	}
-	if cookiesProvided && st.Cookies != prevCookies && s.state.Cookies != nil {
-		var cErr error
-		if st.Cookies {
-			cErr = s.state.Cookies.On()
-		} else {
-			cErr = s.state.Cookies.Off()
-		}
-		if cErr != nil {
-			s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": cErr.Error()})
-			return
-		}
+	if v, ok := payloadBool(req.Payload, "artifacts"); ok {
+		settingsReq.Artifacts = &v
 	}
-	if err := s.state.Writer.SaveSettings(st); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+	if err := hubapi.SaveHubSettings(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), settingsReq); err != nil {
+		s.writeUIChangeError(w, err)
 		return
-	}
-	if artOn, ok := payloadBool(req.Payload, "artifacts"); ok && s.state.Sources.Knowledge != "" {
-		cfgText := store.ArtifactConfigTOML(artifacts.Settings{Enabled: artOn})
-		_, err := hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-			Kind:    catalog.RepoKnowledge{},
-			Root:    s.state.Sources.Knowledge,
-			Paths:   []string{artifacts.ArtifactsFile},
-			Message: "Update artifacts setting",
-		}}, func() error {
-			return store.WriteFile(s.state.Sources.Knowledge, artifacts.ArtifactsFile, []byte(cfgText))
-		})
-		if err != nil {
-			s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
-			return
-		}
 	}
 	redirect := "/settings"
 	if strings.TrimSpace(req.Target) == "/artifacts" {
@@ -2136,15 +1990,14 @@ func (s *Server) uiSettingsSave(w http.ResponseWriter, r *http.Request, sessKey 
 }
 
 func (s *Server) uiPasskeyWindowSave(w http.ResponseWriter, sessKey string, req uiActionRequest) {
-	secStr := strings.TrimSpace(payloadString(req.Payload, "seconds"))
-	secs, err := strconv.ParseUint(secStr, 10, 64)
-	if err != nil || !webauth.IsAllowedVerifyTTL(secs) {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid verification window."})
-		return
-	}
-	if err := s.state.Writer.Auth.UpdateVerifyTTL(secs, sessKey, req.Grant, webauth.ConfirmPasskeyWindow); err != nil {
+	if err := s.savePasskeyWindow(sessKey, payloadString(req.Payload, "seconds"), req.Grant); err != nil {
 		if errors.Is(err, webauth.ErrWindowNeedsConfirm) {
 			s.writePasskeyRequired(w, webauth.ConfirmPasskeyWindow, false)
+			return
+		}
+		var we *hubapi.WriteError
+		if errors.As(err, &we) {
+			s.writeUINoStoreJSON(w, we.HTTPStatus(), map[string]string{"error": we.Error()})
 			return
 		}
 		s.writeUINoStoreJSON(w, http.StatusForbidden, map[string]string{"error": err.Error()})
@@ -2154,63 +2007,45 @@ func (s *Server) uiPasskeyWindowSave(w http.ResponseWriter, sessKey string, req 
 }
 
 func (s *Server) uiDreamSave(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
-	cur := hubapi.ReadDreamConfig(s.state.Sources.Knowledge)
-	prevEnabled := cur.Enabled
-	next := cur
-	if v := strings.TrimSpace(payloadString(req.Payload, "memory")); v != "" {
-		next.Scopes.Memory = dream.ScopeMode(v)
+	updateReq := hubapi.DreamUpdateRequest{
+		Cadence:           payloadString(req.Payload, "cadence"),
+		MachineSet:        payloadHas(req.Payload, "machine"),
+		Machine:           payloadString(req.Payload, "machine"),
+		AgentSet:          payloadHas(req.Payload, "agent"),
+		Agent:             payloadString(req.Payload, "agent"),
+		MemoryScope:       payloadString(req.Payload, "memory"),
+		InstructionsScope: payloadString(req.Payload, "instructions"),
+		SkillsScope:       payloadString(req.Payload, "skills"),
 	}
-	if v := strings.TrimSpace(payloadString(req.Payload, "instructions")); v != "" {
-		next.Scopes.Instructions = dream.ScopeMode(v)
-	}
-	if v := strings.TrimSpace(payloadString(req.Payload, "skills")); v != "" {
-		next.Scopes.Skills = dream.ScopeMode(v)
-	}
-	if v := strings.TrimSpace(payloadString(req.Payload, "cadence")); v != "" {
-		if cd, ok := dream.ParseCadence(v); ok {
-			next.Cadence = cd
-		} else {
-			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid dreaming cadence."})
-			return
-		}
+	if en, ok := payloadBool(req.Payload, "enabled"); ok {
+		updateReq.Enabled = &en
 	}
 	if payloadHas(req.Payload, "session_threshold") {
 		rawThr := strings.TrimSpace(payloadString(req.Payload, "session_threshold"))
 		if rawThr != "" {
 			n, pErr := strconv.ParseUint(rawThr, 10, 32)
-			if pErr != nil || n == 0 || n > 500 {
-				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Session threshold must be between 1 and 500."})
+			if pErr != nil {
+				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Session count must be a whole number."})
 				return
 			}
-			next.SessionThreshold = uint32(n)
+			v := uint32(n)
+			updateReq.SessionThreshold = &v
 		}
 	}
-	if payloadHas(req.Payload, "machine") {
-		m := strings.TrimSpace(payloadString(req.Payload, "machine"))
-		if m == "" {
-			next.Machine = nil
-		} else {
-			next.Machine = &m
+	if payloadHas(req.Payload, "deep_interval_days") {
+		rawDeep := strings.TrimSpace(payloadString(req.Payload, "deep_interval_days"))
+		if rawDeep != "" {
+			n, pErr := strconv.ParseUint(rawDeep, 10, 32)
+			if pErr != nil {
+				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Deep audit interval must be a whole number of days."})
+				return
+			}
+			v := uint32(n)
+			updateReq.DeepIntervalDays = &v
 		}
 	}
-	if payloadHas(req.Payload, "agent") {
-		a := strings.TrimSpace(payloadString(req.Payload, "agent"))
-		if a == "" {
-			next.Agent = nil
-		} else if parsedA, ok := dream.ParseAgent(a); ok {
-			next.Agent = &parsedA
-		} else {
-			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown dreaming agent."})
-			return
-		}
-	}
-	if en, ok := payloadBool(req.Payload, "enabled"); ok {
-		next.Enabled = en
-	} else {
-		next.Enabled = next.Scopes.AnyActive()
-	}
-	if _, err := hubapi.SaveDreamConfig(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), next, prevEnabled); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	if _, err := hubapi.UpdateDreamConfig(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), updateReq); err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
 	hubapi.NudgeSync(s.state)
@@ -2226,25 +2061,24 @@ func (s *Server) uiCheckUpdates(w http.ResponseWriter, r *http.Request, sessKey 
 	s.uiOK(w, sessKey, "Checked for updates.", "/settings", map[string]any{"status": st})
 }
 
-func (s *Server) uiApplyUpdates(w http.ResponseWriter, r *http.Request, sessKey string) {
-	if s.state == nil || s.state.HubUpdater == nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Hub updater is unavailable."})
-		return
-	}
-	out, err := s.state.HubUpdater.ApplyUpdate(r.Context())
+func (s *Server) uiApplyUpdates(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
+	out, err := s.confirmApplyHubUpdate(r.Context(), sessKey, req.Grant)
 	if err != nil {
-		status := http.StatusBadGateway
 		if errors.Is(err, webauth.ErrUpdateNeedsConfirm) {
-			status = http.StatusForbidden
-		} else if errors.Is(err, webauth.ErrUpdateBusy) {
+			s.writePasskeyRequired(w, webauth.ConfirmHubUpdate, true)
+			return
+		}
+		var we *hubapi.WriteError
+		if errors.As(err, &we) {
+			s.writeUINoStoreJSON(w, we.HTTPStatus(), map[string]string{"error": we.Error()})
+			return
+		}
+		status := http.StatusBadGateway
+		if errors.Is(err, webauth.ErrUpdateBusy) {
 			status = http.StatusConflict
 		}
 		s.writeUINoStoreJSON(w, status, map[string]string{"error": err.Error()})
 		return
-	}
-	if out.Restarting && out.ExecPath != "" {
-		s.setStagedRestartExec(out.ExecPath)
-		s.state.HubUpdater.ScheduleRestart(out.ExecPath)
 	}
 	s.uiOK(w, sessKey, "Update staged.", "/settings", map[string]any{
 		"restarting":     out.Restarting,
@@ -2853,17 +2687,10 @@ func (s *Server) uiMachinesUnpair(w http.ResponseWriter, sessKey string, req uiA
 	if id == "" {
 		id = strings.TrimSpace(req.Target)
 	}
-	if id == "" {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Client ID is required."})
+	if err := hubapi.UnpairMachineClient(s.state, id); err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
-	if err := s.state.Writer.Clients.Remove(id); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	hubapi.ForgetUnpairedGateway(s.state)
-	hubapi.ForgetUnpairedBoard(s.state)
-	s.state.UIEvents.Bump()
 	s.uiOK(w, sessKey, "Machine unpaired.", "/machines", nil)
 }
 
@@ -2872,21 +2699,10 @@ func (s *Server) uiMachinesForget(w http.ResponseWriter, sessKey string, req uiA
 	if name == "" {
 		name = strings.TrimSpace(req.Target)
 	}
-	if name == "" {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Machine name is required."})
+	if err := hubapi.ForgetMachine(s.state, name); err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
-	if strings.EqualFold(name, s.state.HubName) {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Cannot forget the hub machine."})
-		return
-	}
-	_, mErr := s.state.Writer.Machines.Remove(name)
-	ignoreErr(mErr)
-	_, cErr := s.state.Writer.Clients.RemoveMachine(name)
-	ignoreErr(cErr)
-	hubapi.ForgetUnpairedGateway(s.state)
-	hubapi.ForgetUnpairedBoard(s.state)
-	s.state.UIEvents.Bump()
 	s.uiOK(w, sessKey, "Machine forgotten.", "/machines", nil)
 }
 
@@ -2895,15 +2711,10 @@ func (s *Server) uiMachinesGatewayRevoke(w http.ResponseWriter, sessKey string, 
 	if id == "" {
 		id = strings.TrimSpace(req.Target)
 	}
-	if id == "" || s.state.Gateway == nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Gateway token target is required."})
+	if err := hubapi.RevokeMachineGatewayToken(s.state, id); err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
-	if _, err := s.state.Gateway.Tokens.Revoke(id); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	s.state.UIEvents.Bump()
 	s.uiOK(w, sessKey, "Gateway token revoked.", "/machines", nil)
 }
 
@@ -2942,57 +2753,9 @@ func (s *Server) uiAgentsImportDiscovered(w http.ResponseWriter, r *http.Request
 	if len(selectedKeys) == 0 && strings.TrimSpace(req.Target) != "" {
 		selectedKeys = append(selectedKeys, strings.TrimSpace(req.Target))
 	}
-	if len(selectedKeys) == 0 {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Select at least one discovered agent to import."})
-		return
-	}
-	discovered := s.state.DiscoveredAgents()
-	byKey := make(map[string]coreagents.DiscoveredAgent, len(discovered))
-	for _, d := range discovered {
-		byKey[webviews.DiscoveredAgentKey(d)] = d
-		altKey := strings.ToLower(strings.TrimSpace(d.Machine)) + "|" + d.Provider.ID() + "|" + strings.TrimSpace(d.ExternalID) + "|" + strings.TrimSpace(d.DisplayName)
-		byKey[altKey] = d
-	}
-	seen := map[string]struct{}{}
-	var batchItems []hubapi.AgentConnectRequest
-	for _, rawKey := range selectedKeys {
-		d, found := byKey[rawKey]
-		if !found {
-			continue
-		}
-		canon := webviews.DiscoveredAgentKey(d)
-		if _, dup := seen[canon]; dup {
-			continue
-		}
-		seen[canon] = struct{}{}
-		batchItems = append(batchItems, hubapi.AgentConnectRequest{
-			Provider:    d.Provider.ID(),
-			DisplayName: d.DisplayName,
-			Mode:        coreagents.SyncModeBackup.ID(),
-			Machine:     d.Machine,
-			Endpoint:    d.Endpoint,
-			ExternalID:  d.ExternalID,
-		})
-	}
-	if len(batchItems) == 0 {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "None of the selected discovered agents are still waiting to import."})
-		return
-	}
-	res, statusCode, bErr := s.state.BatchConnectAgents(
-		r.Context(),
-		hubapi.OwnerActor(r.Header, csrfHeader(r.Header)),
-		hubapi.AgentBatchConnectRequest{Agents: batchItems, SyncNow: false},
-	)
+	res, bErr := s.importDiscoveredAgents(r.Context(), hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), selectedKeys)
 	if bErr != nil {
-		var ce *hubapi.ChangeError
-		if errors.As(bErr, &ce) {
-			s.writeUIChangeError(w, ce)
-			return
-		}
-		if statusCode == 0 {
-			statusCode = http.StatusBadRequest
-		}
-		s.writeUINoStoreJSON(w, statusCode, map[string]string{"error": bErr.Error()})
+		s.writeUIChangeError(w, bErr)
 		return
 	}
 	hubapi.NudgeSync(s.state)
@@ -3000,55 +2763,22 @@ func (s *Server) uiAgentsImportDiscovered(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) uiAgentConnect(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
-	rawSlug := strings.TrimSpace(payloadString(req.Payload, "slug"))
-	rawDisplayName := strings.TrimSpace(payloadString(req.Payload, "display_name"))
-	rawProvider := strings.TrimSpace(payloadString(req.Payload, "provider"))
-	if rawProvider == "" {
-		rawProvider = coreagents.ProviderOpenBot.ID()
-	}
-	rawEndpoint := strings.TrimSpace(payloadString(req.Payload, "endpoint"))
-	rawMachine := strings.TrimSpace(payloadString(req.Payload, "machine"))
 	allowTailnet, _ := payloadBool(req.Payload, "allow_tailnet")
-	for _, field := range []string{rawSlug, rawDisplayName, rawEndpoint, rawMachine} {
-		if looksSensitiveInput(field) {
-			s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": "Secrets cannot be stored in workspace configuration fields."})
-			return
-		}
-	}
-	slug, err := kernel.NewSlug(rawSlug)
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Workspace slug must be lowercase letters, numbers, and hyphens."})
-		return
-	}
-	if _, pErr := coreagents.ParseProviderKind(rawProvider); pErr != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown agent provider."})
-		return
-	}
-	res, statusCode, bErr := s.state.BatchConnectAgents(
-		r.Context(),
-		hubapi.OwnerActor(r.Header, csrfHeader(r.Header)),
-		hubapi.AgentBatchConnectRequest{
-			Agents: []hubapi.AgentConnectRequest{{
-				Slug:         slug.String(),
-				Provider:     rawProvider,
-				DisplayName:  rawDisplayName,
-				Mode:         coreagents.SyncModeBackup.ID(),
-				Machine:      rawMachine,
-				Endpoint:     rawEndpoint,
-				AllowTailnet: allowTailnet,
-			}},
-		},
-	)
+	res, bErr := hubapi.ConnectAgentWorkspace(r.Context(), s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), hubapi.ConnectAgentWorkspaceRequest{
+		Slug:         payloadString(req.Payload, "slug"),
+		Provider:     payloadString(req.Payload, "provider"),
+		DisplayName:  payloadString(req.Payload, "display_name"),
+		Mode:         payloadString(req.Payload, "mode"),
+		Machine:      payloadString(req.Payload, "machine"),
+		Endpoint:     payloadString(req.Payload, "endpoint"),
+		SecretKey:    payloadString(req.Payload, "secret_key"),
+		ExternalID:   payloadString(req.Payload, "external_id"),
+		Model:        payloadString(req.Payload, "model"),
+		ProviderName: payloadString(req.Payload, "provider_name"),
+		AllowTailnet: allowTailnet,
+	})
 	if bErr != nil {
-		var ce *hubapi.ChangeError
-		if errors.As(bErr, &ce) {
-			s.writeUIChangeError(w, ce)
-			return
-		}
-		if statusCode == 0 {
-			statusCode = http.StatusBadRequest
-		}
-		s.writeUINoStoreJSON(w, statusCode, map[string]string{"error": bErr.Error()})
+		s.writeUIChangeError(w, bErr)
 		return
 	}
 	hubapi.NudgeSync(s.state)
@@ -3181,10 +2911,7 @@ func (s *Server) uiRoutinesSettings(w http.ResponseWriter, r *http.Request, sess
 		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "t3_backup must be true or false."})
 		return
 	}
-	next := hubapi.ReadRoutineSettings(s.state.Sources.Knowledge)
-	next.Schema = hubapi.RoutineSettingsSchema
-	next.T3Backup = enabled
-	if _, changeErr := hubapi.SaveRoutineSettings(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), next); changeErr != nil {
+	if _, changeErr := hubapi.SaveRoutineBackupEnabled(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), enabled); changeErr != nil {
 		s.writeUIChangeError(w, changeErr)
 		return
 	}
@@ -3206,210 +2933,79 @@ func (s *Server) uiRoutineRemove(w http.ResponseWriter, r *http.Request, sessKey
 		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid routine slug."})
 		return
 	}
-	var (
-		lockedKey kernel.Slug
-		unlock    func()
-	)
-	defer func() {
-		if unlock != nil {
-			unlock()
-		}
-	}()
-	if cfg, okCfg := readRoutineConfigForLock(s.state.Sources.Knowledge, slug); okCfg && cfg.Source.Valid() {
-		lockedKey = hubapi.RoutineSourceKey(cfg.Source, cfg.Machine)
-		unlock = s.state.LockRoutineSource(lockedKey)
-	}
-	rtParent := filepath.Join(s.state.Sources.Knowledge, coreroutines.RoutinesDir)
-	checkRoot, openErr := safefs.OpenRootNoSymlinkAncestors(rtParent)
-	if openErr != nil {
-		if errors.Is(openErr, os.ErrNotExist) {
-			s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Routine backup not found."})
-			return
-		}
-		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": "Could not inspect routines directory."})
+	if remErr := hubapi.RemoveRoutineBackup(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), slug); remErr != nil {
+		s.writeUIChangeError(w, remErr)
 		return
 	}
-	linfo, statErr := checkRoot.Lstat(string(slug))
-	ignoreErr(checkRoot.Close())
-	if statErr != nil {
-		if errors.Is(statErr, os.ErrNotExist) {
-			s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Routine backup not found."})
-			return
-		}
-		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": "Could not inspect routine backup."})
-		return
-	}
-	if linfo.Mode()&os.ModeSymlink != 0 {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": "Refused to remove symlinked routine backup."})
-		return
-	}
-	rtRelDir := path.Join(coreroutines.RoutinesDir, string(slug))
-	_, changeErr := hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
-		Paths:   []string{rtRelDir},
-		Message: fmt.Sprintf("Remove %s routine backup", slug),
-	}}, func() error {
-		rtRoot, rErr := safefs.OpenRootNoSymlinkAncestors(rtParent)
-		if rErr != nil {
-			return rErr
-		}
-		defer func() { ignoreErr(rtRoot.Close()) }()
-		info, lErr := rtRoot.Lstat(string(slug))
-		if lErr != nil {
-			return lErr
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%w: %s", safefs.ErrSymlink, rtRelDir)
-		}
-		return rtRoot.RemoveAll(string(slug))
-	})
-	if changeErr != nil {
-		s.writeUIChangeError(w, changeErr)
-		return
-	}
-	if lockedKey != "" {
-		s.state.PruneRoutineFromStates(slug, lockedKey)
-	}
-	if unlock != nil {
-		unlock()
-		unlock = nil
-	}
-	s.state.PruneRoutineFromStates(slug, "")
 	hubapi.NudgeSync(s.state)
 	s.uiOK(w, sessKey, "Routine backup removed.", "/routines", nil)
 }
 
 func (s *Server) uiArtifactDelete(w http.ResponseWriter, sessKey string, req uiActionRequest) {
-	st := s.state.ArtifactsActive()
 	slugStr := strings.TrimSpace(payloadString(req.Payload, "slug"))
 	if slugStr == "" {
 		slugStr = strings.TrimSpace(req.Target)
 	}
-	slug, err := artifacts.NewSiteSlug(slugStr)
-	if st == nil || err != nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Artifact not found."})
+	if _, err := s.deleteArtifact(slugStr); err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
-	if err := st.Delete(artifacts.OwnerPublisher(), slug); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	s.state.UIEvents.Bump()
 	s.uiOK(w, sessKey, "Artifact moved to Recently deleted.", "/artifacts", nil)
 }
 
 func (s *Server) uiArtifactRestore(w http.ResponseWriter, sessKey string, req uiActionRequest) {
-	st := s.state.ArtifactsActive()
 	slugStr := strings.TrimSpace(payloadString(req.Payload, "slug"))
 	if slugStr == "" {
 		slugStr = strings.TrimSpace(req.Target)
 	}
-	slug, err := artifacts.NewSiteSlug(slugStr)
-	if st == nil || err != nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Artifact not found."})
+	slug, err := s.restoreArtifact(slugStr)
+	if err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
-	if err := st.Restore(artifacts.OwnerPublisher(), slug); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	s.state.UIEvents.Bump()
 	s.uiOK(w, sessKey, "Artifact restored.", "/artifacts/"+slug.String(), nil)
 }
 
 func (s *Server) uiArtifactVisibility(w http.ResponseWriter, sessKey string, req uiActionRequest) {
-	st := s.state.ArtifactsActive()
 	slugStr := strings.TrimSpace(payloadString(req.Payload, "slug"))
 	if slugStr == "" {
 		slugStr = strings.TrimSpace(req.Target)
 	}
-	slug, err := artifacts.NewSiteSlug(slugStr)
-	if st == nil || err != nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Artifact not found."})
+	slug, _, err := s.setArtifactVisibility(slugStr, payloadString(req.Payload, "visibility"))
+	if err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
-	vis := artifacts.Visibility(strings.TrimSpace(payloadString(req.Payload, "visibility")))
-	if vis != artifacts.VisibilityPrivate && vis != artifacts.VisibilityPublic {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Visibility must be private or public."})
-		return
-	}
-	if _, err := st.SetVisibility(artifacts.OwnerPublisher(), slug, vis); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	s.state.UIEvents.Bump()
 	s.uiOK(w, sessKey, "Artifact visibility updated.", "/artifacts/"+slug.String()+"?tab=sharing", nil)
 }
 
 func (s *Server) uiArtifactPromote(w http.ResponseWriter, sessKey string, req uiActionRequest) {
-	st := s.state.ArtifactsActive()
 	slugStr := strings.TrimSpace(payloadString(req.Payload, "slug"))
 	if slugStr == "" {
 		slugStr = strings.TrimSpace(req.Target)
 	}
-	slug, err := artifacts.NewSiteSlug(slugStr)
-	if st == nil || err != nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Artifact not found."})
+	slug, err := s.promoteArtifactVersion(slugStr, payloadString(req.Payload, "version"))
+	if err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
-	vNum, vErr := strconv.ParseUint(strings.TrimSpace(payloadString(req.Payload, "version")), 10, 32)
-	if vErr != nil || vNum == 0 {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid version number."})
-		return
-	}
-	if _, err := st.Promote(artifacts.OwnerPublisher(), slug, artifacts.VersionNo(vNum)); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	s.state.UIEvents.Bump()
 	s.uiOK(w, sessKey, "Artifact version promoted.", "/artifacts/"+slug.String()+"?tab=versions", nil)
 }
 
 func (s *Server) uiArtifactComment(w http.ResponseWriter, sessKey string, req uiActionRequest) {
-	st := s.state.ArtifactsActive()
 	slugStr := strings.TrimSpace(payloadString(req.Payload, "slug"))
 	if slugStr == "" {
 		slugStr = strings.TrimSpace(req.Target)
 	}
-	slug, err := artifacts.NewSiteSlug(slugStr)
-	if st == nil || err != nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Artifact not found."})
+	slug, err := s.addArtifactComment(slugStr, payloadString(req.Payload, "version"), payloadString(req.Payload, "path"), payloadString(req.Payload, "body"))
+	if err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
-	body := strings.TrimSpace(payloadString(req.Payload, "body"))
-	if body == "" {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Comment text is required."})
-		return
-	}
-	vNum, vErr := strconv.ParseUint(strings.TrimSpace(payloadString(req.Payload, "version")), 10, 32)
-	if vErr != nil || vNum == 0 {
-		vNum = 1
-	}
-	var fpPtr *string
-	if rawP := strings.TrimSpace(payloadString(req.Payload, "path")); rawP != "" {
-		fp, fpErr := artifacts.NewFilePath(rawP)
-		if fpErr != nil {
-			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid file path."})
-			return
-		}
-		fpStr := string(fp)
-		fpPtr = &fpStr
-	}
-	if _, err := st.AddComment(artifacts.OwnerPublisher(), slug, artifacts.NewComment{
-		Version: artifacts.VersionNo(vNum),
-		Path:    fpPtr,
-		Body:    body,
-	}); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	s.state.UIEvents.Bump()
 	s.uiOK(w, sessKey, "Comment added.", "/artifacts/"+slug.String()+"?tab=comments", nil)
 }
 
 func (s *Server) uiArtifactCommentResolve(w http.ResponseWriter, sessKey string, req uiActionRequest) {
-	st := s.state.ArtifactsActive()
 	slugStr := strings.TrimSpace(payloadString(req.Payload, "slug"))
 	id := strings.TrimSpace(payloadString(req.Payload, "id"))
 	if (slugStr == "" || id == "") && strings.Contains(req.Target, "/") {
@@ -3421,22 +3017,16 @@ func (s *Server) uiArtifactCommentResolve(w http.ResponseWriter, sessKey string,
 			id = strings.TrimSpace(parts[1])
 		}
 	}
-	slug, err := artifacts.NewSiteSlug(slugStr)
-	if st == nil || err != nil || id == "" {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Comment not found."})
-		return
-	}
 	resolved, _ := payloadBool(req.Payload, "resolved")
-	if err := st.ResolveComment(artifacts.OwnerPublisher(), slug, id, resolved); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+	slug, err := s.resolveArtifactComment(slugStr, id, resolved)
+	if err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
-	s.state.UIEvents.Bump()
 	s.uiOK(w, sessKey, "Comment updated.", "/artifacts/"+slug.String()+"?tab=comments", nil)
 }
 
 func (s *Server) uiArtifactShareRevoke(w http.ResponseWriter, sessKey string, req uiActionRequest) {
-	st := s.state.ArtifactsActive()
 	slugStr := strings.TrimSpace(payloadString(req.Payload, "slug"))
 	id := strings.TrimSpace(payloadString(req.Payload, "id"))
 	if (slugStr == "" || id == "") && strings.Contains(req.Target, "/") {
@@ -3448,67 +3038,41 @@ func (s *Server) uiArtifactShareRevoke(w http.ResponseWriter, sessKey string, re
 			id = strings.TrimSpace(parts[1])
 		}
 	}
-	slug, err := artifacts.NewSiteSlug(slugStr)
-	if st == nil || err != nil || id == "" {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Share link not found."})
+	slug, err := s.revokeArtifactShare(slugStr, id)
+	if err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
-	if err := st.RevokeShare(artifacts.OwnerPublisher(), slug, id); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	s.state.UIEvents.Bump()
 	s.uiOK(w, sessKey, "Share link revoked.", "/artifacts/"+slug.String()+"?tab=sharing", nil)
 }
 
 func (s *Server) uiPasskeyRemove(w http.ResponseWriter, sessKey string, req uiActionRequest) {
-	if s.state == nil || s.state.Writer == nil || s.state.Writer.Signer == nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Passkeys unavailable."})
-		return
-	}
 	keyID := strings.TrimSpace(payloadString(req.Payload, "id"))
 	if keyID == "" {
 		keyID = strings.TrimSpace(req.Target)
 	}
-	if keyID == "" {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Passkey ID is required."})
+	if err := hubapi.RemovePasskey(s.state, keyID); err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
-	if err := s.state.Writer.Signer.Remove(keyID); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	if s.state.Writer.Auth != nil {
-		s.state.Writer.Auth.EndSessionsOf(keyID)
-	}
-	s.state.UIEvents.Bump()
 	s.uiOK(w, sessKey, "Passkey removed.", "/settings", nil)
 }
 
 func (s *Server) uiSignOutEverywhere(w http.ResponseWriter, sessKey string) {
-	wr := s.state.Writer
-	wr.Auth.EndAll()
-	s.state.UIEvents.Bump()
-	w.Header().Set("Set-Cookie", wr.Auth.ClearCookieHeader())
+	if err := hubapi.SignOutEverywhere(s.state); err != nil {
+		s.writeUIChangeError(w, err)
+		return
+	}
+	w.Header().Set("Set-Cookie", s.state.Writer.Auth.ClearCookieHeader())
 	s.uiOK(w, sessKey, "Signed out everywhere.", "/signin", nil)
 }
 
 func (s *Server) uiCLITokenCreate(w http.ResponseWriter, sessKey string, req uiActionRequest) {
-	if s.state == nil || s.state.Writer == nil || s.state.Writer.Tokens == nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "CLI tokens unavailable."})
-		return
-	}
-	name := strings.TrimSpace(payloadString(req.Payload, "name"))
-	if name == "" {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Name the CLI token first."})
-		return
-	}
-	rec, rawTok, err := s.state.Writer.Tokens.Create(name)
+	rec, rawTok, err := hubapi.CreateCLIToken(s.state, payloadString(req.Payload, "name"))
 	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		s.writeUIChangeError(w, err)
 		return
 	}
-	s.state.UIEvents.Bump()
 	// One-shot token returned strictly over no-store, no-compress JSON.
 	s.uiOK(w, sessKey, "CLI token created (shown once).", "/settings", map[string]any{
 		"id":      rec.ID,
@@ -3519,164 +3083,39 @@ func (s *Server) uiCLITokenCreate(w http.ResponseWriter, sessKey string, req uiA
 }
 
 func (s *Server) uiCLITokenRevoke(w http.ResponseWriter, sessKey string, req uiActionRequest) {
-	if s.state == nil || s.state.Writer == nil || s.state.Writer.Tokens == nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "CLI tokens unavailable."})
-		return
-	}
 	id := strings.TrimSpace(payloadString(req.Payload, "id"))
 	if id == "" {
 		id = strings.TrimSpace(req.Target)
 	}
-	if id == "" {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Token ID is required."})
+	if err := hubapi.RevokeCLIToken(s.state, id); err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
-	if _, err := s.state.Writer.Tokens.Remove(id); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	s.state.UIEvents.Bump()
 	s.uiOK(w, sessKey, "CLI token revoked.", "/settings", nil)
 }
 
 func (s *Server) uiConnectedAppRevoke(w http.ResponseWriter, sessKey string, req uiActionRequest) {
-	if s.state == nil || s.state.Writer == nil || s.state.Writer.OAuth == nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Connected apps unavailable."})
-		return
-	}
 	id := strings.TrimSpace(payloadString(req.Payload, "id"))
 	if id == "" {
 		id = strings.TrimSpace(req.Target)
 	}
-	if id == "" {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Connected app ID is required."})
+	if _, err := hubapi.RevokeConnectedApp(s.state, id); err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
-	if _, err := s.state.Writer.OAuth.RevokeGrant(id); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
-		return
-	}
-	s.state.UIEvents.Bump()
 	s.uiOK(w, sessKey, "Connected app revoked.", "/settings", nil)
 }
 
 func (s *Server) uiArtifactsPublicSave(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
-	if s.state == nil || s.state.Artifacts == nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Artifacts unavailable."})
+	if _, err := s.saveArtifactsPublicListener(r.Context(), artifactPublicSaveReq{
+		Action:    payloadString(req.Payload, "action"),
+		Listener:  payloadString(req.Payload, "listener"),
+		Bind:      payloadString(req.Payload, "bind"),
+		PublicURL: payloadString(req.Payload, "public_url"),
+	}); err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
-	bindLocked, pubLocked := s.artifacts.FileLocks()
-	if bindLocked && pubLocked {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Public listener settings are locked in hub.toml."})
-		return
-	}
-	prevCfg := s.artifacts.Config()
-	var prevAddr *netip.AddrPort
-	if prevCfg.Bind != "" {
-		if ap, pErr := netip.ParseAddrPort(prevCfg.Bind); pErr == nil {
-			prevAddr = &ap
-		}
-	}
-	action := strings.TrimSpace(payloadString(req.Payload, "action"))
-	nextCfg := prevCfg
-	var nextAddr *netip.AddrPort
-
-	switch action {
-	case "disable", "off":
-		if bindLocked {
-			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Public listener bind is set in hub.toml."})
-			return
-		}
-		nextCfg.Bind = ""
-		nextAddr = nil
-	case "", "enable", "save":
-		if bindLocked {
-			if rawBind := strings.TrimSpace(payloadString(req.Payload, "bind")); rawBind != "" && rawBind != prevCfg.Bind {
-				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "The public listener address is set in hub.toml and cannot be changed from the UI."})
-				return
-			}
-			nextAddr = prevAddr
-		} else {
-			ap, vMsg := validateUIArtifactBind(payloadString(req.Payload, "bind"))
-			if vMsg != "" {
-				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": vMsg})
-				return
-			}
-			nextCfg.Bind = ap.String()
-			nextAddr = &ap
-		}
-		if pubLocked {
-			rawPub := strings.TrimRight(strings.TrimSpace(payloadString(req.Payload, "public_url")), "/")
-			curPub := strings.TrimRight(strings.TrimSpace(prevCfg.PublicURL), "/")
-			if rawPub != "" && rawPub != curPub {
-				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "The share-link address is set in hub.toml and cannot be changed from the UI."})
-				return
-			}
-		} else {
-			var hubHost string
-			if s.state.Writer != nil {
-				if u, uErr := url.Parse(strings.TrimSpace(s.state.Writer.Origin)); uErr == nil {
-					hubHost = strings.ToLower(u.Hostname())
-				}
-			}
-			existingDomains, dErr := s.state.Artifacts.Domains()
-			if dErr != nil {
-				s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": "Could not load custom domains."})
-				return
-			}
-			pub, vMsg := validateUIArtifactPublicURL(payloadString(req.Payload, "public_url"), hubHost, existingDomains)
-			if vMsg != "" {
-				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": vMsg})
-				return
-			}
-			nextCfg.PublicURL = pub
-		}
-	default:
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Unknown public listener action."})
-		return
-	}
-
-	ctrl := s.artifacts.ListenerControl()
-	if !bindLocked && ctrl != nil {
-		if err := ctrl.Apply(r.Context(), nextAddr); err != nil {
-			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-			return
-		}
-	}
-	if s.state.Writer != nil {
-		saved := persistedArtifactPublic{}
-		if !bindLocked {
-			saved.Bind = nextCfg.Bind
-		}
-		if !pubLocked {
-			saved.PublicURL = nextCfg.PublicURL
-		}
-		raw, mErr := json.Marshal(saved)
-		if mErr != nil {
-			if !bindLocked && ctrl != nil {
-				ignoreErr(ctrl.Apply(r.Context(), prevAddr))
-			}
-			s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": "Could not encode public listener settings."})
-			return
-		}
-		p := filepath.Join(s.state.Writer.StateDir, "artifacts", "public.json")
-		if mkErr := os.MkdirAll(filepath.Dir(p), 0o700); mkErr != nil { // #nosec G301,G703 -- hub state artifacts dir
-			if !bindLocked && ctrl != nil {
-				ignoreErr(ctrl.Apply(r.Context(), prevAddr))
-			}
-			s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": "Could not save public listener settings."})
-			return
-		}
-		if wErr := safefs.WriteAtomicPath(p, raw, 0o600); wErr != nil {
-			if !bindLocked && ctrl != nil {
-				ignoreErr(ctrl.Apply(r.Context(), prevAddr))
-			}
-			s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": "Could not save public listener settings."})
-			return
-		}
-	}
-	s.artifacts.SetConfig(nextCfg)
-	s.state.UIEvents.Bump()
 	s.uiOK(w, sessKey, "Artifacts public listener updated.", "/settings", nil)
 }
 
