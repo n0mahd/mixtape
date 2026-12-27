@@ -431,42 +431,78 @@ func removeGroupConfirmText(count int, src string) string {
 	return fmt.Sprintf("Remove all %d skills from %s?", count, src)
 }
 
-func (c *buildContext) skillGroupStatusBadges(skills []catalog.Skill) []coreui.Badge {
-	if len(skills) == 0 {
-		return nil
-	}
-	autoOnCount := 0
-	updatesCount := 0
+type skillPackSummary struct {
+	onCount        int
+	offCount       int
+	updatesPending int
+	flaggedCount   int
+	autoOnCount    int
+}
+
+func (c *buildContext) summarizeSkillPack(skills []catalog.Skill) skillPackSummary {
+	var sum skillPackSummary
+	harnesses := skillHarnessesList()
 	for _, sk := range skills {
+		rule := c.cat.Placements.Of(sk.Home, sk.Name)
+		offSet := make(map[kernel.HarnessKind]bool, len(rule.Off))
+		for _, k := range rule.Off {
+			offSet[k] = true
+		}
+		anyOn := false
+		allOn := true
+		for _, k := range harnesses {
+			if offSet[k] {
+				allOn = false
+			} else {
+				anyOn = true
+			}
+		}
+		if anyOn {
+			sum.onCount++
+		}
+		if !allOn {
+			sum.offCount++
+		}
 		sc := kernel.GlobalScope()
 		if sk.Home.Kind == catalog.SkillHomeProject {
 			sc = kernel.ProjectScope(sk.Home.Project)
 		}
 		if c.cat.Placements.AutoUpdatesSkill(sc, sk.Name) {
-			autoOnCount++
+			sum.autoOnCount++
 		}
 		key := sk.Home.Key() + "/" + sk.Name.String()
 		if st, ok := c.skillUpdateStatuses[key]; ok {
 			switch st.Status {
 			case "clean", "merged", "conflict", "flagged":
-				updatesCount++
+				sum.updatesPending++
 			}
 		}
+		if skillHasActiveAttention(c, sk) {
+			sum.flaggedCount++
+		}
 	}
-	var badges []coreui.Badge
-	if updatesCount > 0 {
+	return sum
+}
+
+func (c *buildContext) skillGroupStatusBadges(skills []catalog.Skill, sum skillPackSummary) []coreui.Badge {
+	if len(skills) == 0 {
+		return nil
+	}
+	badges := []coreui.Badge{{
+		Label: fmt.Sprintf("%d / %d on", sum.onCount, len(skills)),
+		Tone:  coreui.ToneNeutral,
+	}}
+	if sum.updatesPending > 0 {
 		badges = append(badges, coreui.Badge{
-			Label: countLabel(updatesCount, "update", "updates"),
+			Label: countLabel(sum.updatesPending, "update", "updates"),
 			Tone:  coreui.ToneWarn,
 		})
 	}
 	switch {
-	case autoOnCount == len(skills):
-		badges = append(badges, coreui.Badge{Label: "Auto-updates", Tone: coreui.ToneLive})
-	case autoOnCount == 0:
-		badges = append(badges, coreui.Badge{Label: "Manual", Tone: coreui.ToneNeutral})
-	default:
-		badges = append(badges, coreui.Badge{Label: fmt.Sprintf("%d/%d auto", autoOnCount, len(skills)), Tone: coreui.ToneLive})
+	case sum.autoOnCount == 0:
+		badges = append(badges, coreui.Badge{Label: "Auto-update off", Tone: coreui.ToneNeutral})
+	case sum.autoOnCount < len(skills):
+		badges = append(badges, coreui.Badge{Label: fmt.Sprintf("%d/%d auto", sum.autoOnCount, len(skills)), Tone: coreui.ToneNeutral})
 	}
 	return badges
 }
@@ -761,11 +797,15 @@ func (c *buildContext) buildSkillListRowWithPack(sk catalog.Skill, backRoute str
 		facts = append(facts, coreui.Fact{Key: "Needs", Value: strings.Join(sk.Requires, ", "), Mono: true})
 	}
 	rule := c.cat.Placements.Of(sk.Home, sk.Name)
-	machSummary := "All machines"
+	rowMeta := ""
 	if len(rule.MachinesOff) > 0 {
-		machSummary = fmt.Sprintf("Off on %d machine(s)", len(rule.MachinesOff))
+		rowMeta = fmt.Sprintf("Off on %d machine(s)", len(rule.MachinesOff))
 	} else if len(rule.MachinesOn) > 0 {
-		machSummary = fmt.Sprintf("Pinned on %d machine(s)", len(rule.MachinesOn))
+		rowMeta = fmt.Sprintf("Pinned on %d machine(s)", len(rule.MachinesOn))
+	}
+	machSummary := rowMeta
+	if machSummary == "" {
+		machSummary = "All machines"
 	}
 	facts = append(facts, coreui.Fact{Key: "Machines", Value: machSummary})
 
@@ -868,7 +908,7 @@ func (c *buildContext) buildSkillListRowWithPack(sk catalog.Skill, backRoute str
 		ID:         key,
 		Title:      nameStr,
 		Subtitle:   sk.Description,
-		Meta:       machSummary,
+		Meta:       rowMeta,
 		Stripe:     "skills",
 		StatusTone: statusTone,
 		Badges:     badges,
@@ -1053,32 +1093,56 @@ func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
 		}
 	}
 
-	buildPackOverflow := func(src string, skills []catalog.Skill) []coreui.Action {
+	buildPackOverflow := func(src string, skills []catalog.Skill, sum skillPackSummary) []coreui.Action {
 		if !c.live {
 			return nil
 		}
-		acts := []coreui.Action{{
+		var manageableKeys []string
+		for _, sk := range skills {
+			if sk.Home.Kind != catalog.SkillHomePublic {
+				manageableKeys = append(manageableKeys, sk.Home.Key()+"/"+sk.Name.String())
+			}
+		}
+		var acts []coreui.Action
+		if len(manageableKeys) > 0 {
+			csvKeys := strings.Join(manageableKeys, ",")
+			if sum.offCount > 0 {
+				acts = append(acts, coreui.Action{
+					ID:                 "skills_bulk_agents",
+					Label:              fmt.Sprintf("Enable all (%d)", len(manageableKeys)),
+					Kind:               coreui.ActionMutate,
+					Target:             src,
+					Payload:            map[string]string{"skills": csvKeys, "agent": "all", "on": "1", "back": normPath},
+					RequiresEditUnlock: true,
+				})
+			}
+			if sum.onCount > 0 {
+				acts = append(acts, coreui.Action{
+					ID:                 "skills_bulk_agents",
+					Label:              fmt.Sprintf("Disable all (%d)", len(manageableKeys)),
+					Kind:               coreui.ActionMutate,
+					Target:             src,
+					Payload:            map[string]string{"skills": csvKeys, "agent": "all", "on": "0", "back": normPath},
+					RequiresEditUnlock: true,
+				})
+			}
+		}
+		acts = append(acts, coreui.Action{
 			ID:                 "skill_updates_check",
 			Label:              "Check for updates",
 			Kind:               coreui.ActionMutate,
 			RequiresEditUnlock: true,
-		}}
-		var deletableKeys []string
-		for _, sk := range skills {
-			if sk.Home.Kind != catalog.SkillHomePublic {
-				deletableKeys = append(deletableKeys, sk.Home.Key()+"/"+sk.Name.String())
-			}
-		}
-		if len(deletableKeys) > 0 {
+		})
+		if len(manageableKeys) > 0 {
 			acts = append(acts, coreui.Action{
 				ID:                 "skills_bulk_delete",
 				Label:              "Remove group…",
 				Kind:               coreui.ActionMutate,
 				Target:             src,
-				Payload:            map[string]string{"skills": strings.Join(deletableKeys, ","), "source": src},
+				Payload:            map[string]string{"skills": strings.Join(manageableKeys, ","), "source": src},
 				Tone:               coreui.ActionToneDanger,
 				RequiresEditUnlock: true,
-				ConfirmText:        removeGroupConfirmText(len(deletableKeys), src),
+				ConfirmText:        removeGroupConfirmText(len(manageableKeys), src),
 			})
 		}
 		return acts
@@ -1103,6 +1167,7 @@ func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
 		sort.Strings(globalSourceOrder)
 		for i, src := range globalSourceOrder {
 			skills := globalSkillsBySource[src]
+			sum := c.summarizeSkillPack(skills)
 			packDefaultAuto := c.skillPackDefaultAuto(skills)
 			rows := make([]coreui.ListRow, 0, len(skills))
 			for _, sk := range skills {
@@ -1117,12 +1182,12 @@ func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
 				GroupLabel:      groupLbl,
 				Icon:            "github",
 				Title:           "From " + src,
-				Badges:          c.skillGroupStatusBadges(skills),
-				Count:           len(rows),
+				Badges:          c.skillGroupStatusBadges(skills, sum),
 				Stripe:          "skills",
 				Rows:            rows,
-				OverflowActions: buildPackOverflow(src, skills),
+				OverflowActions: buildPackOverflow(src, skills, sum),
 				Collapsible:     true,
+				Collapsed:       c.query == "" && len(rows) >= 6 && sum.updatesPending == 0 && sum.flaggedCount == 0,
 			})
 		}
 	}
@@ -1143,6 +1208,7 @@ func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
 		sort.Strings(projSourceOrder[pKey])
 		for i, src := range projSourceOrder[pKey] {
 			skills := projSkillsBySource[pKey][src]
+			sum := c.summarizeSkillPack(skills)
 			packDefaultAuto := c.skillPackDefaultAuto(skills)
 			rows := make([]coreui.ListRow, 0, len(skills))
 			for _, sk := range skills {
@@ -1152,12 +1218,12 @@ func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
 				ID:              fmt.Sprintf("skills-project-%s-source-%d", pKey, i),
 				Icon:            "github",
 				Title:           fmt.Sprintf("%s · From %s", pKey, src),
-				Badges:          c.skillGroupStatusBadges(skills),
-				Count:           len(rows),
+				Badges:          c.skillGroupStatusBadges(skills, sum),
 				Stripe:          "skills",
 				Rows:            rows,
-				OverflowActions: buildPackOverflow(src, skills),
+				OverflowActions: buildPackOverflow(src, skills, sum),
 				Collapsible:     true,
+				Collapsed:       c.query == "" && len(rows) >= 6 && sum.updatesPending == 0 && sum.flaggedCount == 0,
 			})
 		}
 	}

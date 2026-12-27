@@ -1541,16 +1541,23 @@ func TestSkillsGitHubParityAndRemoveGroup(t *testing.T) {
 	writeSkill("solo-gh-skill", "One skill from GitHub lockfile")
 	writeSkill("pack-one", "First skill in GitHub pack")
 	writeSkill("pack-two", "Second skill in GitHub pack")
+	var bigPaths []string
+	for i := 1; i <= 6; i++ {
+		name := "big-pack-" + strconv.Itoa(i)
+		writeSkill(name, "Large pack skill")
+		bigPaths = append(bigPaths, "skills/"+name+"/SKILL.md")
+	}
 
 	repo, err := git.Open(knowledge)
 	if err != nil {
 		t.Fatalf("git.Open: %v", err)
 	}
-	if _, cmErr := repo.CommitPaths([]string{
+	seedPaths := append([]string{
 		"skills/solo-gh-skill/SKILL.md",
 		"skills/pack-one/SKILL.md",
 		"skills/pack-two/SKILL.md",
-	}, "Seed GitHub-tracked skills", ""); cmErr != nil {
+	}, bigPaths...)
+	if _, cmErr := repo.CommitPaths(seedPaths, "Seed GitHub-tracked skills", ""); cmErr != nil {
 		t.Fatalf("CommitPaths: %v", cmErr)
 	}
 	if cErr := repo.Close(); cErr != nil {
@@ -1567,7 +1574,13 @@ func TestSkillsGitHubParityAndRemoveGroup(t *testing.T) {
   "skills": {
     "solo-gh-skill": {"source": "solo/one-pack", "sourceType": "github"},
     "pack-one": {"source": "acme/multi-pack", "sourceType": "github"},
-    "pack-two": {"source": "acme/multi-pack", "sourceType": "github"}
+    "pack-two": {"source": "acme/multi-pack", "sourceType": "github"},
+    "big-pack-1": {"source": "acme/big-pack", "sourceType": "github"},
+    "big-pack-2": {"source": "acme/big-pack", "sourceType": "github"},
+    "big-pack-3": {"source": "acme/big-pack", "sourceType": "github"},
+    "big-pack-4": {"source": "acme/big-pack", "sourceType": "github"},
+    "big-pack-5": {"source": "acme/big-pack", "sourceType": "github"},
+    "big-pack-6": {"source": "acme/big-pack", "sourceType": "github"}
   }
 }`
 	if err := os.WriteFile(agentsLock, []byte(lockText), 0o600); err != nil {
@@ -1588,13 +1601,20 @@ func TestSkillsGitHubParityAndRemoveGroup(t *testing.T) {
 		t.Fatalf("unmarshal /skills screen: %v", err)
 	}
 
-	// Web Hub assertions: Your skills, Imported from GitHub, From solo/one-pack, From acme/multi-pack, More overflow menu with Check for updates & Remove group…, GitHub SVG.
+	// Web Hub assertions: calm GitHub headers (no green Auto-updates pill), X / Y on counter,
+	// auto-collapsed 6-skill pack, Disable all (N) inside More menu, zero exposed All on/All off on groups.
 	for _, want := range []string{
 		"Your skills",
 		"Imported from GitHub",
 		"From solo/one-pack",
 		"From acme/multi-pack",
+		"From acme/big-pack",
+		"2 / 2 on",
+		"6 / 6 on",
+		`data-default-folded="true" data-folded="true"`,
 		"data-more-menu",
+		"Disable all (2)",
+		"Disable all (6)",
 		"Check for updates",
 		"Remove group…",
 		"group-gh-icon",
@@ -1606,9 +1626,12 @@ func TestSkillsGitHubParityAndRemoveGroup(t *testing.T) {
 	if strings.Contains(htmlBody, `class="mini danger"`) {
 		t.Fatalf("Web Hub /skills must not expose red Remove group button outside More menu")
 	}
+	if strings.Contains(htmlBody, ">Auto-updates<") {
+		t.Fatalf("Web Hub /skills must omit green Auto-updates pill on healthy packs")
+	}
 
-	// Desktop JSON assertions: exact 1:1 parity on grouping, GitHub icon, OverflowActions (More menu), clean rows (no neutral dots, no repetitive Auto/GitHub badges), and non-duplicated description.
-	var foundYour, foundSolo, foundMulti bool
+	// Desktop JSON assertions: exact 1:1 parity on Proposals 1A, 2, 3, 4A.
+	var foundYour, foundSolo, foundMulti, foundBig bool
 	for _, sec := range scr.Sections {
 		switch sec.Title {
 		case "Your skills":
@@ -1620,23 +1643,37 @@ func TestSkillsGitHubParityAndRemoveGroup(t *testing.T) {
 				if r.StatusTone != "" {
 					t.Fatalf("clean skill %q must not have leading status dot, got %q", r.Title, r.StatusTone)
 				}
+				if r.Meta != "" {
+					t.Fatalf("default machine placement row %q must have empty Meta, got %q", r.Title, r.Meta)
+				}
 				if r.Details != nil && r.Details.Summary != "" {
 					t.Fatalf("row %q duplicated description in Details.Summary: %q", r.Title, r.Details.Summary)
 				}
 			}
 		case "From solo/one-pack":
 			foundSolo = true
-			if sec.Icon != "github" || len(sec.Rows) != 1 || len(sec.Actions) != 0 || len(sec.OverflowActions) < 2 {
+			if sec.Icon != "github" || sec.Count != 0 || len(sec.Rows) != 1 || sec.Collapsed || len(sec.Actions) != 0 || len(sec.OverflowActions) < 3 {
 				t.Fatalf("unexpected solo GitHub section: %+v", sec)
 			}
 		case "From acme/multi-pack":
 			foundMulti = true
-			if sec.Icon != "github" || len(sec.Rows) != 2 || len(sec.Actions) != 0 || len(sec.OverflowActions) < 2 {
+			if sec.Icon != "github" || sec.Count != 0 || len(sec.Rows) != 2 || sec.Collapsed || len(sec.Actions) != 0 || len(sec.OverflowActions) < 3 {
 				t.Fatalf("unexpected multi GitHub section: %+v", sec)
+			}
+			if len(sec.Badges) == 0 || sec.Badges[0].Label != "2 / 2 on" {
+				t.Fatalf("expected '2 / 2 on' counter badge on multi-pack, got %+v", sec.Badges)
+			}
+			for _, b := range sec.Badges {
+				if b.Label == "Auto-updates" {
+					t.Fatalf("healthy pack must omit 'Auto-updates' pill, got %+v", sec.Badges)
+				}
 			}
 			for _, r := range sec.Rows {
 				if r.StatusTone != "" {
 					t.Fatalf("clean pack skill %q must not have leading status dot, got %q", r.Title, r.StatusTone)
+				}
+				if r.Meta != "" {
+					t.Fatalf("default machine placement row %q must have empty Meta, got %q", r.Title, r.Meta)
 				}
 				for _, b := range r.Badges {
 					if b.Label == "Auto" || b.Label == "GitHub" {
@@ -1644,9 +1681,17 @@ func TestSkillsGitHubParityAndRemoveGroup(t *testing.T) {
 					}
 				}
 			}
+		case "From acme/big-pack":
+			foundBig = true
+			if sec.Icon != "github" || sec.Count != 0 || !sec.Collapsible || !sec.Collapsed || len(sec.Rows) != 6 {
+				t.Fatalf("expected 6-skill big-pack to auto-collapse with Count=0, got %+v", sec)
+			}
+			if len(sec.Badges) == 0 || sec.Badges[0].Label != "6 / 6 on" {
+				t.Fatalf("expected '6 / 6 on' counter badge on big-pack, got %+v", sec.Badges)
+			}
 		}
 	}
-	if !foundYour || !foundSolo || !foundMulti {
-		t.Fatalf("missing expected Desktop sections: your=%v solo=%v multi=%v", foundYour, foundSolo, foundMulti)
+	if !foundYour || !foundSolo || !foundMulti || !foundBig {
+		t.Fatalf("missing expected Desktop sections: your=%v solo=%v multi=%v big=%v", foundYour, foundSolo, foundMulti, foundBig)
 	}
 }

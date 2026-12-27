@@ -89,12 +89,16 @@ func (r SkillRow) HasProvenance() bool {
 
 // SkillGroup groups skills installed from the same GitHub source inside a section.
 type SkillGroup struct {
-	ID           string
-	Source       string
-	AutoLabel    string
-	AutoLive     bool
-	UpdatesCount int
-	Rows         []SkillRow
+	ID              string
+	Source          string
+	AutoLabel       string
+	AutoLive        bool
+	UpdatesCount    int
+	EnabledCount    int
+	OffCount        int
+	ToggleableCount int
+	Collapsed       bool
+	Rows            []SkillRow
 }
 
 // SkillSection is one collapsible section on the Skills list page.
