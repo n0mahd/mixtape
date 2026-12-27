@@ -51,8 +51,6 @@ func NewDemoApp(dark bool) *DemoApp {
 		Chrome: ChromeState{
 			ActiveSection:   NavHome,
 			Sync:            SyncStatus{Tone: LEDLive, Label: "Synced"},
-			EditUnlocked:    true,
-			EditUnlockLabel: "Edits unlocked · 23h",
 			UpdateAvailable: "Update v0.2.0",
 			ThemeMode:       mode,
 		},

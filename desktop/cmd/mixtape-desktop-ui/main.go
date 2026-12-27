@@ -71,6 +71,7 @@ func run() int {
 		MinWidth:        cfg.MinWidth,
 		MinHeight:       cfg.MinHeight,
 		DarkMode:        cfg.DarkMode,
+		LightMode:       cfg.LightMode,
 		AutoCloseTestMS: cfg.AutoCloseTestMS,
 		IPC:             client,
 	})

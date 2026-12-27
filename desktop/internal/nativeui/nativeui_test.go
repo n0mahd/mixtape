@@ -761,15 +761,165 @@ func TestShouldReloadForSSEGen(t *testing.T) {
 	}
 }
 
-func TestDarkPaletteNoOliveWashAndBackgroundSyncSummary(t *testing.T) {
-	if dark := DarkPalette(); dark.Wash.A != 0 {
-		t.Fatalf("DarkPalette().Wash.A = %d, want 0 (no olive-brown wash)", dark.Wash.A)
+func TestDarkPaletteTokensAndBackgroundSyncSummary(t *testing.T) {
+	dark := DarkPalette()
+	if want := hexNRGBA(0xFFECC8, 0x09); dark.Wash != want {
+		t.Fatalf("DarkPalette().Wash = %+v, want %+v", dark.Wash, want)
+	}
+	if want := hexNRGBA(0x16161B, 0xFF); dark.KeyActiveTop != want {
+		t.Fatalf("DarkPalette().KeyActiveTop = %+v, want %+v", dark.KeyActiveTop, want)
+	}
+	if want := hexNRGBA(0x09090B, 0xFF); dark.KeyExtrude != want {
+		t.Fatalf("DarkPalette().KeyExtrude = %+v, want %+v", dark.KeyExtrude, want)
+	}
+	light := LightPalette()
+	if want := hexNRGBA(0xEAE5DA, 0xFF); light.Well != want {
+		t.Fatalf("LightPalette().Well = %+v, want %+v", light.Well, want)
+	}
+	if light.Grain.A != 0x07 {
+		t.Fatalf("LightPalette().Grain.A = %#x, want 0x07", light.Grain.A)
 	}
 	if lbl, attn := backgroundSyncSummary("missing", "missing"); lbl != "Background sync not installed" || !attn {
 		t.Fatalf("backgroundSyncSummary(missing, missing) = (%q, %v)", lbl, attn)
 	}
 	if lbl, attn := backgroundSyncSummary("active", "active"); lbl != "Active" || attn {
 		t.Fatalf("backgroundSyncSummary(active, active) = (%q, %v)", lbl, attn)
+	}
+}
+
+func TestNavItemsFromShellWebHubParity(t *testing.T) {
+	shell := coreui.Shell{
+		Nav: []coreui.NavItem{
+			{ID: "board", Label: "Board", Route: "/board", Stripe: "board", Count: 4, BadgeTone: coreui.ToneWarn, Group: coreui.NavGroupPrimary},
+			{ID: "skills", Label: "Skills", Route: "/skills", Stripe: "skills", Count: 55, Sep: true, Group: coreui.NavGroupPrimary},
+			{ID: "instructions", Label: "Instructions", Route: "/instructions", Stripe: "instructions", Count: 4, Group: coreui.NavGroupPrimary},
+			{ID: "memory", Label: "Memory", Route: "/memory", Stripe: "memory", Count: 27, Group: coreui.NavGroupPrimary},
+			{ID: "hooks", Label: "Hooks", Route: "/hooks", Stripe: "hooks", Count: 6, Group: coreui.NavGroupPrimary},
+			{ID: "mcp", Label: "MCP", Route: "/mcp", Stripe: "mcp", Count: 9, Group: coreui.NavGroupPrimary},
+			{ID: "cookies", Label: "Cookies", Route: "/cookies", Stripe: "cookies", Count: 18, Group: coreui.NavGroupPrimary},
+			{ID: "machines", Label: "Machines", Route: "/machines", Icon: "machines", Count: 3, Sep: true, Group: coreui.NavGroupSecondary},
+			{ID: "agents", Label: "Agents", Route: "/agents", Icon: "agents", Group: coreui.NavGroupSecondary},
+			{ID: "routines", Label: "Routines", Route: "/routines", Icon: "routines", Group: coreui.NavGroupSecondary},
+			{ID: "artifacts", Label: "Artifacts", Route: "/artifacts", Icon: "artifacts", Group: coreui.NavGroupSecondary},
+		},
+	}
+	items := NavItemsFromShell(shell)
+	if len(items) != 10 {
+		t.Fatalf("len(items) = %d, want 10 (no Routines, no This machine in nav)", len(items))
+	}
+	if items[0].ID != NavBoard || items[0].Stripe != StripeColor("board") || items[0].Badge != "4" || items[0].BadgeTone != BadgeWarn {
+		t.Fatalf("board item = %+v, want cyan stripe lamp + amber '4'", items[0])
+	}
+	if !items[1].Divider || items[1].ID != NavSkills {
+		t.Fatalf("skills item = %+v, want Divider=true after Board", items[1])
+	}
+	for _, it := range items[1:] {
+		if it.ID == "routines" || it.ID == NavThisMachine {
+			t.Fatalf("unexpected rail item %q", it.ID)
+		}
+		if it.Badge != "" {
+			t.Fatalf("non-board item %q has noisy badge %q, want empty", it.ID, it.Badge)
+		}
+	}
+	if !items[7].Divider || items[7].ID != NavMachines {
+		t.Fatalf("machines item = %+v, want Divider=true", items[7])
+	}
+}
+
+func TestPrefsStorePersistenceAndSymlinkRefusal(t *testing.T) {
+	tmp := t.TempDir()
+	dir := filepath.Join(tmp, "state")
+	ps, err := NewPrefsStore(dir, tmp)
+	if err != nil {
+		t.Fatalf("NewPrefsStore: %v", err)
+	}
+	loaded, err := ps.Load()
+	if err != nil || loaded.ThemeMode != "" {
+		t.Fatalf("initial Load = (%+v, %v)", loaded, err)
+	}
+	want := UserPrefs{
+		ThemeMode:     "dark",
+		DismissedTips: map[string]bool{"mixtape.homeAgentTipDismissed": true},
+	}
+	if saveErr := ps.Save(want); saveErr != nil {
+		t.Fatalf("Save: %v", saveErr)
+	}
+	fInfo, statErr := os.Lstat(filepath.Join(dir, "prefs.json"))
+	if statErr != nil || fInfo.Mode().Perm() != 0o600 {
+		t.Fatalf("prefs.json perms = %v (err=%v), want 0600", fInfo.Mode().Perm(), statErr)
+	}
+	got, loadErr := ps.Load()
+	if loadErr != nil || got.ThemeMode != "dark" || !got.DismissedTips["mixtape.homeAgentTipDismissed"] {
+		t.Fatalf("Load after Save = (%+v, %v)", got, loadErr)
+	}
+
+	// Refuse symlinked prefs.json.
+	if rmErr := os.Remove(filepath.Join(dir, "prefs.json")); rmErr != nil {
+		t.Fatal(rmErr)
+	}
+	victim := filepath.Join(tmp, "victim.json")
+	if wErr := os.WriteFile(victim, []byte(`{"theme_mode":"light"}`), 0o600); wErr != nil {
+		t.Fatal(wErr)
+	}
+	if lnErr := os.Symlink(victim, filepath.Join(dir, "prefs.json")); lnErr != nil {
+		t.Fatal(lnErr)
+	}
+	if _, symErr := ps.Load(); symErr == nil {
+		t.Fatal("Load accepted symlinked prefs.json, want error")
+	}
+}
+
+func TestBoardReplyUsesReaderMachineIDDirectly(t *testing.T) {
+	shaper, err := NewShaper()
+	if err != nil {
+		t.Fatalf("NewShaper: %v", err)
+	}
+	th := NewTheme(shaper, true)
+	sr := &ScreenRenderer{}
+	scr := coreui.Screen{
+		Route: "/board",
+		Kind:  "board",
+		Title: "Board",
+		Board: &coreui.BoardScreen{
+			Tabs:       []coreui.Tab{{ID: "needs", Label: "Needs you", Count: 1, Active: true}},
+			SelectedID: "thr-42",
+			Threads: []coreui.BoardThreadSummary{
+				{ID: "thr-42", Title: "Deploy release", Machine: "studio-hub", Project: "mixtape", Status: "Needs you"},
+			},
+			Reader: &coreui.BoardReader{
+				ThreadID:  "thr-42",
+				Title:     "Deploy release",
+				Machine:   "studio-hub",
+				MachineID: "mach-abc-123",
+				Project:   "mixtape",
+				Branch:    "feat/parity",
+				PRURL:     "https://github.com/n0mahd/mixtape/pull/302",
+				Kind:      "Approval",
+				Messages:  []coreui.BoardMessage{{ID: "m1", Role: "assistant", Markdown: coreui.ParseMarkdown("Ready?")}},
+			},
+		},
+	}
+
+	var gotMachine, gotThread, gotMsg string
+	var ops op.Ops
+	gtx := layout.Context{
+		Ops:         &ops,
+		Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+		Constraints: layout.Exact(image.Pt(1280, 760)),
+	}
+	sr.Layout(gtx, th, scr, ScreenCallbacks{
+		OnBoardReply: func(machineID, threadID, message string) {
+			gotMachine = machineID
+			gotThread = threadID
+			gotMsg = message
+		},
+	})
+	if sr.board.OnSendReply == nil {
+		t.Fatal("board OnSendReply not wired")
+	}
+	sr.board.OnSendReply("thr-42", "Ship it")
+	if gotMachine != "mach-abc-123" || gotThread != "thr-42" || gotMsg != "Ship it" {
+		t.Fatalf("OnBoardReply got (%q, %q, %q), want (mach-abc-123, thr-42, Ship it)", gotMachine, gotThread, gotMsg)
 	}
 }
 

@@ -46,6 +46,7 @@ type RunConfig struct {
 	MinWidth        int
 	MinHeight       int
 	DarkMode        bool
+	LightMode       bool
 	AutoCloseTestMS int
 	IPC             *ipc.Client
 }
@@ -81,44 +82,46 @@ type DesktopApp struct {
 	darkTh   *Theme
 	cache    *LocalCache
 	hub      *HubClient
+	prefs    *PrefsStore
 	renderer *ScreenRenderer
 	machine  *ThisMachineView
 
-	mu          sync.RWMutex
-	route       string
-	screen      coreui.Screen
-	screenSeq   uint64
-	hasScreen   bool
-	offline     bool
-	lastSSEGen  int64
-	toastText   string
-	toastIsErr  bool
-	toastUntil  time.Time
-	modalMode   authModalMode
-	modalTitle  string
-	modalBody   string
-	modalCode   string
-	modalURL    string
-	modalPoll   string
-	modalBusy   bool
-	modalErr    string
-	pending     *pendingMutation
-	confirmAct  *coreui.Action
-	confirmSecF string
-	confirmSecB []byte
-	pollCancel  context.CancelFunc
-	themeMode   ThemeMode
-	systemDark  bool
+	mu            sync.RWMutex
+	route         string
+	screen        coreui.Screen
+	screenSeq     uint64
+	hasScreen     bool
+	offline       bool
+	lastSSEGen    int64
+	toastText     string
+	toastIsErr    bool
+	toastUntil    time.Time
+	modalMode     authModalMode
+	modalTitle    string
+	modalBody     string
+	modalCode     string
+	modalURL      string
+	modalPoll     string
+	modalBusy     bool
+	modalErr      string
+	pending       *pendingMutation
+	confirmAct    *coreui.Action
+	confirmSecF   string
+	confirmSecB   []byte
+	pollCancel    context.CancelFunc
+	themeMode     ThemeMode
+	systemDark    bool
+	dismissedTips map[string]bool
 
-	chrome           ChromeState
-	unpairedThemeSeg SegmentedControl
-	modalPrimaryBtn  widget.Clickable
-	modalCancelBtn   widget.Clickable
-	modalReopenBtn   widget.Clickable
-	ctx              context.Context
-	cancel           context.CancelFunc
-	freeMemMu        sync.Mutex
-	freeMemCancel    context.CancelFunc
+	chrome              ChromeState
+	unpairedThemeClicks [3]widget.Clickable
+	modalPrimaryBtn     widget.Clickable
+	modalCancelBtn      widget.Clickable
+	modalReopenBtn      widget.Clickable
+	ctx                 context.Context
+	cancel              context.CancelFunc
+	freeMemMu           sync.Mutex
+	freeMemCancel       context.CancelFunc
 }
 
 type ipcAdapter struct {
@@ -164,10 +167,24 @@ func Run(cfg RunConfig) error {
 	defer cancel()
 
 	var store *SessionStore
+	var prefsStore *PrefsStore
 	if cfg.CookieDir != "" || cfg.Home != "" {
 		if st, sErr := NewSessionStore(cfg.CookieDir, cfg.Home); sErr == nil {
 			store = st
 		}
+		if ps, pErr := NewPrefsStore(cfg.CookieDir, cfg.Home); pErr == nil {
+			prefsStore = ps
+		}
+	}
+
+	var savedPrefs UserPrefs
+	if prefsStore != nil {
+		if loaded, lErr := prefsStore.Load(); lErr == nil {
+			savedPrefs = loaded
+		}
+	}
+	if savedPrefs.DismissedTips == nil {
+		savedPrefs.DismissedTips = make(map[string]bool)
 	}
 
 	var hubClient *HubClient
@@ -188,28 +205,39 @@ func Run(cfg RunConfig) error {
 		initialRoute = policy.ThisMachinePath
 	}
 
-	mode := ThemeLight
+	// Default to ThemeSystem; apply persisted prefs unless explicit --dark-mode/--light-mode override was passed.
+	mode := ThemeSystem
+	if savedMode, ok := parseThemeModeString(savedPrefs.ThemeMode); ok {
+		mode = savedMode
+	}
 	if cfg.DarkMode {
 		mode = ThemeDark
+	} else if cfg.LightMode {
+		mode = ThemeLight
 	}
 
 	d := &DesktopApp{
-		cfg:        cfg,
-		lightTh:    NewTheme(shaper, false),
-		darkTh:     NewTheme(shaper, true),
-		cache:      cache,
-		hub:        hubClient,
-		renderer:   &ScreenRenderer{},
-		route:      initialRoute,
-		themeMode:  mode,
-		systemDark: cfg.DarkMode,
-		ctx:        ctx,
-		cancel:     cancel,
+		cfg:           cfg,
+		lightTh:       NewTheme(shaper, false),
+		darkTh:        NewTheme(shaper, true),
+		cache:         cache,
+		hub:           hubClient,
+		prefs:         prefsStore,
+		renderer:      &ScreenRenderer{},
+		route:         initialRoute,
+		themeMode:     mode,
+		systemDark:    cfg.DarkMode,
+		dismissedTips: savedPrefs.DismissedTips,
+		ctx:           ctx,
+		cancel:        cancel,
 		chrome: ChromeState{
 			ThemeMode: mode,
 			Sync:      SyncStatus{Tone: LEDLive, Label: "Synced"},
 		},
 	}
+
+	// Detect OS dark mode asynchronously off the main UI thread.
+	d.refreshSystemThemeAsync()
 
 	ipcURL := cfg.HubOrigin + policy.ThisMachinePath
 	updURL := cfg.HubOrigin + "/"
@@ -218,6 +246,7 @@ func Run(cfg RunConfig) error {
 		updURL = cfg.MainOrigin + "/index.html"
 	}
 	d.machine = NewThisMachineView(ipcAdapter{client: cfg.IPC}, ipcURL, updURL, cfg.WindowMode == policy.ModeMain, d.invalidate)
+	d.machine.SetOnNavigate(d.navigate)
 	if hubClient != nil {
 		d.machine.SetOnSignOut(d.signOut)
 	}
@@ -334,6 +363,83 @@ func (d *DesktopApp) activeTheme() *Theme {
 		return d.darkTh
 	}
 	return d.lightTh
+}
+
+func (d *DesktopApp) refreshSystemThemeAsync() {
+	if d == nil || d.ctx == nil {
+		return
+	}
+	go func() {
+		dark := detectSystemDarkMode(d.ctx)
+		d.mu.Lock()
+		changed := d.systemDark != dark
+		d.systemDark = dark
+		isSys := d.themeMode == ThemeSystem
+		d.mu.Unlock()
+		if changed && isSys {
+			d.invalidate()
+		}
+	}()
+}
+
+func (d *DesktopApp) setThemeMode(mode ThemeMode) {
+	d.mu.Lock()
+	d.themeMode = mode
+	d.mu.Unlock()
+	if mode == ThemeSystem {
+		d.refreshSystemThemeAsync()
+	}
+	d.savePrefsAsync()
+	d.invalidate()
+}
+
+func (d *DesktopApp) dismissTip(key string) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return
+	}
+	d.mu.Lock()
+	if d.dismissedTips == nil {
+		d.dismissedTips = make(map[string]bool)
+	}
+	d.dismissedTips[key] = true
+	d.mu.Unlock()
+	d.savePrefsAsync()
+	d.invalidate()
+}
+
+func (d *DesktopApp) isTipDismissed(key string) bool {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return false
+	}
+	d.mu.RLock()
+	ok := d.dismissedTips[key]
+	d.mu.RUnlock()
+	return ok
+}
+
+func (d *DesktopApp) savePrefsAsync() {
+	if d == nil || d.prefs == nil {
+		return
+	}
+	d.mu.RLock()
+	tips := make(map[string]bool, len(d.dismissedTips))
+	for k, v := range d.dismissedTips {
+		if v {
+			tips[k] = true
+		}
+	}
+	snapshot := UserPrefs{
+		ThemeMode:     themeModeString(d.themeMode),
+		DismissedTips: tips,
+	}
+	d.mu.RUnlock()
+	go func() {
+		if saveErr := d.prefs.Save(snapshot); saveErr != nil {
+			_ = saveErr
+		}
+	}()
 }
 
 func (d *DesktopApp) handleControlEvent(ev ipc.ControlEvent) {
@@ -539,6 +645,10 @@ func (d *DesktopApp) fetchLiveScreen(route string) {
 			d.hasScreen = true
 		}
 		d.mu.Unlock()
+		if d.cache != nil {
+			d.cache.Release()
+		}
+		d.scheduleFreeOSMemory(500 * time.Millisecond)
 		d.invalidate()
 	}()
 }
@@ -914,12 +1024,18 @@ func (d *DesktopApp) eventLoop(w *app.Window) error {
 	var (
 		ops          op.Ops
 		trimmedMetal bool
+		wasFocused   bool
 	)
 	for {
 		switch e := w.Event().(type) {
 		case app.DestroyEvent:
 			d.closeAuthModal()
 			return e.Err
+		case app.ConfigEvent:
+			if e.Config.Focused && !wasFocused {
+				d.refreshSystemThemeAsync()
+			}
+			wasFocused = e.Config.Focused
 		case app.FrameEvent:
 			gtx := app.NewContext(&ops, e)
 			d.layoutFrame(gtx)
@@ -990,14 +1106,10 @@ func (d *DesktopApp) layoutFrame(gtx layout.Context) {
 
 	// Sync ChromeState from active Screen & Desktop updater.
 	d.chrome.ActiveSection = navSectionForRoute(curRoute)
+	d.mu.RLock()
 	d.chrome.ThemeMode = d.themeMode
+	d.mu.RUnlock()
 	d.chrome.UpdateAvailable = d.machine.UpdatePillLabel()
-	d.chrome.EditUnlocked = scr.Shell.Auth.EditUnlocked
-	if scr.Shell.Auth.EditUnlocked {
-		d.chrome.EditUnlockLabel = formatUnlockRemaining(scr.Shell.Auth.EditUntilUnix)
-	} else {
-		d.chrome.EditUnlockLabel = "Unlock editing"
-	}
 	if offline || scr.Shell.Auth.Offline {
 		d.chrome.Sync = SyncStatus{Tone: LEDMuted, Label: "Offline"}
 	} else {
@@ -1019,23 +1131,11 @@ func (d *DesktopApp) layoutFrame(gtx layout.Context) {
 		OnSelectSection: func(sec NavSection) {
 			d.navigate(routeForNavSection(sec))
 		},
-		OnToggleUnlock: func() {
-			if scr.Shell.Auth.EditUnlocked {
-				d.lockEdits()
-			} else {
-				d.startUnlockFlow("unlock_edit", "", nil)
-			}
-		},
 		OnUpdate: func() {
 			d.machine.TriggerSidebarUpdate()
 		},
-		OnSignOut: onSignOut,
-		OnThemeMode: func(m ThemeMode) {
-			d.mu.Lock()
-			d.themeMode = m
-			d.mu.Unlock()
-			d.invalidate()
-		},
+		OnSignOut:   onSignOut,
+		OnThemeMode: d.setThemeMode,
 	}
 
 	d.renderer.ScreenSeq = screenSeq
@@ -1079,6 +1179,11 @@ func (d *DesktopApp) layoutFrame(gtx layout.Context) {
 										"message":    msg,
 									},
 								}, "", nil, "")
+							},
+							IsTipDismissed: d.isTipDismissed,
+							OnDismissTip:   d.dismissTip,
+							OnToast: func(msg string) {
+								d.setToast(msg, false)
 							},
 							OnAction: func(act coreui.Action, secretField string, secretBytes []byte) {
 								if act.Kind == coreui.ActionUnlockEdit {
@@ -1140,14 +1245,21 @@ func (d *DesktopApp) layoutUnpairedFrame(gtx layout.Context, th *Theme) layout.D
 	d.mu.RLock()
 	mode := d.themeMode
 	d.mu.RUnlock()
-	d.unpairedThemeSeg.Selected = int(mode)
+
+	themeOrder := [3]ThemeMode{ThemeSystem, ThemeLight, ThemeDark}
+	for i, m := range themeOrder {
+		if d.unpairedThemeClicks[i].Clicked(gtx) && mode != m {
+			d.setThemeMode(m)
+			mode = m
+		}
+	}
 
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(DrawTopBrandTrim),
 		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 			th.DrawGroundWithGrain(gtx, gtx.Constraints.Max)
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-				// Top header: Cassette emblem + MIXTAPE wordmark on left, Light|Dark|Auto on right.
+				// Top header: Cassette emblem + MIXTAPE wordmark on left, compact icon theme switch on right.
 				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return layout.Inset{
 						Top:    unit.Dp(18),
@@ -1167,25 +1279,8 @@ func (d *DesktopApp) layoutUnpairedFrame(gtx layout.Context, th *Theme) layout.D
 								return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, 0)}
 							}),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								dims, changed := d.unpairedThemeSeg.Layout(gtx, th, []SegmentOption{
-									{Label: "Light"},
-									{Label: "Dark"},
-									{Label: "Auto"},
-								}, true)
-								if changed {
-									nextMode := ThemeSystem
-									switch d.unpairedThemeSeg.Selected {
-									case 0:
-										nextMode = ThemeLight
-									case 1:
-										nextMode = ThemeDark
-									}
-									d.mu.Lock()
-									d.themeMode = nextMode
-									d.mu.Unlock()
-									d.invalidate()
-								}
-								return dims
+								gtx.Constraints.Max.X = gtx.Dp(unit.Dp(114))
+								return layoutThemeIconSwitch(gtx, th, mode, &d.unpairedThemeClicks, unit.Dp(32))
 							}),
 						)
 					})

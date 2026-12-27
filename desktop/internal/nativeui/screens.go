@@ -1,13 +1,20 @@
 package nativeui
 
 import (
+	"image"
+	"io"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"gioui.org/io/clipboard"
 	"gioui.org/io/event"
 	"gioui.org/io/key"
 	"gioui.org/layout"
+	"gioui.org/op"
+	"gioui.org/op/clip"
+	"gioui.org/op/paint"
 	"gioui.org/unit"
 	"gioui.org/widget"
 
@@ -21,28 +28,42 @@ type ScreenCallbacks struct {
 	OnAction       func(act coreui.Action, secretField string, secretBytes []byte)
 	OnOpenExternal func(url string)
 	OnBoardReply   func(machineID, threadID, message string)
+	IsTipDismissed func(key string) bool
+	OnDismissTip   func(key string)
+	OnToast        func(msg string)
 }
 
 // ScreenRenderer holds reusable widget state across frames for rendering any declarative coreui.Screen.
 type ScreenRenderer struct {
 	ScreenSeq uint64
 
-	scroll      widget.List
-	backClick   widget.Clickable
-	search      SearchInput
-	tabs        SegmentedControl
-	board       WorkBoardState
-	lastScreenK string
+	scroll          widget.List
+	backClick       widget.Clickable
+	search          SearchInput
+	tabs            SegmentedControl
+	board           WorkBoardState
+	lastScreenK     string
+	tipDismissClick widget.Clickable
+	tipCopyClick    widget.Clickable
+	tipCopiedUntil  time.Time
+	localDismissed  map[string]bool
 
-	clicks      map[string]*widget.Clickable
-	inputs      map[string]*TextInput
-	codeEditors map[string]*CodeEditor
-	toggles     map[string]*widget.Bool
-	segments    map[string]*SegmentedControl
-	disclosures map[string]*CollapsibleDisclosure
-	popovers    map[string]*InfoPopover
-	mdViews     map[string]*MarkdownView
-	dirty       map[string]bool
+	clicks          map[string]*widget.Clickable
+	inputs          map[string]*TextInput
+	codeEditors     map[string]*CodeEditor
+	toggles         map[string]*widget.Bool
+	rowToggles      map[string]*widget.Bool
+	checkboxes      map[string]*widget.Bool
+	segments        map[string]*SegmentedControl
+	disclosures     map[string]*CollapsibleDisclosure
+	popovers        map[string]*InfoPopover
+	mdViews         map[string]*MarkdownView
+	dirty           map[string]bool
+	sectionFolded   map[string]bool
+	sectionFoldInit map[string]bool
+	pageShown       map[string]int
+	rowExpanded     map[string]bool
+	pickerOpen      map[string]bool
 }
 
 func (sr *ScreenRenderer) ensureMaps() {
@@ -51,11 +72,19 @@ func (sr *ScreenRenderer) ensureMaps() {
 		sr.inputs = make(map[string]*TextInput)
 		sr.codeEditors = make(map[string]*CodeEditor)
 		sr.toggles = make(map[string]*widget.Bool)
+		sr.rowToggles = make(map[string]*widget.Bool)
+		sr.checkboxes = make(map[string]*widget.Bool)
 		sr.segments = make(map[string]*SegmentedControl)
 		sr.disclosures = make(map[string]*CollapsibleDisclosure)
 		sr.popovers = make(map[string]*InfoPopover)
 		sr.mdViews = make(map[string]*MarkdownView)
 		sr.dirty = make(map[string]bool)
+		sr.sectionFolded = make(map[string]bool)
+		sr.sectionFoldInit = make(map[string]bool)
+		sr.pageShown = make(map[string]int)
+		sr.rowExpanded = make(map[string]bool)
+		sr.pickerOpen = make(map[string]bool)
+		sr.localDismissed = make(map[string]bool)
 	}
 }
 
@@ -91,84 +120,185 @@ func (sr *ScreenRenderer) ResetForScreen(scr coreui.Screen) {
 		clear(sr.inputs)
 		clear(sr.codeEditors)
 		clear(sr.toggles)
+		clear(sr.rowToggles)
+		clear(sr.checkboxes)
 		clear(sr.segments)
 		clear(sr.disclosures)
 		clear(sr.popovers)
 		clear(sr.mdViews)
 		clear(sr.dirty)
+		clear(sr.sectionFolded)
+		clear(sr.sectionFoldInit)
+		clear(sr.pageShown)
+		clear(sr.rowExpanded)
+		clear(sr.pickerOpen)
 		sr.search.Editor.SetText(scr.SearchQuery)
 	}
 
-	// Sync declarative form fields cleanly (never overwrite user-dirty fields on live SSE refresh).
-	for _, sec := range scr.Sections {
-		if sec.Form == nil {
-			continue
-		}
-		for _, f := range sec.Form.Fields {
-			fk := sec.Form.ID + ":" + f.Name
-			switch f.Kind {
-			case coreui.FieldCode, coreui.FieldTextarea:
-				ed, exists := sr.codeEditors[fk]
-				if !exists {
-					ed = &CodeEditor{}
-					ed.SetContent(f.Label, f.Value)
-					sr.codeEditors[fk] = ed
-				} else if routeChanged || !ed.Dirty {
-					ed.SetContent(f.Label, f.Value)
-				}
-			case coreui.FieldToggle:
-				val := f.Value == "true" || f.Value == "1" || f.Value == "on"
-				tg, exists := sr.toggles[fk]
-				if !exists {
-					tg = &widget.Bool{Value: val}
-					sr.toggles[fk] = tg
-				} else if routeChanged || !sr.dirty[fk] {
-					tg.Value = val
-				}
-			case coreui.FieldSegmented, coreui.FieldSelect:
-				seg, exists := sr.segments[fk]
-				if !exists {
-					seg = &SegmentedControl{}
-					sr.segments[fk] = seg
-				}
-				if !exists || routeChanged || !sr.dirty[fk] {
-					for i, opt := range f.Options {
-						if opt.Value == f.Value {
-							seg.Selected = i
-							break
-						}
-					}
-				}
-			case coreui.FieldSecret:
-				// Write-only secret input: NEVER pre-populate or echo any existing value.
-				if _, exists := sr.inputs[fk]; !exists {
-					ti := &TextInput{Placeholder: f.Placeholder, Masked: true, Mono: true}
-					ti.Editor.SingleLine = true
-					sr.inputs[fk] = ti
-				}
-			default:
-				mono := isTechnicalField(f)
-				ti, exists := sr.inputs[fk]
-				if !exists {
-					ti = &TextInput{Placeholder: f.Placeholder, ReadOnly: f.ReadOnly, Mono: mono}
-					ti.Editor.SingleLine = true
-					ti.Editor.SetText(f.Value)
-					sr.inputs[fk] = ti
-				} else if routeChanged || f.ReadOnly || !sr.dirty[fk] {
-					ti.ReadOnly = f.ReadOnly
-					ti.Mono = mono
-					ti.Editor.SetText(f.Value)
-				}
-			}
+	syncSections := func(secs []coreui.Section) {
+		for _, sec := range secs {
+			sr.syncSectionState(sec, routeChanged)
 		}
 	}
+	syncSections(scr.Sections)
+	syncSections(scr.Aside)
 
 	if scr.Board != nil {
-		sr.syncBoardState(scr.Board)
+		sr.syncBoardState(scr.Board, scr.CountLabel)
 	}
 }
 
-func (sr *ScreenRenderer) syncBoardState(b *coreui.BoardScreen) {
+func (sr *ScreenRenderer) syncSectionState(sec coreui.Section, routeChanged bool) {
+	if sec.Collapsible && !sr.sectionFoldInit[sec.ID] {
+		sr.sectionFoldInit[sec.ID] = true
+		sr.sectionFolded[sec.ID] = sec.Collapsed
+	}
+	if sec.PageLimit > 0 {
+		if _, ok := sr.pageShown[sec.ID]; !ok {
+			sr.pageShown[sec.ID] = sec.PageLimit
+		}
+	}
+	for _, r := range sec.Rows {
+		if r.Toggle != nil {
+			tk := sec.ID + ":rowtoggle:" + r.ID
+			tg, exists := sr.rowToggles[tk]
+			if !exists {
+				tg = &widget.Bool{Value: r.Toggle.Checked}
+				sr.rowToggles[tk] = tg
+			} else {
+				tg.Value = r.Toggle.Checked
+			}
+		}
+		if r.Details != nil {
+			for _, nested := range r.Details.Sections {
+				sr.syncSectionState(nested, routeChanged)
+			}
+		}
+	}
+	if sec.Form != nil {
+		sr.syncFormState(sec.Form, routeChanged)
+	}
+}
+
+func (sr *ScreenRenderer) syncFormState(form *coreui.Form, routeChanged bool) {
+	for _, f := range form.Fields {
+		fk := form.ID + ":" + f.Name
+		switch f.Kind {
+		case coreui.FieldCode, coreui.FieldTextarea:
+			ed, exists := sr.codeEditors[fk]
+			if !exists {
+				ed = &CodeEditor{}
+				ed.SetContent(f.Label, f.Value)
+				sr.codeEditors[fk] = ed
+			} else if routeChanged || !ed.Dirty {
+				ed.SetContent(f.Label, f.Value)
+			}
+		case coreui.FieldToggle:
+			val := f.Value == "true" || f.Value == "1" || f.Value == "on"
+			tg, exists := sr.toggles[fk]
+			if !exists {
+				tg = &widget.Bool{Value: val}
+				sr.toggles[fk] = tg
+			} else if routeChanged || !sr.dirty[fk] {
+				tg.Value = val
+			}
+		case coreui.FieldCheckboxes:
+			selectedSet := make(map[string]bool, len(f.Values))
+			for _, v := range f.Values {
+				selectedSet[v] = true
+			}
+			for _, opt := range f.Options {
+				ck := fk + ":" + opt.Value
+				cb, exists := sr.checkboxes[ck]
+				if !exists {
+					cb = &widget.Bool{Value: selectedSet[opt.Value]}
+					sr.checkboxes[ck] = cb
+				} else if routeChanged || !sr.dirty[fk] {
+					cb.Value = selectedSet[opt.Value]
+				}
+			}
+		case coreui.FieldSegmented, coreui.FieldSelect:
+			seg, exists := sr.segments[fk]
+			if !exists {
+				seg = &SegmentedControl{}
+				sr.segments[fk] = seg
+			}
+			if !exists || routeChanged || !sr.dirty[fk] {
+				for i, opt := range f.Options {
+					if opt.Value == f.Value {
+						seg.Selected = i
+						break
+					}
+				}
+			}
+		case coreui.FieldSecret:
+			// Write-only secret input: NEVER pre-populate or echo any existing value.
+			if _, exists := sr.inputs[fk]; !exists {
+				ti := &TextInput{Placeholder: f.Placeholder, Masked: true, Mono: true}
+				ti.Editor.SingleLine = true
+				sr.inputs[fk] = ti
+			}
+		case coreui.FieldText:
+			mono := isTechnicalField(f)
+			ti, exists := sr.inputs[fk]
+			if !exists {
+				ti = &TextInput{Placeholder: f.Placeholder, ReadOnly: f.ReadOnly, Mono: mono}
+				ti.Editor.SingleLine = true
+				ti.Editor.SetText(f.Value)
+				sr.inputs[fk] = ti
+			} else if routeChanged || f.ReadOnly || !sr.dirty[fk] {
+				ti.ReadOnly = f.ReadOnly
+				ti.Mono = mono
+				ti.Editor.SetText(f.Value)
+			}
+		default:
+			mono := isTechnicalField(f)
+			ti, exists := sr.inputs[fk]
+			if !exists {
+				ti = &TextInput{Placeholder: f.Placeholder, ReadOnly: f.ReadOnly, Mono: mono}
+				ti.Editor.SingleLine = true
+				ti.Editor.SetText(f.Value)
+				sr.inputs[fk] = ti
+			} else if routeChanged || f.ReadOnly || !sr.dirty[fk] {
+				ti.ReadOnly = f.ReadOnly
+				ti.Mono = mono
+				ti.Editor.SetText(f.Value)
+			}
+		}
+	}
+}
+
+func convertCoreBoardMessages(in []coreui.BoardMessage) []BoardMessage {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]BoardMessage, 0, len(in))
+	for _, m := range in {
+		role := "Agent"
+		if strings.EqualFold(m.Role, "user") || strings.EqualFold(m.Role, "you") {
+			role = "You"
+		} else if m.Author != "" {
+			role = m.Author
+		}
+		var preview *BoardHTMLPreview
+		if m.HTMLPreviewURL != "" {
+			preview = &BoardHTMLPreview{
+				Title:   "Interactive HTML Preview",
+				Summary: "Open this sandboxed HTML render in your browser.",
+				URL:     m.HTMLPreviewURL,
+			}
+		}
+		out = append(out, BoardMessage{
+			Role:      role,
+			Timestamp: formatClockUnix(m.TimestampUnix),
+			Blocks:    m.Markdown,
+			Preview:   preview,
+		})
+	}
+	return out
+}
+
+func (sr *ScreenRenderer) syncBoardState(b *coreui.BoardScreen, countLabel string) {
 	if b == nil {
 		return
 	}
@@ -195,6 +325,15 @@ func (sr *ScreenRenderer) syncBoardState(b *coreui.BoardScreen) {
 	}
 	sr.board.Tab = activeTab
 	sr.board.SelectedID = b.SelectedID
+	sr.board.SelectedProject = b.SelectedProject
+	sr.board.SelectedMachine = b.SelectedMachine
+	sr.board.ProjectOptions = b.ProjectOptions
+	sr.board.MachineOptions = b.MachineOptions
+	sr.board.RunningGroups = b.RunningGroups
+	sr.board.RecentResults = b.RecentResults
+	sr.board.Machines = b.Machines
+	sr.board.ReplyPlaceholder = b.ReplyPlaceholder
+	sr.board.CountLabel = countLabel
 	sr.board.TabCounts = tabCounts
 	sr.board.HasTabCounts = true
 
@@ -210,30 +349,19 @@ func (sr *ScreenRenderer) syncBoardState(b *coreui.BoardScreen) {
 			Tab:     activeTab,
 			Tone:    tone,
 			Status:  th.Status,
+			Badges:  th.Badges,
 		}
-		if b.Reader != nil && b.Reader.ThreadID == th.ID {
+		if b.Reader != nil && (b.Reader.ThreadID == th.ID || (b.SelectedID == th.ID && b.Reader.Title == th.Title)) {
+			bt.MachineID = b.Reader.MachineID
+			bt.Branch = b.Reader.Branch
+			bt.PRURL = b.Reader.PRURL
+			bt.Kind = b.Reader.Kind
+			bt.RemoteActionsEnabled = b.Reader.RemoteActionsEnabled
 			bt.Actions = b.Reader.Actions
-			for _, m := range b.Reader.Messages {
-				role := "Agent"
-				if strings.EqualFold(m.Role, "user") || strings.EqualFold(m.Role, "you") {
-					role = "You"
-				} else if m.Author != "" {
-					role = m.Author
-				}
-				var preview *BoardHTMLPreview
-				if m.HTMLPreviewURL != "" {
-					preview = &BoardHTMLPreview{
-						Title:   "Interactive HTML Preview",
-						Summary: "Open this sandboxed HTML render in your browser.",
-						URL:     m.HTMLPreviewURL,
-					}
-				}
-				bt.Messages = append(bt.Messages, BoardMessage{
-					Role:      role,
-					Timestamp: formatClockUnix(m.TimestampUnix),
-					Blocks:    m.Markdown,
-					Preview:   preview,
-				})
+			bt.Messages = convertCoreBoardMessages(b.Reader.Messages)
+			bt.EarlierMessages = convertCoreBoardMessages(b.Reader.EarlierMessages)
+			if len(bt.Messages) > 0 && sr.board.optimisticMsgs != nil {
+				delete(sr.board.optimisticMsgs, th.ID)
 			}
 		} else if th.Preview != "" {
 			bt.Messages = []BoardMessage{{
@@ -294,6 +422,30 @@ func (sr *ScreenRenderer) mdView(k string, blocks []coreui.MarkdownBlock, onOpen
 	return mv
 }
 
+func buildBoardFilterRoute(tab BoardTab, project, machine, thread string) string {
+	q := url.Values{}
+	switch tab {
+	case BoardRunning:
+		q.Set("tab", "running")
+	case BoardDone:
+		q.Set("tab", "done")
+	case BoardNeedsYou:
+		q.Set("tab", "needs")
+	default:
+		q.Set("tab", "needs")
+	}
+	if project != "" {
+		q.Set("project", project)
+	}
+	if machine != "" {
+		q.Set("machine", machine)
+	}
+	if thread != "" {
+		q.Set("thread", thread)
+	}
+	return "/board?" + q.Encode()
+}
+
 // Layout renders a declarative coreui.Screen inside the content canvas.
 func (sr *ScreenRenderer) Layout(gtx layout.Context, th *Theme, scr coreui.Screen, cb ScreenCallbacks) layout.Dimensions {
 	sr.ResetForScreen(scr)
@@ -301,18 +453,18 @@ func (sr *ScreenRenderer) Layout(gtx layout.Context, th *Theme, scr coreui.Scree
 	// Work Board owns the full viewport height (split pane).
 	if scr.Board != nil {
 		sr.board.OnOpenBrowser = cb.OnOpenExternal
+		sr.board.OnNavigate = cb.OnNavigate
 		sr.board.OnSelectTab = func(tab BoardTab) {
 			if cb.OnNavigate == nil {
 				return
 			}
-			switch tab {
-			case BoardRunning:
-				cb.OnNavigate("/board?tab=running")
-			case BoardDone:
-				cb.OnNavigate("/board?tab=done")
-			default:
-				cb.OnNavigate("/board?tab=needs")
+			cb.OnNavigate(buildBoardFilterRoute(tab, scr.Board.SelectedProject, scr.Board.SelectedMachine, ""))
+		}
+		sr.board.OnSelectFilter = func(project, machine string) {
+			if cb.OnNavigate == nil {
+				return
 			}
+			cb.OnNavigate(buildBoardFilterRoute(sr.board.Tab, project, machine, ""))
 		}
 		sr.board.OnSelectID = func(id string) {
 			if cb.OnNavigate == nil {
@@ -324,6 +476,7 @@ func (sr *ScreenRenderer) Layout(gtx layout.Context, th *Theme, scr coreui.Scree
 					return
 				}
 			}
+			cb.OnNavigate(buildBoardFilterRoute(sr.board.Tab, scr.Board.SelectedProject, scr.Board.SelectedMachine, id))
 		}
 		sr.board.OnSendReply = func(threadID, reply string) {
 			if cb.OnBoardReply == nil {
@@ -331,10 +484,14 @@ func (sr *ScreenRenderer) Layout(gtx layout.Context, th *Theme, scr coreui.Scree
 			}
 			machineID := ""
 			if scr.Board.Reader != nil {
-				for _, act := range scr.Board.Reader.Actions {
-					if m := act.Payload["machine_id"]; m != "" {
-						machineID = m
-						break
+				// Read Reader.MachineID directly (fixes empty machine_id reply bug).
+				machineID = strings.TrimSpace(scr.Board.Reader.MachineID)
+				if machineID == "" {
+					for _, act := range scr.Board.Reader.Actions {
+						if m := strings.TrimSpace(act.Payload["machine_id"]); m != "" {
+							machineID = m
+							break
+						}
 					}
 				}
 			}
@@ -362,6 +519,35 @@ func (sr *ScreenRenderer) Layout(gtx layout.Context, th *Theme, scr coreui.Scree
 		cb.OnNavigate(scr.BackRoute)
 	}
 
+	// Handle AgentTip dismiss & copy buttons.
+	tipVisible := false
+	if scr.AgentTip != nil {
+		dismissed := sr.localDismissed[scr.AgentTip.DismissKey]
+		if !dismissed && cb.IsTipDismissed != nil {
+			dismissed = cb.IsTipDismissed(scr.AgentTip.DismissKey)
+		}
+		tipVisible = !dismissed
+		if tipVisible {
+			if sr.tipDismissClick.Clicked(gtx) {
+				sr.localDismissed[scr.AgentTip.DismissKey] = true
+				if cb.OnDismissTip != nil {
+					cb.OnDismissTip(scr.AgentTip.DismissKey)
+				}
+				tipVisible = false
+			}
+			if sr.tipCopyClick.Clicked(gtx) && scr.AgentTip.Prompt != "" {
+				gtx.Execute(clipboard.WriteCmd{
+					Type: "application/text",
+					Data: io.NopCloser(strings.NewReader(scr.AgentTip.Prompt)),
+				})
+				sr.tipCopiedUntil = gtx.Now.Add(2500 * time.Millisecond)
+				if cb.OnToast != nil {
+					cb.OnToast("Prompt copied to clipboard.")
+				}
+			}
+		}
+	}
+
 	// Cmd/Ctrl+S saves the primary form on this screen if present.
 	event.Op(gtx.Ops, sr)
 	for {
@@ -385,19 +571,43 @@ func (sr *ScreenRenderer) Layout(gtx layout.Context, th *Theme, scr coreui.Scree
 		totalRows += len(sec.Rows)
 	}
 	showFilter := scr.Kind == "list" && (totalRows >= 5 || sr.search.Editor.Len() > 0 || strings.TrimSpace(scr.SearchQuery) != "")
+	hideMasthead := scr.HideMasthead || scr.Route == "/"
+
+	// Determine whether AgentTip should embed inside the "to-review" section (Web Hub parity).
+	hasToReviewSection := false
+	for _, sec := range scr.Sections {
+		if sec.ID == "to-review" {
+			hasToReviewSection = true
+			break
+		}
+	}
 
 	return layout.Stack{}.Layout(gtx,
 		layout.Expanded(func(gtx layout.Context) layout.Dimensions {
 			return sr.scroll.Layout(gtx, 1, func(gtx layout.Context, _ int) layout.Dimensions {
-				maxContentW := gtx.Dp(unit.Dp(1080))
-				padX := gtx.Dp(unit.Dp(24))
+				winWdp := float32(gtx.Constraints.Max.X) / gtx.Metric.PxPerDp
+				maxContentW := gtx.Dp(unit.Dp(1040))
+				padTop := unit.Dp(24)
+				padBot := unit.Dp(48)
+				basePadX := gtx.Dp(unit.Dp(28))
+				if winWdp <= 720 {
+					padTop = unit.Dp(14)
+					padBot = unit.Dp(40)
+					basePadX = gtx.Dp(unit.Dp(16))
+				} else if winWdp <= 1000 {
+					padTop = unit.Dp(20)
+					padBot = unit.Dp(44)
+					basePadX = gtx.Dp(unit.Dp(20))
+				}
+				padX := basePadX
 				availW := gtx.Constraints.Max.X - padX*2
 				if availW > maxContentW {
 					padX = (gtx.Constraints.Max.X - maxContentW) / 2
 				}
+
 				return layout.Inset{
-					Top:    unit.Dp(20),
-					Bottom: unit.Dp(24),
+					Top:    padTop,
+					Bottom: padBot,
 					Left:   unit.Dp(float32(padX) / gtx.Metric.PxPerDp),
 					Right:  unit.Dp(float32(padX) / gtx.Metric.PxPerDp),
 				}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
@@ -416,42 +626,53 @@ func (sr *ScreenRenderer) Layout(gtx layout.Context, th *Theme, scr coreui.Scree
 						}))
 					}
 
-					// Page masthead with search (on list views with >=5 items or active filter) and header actions.
-					children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return PageMasthead{
-							Title:       scr.Title,
-							DetailTitle: scr.IsDetailTitle,
-							Stripe:      StripeColor(scr.Stripe),
-							Count:       scr.CountLabel,
-							Actions: func(gtx layout.Context) layout.Dimensions {
-								var items []layout.FlexChild
-								if showFilter {
-									sr.search.Placeholder = "Filter…"
-									items = append(items, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										gtx.Constraints.Max.X = min(gtx.Constraints.Max.X, gtx.Dp(unit.Dp(220)))
-										return sr.search.Layout(gtx, th)
-									}))
-								}
-								for i, act := range scr.HeaderActions {
-									a := act
-									clk := sr.click("hdr:" + strconv.Itoa(i) + ":" + a.ID)
-									if clk.Clicked(gtx) {
-										sr.dispatchAction(a, cb)
+					// Page masthead (suppressed on Home when HideMasthead || Route == "/").
+					if !hideMasthead {
+						children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return PageMasthead{
+								Title:       scr.Title,
+								DetailTitle: scr.IsDetailTitle,
+								Stripe:      StripeColor(scr.Stripe),
+								Count:       scr.CountLabel,
+								Actions: func(gtx layout.Context) layout.Dimensions {
+									var widgets []layout.Widget
+									if showFilter {
+										sr.search.Placeholder = "Filter…"
+										widgets = append(widgets, func(gtx layout.Context) layout.Dimensions {
+											searchW := min(gtx.Constraints.Max.X, gtx.Dp(unit.Dp(220)))
+											if winWdp <= 720 {
+												searchW = min(gtx.Constraints.Max.X, gtx.Dp(unit.Dp(260)))
+											}
+											gtx.Constraints.Min.X = min(searchW, gtx.Constraints.Max.X)
+											gtx.Constraints.Max.X = searchW
+											return sr.search.Layout(gtx, th)
+										})
 									}
-									if len(items) > 0 {
-										items = append(items, layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout))
+									for i, act := range scr.HeaderActions {
+										a := act
+										clk := sr.click("hdr:" + strconv.Itoa(i) + ":" + a.ID)
+										if clk.Clicked(gtx) {
+											sr.dispatchAction(a, cb)
+										}
+										widgets = append(widgets, func(gtx layout.Context) layout.Dimensions {
+											return actionButton(a, true).Layout(gtx, th, clk)
+										})
 									}
-									items = append(items, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-										return actionButton(a, true).Layout(gtx, th, clk)
-									}))
-								}
-								if len(items) == 0 {
-									return layout.Dimensions{}
-								}
-								return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, items...)
-							},
-						}.Layout(gtx, th)
-					}))
+									if len(widgets) == 0 {
+										return layout.Dimensions{}
+									}
+									return WrapRow(gtx, unit.Dp(8), unit.Dp(8), widgets)
+								},
+							}.Layout(gtx, th)
+						}))
+					}
+
+					// Optional ScopePicker & MachinePicker bar.
+					if scr.ScopePicker != nil || scr.MachinePicker != nil {
+						children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return sr.layoutHeaderPickers(gtx, th, scr.ScopePicker, scr.MachinePicker, cb)
+						}))
+					}
 
 					// Optional screen tabs.
 					if len(scr.Tabs) > 0 {
@@ -473,27 +694,122 @@ func (sr *ScreenRenderer) Layout(gtx layout.Context, th *Theme, scr coreui.Scree
 						}))
 					}
 
-					// Banners.
+					// Optional FilterChips & ToolbarActions row.
+					if len(scr.FilterChips) > 0 || len(scr.ToolbarActions) > 0 {
+						children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Bottom: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								var ws []layout.Widget
+								for i, chip := range scr.FilterChips {
+									ch := chip
+									clk := sr.click("chip:" + strconv.Itoa(i) + ":" + ch.ID)
+									if clk.Clicked(gtx) && ch.Route != "" && cb.OnNavigate != nil {
+										cb.OnNavigate(ch.Route)
+									}
+									ws = append(ws, func(gtx layout.Context) layout.Dimensions {
+										lbl := ch.Label
+										if ch.Count > 0 {
+											lbl += " (" + strconv.Itoa(ch.Count) + ")"
+										}
+										variant := ButtonSecondary
+										if ch.Active {
+											variant = ButtonPrimary
+										}
+										return HardwareButton{Label: lbl, Variant: variant, Compact: true}.Layout(gtx, th, clk)
+									})
+								}
+								for i, act := range scr.ToolbarActions {
+									a := act
+									clk := sr.click("tb:" + strconv.Itoa(i) + ":" + a.ID)
+									if clk.Clicked(gtx) {
+										sr.dispatchAction(a, cb)
+									}
+									ws = append(ws, func(gtx layout.Context) layout.Dimensions {
+										return actionButton(a, true).Layout(gtx, th, clk)
+									})
+								}
+								return WrapRow(gtx, unit.Dp(8), unit.Dp(8), ws)
+							})
+						}))
+					}
+
+					// Banners (compact amber Needs-You banner on Home, status/problem banners elsewhere).
 					for i, bn := range scr.Banners {
 						banner := bn
 						bIdx := i
 						children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return layout.Inset{Bottom: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+							return layout.Inset{Bottom: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 								return sr.layoutBanner(gtx, th, bIdx, banner, cb)
 							})
 						}))
 					}
 
-					// Sections.
-					for i, sec := range scr.Sections {
-						section := sec
-						sIdx := i
-						if sIdx > 0 {
-							children = append(children, layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout))
-						}
+					// Standalone AgentTip card if screen has one but no "to-review" section to embed it into.
+					if tipVisible && !hasToReviewSection {
 						children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-							return sr.layoutSection(gtx, th, sIdx, section, cb)
+							return layout.Inset{Bottom: unit.Dp(16)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+								return SectionCard{NoPad: true}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+									return sr.layoutAgentTip(gtx, th, scr.AgentTip)
+								})
+							})
 						}))
+					}
+
+					// Main Sections + optional 2-col Screen.Aside (collapses <=1000dp).
+					renderMainSections := func(gtx layout.Context) layout.Dimensions {
+						var secChildren []layout.FlexChild
+						for i, sec := range scr.Sections {
+							section := sec
+							sIdx := i
+							if sIdx > 0 {
+								secChildren = append(secChildren, layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout))
+							}
+							var embedTip *coreui.AgentTip
+							if tipVisible && section.ID == "to-review" {
+								embedTip = scr.AgentTip
+							}
+							secChildren = append(secChildren, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return sr.layoutSection(gtx, th, "main:"+strconv.Itoa(sIdx), section, embedTip, cb)
+							}))
+						}
+						return layout.Flex{Axis: layout.Vertical}.Layout(gtx, secChildren...)
+					}
+
+					renderAsideSections := func(gtx layout.Context) layout.Dimensions {
+						var asideChildren []layout.FlexChild
+						for i, sec := range scr.Aside {
+							section := sec
+							aIdx := i
+							if aIdx > 0 {
+								asideChildren = append(asideChildren, layout.Rigid(layout.Spacer{Height: unit.Dp(14)}.Layout))
+							}
+							asideChildren = append(asideChildren, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return sr.layoutSection(gtx, th, "aside:"+strconv.Itoa(aIdx), section, nil, cb)
+							}))
+						}
+						return layout.Flex{Axis: layout.Vertical}.Layout(gtx, asideChildren...)
+					}
+
+					if len(scr.Aside) > 0 && winWdp > 1000 {
+						children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Start}.Layout(gtx,
+								layout.Flexed(1, renderMainSections),
+								layout.Rigid(layout.Spacer{Width: unit.Dp(24)}.Layout),
+								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+									asideW := gtx.Dp(unit.Dp(260))
+									gtx.Constraints.Min.X = asideW
+									gtx.Constraints.Max.X = asideW
+									return renderAsideSections(gtx)
+								}),
+							)
+						}))
+					} else {
+						children = append(children, layout.Rigid(renderMainSections))
+						if len(scr.Aside) > 0 {
+							children = append(children,
+								layout.Rigid(layout.Spacer{Height: unit.Dp(16)}.Layout),
+								layout.Rigid(renderAsideSections),
+							)
+						}
 					}
 
 					return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
@@ -507,112 +823,399 @@ func (sr *ScreenRenderer) Layout(gtx layout.Context, th *Theme, scr coreui.Scree
 	)
 }
 
-func (sr *ScreenRenderer) layoutBanner(gtx layout.Context, th *Theme, idx int, b coreui.Banner, cb ScreenCallbacks) layout.Dimensions {
-	return SectionCard{}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
-		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
-				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return th.StatusLED(gtx, ledToneFromCore(b.Tone), b.Title)
-					}),
-					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						if b.Body == "" {
-							return layout.Dimensions{}
+func (sr *ScreenRenderer) layoutHeaderPickers(gtx layout.Context, th *Theme, scopeP, machP *coreui.SelectPicker, cb ScreenCallbacks) layout.Dimensions {
+	pickers := []*coreui.SelectPicker{}
+	if scopeP != nil && len(scopeP.Options) > 0 {
+		pickers = append(pickers, scopeP)
+	}
+	if machP != nil && len(machP.Options) > 0 {
+		pickers = append(pickers, machP)
+	}
+	if len(pickers) == 0 {
+		return layout.Dimensions{}
+	}
+
+	return layout.Inset{Bottom: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		var rows []layout.FlexChild
+		var toggles []layout.Widget
+		for _, p := range pickers {
+			pk := p
+			selLbl := pk.Selected
+			for _, o := range pk.Options {
+				if o.Value == pk.Selected && o.Label != "" {
+					selLbl = o.Label
+					break
+				}
+			}
+			if selLbl == "" && len(pk.Options) > 0 {
+				selLbl = pk.Options[0].Label
+			}
+			btnLbl := selLbl
+			if pk.Label != "" {
+				btnLbl = pk.Label + ": " + selLbl
+			}
+			clk := sr.click("picker:" + pk.Name)
+			if clk.Clicked(gtx) {
+				sr.pickerOpen[pk.Name] = !sr.pickerOpen[pk.Name]
+			}
+			toggles = append(toggles, func(gtx layout.Context) layout.Dimensions {
+				return HardwareButton{
+					Label:   btnLbl,
+					Variant: ButtonSecondary,
+					Icon:    IconChevronDown,
+					Active:  sr.pickerOpen[pk.Name],
+					Compact: true,
+				}.Layout(gtx, th, clk)
+			})
+		}
+		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return WrapRow(gtx, unit.Dp(8), unit.Dp(6), toggles)
+		}))
+
+		for _, p := range pickers {
+			pk := p
+			if !sr.pickerOpen[pk.Name] {
+				continue
+			}
+			rows = append(rows,
+				layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					ws := make([]layout.Widget, 0, len(pk.Options))
+					for i, opt := range pk.Options {
+						o := opt
+						clk := sr.click("pickeropt:" + pk.Name + ":" + strconv.Itoa(i) + ":" + o.Value)
+						if clk.Clicked(gtx) {
+							sr.pickerOpen[pk.Name] = false
+							if cb.OnNavigate != nil {
+								cb.OnNavigate(setRouteQueryParam(pk.Route, pk.Name, o.Value))
+							}
 						}
-						return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-							return th.Text(gtx, FontUI(), unit.Sp(12.5), th.Palette.Muted, b.Body)
+						ws = append(ws, func(gtx layout.Context) layout.Dimensions {
+							variant := ButtonSecondary
+							if o.Value == pk.Selected {
+								variant = ButtonPrimary
+							}
+							return HardwareButton{Label: o.Label, Variant: variant, Compact: true}.Layout(gtx, th, clk)
 						})
-					}),
-				)
+					}
+					return SectionCard{}.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+						return WrapRow(gtx, unit.Dp(6), unit.Dp(6), ws)
+					})
+				}),
+			)
+		}
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
+	})
+}
+
+func setRouteQueryParam(route, keyName, val string) string {
+	base := route
+	if base == "" {
+		base = "/"
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return base
+	}
+	q := u.Query()
+	if val == "" {
+		q.Del(keyName)
+	} else {
+		q.Set(keyName, val)
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
+func (sr *ScreenRenderer) layoutBanner(gtx layout.Context, th *Theme, idx int, b coreui.Banner, cb ScreenCallbacks) layout.Dimensions {
+	narrow := float32(gtx.Constraints.Max.X)/gtx.Metric.PxPerDp <= 720
+	card := SectionCard{}
+	switch b.Tone {
+	case coreui.ToneWarn:
+		card.BorderColor = th.Palette.WarnBorder
+	case coreui.ToneProblem:
+		card.BorderColor = th.Palette.Problem
+	case coreui.ToneNeutral, coreui.ToneLive, coreui.ToneAccent:
+	}
+
+	actionRow := func(gtx layout.Context) layout.Dimensions {
+		if len(b.Actions) == 0 {
+			return layout.Dimensions{}
+		}
+		if narrow && len(b.Actions) == 1 {
+			a := b.Actions[0]
+			clk := sr.click("bn:" + strconv.Itoa(idx) + ":0:" + a.ID)
+			if clk.Clicked(gtx) {
+				sr.dispatchAction(a, cb)
+			}
+			btn := actionButton(a, true)
+			btn.Fill = true
+			gtx.Constraints.Min.X = gtx.Constraints.Max.X
+			return btn.Layout(gtx, th, clk)
+		}
+		ws := make([]layout.Widget, 0, len(b.Actions))
+		for j, act := range b.Actions {
+			a := act
+			clk := sr.click("bn:" + strconv.Itoa(idx) + ":" + strconv.Itoa(j) + ":" + a.ID)
+			if clk.Clicked(gtx) {
+				sr.dispatchAction(a, cb)
+			}
+			ws = append(ws, func(gtx layout.Context) layout.Dimensions {
+				return actionButton(a, true).Layout(gtx, th, clk)
+			})
+		}
+		return WrapRow(gtx, unit.Dp(8), unit.Dp(6), ws)
+	}
+
+	copyBlock := func(gtx layout.Context) layout.Dimensions {
+		// Compact single-line amber Needs-You banner matching Web Hub `.board-overview-banner`:
+		// [LED] "4 items need you · <headline> · <context>"
+		if b.Tone == coreui.ToneWarn {
+			headline := b.Body
+			contextMeta := ""
+			if idxSep := strings.Index(b.Body, " · "); idxSep >= 0 {
+				headline = b.Body[:idxSep]
+				contextMeta = b.Body[idxSep+len(" · "):]
+			}
+			var parts []layout.Widget
+			parts = append(parts,
+				func(gtx layout.Context) layout.Dimensions {
+					return th.StatusLED(gtx, LEDWarn, "")
+				},
+				func(gtx layout.Context) layout.Dimensions {
+					return th.Text(gtx, FontUIBold(), unit.Sp(13), th.Palette.WarnInk, b.Title)
+				},
+			)
+			if headline != "" {
+				parts = append(parts, func(gtx layout.Context) layout.Dimensions {
+					return th.Text(gtx, FontUISemiBold(), unit.Sp(13.5), th.Palette.Ink, "· "+headline)
+				})
+			}
+			if contextMeta != "" {
+				parts = append(parts, func(gtx layout.Context) layout.Dimensions {
+					return th.Text(gtx, FontMono(), unit.Sp(11.5), th.Palette.Muted, "· "+contextMeta)
+				})
+			}
+			d := WrapRow(gtx, unit.Dp(8), unit.Dp(4), parts)
+			return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, d.Size.Y)}
+		}
+
+		d := layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return th.StatusLED(gtx, ledToneFromCore(b.Tone), b.Title)
 			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				if b.Body == "" {
+					return layout.Dimensions{}
+				}
+				return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return th.Text(gtx, FontUI(), unit.Sp(12.5), th.Palette.Muted, b.Body)
+				})
+			}),
+		)
+		return layout.Dimensions{Size: image.Pt(gtx.Constraints.Max.X, d.Size.Y)}
+	}
+
+	return card.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
+		if narrow && len(b.Actions) > 0 {
+			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+				layout.Rigid(copyBlock),
+				layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+				layout.Rigid(actionRow),
+			)
+		}
+		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+			layout.Flexed(1, copyBlock),
 			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 				if len(b.Actions) == 0 {
 					return layout.Dimensions{}
 				}
-				var cols []layout.FlexChild
-				for j, act := range b.Actions {
-					a := act
-					clk := sr.click("bn:" + strconv.Itoa(idx) + ":" + strconv.Itoa(j) + ":" + a.ID)
-					if clk.Clicked(gtx) {
-						sr.dispatchAction(a, cb)
-					}
-					if j > 0 {
-						cols = append(cols, layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout))
-					}
-					cols = append(cols, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-						return actionButton(a, true).Layout(gtx, th, clk)
-					}))
-				}
-				return layout.Inset{Left: unit.Dp(12)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, cols...)
-				})
+				return layout.Inset{Left: unit.Dp(12)}.Layout(gtx, actionRow)
 			}),
 		)
 	})
 }
 
-func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, sIdx int, sec coreui.Section, cb ScreenCallbacks) layout.Dimensions {
-	// Tile grid sections render directly on the canvas (like Home count tiles).
+func (sr *ScreenRenderer) layoutAgentTip(gtx layout.Context, th *Theme, tip *coreui.AgentTip) layout.Dimensions {
+	if tip == nil {
+		return layout.Dimensions{}
+	}
+	narrow := float32(gtx.Constraints.Max.X)/gtx.Metric.PxPerDp <= 640
+	copyLabel := tip.CopyLabel
+	if copyLabel == "" {
+		copyLabel = "Copy prompt"
+	}
+	if !sr.tipCopiedUntil.IsZero() && gtx.Now.Before(sr.tipCopiedUntil) {
+		copyLabel = "Copied"
+	}
+
+	m := op.Record(gtx.Ops)
+	dims := layout.Inset{
+		Top:    unit.Dp(12),
+		Bottom: unit.Dp(12),
+		Left:   unit.Dp(15),
+		Right:  unit.Dp(14),
+	}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				copyBlock := func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return th.Text(gtx, FontUISemiBold(), unit.Sp(13.5), th.Palette.Ink, tip.Title)
+						}),
+						layout.Rigid(layout.Spacer{Height: unit.Dp(2)}.Layout),
+						layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+							return th.Text(gtx, FontUI(), unit.Sp(12.5), th.Palette.InkSoft, tip.Body)
+						}),
+					)
+				}
+				dismissBtn := func(gtx layout.Context) layout.Dimensions {
+					return HardwareButton{Label: "Dismiss", Variant: ButtonSecondary, Compact: true}.Layout(gtx, th, &sr.tipDismissClick)
+				}
+				if narrow {
+					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+						layout.Rigid(copyBlock),
+						layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+						layout.Rigid(dismissBtn),
+					)
+				}
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Start}.Layout(gtx,
+					layout.Flexed(1, copyBlock),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(12)}.Layout),
+					layout.Rigid(dismissBtn),
+				)
+			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				promptBox := func(gtx layout.Context) layout.Dimensions {
+					pm := op.Record(gtx.Ops)
+					pDims := layout.Inset{Top: unit.Dp(7), Bottom: unit.Dp(7), Left: unit.Dp(10), Right: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return th.Text(gtx, FontMono(), unit.Sp(12), th.Palette.Ink, tip.Prompt)
+					})
+					pCall := pm.Stop()
+					r := image.Rectangle{Max: image.Pt(gtx.Constraints.Max.X, pDims.Size.Y)}
+					rad := gtx.Dp(unit.Dp(6))
+					FillRoundedRect(gtx.Ops, r, rad, th.Palette.Field)
+					StrokeRoundedRect(gtx.Ops, r, rad, 1, th.Palette.Hair)
+					pCall.Add(gtx.Ops)
+					return layout.Dimensions{Size: r.Max}
+				}
+				copyBtn := func(gtx layout.Context) layout.Dimensions {
+					icon := IconCopy
+					if copyLabel == "Copied" {
+						icon = IconCheck
+					}
+					return HardwareButton{Label: copyLabel, Variant: ButtonSecondary, Icon: icon, Compact: true}.Layout(gtx, th, &sr.tipCopyClick)
+				}
+				if narrow {
+					return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+						layout.Rigid(promptBox),
+						layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+						layout.Rigid(copyBtn),
+					)
+				}
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Flexed(1, promptBox),
+					layout.Rigid(layout.Spacer{Width: unit.Dp(10)}.Layout),
+					layout.Rigid(copyBtn),
+				)
+			}),
+		)
+	})
+	call := m.Stop()
+
+	w := gtx.Constraints.Max.X
+	h := dims.Size.Y
+	bg := clip.Rect(image.Rect(0, 0, w, h)).Push(gtx.Ops)
+	paint.Fill(gtx.Ops, th.Palette.AccentSoft)
+	bg.Pop()
+	bar := clip.Rect(image.Rect(0, 0, gtx.Dp(unit.Dp(3)), h)).Push(gtx.Ops)
+	paint.Fill(gtx.Ops, th.Palette.Accent)
+	bar.Pop()
+	div := clip.Rect(image.Rect(0, h-1, w, h)).Push(gtx.Ops)
+	paint.Fill(gtx.Ops, th.Palette.Hair)
+	div.Pop()
+	call.Add(gtx.Ops)
+	return layout.Dimensions{Size: image.Pt(w, h)}
+}
+
+func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, secKey string, sec coreui.Section, embedTip *coreui.AgentTip, cb ScreenCallbacks) layout.Dimensions {
+	// Tile grid sections render directly on the canvas (Home count tiles).
 	if len(sec.Tiles) > 0 {
-		cols := 4
-		if gtx.Constraints.Max.X < gtx.Dp(unit.Dp(560)) {
+		winWdp := float32(gtx.Constraints.Max.X) / gtx.Metric.PxPerDp
+		cols := 3
+		gap := unit.Dp(12)
+		switch {
+		case winWdp < 420:
+			cols = 1
+			gap = unit.Dp(10)
+		case winWdp <= 720:
 			cols = 2
-		} else if gtx.Constraints.Max.X < gtx.Dp(unit.Dp(860)) {
+			gap = unit.Dp(10)
+		case len(sec.Tiles) >= 6:
 			cols = 3
+		case winWdp <= 1000:
+			cols = 3
+		default:
+			cols = min(len(sec.Tiles), 5)
 		}
 		tiles := make([]CountTile, len(sec.Tiles))
 		for i, t := range sec.Tiles {
 			tile := t
-			clk := sr.click("tile:" + strconv.Itoa(sIdx) + ":" + strconv.Itoa(i) + ":" + tile.Route)
+			clk := sr.click("tile:" + secKey + ":" + strconv.Itoa(i) + ":" + tile.Route)
 			if clk.Clicked(gtx) && tile.Route != "" && cb.OnNavigate != nil {
 				cb.OnNavigate(tile.Route)
 			}
-			detail := tile.Subtitle
-			if tile.Attention > 0 {
-				detail = strconv.Itoa(tile.Attention) + " to review"
-			}
+			// Always preserve tile.Subtitle (never overwrite with tile.Attention).
 			tiles[i] = CountTile{
 				Title:  tile.Title,
 				Count:  strconv.Itoa(tile.Count),
-				Detail: detail,
+				Detail: tile.Subtitle,
 				Stripe: StripeColor(tile.Stripe),
 				Click:  clk,
 			}
 		}
-		return TileGrid(gtx, th, cols, unit.Dp(12), tiles)
+		return TileGrid(gtx, th, cols, gap, tiles)
 	}
 
 	var trailing layout.Widget
 	if len(sec.Actions) > 0 {
 		trailing = func(gtx layout.Context) layout.Dimensions {
-			var cols []layout.FlexChild
+			ws := make([]layout.Widget, 0, len(sec.Actions))
 			for i, act := range sec.Actions {
 				a := act
-				clk := sr.click("secact:" + strconv.Itoa(sIdx) + ":" + strconv.Itoa(i) + ":" + a.ID)
+				clk := sr.click("secact:" + secKey + ":" + strconv.Itoa(i) + ":" + a.ID)
 				if clk.Clicked(gtx) {
 					sr.dispatchAction(a, cb)
 				}
-				if i > 0 {
-					cols = append(cols, layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout))
-				}
-				cols = append(cols, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				ws = append(ws, func(gtx layout.Context) layout.Dimensions {
 					return actionButton(a, true).Layout(gtx, th, clk)
-				}))
+				})
 			}
-			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, cols...)
+			return WrapRow(gtx, unit.Dp(6), unit.Dp(6), ws)
 		}
 	}
 
 	var titleAccessory layout.Widget
 	var headerExtra layout.Widget
 	if sec.InfoPopover != "" {
-		pop := sr.popover("pop:"+sec.ID, sec.InfoPopover)
+		pop := sr.popover("pop:"+secKey+":"+sec.ID, sec.InfoPopover)
 		titleAccessory = func(gtx layout.Context) layout.Dimensions {
 			return pop.LayoutTrigger(gtx, th)
 		}
 		headerExtra = func(gtx layout.Context) layout.Dimensions {
 			return pop.LayoutPopover(gtx, th)
 		}
+	}
+
+	var collapseClk *widget.Clickable
+	collapsed := false
+	if sec.Collapsible {
+		collapseClk = sr.click("secfold:" + secKey + ":" + sec.ID)
+		if collapseClk.Clicked(gtx) {
+			sr.sectionFolded[sec.ID] = !sr.sectionFolded[sec.ID]
+		}
+		collapsed = sr.sectionFolded[sec.ID]
 	}
 
 	hasOnlyRows := len(sec.Rows) > 0 && sec.Form == nil && len(sec.Markdown) == 0 && len(sec.Diff) == 0 && sec.Description == ""
@@ -622,40 +1225,95 @@ func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, sIdx int,
 		TitleAccessory: titleAccessory,
 		HeaderExtra:    headerExtra,
 		Trailing:       trailing,
-		NoPad:          hasOnlyRows,
+		NoPad:          hasOnlyRows || embedTip != nil,
+		Collapsible:    sec.Collapsible,
+		Collapsed:      collapsed,
+		CollapseClick:  collapseClk,
 	}
 
 	mainCard := card.Layout(gtx, th, func(gtx layout.Context) layout.Dimensions {
 		var body []layout.FlexChild
 
-		if sec.Description != "" {
+		if embedTip != nil {
 			body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return layout.Inset{Bottom: unit.Dp(10)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+				return sr.layoutAgentTip(gtx, th, embedTip)
+			}))
+		}
+
+		if sec.Description != "" {
+			descInset := layout.Inset{Bottom: unit.Dp(10)}
+			if card.NoPad {
+				descInset = layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(10), Left: unit.Dp(14), Right: unit.Dp(14)}
+			}
+			body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return descInset.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 					return th.Text(gtx, FontUI(), unit.Sp(13), th.Palette.Muted, sec.Description)
 				})
 			}))
 		}
 
-		// Rows list.
+		// Rows list with optional PageLimit pagination.
 		if len(sec.Rows) > 0 {
-			for i, r := range sec.Rows {
+			rowsToRender := sec.Rows
+			remaining := 0
+			if sec.PageLimit > 0 {
+				limit := sr.pageShown[sec.ID]
+				if limit <= 0 {
+					limit = sec.PageLimit
+				}
+				if len(sec.Rows) > limit {
+					rowsToRender = sec.Rows[:limit]
+					remaining = len(sec.Rows) - limit
+				}
+			}
+			for i, r := range rowsToRender {
 				row := r
 				rIdx := i
-				divider := rIdx < len(sec.Rows)-1
+				divider := rIdx < len(rowsToRender)-1 || remaining > 0
 				body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return sr.layoutListRow(gtx, th, sIdx, rIdx, row, divider, cb)
+					return sr.layoutListRow(gtx, th, secKey, sec.ID, rIdx, row, divider, cb)
+				}))
+			}
+			if remaining > 0 {
+				moreClk := sr.click("secmore:" + secKey + ":" + sec.ID)
+				if moreClk.Clicked(gtx) {
+					step := sec.PageLimit
+					if step <= 0 {
+						step = 20
+					}
+					sr.pageShown[sec.ID] = len(rowsToRender) + step
+				}
+				body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Top: unit.Dp(10), Bottom: unit.Dp(10), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return HardwareButton{
+							Label:   "Show more (" + strconv.Itoa(remaining) + " remaining)",
+							Variant: ButtonSecondary,
+							Compact: true,
+						}.Layout(gtx, th, moreClk)
+					})
 				}))
 			}
 		} else if sec.Form == nil && len(sec.Markdown) == 0 && len(sec.Diff) == 0 && sec.EmptyText != "" {
+			emptyInset := layout.Inset{}
+			if card.NoPad {
+				emptyInset = layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12), Left: unit.Dp(14), Right: unit.Dp(14)}
+			}
 			body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return th.Text(gtx, FontUI(), unit.Sp(13), th.Palette.Muted, sec.EmptyText)
+				return emptyInset.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return th.Text(gtx, FontUI(), unit.Sp(13), th.Palette.Muted, sec.EmptyText)
+				})
 			}))
 		}
 
 		// Markdown blocks.
 		if len(sec.Markdown) > 0 {
-			mv := sr.mdView("md:"+sec.ID, sec.Markdown, cb.OnOpenExternal)
+			mv := sr.mdView("md:"+secKey+":"+sec.ID, sec.Markdown, cb.OnOpenExternal)
 			body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				if card.NoPad {
+					return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return mv.Layout(gtx, th)
+					})
+				}
 				return mv.Layout(gtx, th)
 			}))
 		}
@@ -688,6 +1346,11 @@ func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, sIdx int,
 				body = append(body, layout.Rigid(layout.Spacer{Height: unit.Dp(12)}.Layout))
 			}
 			body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				if card.NoPad {
+					return layout.Inset{Top: unit.Dp(4), Bottom: unit.Dp(12), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						return sr.layoutForm(gtx, th, sec.Form, cb)
+					})
+				}
 				return sr.layoutForm(gtx, th, sec.Form, cb)
 			}))
 		}
@@ -698,7 +1361,7 @@ func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, sIdx int,
 	if sec.AdvancedCLI == "" {
 		return mainCard
 	}
-	disc := sr.disclosure("cli:"+sec.ID, "Advanced / CLI")
+	disc := sr.disclosure("cli:"+secKey+":"+sec.ID, "Advanced / CLI")
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 		layout.Rigid(func(gtx layout.Context) layout.Dimensions { return mainCard }),
 		layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
@@ -712,56 +1375,235 @@ func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, sIdx int,
 	)
 }
 
-func (sr *ScreenRenderer) layoutListRow(gtx layout.Context, th *Theme, sIdx, rIdx int, row coreui.ListRow, divider bool, cb ScreenCallbacks) layout.Dimensions {
-	var trailing layout.Widget
-	if len(row.Badges) > 0 || len(row.Actions) > 0 {
-		trailing = func(gtx layout.Context) layout.Dimensions {
-			var cols []layout.FlexChild
-			for _, b := range row.Badges {
-				badge := b
-				if len(cols) > 0 {
-					cols = append(cols, layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout))
-				}
-				cols = append(cols, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return th.Badge(gtx, badge.Label, badgeToneFromCore(badge.Tone))
-				}))
+func (sr *ScreenRenderer) layoutListRow(gtx layout.Context, th *Theme, secKey, secID string, rIdx int, row coreui.ListRow, divider bool, cb ScreenCallbacks) layout.Dimensions {
+	// CRITICAL: call PillSwitch's widget.Bool.Update(gtx) BEFORE PillSwitch.Layout(gtx)!
+	var rowToggle *widget.Bool
+	if row.Toggle != nil {
+		tk := secID + ":rowtoggle:" + row.ID
+		rowToggle = sr.rowToggles[tk]
+		if rowToggle == nil {
+			rowToggle = &widget.Bool{Value: row.Toggle.Checked}
+			sr.rowToggles[tk] = rowToggle
+		}
+		if rowToggle.Update(gtx) {
+			act := row.Toggle.Action
+			payload := make(map[string]string, len(act.Payload)+1)
+			for k, v := range act.Payload {
+				payload[k] = v
 			}
-			for j, act := range row.Actions {
-				a := act
-				clk := sr.click("rowact:" + strconv.Itoa(sIdx) + ":" + strconv.Itoa(rIdx) + ":" + strconv.Itoa(j) + ":" + a.ID)
-				if clk.Clicked(gtx) {
-					sr.dispatchAction(a, cb)
-				}
-				if len(cols) > 0 {
-					cols = append(cols, layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout))
-				}
-				cols = append(cols, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return actionButton(a, true).Layout(gtx, th, clk)
-				}))
+			if rowToggle.Value {
+				payload["enabled"] = "true"
+			} else {
+				payload["enabled"] = "false"
 			}
-			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, cols...)
+			act.Payload = payload
+			sr.dispatchAction(act, cb)
 		}
 	}
 
-	drawRow := func(gtx layout.Context) layout.Dimensions {
+	var trailing layout.Widget
+	if len(row.Badges) > 0 || len(row.Actions) > 0 || rowToggle != nil {
+		trailing = func(gtx layout.Context) layout.Dimensions {
+			var ws []layout.Widget
+			for _, b := range row.Badges {
+				badge := b
+				ws = append(ws, func(gtx layout.Context) layout.Dimensions {
+					return th.Badge(gtx, badge.Label, badgeToneFromCore(badge.Tone))
+				})
+			}
+			if rowToggle != nil {
+				tg := rowToggle
+				ws = append(ws, func(gtx layout.Context) layout.Dimensions {
+					return PillSwitch{}.Layout(gtx, th, tg)
+				})
+			}
+			for j, act := range row.Actions {
+				a := act
+				clk := sr.click("rowact:" + secKey + ":" + strconv.Itoa(rIdx) + ":" + strconv.Itoa(j) + ":" + a.ID)
+				if clk.Clicked(gtx) {
+					sr.dispatchAction(a, cb)
+				}
+				ws = append(ws, func(gtx layout.Context) layout.Dimensions {
+					return actionButton(a, true).Layout(gtx, th, clk)
+				})
+			}
+			return WrapRow(gtx, unit.Dp(6), unit.Dp(6), ws)
+		}
+	}
+
+	hasDetails := row.Details != nil
+	expandKey := secKey + ":rowexp:" + strconv.Itoa(rIdx) + ":" + row.ID
+	expanded := hasDetails && sr.rowExpanded[expandKey]
+
+	drawRowHeader := func(gtx layout.Context) layout.Dimensions {
 		return ListRow{
-			Title:    row.Title,
-			Subtitle: row.Subtitle,
-			Meta:     row.Meta,
-			Stripe:   StripeColor(row.Stripe),
-			Divider:  divider,
-			Trailing: trailing,
+			Title:        row.Title,
+			Subtitle:     row.Subtitle,
+			Meta:         row.Meta,
+			Stripe:       StripeColor(row.Stripe),
+			StatusTone:   ledToneFromCore(row.StatusTone),
+			HasStatusDot: row.StatusTone != "",
+			Muted:        row.Muted,
+			Divider:      divider && !expanded,
+			Expandable:   hasDetails,
+			Expanded:     expanded,
+			Trailing:     trailing,
 		}.Layout(gtx, th)
 	}
 
-	if row.Route == "" || cb.OnNavigate == nil {
-		return drawRow(gtx)
+	var headerWidget layout.Widget
+	switch {
+	case hasDetails:
+		expClick := sr.click(expandKey)
+		if expClick.Clicked(gtx) {
+			sr.rowExpanded[expandKey] = !sr.rowExpanded[expandKey]
+			expanded = sr.rowExpanded[expandKey]
+		}
+		headerWidget = func(gtx layout.Context) layout.Dimensions {
+			return expClick.Layout(gtx, drawRowHeader)
+		}
+	case row.Route != "" && cb.OnNavigate != nil:
+		rowClick := sr.click("row:" + secKey + ":" + strconv.Itoa(rIdx) + ":" + row.ID)
+		if rowClick.Clicked(gtx) {
+			cb.OnNavigate(row.Route)
+		}
+		headerWidget = func(gtx layout.Context) layout.Dimensions {
+			return rowClick.Layout(gtx, drawRowHeader)
+		}
+	default:
+		headerWidget = drawRowHeader
 	}
-	rowClick := sr.click("row:" + strconv.Itoa(sIdx) + ":" + strconv.Itoa(rIdx) + ":" + row.ID)
-	if rowClick.Clicked(gtx) {
-		cb.OnNavigate(row.Route)
+
+	if !expanded {
+		return headerWidget(gtx)
 	}
-	return rowClick.Layout(gtx, drawRow)
+
+	return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+		layout.Rigid(headerWidget),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return sr.layoutRowDetails(gtx, th, expandKey, row, divider, cb)
+		}),
+	)
+}
+
+func (sr *ScreenRenderer) layoutRowDetails(gtx layout.Context, th *Theme, expandKey string, row coreui.ListRow, bottomDivider bool, cb ScreenCallbacks) layout.Dimensions {
+	det := row.Details
+	if det == nil {
+		return layout.Dimensions{}
+	}
+
+	m := op.Record(gtx.Ops)
+	dims := layout.Inset{
+		Top:    unit.Dp(10),
+		Bottom: unit.Dp(12),
+		Left:   unit.Dp(16),
+		Right:  unit.Dp(14),
+	}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		var parts []layout.FlexChild
+		if det.Summary != "" {
+			parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return th.Text(gtx, FontUI(), unit.Sp(13), th.Palette.InkSoft, det.Summary)
+			}))
+		}
+		if len(det.Facts) > 0 {
+			if len(parts) > 0 {
+				parts = append(parts, layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout))
+			}
+			for _, f := range det.Facts {
+				fact := f
+				parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Inset{Bottom: unit.Dp(3)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+						valFont := FontUI()
+						valSize := unit.Sp(12.5)
+						if fact.Mono {
+							valFont = FontMono()
+							valSize = unit.Sp(12)
+						}
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Baseline}.Layout(gtx,
+							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+								return th.Text(gtx, FontUISemiBold(), unit.Sp(12), th.Palette.Muted, fact.Key+": ")
+							}),
+							layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+								return th.Text(gtx, valFont, valSize, th.Palette.InkSoft, fact.Value)
+							}),
+						)
+					})
+				}))
+			}
+		}
+		if len(det.Markdown) > 0 {
+			if len(parts) > 0 {
+				parts = append(parts, layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout))
+			}
+			mv := sr.mdView(expandKey+":md", det.Markdown, cb.OnOpenExternal)
+			parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return mv.Layout(gtx, th)
+			}))
+		}
+		for i, nested := range det.Sections {
+			ns := nested
+			nIdx := i
+			if len(parts) > 0 {
+				parts = append(parts, layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout))
+			}
+			parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return sr.layoutSection(gtx, th, expandKey+":sec:"+strconv.Itoa(nIdx), ns, nil, cb)
+			}))
+		}
+		if len(det.Actions) > 0 || (row.Route != "" && cb.OnNavigate != nil) {
+			if len(parts) > 0 {
+				parts = append(parts, layout.Rigid(layout.Spacer{Height: unit.Dp(10)}.Layout))
+			}
+			parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				var ws []layout.Widget
+				for j, act := range det.Actions {
+					a := act
+					clk := sr.click(expandKey + ":act:" + strconv.Itoa(j) + ":" + a.ID)
+					if clk.Clicked(gtx) {
+						sr.dispatchAction(a, cb)
+					}
+					ws = append(ws, func(gtx layout.Context) layout.Dimensions {
+						return actionButton(a, true).Layout(gtx, th, clk)
+					})
+				}
+				if row.Route != "" && cb.OnNavigate != nil {
+					openClk := sr.click(expandKey + ":open")
+					if openClk.Clicked(gtx) {
+						cb.OnNavigate(row.Route)
+					}
+					ws = append(ws, func(gtx layout.Context) layout.Dimensions {
+						return HardwareButton{Label: "Open details", Variant: ButtonGhost, Compact: true}.Layout(gtx, th, openClk)
+					})
+				}
+				return WrapRow(gtx, unit.Dp(8), unit.Dp(6), ws)
+			}))
+		}
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, parts...)
+	})
+	call := m.Stop()
+
+	w := gtx.Constraints.Max.X
+	h := dims.Size.Y
+	bg := clip.Rect(image.Rect(0, 0, w, h)).Push(gtx.Ops)
+	paint.Fill(gtx.Ops, th.Palette.SurfaceHead)
+	bg.Pop()
+	topDiv := clip.Rect(image.Rect(0, 0, w, 1)).Push(gtx.Ops)
+	paint.Fill(gtx.Ops, th.Palette.Hair)
+	topDiv.Pop()
+	barCol := StripeColor(row.Stripe)
+	if barCol.A == 0 {
+		barCol = th.Palette.Accent
+	}
+	bar := clip.Rect(image.Rect(0, 0, gtx.Dp(unit.Dp(3)), h)).Push(gtx.Ops)
+	paint.Fill(gtx.Ops, barCol)
+	bar.Pop()
+	call.Add(gtx.Ops)
+	if bottomDivider {
+		div := clip.Rect(image.Rect(0, h-1, w, h)).Push(gtx.Ops)
+		paint.Fill(gtx.Ops, th.Palette.Hair)
+		div.Pop()
+	}
+	return layout.Dimensions{Size: image.Pt(w, h)}
 }
 
 func (sr *ScreenRenderer) layoutForm(gtx layout.Context, th *Theme, form *coreui.Form, cb ScreenCallbacks) layout.Dimensions {
@@ -797,27 +1639,24 @@ func (sr *ScreenRenderer) layoutForm(gtx layout.Context, th *Theme, form *coreui
 	}
 
 	children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-		var btns []layout.FlexChild
-		btns = append(btns, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+		ws := make([]layout.Widget, 0, 1+len(form.SecondaryActions))
+		ws = append(ws, func(gtx layout.Context) layout.Dimensions {
 			return HardwareButton{
 				Label:   submitLabel,
 				Variant: submitVariant,
 			}.Layout(gtx, th, submitClick)
-		}))
+		})
 		for i, secAct := range form.SecondaryActions {
 			a := secAct
 			clk := sr.click("formsec:" + form.ID + ":" + strconv.Itoa(i) + ":" + a.ID)
 			if clk.Clicked(gtx) {
 				sr.dispatchAction(a, cb)
 			}
-			btns = append(btns,
-				layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return actionButton(a, false).Layout(gtx, th, clk)
-				}),
-			)
+			ws = append(ws, func(gtx layout.Context) layout.Dimensions {
+				return actionButton(a, false).Layout(gtx, th, clk)
+			})
 		}
-		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, btns...)
+		return WrapRow(gtx, unit.Dp(8), unit.Dp(8), ws)
 	}))
 
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
@@ -847,6 +1686,44 @@ func (sr *ScreenRenderer) layoutField(gtx layout.Context, th *Theme, form *coreu
 				})
 			}),
 		)
+
+	case coreui.FieldCheckboxes:
+		var rows []layout.FlexChild
+		if f.Label != "" {
+			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Bottom: unit.Dp(6)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return th.Text(gtx, FontUIMedium(), unit.Sp(12.5), th.Palette.Ink, f.Label)
+				})
+			}))
+		}
+		ws := make([]layout.Widget, 0, len(f.Options))
+		for _, opt := range f.Options {
+			o := opt
+			ck := fk + ":" + o.Value
+			b := sr.checkboxes[ck]
+			if b == nil {
+				b = &widget.Bool{}
+				sr.checkboxes[ck] = b
+			}
+			// ALWAYS call Update(gtx) BEFORE Checkbox.Layout(gtx).
+			if b.Update(gtx) {
+				sr.dirty[fk] = true
+			}
+			ws = append(ws, func(gtx layout.Context) layout.Dimensions {
+				return Checkbox{Label: o.Label}.Layout(gtx, th, b)
+			})
+		}
+		rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return WrapRow(gtx, unit.Dp(14), unit.Dp(8), ws)
+		}))
+		if f.Help != "" {
+			rows = append(rows, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Top: unit.Dp(4)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return th.Text(gtx, FontUI(), unit.Sp(11.5), th.Palette.Muted, f.Help)
+				})
+			}))
+		}
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx, rows...)
 
 	case coreui.FieldSegmented, coreui.FieldSelect:
 		seg := sr.segments[fk]
@@ -943,6 +1820,14 @@ func (sr *ScreenRenderer) submitForm(form *coreui.Form, cb ScreenCallbacks) {
 					payload[f.Name] = "false"
 				}
 			}
+		case coreui.FieldCheckboxes:
+			var chosen []string
+			for _, opt := range f.Options {
+				if b := sr.checkboxes[fk+":"+opt.Value]; b != nil && b.Value {
+					chosen = append(chosen, opt.Value)
+				}
+			}
+			payload[f.Name] = strings.Join(chosen, ",")
 		case coreui.FieldSegmented, coreui.FieldSelect:
 			if seg := sr.segments[fk]; seg != nil && seg.Selected >= 0 && seg.Selected < len(f.Options) {
 				payload[f.Name] = f.Options[seg.Selected].Value

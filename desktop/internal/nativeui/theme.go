@@ -119,9 +119,12 @@ type Palette struct {
 
 	KeyBgTop        color.NRGBA
 	KeyBgBottom     color.NRGBA
+	KeyBgHoverTop   color.NRGBA
+	KeyBgHoverBottom color.NRGBA
 	KeyActiveTop    color.NRGBA
 	KeyActiveBottom color.NRGBA
 	KeyBorder       color.NRGBA
+	KeyBorderHover  color.NRGBA
 	KeyHighlight    color.NRGBA
 	KeyExtrude      color.NRGBA
 
@@ -176,14 +179,14 @@ func LightPalette() Palette {
 
 	return Palette{
 		Ground:      mustHexNRGBA(p.Ground),
-		Grain:       withAlpha(ink, 0x0F), // subtle 4px micro-dot paper grain
+		Grain:       withAlpha(ink, 0x07), // rgba(23, 23, 26, 0.028) micro-dot paper grain
 		Wash:        hexNRGBA(0xFFFFFF, 0x80),
 		Surface:     mustHexNRGBA(p.Surface),
 		SurfaceHead: mustHexNRGBA(p.SurfaceHead),
 		Bevel:       mustHexNRGBA(p.Bevel),
-		Shadow:      withAlpha(ink, 0x16),
-		Well:        hexNRGBA(0xE0DDD5, 0xFF),
-		WellShade:   withAlpha(ink, 0x24),
+		Shadow:      withAlpha(ink, 0x0F), // rgba(23, 23, 26, 0.06)
+		Well:        hexNRGBA(0xEAE5DA, 0xFF),
+		WellShade:   withAlpha(ink, 0x1A),
 		WellLip:     hexNRGBA(0xFFFFFF, 0xCC),
 		TrackOn:     mustHexNRGBA(p.Surface),
 		Thumb:       mustHexNRGBA(p.Surface),
@@ -194,13 +197,16 @@ func LightPalette() Palette {
 		NavBezel: mustHexNRGBA(p.NavBezel),
 		BrandInk: hexNRGBA(0x16161A, 0xFF),
 
-		KeyBgTop:        mustHexNRGBA(p.KeyTop),
-		KeyBgBottom:     mustHexNRGBA(p.KeyBottom),
-		KeyActiveTop:    hexNRGBA(0xE2E0D9, 0xFF),
-		KeyActiveBottom: hexNRGBA(0xECEAE3, 0xFF),
-		KeyBorder:       mustHexNRGBA(p.KeyBorder),
-		KeyHighlight:    hexNRGBA(0xFFFFFF, 0xD9),
-		KeyExtrude:      hexNRGBA(0x9D9A91, 0xFF),
+		KeyBgTop:         mustHexNRGBA(p.KeyTop),
+		KeyBgBottom:      mustHexNRGBA(p.KeyBottom),
+		KeyBgHoverTop:    hexNRGBA(0xFFFFFF, 0xFF),
+		KeyBgHoverBottom: hexNRGBA(0xECEAE3, 0xFF),
+		KeyActiveTop:     hexNRGBA(0xE2E0D9, 0xFF),
+		KeyActiveBottom:  hexNRGBA(0xECEAE3, 0xFF),
+		KeyBorder:        mustHexNRGBA(p.KeyBorder),
+		KeyBorderHover:   hexNRGBA(0x9C988F, 0xFF),
+		KeyHighlight:     hexNRGBA(0xFFFFFF, 0xD9),
+		KeyExtrude:       hexNRGBA(0x9D9A91, 0xFF),
 
 		BtnInkTop:     hexNRGBA(0x28272E, 0xFF),
 		BtnInkBottom:  btnBg,
@@ -254,15 +260,15 @@ func DarkPalette() Palette {
 
 	return Palette{
 		Ground:      mustHexNRGBA(p.Ground),
-		Grain:       withAlpha(cream, 0x0D), // subtle 4px micro-dot anodized grain
-		Wash:        color.NRGBA{},
+		Grain:       withAlpha(cream, 0x08), // rgba(255, 244, 220, 0.032) anodized grain
+		Wash:        hexNRGBA(0xFFECC8, 0x09), // rgba(255, 236, 200, 0.035)
 		Surface:     mustHexNRGBA(p.Surface),
 		SurfaceHead: mustHexNRGBA(p.SurfaceHead),
-		Bevel:       withAlpha(cream, 0x18),
-		Shadow:      hexNRGBA(0x000000, 0x8C),
+		Bevel:       withAlpha(cream, 0x16), // rgba(255, 244, 220, 0.085)
+		Shadow:      hexNRGBA(0x000000, 0x7A),
 		Well:        mustHexNRGBA(p.Well),
 		WellShade:   hexNRGBA(0x000000, 0xB3),
-		WellLip:     withAlpha(cream, 0x0C),
+		WellLip:     withAlpha(cream, 0x0A),
 		TrackOn:     hexNRGBA(0x2A282F, 0xFF),
 		Thumb:       mustHexNRGBA(p.Ink),
 		ThumbNotch:  withAlpha(mustHexNRGBA(p.Tape), 0x59),
@@ -272,13 +278,16 @@ func DarkPalette() Palette {
 		NavBezel: mustHexNRGBA(p.NavBezel),
 		BrandInk: cream,
 
-		KeyBgTop:        mustHexNRGBA(p.KeyTop),
-		KeyBgBottom:     mustHexNRGBA(p.KeyBottom),
-		KeyActiveTop:    hexNRGBA(0x24232E, 0xFF),
-		KeyActiveBottom: hexNRGBA(0x1C1B24, 0xFF),
-		KeyBorder:       mustHexNRGBA(p.KeyBorder),
-		KeyHighlight:    withAlpha(cream, 0x1E),
-		KeyExtrude:      hexNRGBA(0x050507, 0xFF),
+		KeyBgTop:         mustHexNRGBA(p.KeyTop),
+		KeyBgBottom:      mustHexNRGBA(p.KeyBottom),
+		KeyBgHoverTop:    hexNRGBA(0x33333D, 0xFF),
+		KeyBgHoverBottom: hexNRGBA(0x25252E, 0xFF),
+		KeyActiveTop:     hexNRGBA(0x16161B, 0xFF),
+		KeyActiveBottom:  hexNRGBA(0x1D1D24, 0xFF),
+		KeyBorder:        mustHexNRGBA(p.KeyBorder),
+		KeyBorderHover:   hexNRGBA(0x4C4B59, 0xFF),
+		KeyHighlight:     withAlpha(cream, 0x1A), // rgba(255, 244, 220, 0.10)
+		KeyExtrude:       hexNRGBA(0x09090B, 0xFF),
 
 		BtnInkTop:     hexNRGBA(0xFFF7E6, 0xFF),
 		BtnInkBottom:  hexNRGBA(0xEBDDC0, 0xFF),
@@ -294,7 +303,7 @@ func DarkPalette() Palette {
 
 		Accent:      accent,
 		AccentDeep:  hexNRGBA(0x7FD9EA, 0xFF),
-		AccentSoft:  withAlpha(accent, 0x1B),
+		AccentSoft:  hexNRGBA(0x1C282F, 0xFF), // exact sRGB 10% #3EC6E0 over #18171D (avoids linear-GPU bright teal shift)
 		Problem:     problem,
 		ProblemSoft: withAlpha(problem, 0x20),
 		WarnInk:     hexNRGBA(0xFFCB47, 0xFF),
@@ -380,14 +389,17 @@ func (th *Theme) DrawGroundWithGrain(gtx layout.Context, size image.Point) {
 
 	paint.Fill(gtx.Ops, th.Palette.Ground)
 
-	washH := min(size.Y, gtx.Dp(unit.Dp(420)))
+	washH := min(size.Y, gtx.Dp(unit.Dp(480)))
 	if th.Palette.Wash.A > 0 && washH > 0 {
+		// Pre-blend Wash over Ground in sRGB space so the GPU linear-space shader
+		// matches CSS sRGB linear-gradient(180deg, var(--wash), transparent 480px) exactly.
+		topWash := mixSRGB(th.Palette.Ground, th.Palette.Wash)
 		wStack := clip.Rect(image.Rect(0, 0, size.X, washH)).Push(gtx.Ops)
 		paint.LinearGradientOp{
 			Stop1:  f32.Pt(0, 0),
-			Color1: th.Palette.Wash,
+			Color1: topWash,
 			Stop2:  f32.Pt(0, float32(washH)),
-			Color2: color.NRGBA{R: th.Palette.Wash.R, G: th.Palette.Wash.G, B: th.Palette.Wash.B, A: 0},
+			Color2: th.Palette.Ground,
 		}.Add(gtx.Ops)
 		paint.PaintOp{}.Add(gtx.Ops)
 		wStack.Pop()
@@ -420,9 +432,49 @@ func withAlpha(c color.NRGBA, a uint8) color.NRGBA {
 	return c
 }
 
+// mixSRGB blends straight-alpha fg over opaque bg in sRGB space (matching CSS compositing).
+func mixSRGB(bg, fg color.NRGBA) color.NRGBA {
+	a := uint32(fg.A)
+	inv := 255 - a
+	blend := func(b, f uint8) uint8 {
+		v := (uint32(f)*a + uint32(b)*inv + 127) / 255
+		if v > 255 {
+			return 255
+		}
+		return uint8(v)
+	}
+	return color.NRGBA{
+		R: blend(bg.R, fg.R),
+		G: blend(bg.G, fg.G),
+		B: blend(bg.B, fg.B),
+		A: 0xFF,
+	}
+}
+
 // FillRoundedRect fills a uniform rounded rectangle with a solid color.
+// For tall rectangles (e.g. multi-row SectionCards), it splits into tiny top/bottom
+// rounded caps plus a plain axis-aligned clip.Rect body so Gio's GPU stenciler never
+// allocates giant full-height R16F stencil FBO textures.
 func FillRoundedRect(ops *op.Ops, rect image.Rectangle, radius int, c color.NRGBA) {
 	if rect.Empty() || c.A == 0 {
+		return
+	}
+	if radius <= 0 {
+		st := clip.Rect(rect).Push(ops)
+		paint.Fill(ops, c)
+		st.Pop()
+		return
+	}
+	r := min(radius, min(rect.Dx()/2, rect.Dy()/2))
+	if rect.Dy() > 96 && rect.Dy() > r*3 {
+		topRect := image.Rect(rect.Min.X, rect.Min.Y, rect.Max.X, rect.Min.Y+r)
+		midRect := image.Rect(rect.Min.X, rect.Min.Y+r, rect.Max.X, rect.Max.Y-r)
+		botRect := image.Rect(rect.Min.X, rect.Max.Y-r, rect.Max.X, rect.Max.Y)
+		fillTopRoundedRect(ops, topRect, r, c)
+		st := clip.Rect(midRect).Push(ops)
+		paint.Fill(ops, c)
+		st.Pop()
+		fillBottomRoundedRect(ops, botRect, r, c)
 		return
 	}
 	spec := cachedRRectPath(rect.Dx(), rect.Dy(), radius, radius, radius, radius)
@@ -480,8 +532,42 @@ func FillVerticalGradient(ops *op.Ops, rect image.Rectangle, radius int, top, bo
 }
 
 // StrokeRoundedRect strokes the perimeter of a uniform rounded rectangle.
+// For tall rectangles, it strokes only the small top/bottom rounded caps and draws
+// the vertical sides with plain clip.Rect ops to keep GPU stencil memory tiny.
 func StrokeRoundedRect(ops *op.Ops, rect image.Rectangle, radius int, width float32, c color.NRGBA) {
 	if rect.Empty() || c.A == 0 || width <= 0 {
+		return
+	}
+	r := min(radius, min(rect.Dx()/2, rect.Dy()/2))
+	if r > 0 && rect.Dy() > 96 && rect.Dy() > r*3 {
+		wPx := max(int(width+0.5), 1)
+		// Top cap clipped to [Min.Y, Min.Y+r]
+		topClip := clip.Rect(image.Rect(rect.Min.X-wPx, rect.Min.Y-wPx, rect.Max.X+wPx, rect.Min.Y+r)).Push(ops)
+		topSpec := cachedRRectPath(rect.Dx(), r*2, r, r, 0, 0)
+		topOff := op.Offset(rect.Min).Push(ops)
+		topSt := clip.Stroke{Path: topSpec, Width: width}.Op().Push(ops)
+		paint.Fill(ops, c)
+		topSt.Pop()
+		topOff.Pop()
+		topClip.Pop()
+
+		// Left and right straight vertical edges (zero stencil FBO).
+		leftEdge := clip.Rect(image.Rect(rect.Min.X, rect.Min.Y+r, rect.Min.X+wPx, rect.Max.Y-r)).Push(ops)
+		paint.Fill(ops, c)
+		leftEdge.Pop()
+		rightEdge := clip.Rect(image.Rect(rect.Max.X-wPx, rect.Min.Y+r, rect.Max.X, rect.Max.Y-r)).Push(ops)
+		paint.Fill(ops, c)
+		rightEdge.Pop()
+
+		// Bottom cap clipped to [Max.Y-r, Max.Y]
+		botClip := clip.Rect(image.Rect(rect.Min.X-wPx, rect.Max.Y-r, rect.Max.X+wPx, rect.Max.Y+wPx)).Push(ops)
+		botSpec := cachedRRectPath(rect.Dx(), r*2, 0, 0, r, r)
+		botOff := op.Offset(image.Pt(rect.Min.X, rect.Max.Y-r*2)).Push(ops)
+		botSt := clip.Stroke{Path: botSpec, Width: width}.Op().Push(ops)
+		paint.Fill(ops, c)
+		botSt.Pop()
+		botOff.Pop()
+		botClip.Pop()
 		return
 	}
 	spec := cachedRRectPath(rect.Dx(), rect.Dy(), radius, radius, radius, radius)
