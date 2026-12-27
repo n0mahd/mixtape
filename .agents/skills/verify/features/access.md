@@ -37,6 +37,7 @@
 - `GET /api/ui/csrf` (passkey-authenticated masked CSRF + unified `AuthState`, `no-store`, `NoCompress`)
 - `GET /api/ui/screen` (passkey-authenticated declarative `core/ui.Screen` JSON for all 13 Hub surfaces, `no-store`, `NoCompress`)
 - `POST /api/ui/action` (CSRF-checked & passkey edit-unlock gated JSON mutations, `lock_edit`, `board_reply`, `unlock_edit` handoff)
+- `GET /api/ui/send/review/{id}` (passkey-authenticated, same-origin, session-bound 10-min TTL structured JSON Send Update review payload; marks `shown=true` only after all guards pass, `Cache-Control: no-store`, `Pragma: no-cache`, `NoCompress`)
 - `GET /api/admin/machines`
 - `GET /skills/{home}/{name}/edit`
 - `POST /skills/{home}/{name}/edit`

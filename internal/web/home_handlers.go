@@ -3,6 +3,7 @@ package web
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -978,8 +979,26 @@ func (s *Server) handleSendFinish(w http.ResponseWriter, r *http.Request) {
 		Manifest:  mcrypto.EncodeBase64URL(pr.manifestBytes),
 		Signature: &sig,
 	}
-	verified, err := signer.VerifyRelease(signed, wr.CurrentSigner().OwnerKeys(), wr.CurrentOrigin(), wr.RPID())
+	curSigner := wr.CurrentSigner()
+	if curSigner == nil {
+		writeJSONError(w, http.StatusForbidden, "That signature didn't check out, so nothing was sent.")
+		return
+	}
+	verified, err := signer.VerifyRelease(signed, curSigner.OwnerKeys(), wr.CurrentOrigin(), wr.RPID())
 	if err != nil {
+		writeJSONError(w, http.StatusForbidden, "That signature didn't check out, so nothing was sent.")
+		return
+	}
+	sc, err := mcrypto.ExtractAssertionSignCount(sig)
+	if err != nil {
+		writeJSONError(w, http.StatusForbidden, "That signature didn't check out, so nothing was sent.")
+		return
+	}
+	if err := curSigner.RecordAssertionUse(sig.CredentialID, sc); err != nil {
+		if errors.Is(err, signer.ErrSignCountReplay) {
+			writeJSONError(w, http.StatusForbidden, "That passkey signature counter did not advance, so nothing was sent.")
+			return
+		}
 		writeJSONError(w, http.StatusForbidden, "That signature didn't check out, so nothing was sent.")
 		return
 	}
@@ -1046,6 +1065,445 @@ func romanNum(n int) string {
 	return fmt.Sprintf("%d", n)
 }
 
+type sendReviewDiffLine struct {
+	Class string `json:"class"`
+	Text  string `json:"text"`
+}
+
+type sendReviewFactPair struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+type sendReviewKeyRow struct {
+	Added bool   `json:"added"`
+	Text  string `json:"text"`
+}
+
+type sendReviewBuildRow struct {
+	Target string `json:"target"`
+	Text   string `json:"text"`
+}
+
+type sendReviewFileView struct {
+	Name string `json:"name"`
+	Text string `json:"text"`
+	Note string `json:"note,omitempty"`
+}
+
+type sendReviewHookRow struct {
+	New         bool                 `json:"new"`
+	Name        string               `json:"name"`
+	Place       string               `json:"place,omitempty"`
+	Description string               `json:"description,omitempty"`
+	When        string               `json:"when,omitempty"`
+	Matcher     string               `json:"matcher,omitempty"`
+	Link        string               `json:"link,omitempty"`
+	NotRunnable bool                 `json:"not_runnable"`
+	Carries     []string             `json:"carries,omitempty"`
+	Outside     []string             `json:"outside,omitempty"`
+	Machines    string               `json:"machines,omitempty"`
+	Files       []sendReviewFileView `json:"files,omitempty"`
+	Diff        []sendReviewDiffLine `json:"diff,omitempty"`
+}
+
+type sendReviewMCPRow struct {
+	New         bool                 `json:"new"`
+	Name        string               `json:"name"`
+	Description string               `json:"description,omitempty"`
+	Flag        string               `json:"flag,omitempty"`
+	Notes       []string             `json:"notes,omitempty"`
+	Facts       []sendReviewFactPair `json:"facts,omitempty"`
+	Diff        []sendReviewDiffLine `json:"diff,omitempty"`
+}
+
+type sendReviewRiskLine struct {
+	Place  string `json:"place"`
+	Label  string `json:"label"`
+	Reason string `json:"reason"`
+}
+
+type sendReviewRisk struct {
+	Summary string               `json:"summary"`
+	Items   []sendReviewRiskLine `json:"items"`
+}
+
+type sendReviewFlaggedFile struct {
+	Name string         `json:"name"`
+	Risk sendReviewRisk `json:"risk"`
+}
+
+type sendReviewOthers struct {
+	Line  string   `json:"line"`
+	Names []string `json:"names"`
+}
+
+type sendReviewPayload struct {
+	ID        string                  `json:"id"`
+	Number    uint64                  `json:"number"`
+	Code      string                  `json:"code"`
+	Summary   string                  `json:"summary"`
+	Note      string                  `json:"note"`
+	Keys      []sendReviewKeyRow      `json:"keys"`
+	Trusted   []string                `json:"trusted"`
+	Builds    []sendReviewBuildRow    `json:"builds"`
+	Hooks     []sendReviewHookRow     `json:"hooks"`
+	MCP       []sendReviewMCPRow      `json:"mcp"`
+	Flagged   []sendReviewFlaggedFile `json:"flagged"`
+	Others    *sendReviewOthers       `json:"others"`
+	NeedsLook bool                    `json:"needs_look"`
+}
+
+func (s *Server) buildSendReviewPayload(pr *pendingSendReview) sendReviewPayload {
+	digest := sha256.Sum256(pr.manifestBytes)
+	trusted := make([]string, 0)
+	if s.state != nil && s.state.Writer != nil {
+		if curSigner := s.state.Writer.CurrentSigner(); curSigner != nil {
+			for _, k := range curSigner.Keys() {
+				trusted = append(trusted, k.Name)
+			}
+		}
+	}
+	sort.Strings(trusted)
+
+	keys := make([]sendReviewKeyRow, 0, len(pr.review.Keys))
+	for _, kc := range pr.review.Keys {
+		keys = append(keys, sendReviewKeyRow{
+			Added: kc.Kind == "added",
+			Text:  kc.Text,
+		})
+	}
+
+	builds := make([]sendReviewBuildRow, 0, len(pr.review.Builds))
+	for _, bc := range pr.review.Builds {
+		builds = append(builds, sendReviewBuildRow{
+			Target: bc.Target,
+			Text:   bc.Text(),
+		})
+	}
+
+	hooks := make([]sendReviewHookRow, 0, len(pr.review.Hooks)+len(pr.extraHooks))
+	for _, hc := range pr.review.Hooks {
+		var files []sendReviewFileView
+		for _, f := range hc.Files {
+			files = append(files, sendReviewFileView{Name: f.Name, Text: f.Text, Note: f.Note})
+		}
+		var diff []sendReviewDiffLine
+		for _, dl := range hc.Diff {
+			diff = append(diff, sendReviewDiffLine{Class: dl.Class, Text: dl.Text})
+		}
+		hooks = append(hooks, sendReviewHookRow{
+			New:         hc.New,
+			Name:        hc.Name,
+			Place:       hc.Place,
+			When:        hc.When,
+			Link:        hc.Link,
+			NotRunnable: hc.NotRunnable || pr.nonRunnableHooks[hc.Name] || pr.nonRunnableHooks[hc.Place],
+			Files:       files,
+			Diff:        diff,
+		})
+	}
+	for _, eh := range pr.extraHooks {
+		var files []sendReviewFileView
+		for _, f := range eh.Files {
+			files = append(files, sendReviewFileView{Name: f.Name, Text: f.Text, Note: f.Note})
+		}
+		var diff []sendReviewDiffLine
+		for _, dl := range eh.Diff {
+			diff = append(diff, sendReviewDiffLine{Class: dl.Class, Text: dl.Text})
+		}
+		hooks = append(hooks, sendReviewHookRow{
+			New:         eh.New,
+			Name:        eh.Name,
+			Place:       eh.Place,
+			Description: eh.Description,
+			When:        eh.When,
+			Matcher:     eh.Matcher,
+			Link:        eh.Link,
+			NotRunnable: eh.NotRunnable,
+			Carries:     slices.Clone(eh.Carries),
+			Outside:     slices.Clone(eh.Outside),
+			Machines:    eh.Machines,
+			Files:       files,
+			Diff:        diff,
+		})
+	}
+
+	mcpRows := make([]sendReviewMCPRow, 0, len(pr.review.MCP))
+	for _, mc := range pr.review.MCP {
+		var diff []sendReviewDiffLine
+		for _, dl := range mc.Diff {
+			diff = append(diff, sendReviewDiffLine{Class: dl.Class, Text: dl.Text})
+		}
+		var flag string
+		if mc.Kind == "hub" {
+			flag = "Runs on the hub. Can use the network, read what Mixtape shows, and reach other services on this machine."
+		}
+		var facts []sendReviewFactPair
+		if mc.Action == "added" && (mc.Kind == "remote" || mc.Kind == "hub") {
+			if mc.Kind == "hub" {
+				facts = append(facts, sendReviewFactPair{Key: "Kind", Value: "hub: runs on the hub, reached through its gateway"})
+			} else {
+				facts = append(facts, sendReviewFactPair{Key: "Kind", Value: "remote: reached through the hub's gateway"})
+			}
+			for _, dl := range mc.Diff {
+				line := strings.TrimPrefix(dl.Text, "+")
+				if k, v, hasEq := strings.Cut(line, " = "); hasEq {
+					k = strings.TrimSpace(k)
+					v = strings.TrimSpace(v)
+					switch k {
+					case "url":
+						facts = append(facts, sendReviewFactPair{Key: "URL", Value: fmt.Sprintf("%q", v)})
+					case "command":
+						facts = append(facts, sendReviewFactPair{Key: "Runs", Value: v})
+					case "key":
+						facts = append(facts, sendReviewFactPair{Key: "Key", Value: v + " from the hub's keystore, sent as Authorization: Bearer"})
+					}
+				}
+			}
+			facts = append(facts, sendReviewFactPair{Key: "Agents get", Value: "Gateway address and token file (Claude Code, OpenCode, Pi); never a key"})
+			diff = nil
+		}
+		mcpRows = append(mcpRows, sendReviewMCPRow{
+			New:         mc.Action == "added",
+			Name:        mc.Name,
+			Description: mc.Summary,
+			Flag:        flag,
+			Facts:       facts,
+			Diff:        diff,
+		})
+	}
+
+	flagged := make([]sendReviewFlaggedFile, 0, len(pr.review.Flagged))
+	for _, ff := range pr.review.Flagged {
+		r := webviews.RiskOf(ff.Flags)
+		items := make([]sendReviewRiskLine, 0, len(r.Items))
+		for _, it := range r.Items {
+			items = append(items, sendReviewRiskLine{
+				Place:  it.Place,
+				Label:  it.Label,
+				Reason: it.Reason,
+			})
+		}
+		flagged = append(flagged, sendReviewFlaggedFile{
+			Name: ff.Path,
+			Risk: sendReviewRisk{
+				Summary: r.Summary,
+				Items:   items,
+			},
+		})
+	}
+
+	var others *sendReviewOthers
+	if line := pr.review.Others.Line(); line != "" {
+		names := pr.review.Others.Names()
+		if names == nil {
+			names = []string{}
+		}
+		others = &sendReviewOthers{
+			Line:  line,
+			Names: names,
+		}
+	}
+
+	return sendReviewPayload{
+		ID:        pr.id,
+		Number:    pr.number,
+		Code:      fmt.Sprintf("%x", digest[:4]),
+		Summary:   pr.summary,
+		Note:      pr.note,
+		Keys:      keys,
+		Trusted:   trusted,
+		Builds:    builds,
+		Hooks:     hooks,
+		MCP:       mcpRows,
+		Flagged:   flagged,
+		Others:    others,
+		NeedsLook: pr.needsLook(),
+	}
+}
+
+func (p sendReviewPayload) toWebviewsPage(page webviews.Page, next, back string) webviews.SendReviewPage {
+	secNum := 0
+	nextSec := func() string {
+		secNum++
+		return romanNum(secNum)
+	}
+
+	var keys []webviews.ReviewKeyRow
+	for _, kc := range p.Keys {
+		keys = append(keys, webviews.ReviewKeyRow{
+			Added: kc.Added,
+			Text:  kc.Text,
+		})
+	}
+	if len(keys) > 0 {
+		_ = nextSec()
+	}
+
+	var builds []webviews.ReviewBuildRow
+	var buildsNum string
+	for _, bc := range p.Builds {
+		builds = append(builds, webviews.ReviewBuildRow{
+			Target: bc.Target,
+			Text:   bc.Text,
+		})
+	}
+	if len(builds) > 0 {
+		buildsNum = nextSec()
+	}
+
+	var hooks []webviews.ReviewHookRow
+	var hooksNum string
+	for _, hc := range p.Hooks {
+		var files []webviews.ReviewFileView
+		for _, f := range hc.Files {
+			files = append(files, webviews.ReviewFileView{Name: f.Name, Text: f.Text, Note: f.Note})
+		}
+		var diff []webviews.DiffLine
+		for _, dl := range hc.Diff {
+			diff = append(diff, webviews.DiffLine{Class: dl.Class, Text: dl.Text})
+		}
+		hooks = append(hooks, webviews.ReviewHookRow{
+			New:         hc.New,
+			Name:        hc.Name,
+			Place:       hc.Place,
+			Description: hc.Description,
+			When:        hc.When,
+			Matcher:     hc.Matcher,
+			Link:        hc.Link,
+			NotRunnable: hc.NotRunnable,
+			Carries:     slices.Clone(hc.Carries),
+			Outside:     slices.Clone(hc.Outside),
+			Machines:    hc.Machines,
+			Files:       files,
+			Diff:        diff,
+		})
+	}
+	if len(hooks) > 0 {
+		hooksNum = nextSec()
+	}
+
+	var mcpRows []webviews.ReviewMCPRow
+	var mcpNum string
+	for _, mc := range p.MCP {
+		var facts []webviews.FactPair
+		for _, fp := range mc.Facts {
+			facts = append(facts, webviews.FactPair{Key: fp.Key, Value: fp.Value})
+		}
+		var diff []webviews.DiffLine
+		for _, dl := range mc.Diff {
+			diff = append(diff, webviews.DiffLine{Class: dl.Class, Text: dl.Text})
+		}
+		mcpRows = append(mcpRows, webviews.ReviewMCPRow{
+			New:         mc.New,
+			Name:        mc.Name,
+			Description: mc.Description,
+			Flag:        mc.Flag,
+			Notes:       slices.Clone(mc.Notes),
+			Facts:       facts,
+			Diff:        diff,
+		})
+	}
+	if len(mcpRows) > 0 {
+		mcpNum = nextSec()
+	}
+
+	var flagged []webviews.ReviewFlaggedFile
+	var flaggedNum string
+	for _, ff := range p.Flagged {
+		items := make([]webviews.RiskLine, 0, len(ff.Risk.Items))
+		for _, it := range ff.Risk.Items {
+			items = append(items, webviews.RiskLine{
+				Place:  it.Place,
+				Label:  it.Label,
+				Reason: it.Reason,
+			})
+		}
+		flagged = append(flagged, webviews.ReviewFlaggedFile{
+			Name: ff.Name,
+			Risk: webviews.Risk{
+				Summary: ff.Risk.Summary,
+				Items:   items,
+			},
+		})
+	}
+	if len(flagged) > 0 {
+		flaggedNum = nextSec()
+	}
+
+	var others *webviews.OthersView
+	if p.Others != nil {
+		others = &webviews.OthersView{
+			Line:  p.Others.Line,
+			Names: slices.Clone(p.Others.Names),
+		}
+	}
+
+	return webviews.SendReviewPage{
+		Page:       page,
+		ID:         p.ID,
+		Next:       next,
+		Back:       back,
+		Code:       p.Code,
+		Keys:       keys,
+		Trusted:    slices.Clone(p.Trusted),
+		Builds:     builds,
+		BuildsNum:  buildsNum,
+		Hooks:      hooks,
+		HooksNum:   hooksNum,
+		ShowHooks:  len(hooks) > 0,
+		MCP:        mcpRows,
+		MCPNum:     mcpNum,
+		Flagged:    flagged,
+		FlaggedNum: flaggedNum,
+		Others:     others,
+	}
+}
+
+func (s *Server) handleAPISendReview(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Pragma", "no-cache")
+	sessKey, _, ok := s.requireUISession(w, r)
+	if !ok {
+		return
+	}
+	wr := s.state.Writer
+	if !webauth.SameOrigin(r.Header, wr.CurrentOrigin()) {
+		s.writeUINoStoreJSON(w, http.StatusForbidden, map[string]string{
+			"error": "invalid_origin",
+		})
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{
+			"error": "Review request not found or expired.",
+		})
+		return
+	}
+	now := webauth.Now()
+	s.pendingMu.Lock()
+	pr, found := s.sendReview[id]
+	valid := false
+	if found && pr != nil {
+		if now.Sub(pr.createdAt) > 10*time.Minute {
+			delete(s.sendReview, id)
+		} else if webauth.SameSecret(pr.sessionKey, sessKey) {
+			valid = true
+			pr.shown = true
+		}
+	}
+	s.pendingMu.Unlock()
+	if !valid || pr == nil {
+		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{
+			"error": "Review request not found or expired.",
+		})
+		return
+	}
+	payload := s.buildSendReviewPayload(pr)
+	s.writeUINoStoreJSON(w, http.StatusOK, payload)
+}
+
 func (s *Server) handleSendReviewPage(w http.ResponseWriter, r *http.Request) {
 	sessKey, ok := s.requireOwnerPage(w, r)
 	if !ok {
@@ -1072,154 +1530,8 @@ func (s *Server) handleSendReviewPage(w http.ResponseWriter, r *http.Request) {
 	}
 	page := s.buildFramePage(r.Header, "/settings", "Check before sending", frame)
 	page.BackHref = pr.back
-	digest := sha256.Sum256(pr.manifestBytes)
-	trusted := make([]string, 0)
-	for _, k := range s.state.Writer.CurrentSigner().Keys() {
-		trusted = append(trusted, k.Name)
-	}
-	sort.Strings(trusted)
-
-	secNum := 0
-	nextSec := func() string {
-		secNum++
-		return romanNum(secNum)
-	}
-
-	var keys []webviews.ReviewKeyRow
-	for _, kc := range pr.review.Keys {
-		keys = append(keys, webviews.ReviewKeyRow{
-			Added: kc.Kind == "added",
-			Text:  kc.Text,
-		})
-	}
-	if len(keys) > 0 {
-		_ = nextSec()
-	}
-
-	var builds []webviews.ReviewBuildRow
-	var buildsNum string
-	for _, bc := range pr.review.Builds {
-		builds = append(builds, webviews.ReviewBuildRow{
-			Target: bc.Target,
-			Text:   bc.Text(),
-		})
-	}
-	if len(builds) > 0 {
-		buildsNum = nextSec()
-	}
-
-	var hooks []webviews.ReviewHookRow
-	var hooksNum string
-	for _, hc := range pr.review.Hooks {
-		var files []webviews.ReviewFileView
-		for _, f := range hc.Files {
-			files = append(files, webviews.ReviewFileView{Name: f.Name, Text: f.Text, Note: f.Note})
-		}
-		var diff []webviews.DiffLine
-		for _, dl := range hc.Diff {
-			diff = append(diff, webviews.DiffLine{Class: dl.Class, Text: dl.Text})
-		}
-		hooks = append(hooks, webviews.ReviewHookRow{
-			New:         hc.New,
-			Name:        hc.Name,
-			Place:       hc.Place,
-			When:        hc.When,
-			Link:        hc.Link,
-			NotRunnable: pr.nonRunnableHooks[hc.Name] || pr.nonRunnableHooks[hc.Place],
-			Files:       files,
-			Diff:        diff,
-		})
-	}
-	hooks = append(hooks, pr.extraHooks...)
-	if len(hooks) > 0 {
-		hooksNum = nextSec()
-	}
-
-	var mcpRows []webviews.ReviewMCPRow
-	var mcpNum string
-	for _, mc := range pr.review.MCP {
-		var diff []webviews.DiffLine
-		for _, dl := range mc.Diff {
-			diff = append(diff, webviews.DiffLine{Class: dl.Class, Text: dl.Text})
-		}
-		var flag string
-		if mc.Kind == "hub" {
-			flag = "Runs on the hub. Can use the network, read what Mixtape shows, and reach other services on this machine."
-		}
-		var facts []webviews.FactPair
-		if mc.Action == "added" && (mc.Kind == "remote" || mc.Kind == "hub") {
-			if mc.Kind == "hub" {
-				facts = append(facts, webviews.FactPair{Key: "Kind", Value: "hub: runs on the hub, reached through its gateway"})
-			} else {
-				facts = append(facts, webviews.FactPair{Key: "Kind", Value: "remote: reached through the hub's gateway"})
-			}
-			for _, dl := range mc.Diff {
-				line := strings.TrimPrefix(dl.Text, "+")
-				if k, v, hasEq := strings.Cut(line, " = "); hasEq {
-					k = strings.TrimSpace(k)
-					v = strings.TrimSpace(v)
-					switch k {
-					case "url":
-						facts = append(facts, webviews.FactPair{Key: "URL", Value: fmt.Sprintf("%q", v)})
-					case "command":
-						facts = append(facts, webviews.FactPair{Key: "Runs", Value: v})
-					case "key":
-						facts = append(facts, webviews.FactPair{Key: "Key", Value: v + " from the hub's keystore, sent as Authorization: Bearer"})
-					}
-				}
-			}
-			facts = append(facts, webviews.FactPair{Key: "Agents get", Value: "Gateway address and token file (Claude Code, OpenCode, Pi); never a key"})
-			diff = nil
-		}
-		mcpRows = append(mcpRows, webviews.ReviewMCPRow{
-			New:         mc.Action == "added",
-			Name:        mc.Name,
-			Description: mc.Summary,
-			Flag:        flag,
-			Facts:       facts,
-			Diff:        diff,
-		})
-	}
-	if len(mcpRows) > 0 {
-		mcpNum = nextSec()
-	}
-
-	var flagged []webviews.ReviewFlaggedFile
-	var flaggedNum string
-	for _, ff := range pr.review.Flagged {
-		flagged = append(flagged, webviews.ReviewFlaggedFile{
-			Name: ff.Path,
-			Risk: webviews.RiskOf(ff.Flags),
-		})
-	}
-	if len(flagged) > 0 {
-		flaggedNum = nextSec()
-	}
-
-	var others *webviews.OthersView
-	if line := pr.review.Others.Line(); line != "" {
-		others = &webviews.OthersView{Line: line}
-	}
-
-	s.renderPage(w, "send_review.html", webviews.SendReviewPage{
-		Page:       page,
-		ID:         pr.id,
-		Next:       pr.next,
-		Back:       pr.back,
-		Code:       fmt.Sprintf("%x", digest[:4]),
-		Keys:       keys,
-		Trusted:    trusted,
-		Builds:     builds,
-		BuildsNum:  buildsNum,
-		Hooks:      hooks,
-		HooksNum:   hooksNum,
-		ShowHooks:  len(hooks) > 0,
-		MCP:        mcpRows,
-		MCPNum:     mcpNum,
-		Flagged:    flagged,
-		FlaggedNum: flaggedNum,
-		Others:     others,
-	})
+	payload := s.buildSendReviewPayload(pr)
+	s.renderPage(w, "send_review.html", payload.toWebviewsPage(page, pr.next, pr.back))
 }
 
 func (s *Server) handleSendCheckPage(w http.ResponseWriter, r *http.Request) {
