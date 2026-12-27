@@ -32,20 +32,38 @@ type ScreenCallbacks struct {
 	OnToast        func(msg string)
 }
 
+const maxSavedRouteStates = 32
+
+type screenViewState struct {
+	scrollPos       layout.Position
+	rowExpanded     map[string]bool
+	sectionFolded   map[string]bool
+	sectionFoldInit map[string]bool
+	rowsFolded      map[string]bool
+	rowsFoldInit    map[string]bool
+	pageShown       map[string]int
+	searchText      string
+	lastUsed        uint64
+}
+
 // ScreenRenderer holds reusable widget state across frames for rendering any declarative coreui.Screen.
 type ScreenRenderer struct {
 	ScreenSeq uint64
 
-	scroll          widget.List
-	backClick       widget.Clickable
-	search          SearchInput
-	tabs            SegmentedControl
-	board           WorkBoardState
-	lastScreenK     string
-	tipDismissClick widget.Clickable
-	tipCopyClick    widget.Clickable
-	tipCopiedUntil  time.Time
-	localDismissed  map[string]bool
+	scroll              widget.List
+	backClick           widget.Clickable
+	search              SearchInput
+	tabs                SegmentedControl
+	board               WorkBoardState
+	lastScreenK         string
+	lastRoute           string
+	pendingRestoreRoute string
+	routeStates         map[string]screenViewState
+	routeStateSeq       uint64
+	tipDismissClick     widget.Clickable
+	tipCopyClick        widget.Clickable
+	tipCopiedUntil      time.Time
+	localDismissed      map[string]bool
 
 	clicks          map[string]*widget.Clickable
 	inputs          map[string]*TextInput
@@ -98,7 +116,101 @@ func (sr *ScreenRenderer) ensureMaps() {
 		sr.rowExpanded = make(map[string]bool)
 		sr.pickerOpen = make(map[string]bool)
 		sr.localDismissed = make(map[string]bool)
+		sr.routeStates = make(map[string]screenViewState)
 	}
+	if sr.routeStates == nil {
+		sr.routeStates = make(map[string]screenViewState)
+	}
+}
+
+func cloneBoolMap(src map[string]bool) map[string]bool {
+	dst := make(map[string]bool, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func cloneIntMap(src map[string]int) map[string]int {
+	dst := make(map[string]int, len(src))
+	for k, v := range src {
+		dst[k] = v
+	}
+	return dst
+}
+
+func isPrimaryTabRoute(route string) bool {
+	clean := strings.TrimSpace(route)
+	if idx := strings.IndexAny(clean, "?#"); idx >= 0 {
+		clean = clean[:idx]
+	}
+	for _, r := range coreui.CanonicalRoutes {
+		if clean == r.Path {
+			return true
+		}
+	}
+	return false
+}
+
+// PrepareBackNavigation marks the next route transition to targetRoute as a Back navigation
+// so its saved scroll position, expanded rows, section folds, pagination, and filter are restored.
+func (sr *ScreenRenderer) PrepareBackNavigation(targetRoute string) {
+	sr.pendingRestoreRoute = strings.TrimSpace(targetRoute)
+}
+
+func (sr *ScreenRenderer) saveRouteState(route string) {
+	if route == "" {
+		return
+	}
+	sr.ensureMaps()
+	sr.routeStateSeq++
+	sr.routeStates[route] = screenViewState{
+		scrollPos:       sr.scroll.Position,
+		rowExpanded:     cloneBoolMap(sr.rowExpanded),
+		sectionFolded:   cloneBoolMap(sr.sectionFolded),
+		sectionFoldInit: cloneBoolMap(sr.sectionFoldInit),
+		rowsFolded:      cloneBoolMap(sr.rowsFolded),
+		rowsFoldInit:    cloneBoolMap(sr.rowsFoldInit),
+		pageShown:       cloneIntMap(sr.pageShown),
+		searchText:      sr.search.Editor.Text(),
+		lastUsed:        sr.routeStateSeq,
+	}
+	for len(sr.routeStates) > maxSavedRouteStates {
+		var oldestKey string
+		var oldestSeq uint64
+		first := true
+		for k, st := range sr.routeStates {
+			if first || st.lastUsed < oldestSeq {
+				oldestKey = k
+				oldestSeq = st.lastUsed
+				first = false
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		delete(sr.routeStates, oldestKey)
+	}
+}
+
+func (sr *ScreenRenderer) restoreRouteState(route string) bool {
+	st, ok := sr.routeStates[route]
+	if !ok {
+		return false
+	}
+	sr.routeStateSeq++
+	st.lastUsed = sr.routeStateSeq
+	sr.routeStates[route] = st
+
+	sr.scroll.Position = st.scrollPos
+	sr.rowExpanded = cloneBoolMap(st.rowExpanded)
+	sr.sectionFolded = cloneBoolMap(st.sectionFolded)
+	sr.sectionFoldInit = cloneBoolMap(st.sectionFoldInit)
+	sr.rowsFolded = cloneBoolMap(st.rowsFolded)
+	sr.rowsFoldInit = cloneBoolMap(st.rowsFoldInit)
+	sr.pageShown = cloneIntMap(st.pageShown)
+	sr.search.Editor.SetText(st.searchText)
+	return true
 }
 
 func isTechnicalField(f coreui.Field) bool {
@@ -125,10 +237,13 @@ func (sr *ScreenRenderer) ResetForScreen(scr coreui.Screen) {
 	if keyStr == sr.lastScreenK {
 		return
 	}
-	routeChanged := !strings.HasPrefix(sr.lastScreenK, scr.Route+"|")
+	routeChanged := sr.lastRoute != scr.Route
 	sr.lastScreenK = keyStr
 
 	if routeChanged {
+		if sr.lastRoute != "" {
+			sr.saveRouteState(sr.lastRoute)
+		}
 		clear(sr.clicks)
 		clear(sr.inputs)
 		clear(sr.codeEditors)
@@ -148,7 +263,14 @@ func (sr *ScreenRenderer) ResetForScreen(scr coreui.Screen) {
 		clear(sr.pageShown)
 		clear(sr.rowExpanded)
 		clear(sr.pickerOpen)
-		sr.search.Editor.SetText(scr.SearchQuery)
+
+		shouldRestore := (sr.pendingRestoreRoute != "" && sr.pendingRestoreRoute == scr.Route) || isPrimaryTabRoute(scr.Route)
+		sr.pendingRestoreRoute = ""
+		if !shouldRestore || !sr.restoreRouteState(scr.Route) {
+			sr.scroll.Position = layout.Position{}
+			sr.search.Editor.SetText(scr.SearchQuery)
+		}
+		sr.lastRoute = scr.Route
 	}
 
 	syncSections := func(secs []coreui.Section) {
@@ -581,9 +703,27 @@ func (sr *ScreenRenderer) Layout(gtx layout.Context, th *Theme, scr coreui.Scree
 		}
 	}
 
-	// Handle Back navigation button.
-	if scr.BackRoute != "" && sr.backClick.Clicked(gtx) && cb.OnNavigate != nil {
-		cb.OnNavigate(scr.BackRoute)
+	// Handle Back navigation button & keyboard Back shortcuts (Alt+Left, Cmd+[).
+	// Global key.Filter subscriptions must NOT register an unclipped event.Op,
+	// which would create an opaque root-area pointer hit node over the left rail.
+	if scr.BackRoute != "" && cb.OnNavigate != nil {
+		goBack := sr.backClick.Clicked(gtx)
+		for {
+			ev, ok := gtx.Event(
+				key.Filter{Name: key.NameLeftArrow, Required: key.ModAlt},
+				key.Filter{Name: "[", Required: key.ModCommand},
+			)
+			if !ok {
+				break
+			}
+			if ke, isKey := ev.(key.Event); isKey && ke.State == key.Press {
+				goBack = true
+			}
+		}
+		if goBack {
+			sr.PrepareBackNavigation(scr.BackRoute)
+			cb.OnNavigate(scr.BackRoute)
+		}
 	}
 
 	// Handle AgentTip dismiss & copy buttons.
