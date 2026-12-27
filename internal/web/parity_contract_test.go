@@ -107,6 +107,10 @@ func TestWebDesktopParityContract(t *testing.T) {
 		assertHooksEditProposalParity(t, docs["/hooks"], scrs["/hooks"])
 	})
 
+	t.Run("catalog-clean-rows-no-neutral-dots-parity", func(t *testing.T) {
+		assertCatalogCleanRowsParity(t, docs, scrs)
+	})
+
 	t.Run("settings-updates-parity", func(t *testing.T) {
 		assertSettingsUpdatesParity(t, docs["/settings"], scrs["/settings"])
 	})
@@ -513,6 +517,88 @@ func assertHooksEditProposalParity(t *testing.T, doc *html.Node, scr coreui.Scre
 	}
 	if !hasDiff {
 		t.Fatalf("JSON /hooks Edit proposal missing non-empty diff hunk in Details.Sections: %+v", row.Details)
+	}
+	if row.StatusTone != coreui.ToneWarn {
+		t.Fatalf("JSON /hooks pending proposal StatusTone = %q, want %q", row.StatusTone, coreui.ToneWarn)
+	}
+}
+
+func assertCatalogCleanRowsParity(t *testing.T, docs map[string]*html.Node, scrs map[string]coreui.Screen) {
+	t.Helper()
+
+	// 1. Hooks: omit explainer sentence on BOTH Web Hub HTML and Desktop JSON,
+	// and clean hook rows emit StatusTone == "".
+	if strings.Contains(collapseText(docs["/hooks"]), "Global hooks run for every project") {
+		t.Fatalf("HTML /hooks must omit explainer sentence 'Global hooks run for every project'")
+	}
+	foundCleanHook := false
+	for _, sec := range scrs["/hooks"].Sections {
+		if strings.Contains(sec.Description, "Global hooks run for every project") {
+			t.Fatalf("JSON /hooks section %q must omit explainer sentence, got %q", sec.ID, sec.Description)
+		}
+		if sec.ID == "hooks-list" {
+			for _, r := range sec.Rows {
+				if r.Title == "lint-check" {
+					foundCleanHook = true
+					if r.StatusTone != "" {
+						t.Fatalf("JSON /hooks clean row %q must not have leading status dot, got %q", r.Title, r.StatusTone)
+					}
+				}
+			}
+		}
+	}
+	if !foundCleanHook {
+		t.Fatalf("JSON /hooks missing clean lint-check row in hooks-list")
+	}
+
+	// 2. Sibling catalog screens: clean Instructions, Memory, and Local MCP rows emit StatusTone == "".
+	foundCleanInst := false
+	for _, sec := range scrs["/instructions"].Sections {
+		for _, r := range sec.Rows {
+			if r.Title == "AGENTS.md" {
+				foundCleanInst = true
+				if r.StatusTone != "" {
+					t.Fatalf("JSON /instructions clean row %q must not have leading status dot, got %q", r.Title, r.StatusTone)
+				}
+			}
+		}
+	}
+	if !foundCleanInst {
+		t.Fatalf("JSON /instructions missing clean AGENTS.md row")
+	}
+
+	foundCleanMem := false
+	for _, sec := range scrs["/memory"].Sections {
+		if sec.ID == "memory-list" {
+			for _, r := range sec.Rows {
+				if r.Title == "prefs" {
+					foundCleanMem = true
+					if r.StatusTone != "" {
+						t.Fatalf("JSON /memory clean row %q must not have leading status dot, got %q", r.Title, r.StatusTone)
+					}
+				}
+			}
+		}
+	}
+	if !foundCleanMem {
+		t.Fatalf("JSON /memory missing clean prefs row")
+	}
+
+	foundCleanMCP := false
+	for _, sec := range scrs["/mcp"].Sections {
+		if sec.ID == "mcp-servers" {
+			for _, r := range sec.Rows {
+				if r.Title == "fs" {
+					foundCleanMCP = true
+					if r.StatusTone != "" {
+						t.Fatalf("JSON /mcp clean local server %q must not have leading status dot, got %q", r.Title, r.StatusTone)
+					}
+				}
+			}
+		}
+	}
+	if !foundCleanMCP {
+		t.Fatalf("JSON /mcp missing clean local fs row")
 	}
 }
 

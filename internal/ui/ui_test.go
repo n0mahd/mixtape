@@ -1049,7 +1049,7 @@ func TestT190bRemainingScreenParity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("/instructions: %v", err)
 	}
-	foundClaudeSetting, foundOutsideInst, foundCodexWarn := false, false, false
+	foundClaudeSetting, foundOutsideInst, foundCodexWarn, foundCleanInst := false, false, false, false
 	for _, sec := range instList.Sections {
 		if sec.ID == "claude-agents-md-section" {
 			foundClaudeSetting = true
@@ -1058,15 +1058,32 @@ func TestT190bRemainingScreenParity(t *testing.T) {
 			foundOutsideInst = true
 		}
 		for _, r := range sec.Rows {
+			hasWarnBadge := false
 			for _, b := range r.Badges {
 				if strings.Contains(b.Label, "32 KB") {
 					foundCodexWarn = true
+					hasWarnBadge = true
+				}
+				if b.Tone == coreui.ToneWarn {
+					hasWarnBadge = true
+				}
+			}
+			if sec.ID == "instructions-global" || strings.HasPrefix(sec.ID, "instructions-project-") {
+				if hasWarnBadge {
+					if r.StatusTone != coreui.ToneWarn {
+						t.Fatalf("warned instruction %q StatusTone = %q, want %q", r.Title, r.StatusTone, coreui.ToneWarn)
+					}
+				} else {
+					foundCleanInst = true
+					if r.StatusTone != "" {
+						t.Fatalf("clean instruction %q must not have a status dot, got %q", r.Title, r.StatusTone)
+					}
 				}
 			}
 		}
 	}
-	if !foundClaudeSetting || !foundOutsideInst || !foundCodexWarn {
-		t.Fatalf("instructions parity failed: claude=%v outside=%v codex32kb=%v", foundClaudeSetting, foundOutsideInst, foundCodexWarn)
+	if !foundClaudeSetting || !foundOutsideInst || !foundCodexWarn || !foundCleanInst {
+		t.Fatalf("instructions parity failed: claude=%v outside=%v codex32kb=%v clean=%v", foundClaudeSetting, foundOutsideInst, foundCodexWarn, foundCleanInst)
 	}
 	agentInst, err := ui.BuildHubScreen(hubSrc, "/instructions", "scope=agent:galion")
 	if err != nil || len(agentInst.Banners) == 0 {
@@ -1124,15 +1141,15 @@ func TestT190bRemainingScreenParity(t *testing.T) {
 		t.Fatalf("expected Links to wikilinks in memory Aside, got %+v", linkedDet.Aside)
 	}
 
-	// 4. Hooks: subtitle, Custom/Paused/Script missing badges, Outside Mixtape, empty hook.toml disclosure.
+	// 4. Hooks: no explainer subtitle, clean rows omit status dot, Custom/Paused/Script missing keeps ToneWarn.
 	hkList, err := ui.BuildHubScreen(hubSrc, "/hooks", "")
 	if err != nil {
 		t.Fatalf("/hooks: %v", err)
 	}
-	if !strings.Contains(hkList.Sections[0].Description, "Global hooks run for every project") {
-		t.Fatalf("missing hooks subtitle: %q", hkList.Sections[0].Description)
+	if strings.Contains(hkList.Sections[0].Description, "Global hooks run for every project") {
+		t.Fatalf("hooks In Mixtape section must omit explainer sentence, got: %q", hkList.Sections[0].Description)
 	}
-	foundCustomPaused := false
+	foundCustomPaused, foundCleanHook := false, false
 	for _, r := range hkList.Sections[0].Rows {
 		if r.Title == "custom-paused" {
 			hasCustom, hasPaused, hasMissing := false, false, false
@@ -1146,11 +1163,19 @@ func TestT190bRemainingScreenParity(t *testing.T) {
 					hasMissing = true
 				}
 			}
+			if r.StatusTone != coreui.ToneWarn {
+				t.Fatalf("script-missing hook %q StatusTone = %q, want %q", r.Title, r.StatusTone, coreui.ToneWarn)
+			}
 			foundCustomPaused = hasCustom && hasPaused && hasMissing && r.Toggle != nil && !r.Toggle.Checked
+		} else {
+			foundCleanHook = true
+			if r.StatusTone != "" {
+				t.Fatalf("clean hook %q must not have a status dot, got %q", r.Title, r.StatusTone)
+			}
 		}
 	}
-	if !foundCustomPaused {
-		t.Fatalf("expected Custom+Paused+Script missing badges and unchecked toggle on custom-paused hook")
+	if !foundCustomPaused || !foundCleanHook {
+		t.Fatalf("hooks row check failed: customPaused=%v clean=%v", foundCustomPaused, foundCleanHook)
 	}
 
 	// 5. Machines: pair card + ledger grouping + Hub + unpaired Forget.

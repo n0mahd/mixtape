@@ -11,9 +11,6 @@
   {{if .Page.SignedIn}}<span class="tools"><a class="tool tool-primary" href="/hooks/new">New hook</a></span>{{else if and .Page.LocalMode .Page.HubOrigin}}<span class="tools"><a class="tool" href="{{hubURL .Page.HubOrigin "/hooks?live=1"}}">Manage</a><a class="tool tool-primary" href="{{hubURL .Page.HubOrigin "/hooks/new"}}">New hook</a></span>{{end}}
 </div>
 {{end}}
-{{if .Page.SignedIn}}
-<p class="toolbar-note page-note">Global hooks run for every project. A project's own live in its repo.</p>
-{{end}}
 <div id="hooks-sections" class="sections">
   {{if .PendingHooks.Rows}}
   <section class="section" id="hook-proposals" data-fold="hook-proposals">
