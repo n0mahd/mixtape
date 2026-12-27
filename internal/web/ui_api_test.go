@@ -2201,3 +2201,159 @@ func TestUIAPITunnelAndRecoveryActions(t *testing.T) {
 		t.Fatalf("RecoveryCodeStatus after revoke = (%+v, %v), want unconfigured", st2, err)
 	}
 }
+
+func TestSkillsMultiLockMergePruneAndBulkDelete(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+	sessKey, ok := env.state.Writer.Auth.SessionKey(http.Header{"Cookie": []string{env.cookie}})
+	if !ok {
+		t.Fatalf("expected live session key")
+	}
+	env.state.Writer.Auth.MarkVerified(sessKey)
+
+	knowledge := env.state.Sources.Knowledge
+	writeSkill := func(name, desc string) {
+		t.Helper()
+		dir := filepath.Join(knowledge, "skills", name)
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", name, err)
+		}
+		md := "---\nname: " + name + "\ndescription: " + desc + "\n---\n\n# " + name + "\n"
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(md), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+
+	writeSkill("personal-one", "My personal skill")
+	writeSkill("lock-a", "From XDG lockfile")
+	writeSkill("lock-b", "From agents lockfile")
+	writeSkill("lock-dup", "Present in both lockfiles; earlier wins")
+
+	repo, err := git.Open(knowledge)
+	if err != nil {
+		t.Fatalf("git.Open: %v", err)
+	}
+	if _, cmErr := repo.CommitPaths([]string{
+		"skills/personal-one/SKILL.md",
+		"skills/lock-a/SKILL.md",
+		"skills/lock-b/SKILL.md",
+		"skills/lock-dup/SKILL.md",
+	}, "Seed skills for lockfile merge test", ""); cmErr != nil {
+		t.Fatalf("CommitPaths: %v", cmErr)
+	}
+	if cErr := repo.Close(); cErr != nil {
+		t.Fatalf("repo.Close: %v", cErr)
+	}
+
+	// Seed BOTH global lockfiles under env.state.Sources.Home.
+	t.Setenv("XDG_STATE_HOME", "")
+	xdgLock := filepath.Join(env.state.Sources.Home, ".local", "state", "skills", ".skill-lock.json")
+	agentsLock := filepath.Join(env.state.Sources.Home, ".agents", ".skill-lock.json")
+	for _, p := range []string{xdgLock, agentsLock} {
+		if mkErr := os.MkdirAll(filepath.Dir(p), 0o700); mkErr != nil {
+			t.Fatalf("mkdir lock dir: %v", mkErr)
+		}
+	}
+	xdgJSON := `{
+  "version": 3,
+  "skills": {
+    "lock-a": {"source": "org/pack-a", "sourceType": "github"},
+    "lock-dup": {"source": "org/winner", "sourceType": "github"}
+  }
+}`
+	agentsJSON := `{
+  "version": 3,
+  "skills": {
+    "lock-b": {"source": "org/pack-b", "sourceType": "github"},
+    "lock-dup": {"source": "org/loser", "sourceType": "github"}
+  }
+}`
+	if wErr := os.WriteFile(xdgLock, []byte(xdgJSON), 0o600); wErr != nil {
+		t.Fatalf("write xdgLock: %v", wErr)
+	}
+	if wErr := os.WriteFile(agentsLock, []byte(agentsJSON), 0o600); wErr != nil {
+		t.Fatalf("write agentsLock: %v", wErr)
+	}
+	env.state.Invalidate()
+
+	// 1. GET /api/ui/screen?path=/skills merges BOTH lockfiles and resolves precedence.
+	code, _, raw := env.doUIRequest(http.MethodGet, "/api/ui/screen?path=%2Fskills", "", true, false)
+	if code != http.StatusOK {
+		t.Fatalf("GET /api/ui/screen?path=/skills = %d (%s)", code, raw)
+	}
+	var scr coreui.Screen
+	if err := json.Unmarshal(raw, &scr); err != nil {
+		t.Fatalf("unmarshal screen: %v", err)
+	}
+	secByTitle := map[string]coreui.Section{}
+	for _, sec := range scr.Sections {
+		secByTitle[sec.Title] = sec
+	}
+	if yr, ok := secByTitle["Your skills"]; !ok || len(yr.Rows) != 1 || yr.Rows[0].Title != "personal-one" {
+		t.Fatalf("expected only personal-one in 'Your skills', got %+v", yr)
+	}
+	if _, ok := secByTitle["From org/pack-a"]; !ok {
+		t.Fatalf("missing 'From org/pack-a' from ~/.local/state lockfile")
+	}
+	if _, ok := secByTitle["From org/pack-b"]; !ok {
+		t.Fatalf("missing 'From org/pack-b' from ~/.agents lockfile (must merge ALL global lockfiles)")
+	}
+	if _, ok := secByTitle["From org/winner"]; !ok {
+		t.Fatalf("expected earlier lockfile candidate to win for lock-dup ('From org/winner')")
+	}
+	if _, ok := secByTitle["From org/loser"]; ok {
+		t.Fatalf("later lockfile candidate must NOT override earlier candidate for lock-dup")
+	}
+
+	// 2. Security checks on skills_bulk_delete: unauth -> 401, bad CSRF -> 403, traversal/public/empty -> 400.
+	unauthCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action", `{"action":"skills_bulk_delete","skills":["private/lock-a"]}`, false, false)
+	if unauthCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated skills_bulk_delete = %d, want 401", unauthCode)
+	}
+	badCSRFCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action", `{"action":"skills_bulk_delete","skills":["private/lock-a"]}`, true, false)
+	if badCSRFCode != http.StatusForbidden {
+		t.Fatalf("bad CSRF skills_bulk_delete = %d, want 403", badCSRFCode)
+	}
+	for _, badBody := range []string{
+		`{"action":"skills_bulk_delete","skills":[]}`,
+		`{"action":"skills_bulk_delete","skills":["../etc/passwd"]}`,
+		`{"action":"skills_bulk_delete","skills":["private/../secret"]}`,
+		`{"action":"skills_bulk_delete","skills":["public/lock-a"]}`,
+	} {
+		badCode, _, badRaw := env.doUIRequest(http.MethodPost, "/api/ui/action", badBody, true, true)
+		if badCode != http.StatusBadRequest {
+			t.Fatalf("expected 400 for %s, got %d (%s)", badBody, badCode, badRaw)
+		}
+	}
+
+	// 3. Valid bulk delete removes lock-a and lock-b atomically and prunes BOTH lockfiles while preserving lock-dup.
+	genBefore := env.state.Slices.Generation.Load()
+	delCode, _, delRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"skills_bulk_delete","skills":["private/lock-a","private/lock-b"]}`, true, true)
+	if delCode != http.StatusOK {
+		t.Fatalf("valid skills_bulk_delete = %d, want 200 (%s)", delCode, delRaw)
+	}
+	if env.state.Slices.Generation.Load() <= genBefore {
+		t.Fatalf("expected Slices.Generation to advance after skills_bulk_delete")
+	}
+	if _, statErr := os.Stat(filepath.Join(knowledge, "skills", "lock-a")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected skills/lock-a to be deleted, statErr=%v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(knowledge, "skills", "lock-b")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected skills/lock-b to be deleted, statErr=%v", statErr)
+	}
+	xdgAfter, rdErr := os.ReadFile(xdgLock) // #nosec G304 -- test path inside t.TempDir()
+	if rdErr != nil {
+		t.Fatalf("read xdgLock after prune: %v", rdErr)
+	}
+	if strings.Contains(string(xdgAfter), `"lock-a"`) || !strings.Contains(string(xdgAfter), `"lock-dup"`) {
+		t.Fatalf("xdgLock should prune lock-a and preserve lock-dup, got:\n%s", xdgAfter)
+	}
+	agentsAfter, rdErr2 := os.ReadFile(agentsLock) // #nosec G304 -- test path inside t.TempDir()
+	if rdErr2 != nil {
+		t.Fatalf("read agentsLock after prune: %v", rdErr2)
+	}
+	if strings.Contains(string(agentsAfter), `"lock-b"`) || !strings.Contains(string(agentsAfter), `"lock-dup"`) {
+		t.Fatalf("agentsLock should prune lock-b and preserve lock-dup, got:\n%s", agentsAfter)
+	}
+}

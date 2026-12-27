@@ -370,11 +370,8 @@ func skillLivesInLabel(h catalog.SkillHome) string {
 	}
 }
 
-func skillGitHubSource(sk catalog.Skill) string {
-	if sk.Source == nil {
-		return ""
-	}
-	raw := strings.TrimSpace(*sk.Source)
+func normalizeSkillSource(raw string) string {
+	raw = strings.TrimSpace(raw)
 	raw = strings.TrimPrefix(raw, "https://github.com/")
 	raw = strings.TrimPrefix(raw, "http://github.com/")
 	raw = strings.TrimSuffix(raw, ".git")
@@ -382,8 +379,41 @@ func skillGitHubSource(sk catalog.Skill) string {
 	return raw
 }
 
-func skillGitHubURL(sk catalog.Skill) string {
-	src := skillGitHubSource(sk)
+func skillGitHubSource(sk catalog.Skill) string {
+	if sk.Source == nil {
+		return ""
+	}
+	return normalizeSkillSource(*sk.Source)
+}
+
+func (c *buildContext) resolvedSkillSource(sk catalog.Skill) string {
+	if src := skillGitHubSource(sk); src != "" {
+		return src
+	}
+	if len(c.skillSources) > 0 {
+		key := sk.Home.Key() + "/" + sk.Name.String()
+		if src := normalizeSkillSource(c.skillSources[key]); src != "" {
+			return src
+		}
+		if sk.Home.Kind != catalog.SkillHomeProject {
+			if src := normalizeSkillSource(c.skillSources[sk.Name.String()]); src != "" {
+				return src
+			}
+		}
+	}
+	if len(c.skillUpdateStatuses) > 0 {
+		key := sk.Home.Key() + "/" + sk.Name.String()
+		if st, ok := c.skillUpdateStatuses[key]; ok {
+			if src := normalizeSkillSource(st.Source); src != "" {
+				return src
+			}
+		}
+	}
+	return ""
+}
+
+func (c *buildContext) resolvedSkillGitHubURL(sk catalog.Skill) string {
+	src := c.resolvedSkillSource(sk)
 	if src == "" {
 		return ""
 	}
@@ -392,6 +422,53 @@ func skillGitHubURL(sk catalog.Skill) string {
 		return ""
 	}
 	return "https://github.com/" + url.PathEscape(parts[0]) + "/" + url.PathEscape(parts[1])
+}
+
+func removeGroupConfirmText(count int, src string) string {
+	if count == 1 {
+		return fmt.Sprintf("Remove 1 skill from %s?", src)
+	}
+	return fmt.Sprintf("Remove all %d skills from %s?", count, src)
+}
+
+func (c *buildContext) skillGroupStatusBadges(skills []catalog.Skill) []coreui.Badge {
+	if len(skills) == 0 {
+		return nil
+	}
+	autoOnCount := 0
+	updatesCount := 0
+	for _, sk := range skills {
+		sc := kernel.GlobalScope()
+		if sk.Home.Kind == catalog.SkillHomeProject {
+			sc = kernel.ProjectScope(sk.Home.Project)
+		}
+		if c.cat.Placements.AutoUpdatesSkill(sc, sk.Name) {
+			autoOnCount++
+		}
+		key := sk.Home.Key() + "/" + sk.Name.String()
+		if st, ok := c.skillUpdateStatuses[key]; ok {
+			switch st.Status {
+			case "clean", "merged", "conflict", "flagged":
+				updatesCount++
+			}
+		}
+	}
+	var badges []coreui.Badge
+	if updatesCount > 0 {
+		badges = append(badges, coreui.Badge{
+			Label: countLabel(updatesCount, "update", "updates"),
+			Tone:  coreui.ToneWarn,
+		})
+	}
+	switch {
+	case autoOnCount == len(skills):
+		badges = append(badges, coreui.Badge{Label: "Auto-updates", Tone: coreui.ToneLive})
+	case autoOnCount == 0:
+		badges = append(badges, coreui.Badge{Label: "Manual", Tone: coreui.ToneNeutral})
+	default:
+		badges = append(badges, coreui.Badge{Label: fmt.Sprintf("%d/%d auto", autoOnCount, len(skills)), Tone: coreui.ToneLive})
+	}
+	return badges
 }
 
 func (c *buildContext) skillUseForm(sk catalog.Skill, backRoute string) *coreui.Form {
@@ -586,6 +663,30 @@ func (c *buildContext) buildSkillListRow(sk catalog.Skill, backRoute string) cor
 		badges = append(badges, coreui.Badge{Label: "Skipped", Tone: coreui.ToneNeutral})
 	}
 
+	src := c.resolvedSkillSource(sk)
+	if src != "" {
+		sc := kernel.GlobalScope()
+		if sk.Home.Kind == catalog.SkillHomeProject {
+			sc = kernel.ProjectScope(sk.Home.Project)
+		}
+		autoOn := c.cat.Placements.AutoUpdatesSkill(sc, sk.Name)
+		hasUpdate := false
+		if st, ok := c.skillUpdateStatuses[key]; ok {
+			switch st.Status {
+			case "clean", "merged", "conflict", "flagged":
+				hasUpdate = true
+			}
+		}
+		switch {
+		case hasUpdate:
+			badges = append(badges, coreui.Badge{Label: "Update", Tone: coreui.ToneWarn, Icon: "github"})
+		case autoOn:
+			badges = append(badges, coreui.Badge{Label: "Auto", Tone: coreui.ToneLive, Icon: "github"})
+		default:
+			badges = append(badges, coreui.Badge{Label: "GitHub", Tone: coreui.ToneNeutral, Icon: "github"})
+		}
+	}
+
 	allOn, agentChips := c.skillAgentToggleChips(sk, backRoute)
 	var rowToggle *coreui.RowToggle
 	if c.live {
@@ -610,7 +711,7 @@ func (c *buildContext) buildSkillListRow(sk catalog.Skill, backRoute string) cor
 		{Key: "Lives in", Value: skillLivesInLabel(sk.Home)},
 		{Key: "File", Value: sk.Path, Mono: true},
 	}
-	if src := skillGitHubSource(sk); src != "" {
+	if src != "" {
 		facts = append(facts, coreui.Fact{Key: "Source", Value: src, Mono: true})
 	}
 	if sk.Author != nil && *sk.Author != "" {
@@ -641,7 +742,7 @@ func (c *buildContext) buildSkillListRow(sk catalog.Skill, backRoute string) cor
 			Title: "Use in…",
 			Form:  c.skillUseForm(sk, backRoute),
 		})
-		if src := skillGitHubSource(sk); src != "" {
+		if src != "" {
 			sc := kernel.GlobalScope()
 			if sk.Home.Kind == catalog.SkillHomeProject {
 				sc = kernel.ProjectScope(sk.Home.Project)
@@ -733,8 +834,8 @@ func (c *buildContext) buildSkillListRow(sk catalog.Skill, backRoute string) cor
 		Badges:     badges,
 		Route:      route,
 		Toggle:     rowToggle,
+		Selectable: c.live && sk.Home.Kind != catalog.SkillHomePublic,
 		Details: &coreui.RowDetails{
-			Summary:  sk.Description,
 			Facts:    facts,
 			Sections: detailSections,
 			Actions:  detailActs,
@@ -781,6 +882,14 @@ func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
 			coreui.Action{ID: "skills-add-github", Label: "Add from GitHub", Kind: coreui.ActionNavigate, Route: "/skills/add-github"},
 			coreui.Action{ID: "new-skill", Label: "New skill", Kind: coreui.ActionNavigate, Route: newRoute, Tone: coreui.ActionTonePrimary},
 		)
+		s.BulkSelect = &coreui.BulkSelectConfig{
+			ToggleLabel:  "Select",
+			DoneLabel:    "Done",
+			RemoveLabel:  "Remove selected",
+			RemoveAction: "skills_bulk_delete",
+			ItemSingular: "skill",
+			ItemPlural:   "skills",
+		}
 	}
 	s.ToolbarActions = toolbar
 
@@ -849,9 +958,11 @@ func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
 	}
 	var globalCustom []coreui.ListRow
 	globalBySource := map[string][]coreui.ListRow{}
+	globalSkillsBySource := map[string][]catalog.Skill{}
 	var globalSourceOrder []string
 	projCustom := map[string][]coreui.ListRow{}
 	projBySource := map[string]map[string][]coreui.ListRow{}
+	projSkillsBySource := map[string]map[string][]catalog.Skill{}
 	projSourceOrder := map[string][]string{}
 	var projOrder []string
 	seenProj := map[string]bool{}
@@ -865,7 +976,7 @@ func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
 		if attention && !skillHasActiveAttention(c, sk) {
 			continue
 		}
-		src := skillGitHubSource(sk)
+		src := c.resolvedSkillSource(sk)
 		if !matchesQuery(c.query, string(sk.Name), sk.Description, sk.Home.Key(), src) {
 			continue
 		}
@@ -885,11 +996,13 @@ func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
 			if src != "" {
 				if projBySource[pKey] == nil {
 					projBySource[pKey] = map[string][]coreui.ListRow{}
+					projSkillsBySource[pKey] = map[string][]catalog.Skill{}
 				}
 				if _, ok := projBySource[pKey][src]; !ok {
 					projSourceOrder[pKey] = append(projSourceOrder[pKey], src)
 				}
 				projBySource[pKey][src] = append(projBySource[pKey][src], row)
+				projSkillsBySource[pKey][src] = append(projSkillsBySource[pKey][src], sk)
 			} else {
 				projCustom[pKey] = append(projCustom[pKey], row)
 			}
@@ -899,6 +1012,7 @@ func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
 					globalSourceOrder = append(globalSourceOrder, src)
 				}
 				globalBySource[src] = append(globalBySource[src], row)
+				globalSkillsBySource[src] = append(globalSkillsBySource[src], sk)
 			} else {
 				globalCustom = append(globalCustom, row)
 			}
@@ -906,7 +1020,7 @@ func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
 	}
 
 	if scopeFilter == "global" {
-		emptyMsg := "No custom skills yet."
+		emptyMsg := "No personal skills yet."
 		if c.query != "" {
 			emptyMsg = "No skill here matches."
 		} else if attention {
@@ -914,7 +1028,7 @@ func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
 		}
 		s.Sections = append(s.Sections, coreui.Section{
 			ID:          "skills-global",
-			Title:       "Global",
+			Title:       "Your skills",
 			Count:       len(globalCustom),
 			Stripe:      "skills",
 			Rows:        globalCustom,
@@ -923,6 +1037,8 @@ func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
 		})
 		sort.Strings(globalSourceOrder)
 		for i, src := range globalSourceOrder {
+			rows := globalBySource[src]
+			skills := globalSkillsBySource[src]
 			var srcActs []coreui.Action
 			if c.live {
 				srcActs = append(srcActs, coreui.Action{
@@ -931,13 +1047,38 @@ func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
 					Kind:               coreui.ActionMutate,
 					RequiresEditUnlock: true,
 				})
+				var deletableKeys []string
+				for _, sk := range skills {
+					if sk.Home.Kind != catalog.SkillHomePublic {
+						deletableKeys = append(deletableKeys, sk.Home.Key()+"/"+sk.Name.String())
+					}
+				}
+				if len(deletableKeys) > 0 {
+					srcActs = append(srcActs, coreui.Action{
+						ID:                 "skills_bulk_delete",
+						Label:              "Remove group",
+						Kind:               coreui.ActionMutate,
+						Target:             src,
+						Payload:            map[string]string{"skills": strings.Join(deletableKeys, ","), "source": src},
+						Tone:               coreui.ActionToneDanger,
+						RequiresEditUnlock: true,
+						ConfirmText:        removeGroupConfirmText(len(deletableKeys), src),
+					})
+				}
+			}
+			groupLbl := ""
+			if i == 0 {
+				groupLbl = "Imported from GitHub"
 			}
 			s.Sections = append(s.Sections, coreui.Section{
 				ID:          fmt.Sprintf("skills-source-%d", i),
+				GroupLabel:  groupLbl,
+				Icon:        "github",
 				Title:       "From " + src,
-				Count:       len(globalBySource[src]),
+				Badges:      c.skillGroupStatusBadges(skills),
+				Count:       len(rows),
 				Stripe:      "skills",
-				Rows:        globalBySource[src],
+				Rows:        rows,
 				Actions:     srcActs,
 				Collapsible: true,
 			})
@@ -959,12 +1100,44 @@ func (c *buildContext) buildSkillsList(normPath string) coreui.Screen {
 		}
 		sort.Strings(projSourceOrder[pKey])
 		for i, src := range projSourceOrder[pKey] {
+			rows := projBySource[pKey][src]
+			skills := projSkillsBySource[pKey][src]
+			var srcActs []coreui.Action
+			if c.live {
+				srcActs = append(srcActs, coreui.Action{
+					ID:                 "skill_updates_check",
+					Label:              "Check for updates",
+					Kind:               coreui.ActionMutate,
+					RequiresEditUnlock: true,
+				})
+				var deletableKeys []string
+				for _, sk := range skills {
+					if sk.Home.Kind != catalog.SkillHomePublic {
+						deletableKeys = append(deletableKeys, sk.Home.Key()+"/"+sk.Name.String())
+					}
+				}
+				if len(deletableKeys) > 0 {
+					srcActs = append(srcActs, coreui.Action{
+						ID:                 "skills_bulk_delete",
+						Label:              "Remove group",
+						Kind:               coreui.ActionMutate,
+						Target:             src,
+						Payload:            map[string]string{"skills": strings.Join(deletableKeys, ","), "source": src},
+						Tone:               coreui.ActionToneDanger,
+						RequiresEditUnlock: true,
+						ConfirmText:        removeGroupConfirmText(len(deletableKeys), src),
+					})
+				}
+			}
 			s.Sections = append(s.Sections, coreui.Section{
 				ID:          fmt.Sprintf("skills-project-%s-source-%d", pKey, i),
+				Icon:        "github",
 				Title:       fmt.Sprintf("%s · From %s", pKey, src),
-				Count:       len(projBySource[pKey][src]),
+				Badges:      c.skillGroupStatusBadges(skills),
+				Count:       len(rows),
 				Stripe:      "skills",
-				Rows:        projBySource[pKey][src],
+				Rows:        rows,
+				Actions:     srcActs,
 				Collapsible: true,
 			})
 		}
@@ -1171,7 +1344,7 @@ func (c *buildContext) buildSkillsUpdates(normPath string) coreui.Screen {
 	var rows []coreui.ListRow
 	updatable := 0
 	for _, sk := range c.cat.Skills {
-		src := skillGitHubSource(sk)
+		src := c.resolvedSkillSource(sk)
 		key := sk.Home.Key() + "/" + sk.Name.String()
 		st, hasCached := c.skillUpdateStatuses[key]
 		if src == "" && !hasCached {
@@ -1387,7 +1560,7 @@ func (c *buildContext) buildSkillDetail(normPath string, sk catalog.Skill) coreu
 		{ID: "fact-lives-in", Title: "Lives in", Meta: skillLivesInLabel(sk.Home)},
 		{ID: "fact-file", Title: "File", Meta: sk.Path},
 	}
-	if src := skillGitHubSource(sk); src != "" {
+	if src := c.resolvedSkillSource(sk); src != "" {
 		factRows = append(factRows, coreui.ListRow{ID: "fact-source", Title: "Source", Meta: src})
 	}
 	if sk.Author != nil && *sk.Author != "" {
@@ -1402,7 +1575,7 @@ func (c *buildContext) buildSkillDetail(normPath string, sk catalog.Skill) coreu
 	factActions := []coreui.Action{
 		{ID: "copy-raw-markdown", Label: "Copy raw markdown", Kind: coreui.ActionLocalCmd, Payload: map[string]string{"copy": string(sk.Body.Raw())}},
 	}
-	if ghURL := skillGitHubURL(sk); ghURL != "" {
+	if ghURL := c.resolvedSkillGitHubURL(sk); ghURL != "" {
 		factActions = append(factActions, coreui.Action{ID: "open-github", Label: "Open on GitHub", Kind: coreui.ActionOpenExternal, Target: ghURL})
 	}
 	var dupForm *coreui.Form

@@ -3254,3 +3254,179 @@ func TestToggleChipsPointerClickAndWrap(t *testing.T) {
 		t.Fatalf("clicking Codex chip dispatched %+v, want skill_agents agent=codex", dispatched)
 	}
 }
+
+func TestSkillsMultiSelectAndRemoveGroup(t *testing.T) {
+	shaper, err := NewShaper()
+	if err != nil {
+		t.Fatalf("NewShaper: %v", err)
+	}
+	th := NewTheme(shaper, false)
+	fullScr := coreui.Screen{
+		Route:      "/skills",
+		Kind:       "list",
+		Title:      "Skills",
+		Stripe:     "skills",
+		CountLabel: "3 skills",
+		BulkSelect: &coreui.BulkSelectConfig{
+			ToggleLabel:  "Select",
+			DoneLabel:    "Done",
+			RemoveLabel:  "Remove selected",
+			RemoveAction: "skills_bulk_delete",
+			ItemSingular: "skill",
+			ItemPlural:   "skills",
+		},
+		ToolbarActions: []coreui.Action{
+			{ID: "new-skill", Label: "New skill", Kind: coreui.ActionNavigate, Route: "/skills/new", Tone: coreui.ActionTonePrimary},
+		},
+		Sections: []coreui.Section{
+			{
+				ID:          "skills-global",
+				Title:       "Your skills",
+				Count:       1,
+				Stripe:      "skills",
+				Collapsible: true,
+				Rows: []coreui.ListRow{
+					{
+						ID:         "private/my-skill",
+						Title:      "my-skill",
+						Subtitle:   "Personal skill",
+						Stripe:     "skills",
+						Selectable: true,
+						Details:    &coreui.RowDetails{Facts: []coreui.Fact{{Key: "File", Value: "skills/my-skill/SKILL.md", Mono: true}}},
+					},
+				},
+			},
+			{
+				ID:          "skills-source-0",
+				GroupLabel:  "Imported from GitHub",
+				Icon:        "github",
+				Title:       "From acme/pack",
+				Badges:      []coreui.Badge{{Label: "Auto-updates", Tone: coreui.ToneLive}},
+				Count:       2,
+				Stripe:      "skills",
+				Collapsible: true,
+				Actions: []coreui.Action{
+					{
+						ID:                 "skills_bulk_delete",
+						Label:              "Remove group",
+						Kind:               coreui.ActionMutate,
+						Target:             "acme/pack",
+						Payload:            map[string]string{"skills": "private/pack-a,private/pack-b", "source": "acme/pack"},
+						Tone:               coreui.ActionToneDanger,
+						RequiresEditUnlock: true,
+						ConfirmText:        "Remove all 2 skills from acme/pack?",
+					},
+				},
+				Rows: []coreui.ListRow{
+					{
+						ID:         "private/pack-a",
+						Title:      "pack-a",
+						Subtitle:   "First pack skill",
+						Stripe:     "skills",
+						Selectable: true,
+						Badges:     []coreui.Badge{{Label: "Auto", Tone: coreui.ToneLive, Icon: "github"}},
+						Details:    &coreui.RowDetails{Facts: []coreui.Fact{{Key: "Source", Value: "acme/pack", Mono: true}}},
+					},
+					{
+						ID:         "private/pack-b",
+						Title:      "pack-b",
+						Subtitle:   "Second pack skill",
+						Stripe:     "skills",
+						Selectable: true,
+						Badges:     []coreui.Badge{{Label: "Auto", Tone: coreui.ToneLive, Icon: "github"}},
+						Details:    &coreui.RowDetails{Facts: []coreui.Fact{{Key: "Source", Value: "acme/pack", Mono: true}}},
+					},
+				},
+			},
+		},
+	}
+
+	var sr ScreenRenderer
+	var dispatched []coreui.Action
+	cb := ScreenCallbacks{
+		OnAction: func(a coreui.Action, _ string, _ []byte) {
+			dispatched = append(dispatched, a)
+		},
+	}
+	var router input.Router
+	var ops op.Ops
+	render := func(scr coreui.Screen) {
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Now:         time.Now(),
+			Source:      router.Source(),
+			Constraints: layout.Constraints{Max: image.Pt(1040, 760)},
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+		}
+		sr.Layout(gtx, th, scr, cb)
+		router.Frame(&ops)
+	}
+
+	// Prime initial frame and verify Select toggle enters multi-select mode.
+	render(fullScr)
+	if sr.selectMode {
+		t.Fatal("expected selectMode=false initially")
+	}
+	sr.click("tb:bulk-select-toggle").Click()
+	render(fullScr)
+	if !sr.selectMode {
+		t.Fatal("expected selectMode=true after clicking Select")
+	}
+
+	// Click leading checkbox for private/my-skill: must select row WITHOUT expanding its drawer!
+	sr.click("selbox:skills-global:private/my-skill").Click()
+	render(fullScr)
+	if !sr.selectedRows["private/my-skill"] {
+		t.Fatal("expected private/my-skill to be selected")
+	}
+	for k, exp := range sr.rowExpanded {
+		if exp {
+			t.Fatalf("checkbox click must NOT expand row (expanded=%q)", k)
+		}
+	}
+
+	// Filtered screen: Select all must select ONLY visible selectable rows.
+	filteredScr := fullScr
+	filteredScr.SearchQuery = "pack-a"
+	filteredScr.Sections = []coreui.Section{
+		{
+			ID:     "skills-source-0",
+			Icon:   "github",
+			Title:  "From acme/pack",
+			Count:  1,
+			Stripe: "skills",
+			Rows:   []coreui.ListRow{fullScr.Sections[1].Rows[0]},
+		},
+	}
+	clear(sr.selectedRows)
+	render(filteredScr)
+	sr.click("bulk:select-all").Click()
+	render(filteredScr)
+	if !sr.selectedRows["private/pack-a"] || sr.selectedRows["private/pack-b"] || sr.selectedRows["private/my-skill"] {
+		t.Fatalf("Select all must respect search filter, got selectedRows=%+v", sr.selectedRows)
+	}
+
+	// Clicking Remove selected dispatches skills_bulk_delete with confirmation text.
+	sr.click("bulk:remove").Click()
+	render(filteredScr)
+	if len(dispatched) != 1 || dispatched[0].ID != "skills_bulk_delete" || dispatched[0].Payload["skills"] != "private/pack-a" || dispatched[0].ConfirmText != "Remove 1 skill?" {
+		t.Fatalf("unexpected Remove selected dispatch: %+v", dispatched)
+	}
+
+	// Clicking Done exits selectMode and clears selection.
+	sr.click("bulk:done").Click()
+	render(fullScr)
+	if sr.selectMode || len(sr.selectedRows) != 0 {
+		t.Fatalf("Done must exit selectMode and clear selectedRows, got selectMode=%v selected=%+v", sr.selectMode, sr.selectedRows)
+	}
+
+	// Clicking Remove group on From acme/pack dispatches skills_bulk_delete with ConfirmText.
+	dispatched = nil
+	render(fullScr)
+	sr.click("secact:main:1:0:skills_bulk_delete").Click()
+	render(fullScr)
+	if len(dispatched) != 1 || dispatched[0].ID != "skills_bulk_delete" || dispatched[0].ConfirmText != "Remove all 2 skills from acme/pack?" {
+		t.Fatalf("unexpected Remove group dispatch: %+v", dispatched)
+	}
+}

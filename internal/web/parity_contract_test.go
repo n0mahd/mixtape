@@ -1522,3 +1522,113 @@ func TestParitySettingsRemoteAccessAndRecovery(t *testing.T) {
 		}
 	})
 }
+
+func TestSkillsGitHubParityAndRemoveGroup(t *testing.T) {
+	env := newPopulatedParityHub(t)
+	knowledge := env.state.Sources.Knowledge
+
+	writeSkill := func(name, desc string) {
+		t.Helper()
+		dir := filepath.Join(knowledge, "skills", name)
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", name, err)
+		}
+		md := "---\nname: " + name + "\ndescription: " + desc + "\n---\n\n# " + name + "\n"
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(md), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	writeSkill("solo-gh-skill", "One skill from GitHub lockfile")
+	writeSkill("pack-one", "First skill in GitHub pack")
+	writeSkill("pack-two", "Second skill in GitHub pack")
+
+	repo, err := git.Open(knowledge)
+	if err != nil {
+		t.Fatalf("git.Open: %v", err)
+	}
+	if _, cmErr := repo.CommitPaths([]string{
+		"skills/solo-gh-skill/SKILL.md",
+		"skills/pack-one/SKILL.md",
+		"skills/pack-two/SKILL.md",
+	}, "Seed GitHub-tracked skills", ""); cmErr != nil {
+		t.Fatalf("CommitPaths: %v", cmErr)
+	}
+	if cErr := repo.Close(); cErr != nil {
+		t.Fatalf("repo.Close: %v", cErr)
+	}
+
+	t.Setenv("XDG_STATE_HOME", "")
+	agentsLock := filepath.Join(env.state.Sources.Home, ".agents", ".skill-lock.json")
+	if err := os.MkdirAll(filepath.Dir(agentsLock), 0o700); err != nil {
+		t.Fatalf("mkdir agents lock dir: %v", err)
+	}
+	lockText := `{
+  "version": 3,
+  "skills": {
+    "solo-gh-skill": {"source": "solo/one-pack", "sourceType": "github"},
+    "pack-one": {"source": "acme/multi-pack", "sourceType": "github"},
+    "pack-two": {"source": "acme/multi-pack", "sourceType": "github"}
+  }
+}`
+	if err := os.WriteFile(agentsLock, []byte(lockText), 0o600); err != nil {
+		t.Fatalf("write agentsLock: %v", err)
+	}
+	env.state.Invalidate()
+
+	htmlResp, htmlBody := env.do(http.MethodGet, "/skills", nil, map[string]string{"Accept": "text/html"})
+	if htmlResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /skills HTML = %d", htmlResp.StatusCode)
+	}
+	apiResp, apiBody := env.do(http.MethodGet, "/api/ui/screen?path=%2Fskills", nil, map[string]string{"Accept": "application/json"})
+	if apiResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/ui/screen?path=/skills = %d", apiResp.StatusCode)
+	}
+	var scr coreui.Screen
+	if err := json.Unmarshal([]byte(apiBody), &scr); err != nil {
+		t.Fatalf("unmarshal /skills screen: %v", err)
+	}
+
+	// Web Hub assertions: Your skills, Imported from GitHub, From solo/one-pack, From acme/multi-pack, Remove group, GitHub SVG.
+	for _, want := range []string{
+		"Your skills",
+		"Imported from GitHub",
+		"From solo/one-pack",
+		"From acme/multi-pack",
+		"Remove group",
+		"group-gh-icon",
+	} {
+		if !strings.Contains(htmlBody, want) {
+			t.Fatalf("Web Hub /skills missing %q", want)
+		}
+	}
+
+	// Desktop JSON assertions: exact 1:1 parity on grouping, GitHub icon, Remove group, and non-duplicated description.
+	var foundYour, foundSolo, foundMulti bool
+	for _, sec := range scr.Sections {
+		switch sec.Title {
+		case "Your skills":
+			foundYour = true
+			for _, r := range sec.Rows {
+				if r.Title == "solo-gh-skill" || r.Title == "pack-one" || r.Title == "pack-two" {
+					t.Fatalf("GitHub skill %q leaked into Your skills", r.Title)
+				}
+				if r.Details != nil && r.Details.Summary != "" {
+					t.Fatalf("row %q duplicated description in Details.Summary: %q", r.Title, r.Details.Summary)
+				}
+			}
+		case "From solo/one-pack":
+			foundSolo = true
+			if sec.Icon != "github" || len(sec.Rows) != 1 {
+				t.Fatalf("unexpected solo GitHub section: %+v", sec)
+			}
+		case "From acme/multi-pack":
+			foundMulti = true
+			if sec.Icon != "github" || len(sec.Rows) != 2 {
+				t.Fatalf("unexpected multi GitHub section: %+v", sec)
+			}
+		}
+	}
+	if !foundYour || !foundSolo || !foundMulti {
+		t.Fatalf("missing expected Desktop sections: your=%v solo=%v multi=%v", foundYour, foundSolo, foundMulti)
+	}
+}

@@ -203,6 +203,7 @@ type ListRow struct {
 	HintCLI     string             `json:"hint_cli,omitempty"`
 	Details     *RowDetails        `json:"details,omitempty"`
 	Muted       bool               `json:"muted,omitempty"`
+	Selectable  bool               `json:"selectable,omitempty"`
 }
 
 // FieldKind identifies the input widget type for a Form field.
@@ -277,6 +278,9 @@ type DiffHunk struct {
 type Section struct {
 	ID                   string          `json:"id"`
 	Title                string          `json:"title"`
+	GroupLabel           string          `json:"group_label,omitempty"`
+	Icon                 string          `json:"icon,omitempty"`
+	Badges               []Badge         `json:"badges,omitempty"`
 	Count                int             `json:"count,omitempty"`
 	Stripe               string          `json:"stripe,omitempty"`
 	Description          string          `json:"description,omitempty"`
@@ -396,30 +400,41 @@ type BoardScreen struct {
 	ReplyPlaceholder string               `json:"reply_placeholder,omitempty"`
 }
 
+// BulkSelectConfig enables multi-select mode and a bulk action bar on a list Screen.
+type BulkSelectConfig struct {
+	ToggleLabel  string `json:"toggle_label,omitempty"`
+	DoneLabel    string `json:"done_label,omitempty"`
+	RemoveLabel  string `json:"remove_label,omitempty"`
+	RemoveAction string `json:"remove_action"`
+	ItemSingular string `json:"item_singular,omitempty"`
+	ItemPlural   string `json:"item_plural,omitempty"`
+}
+
 // Screen is the top-level declarative view model rendered by both Web and Desktop.
 type Screen struct {
-	Route           string        `json:"route"`
-	Kind            string        `json:"kind"`
-	Title           string        `json:"title"`
-	HideMasthead    bool          `json:"hide_masthead,omitempty"`
-	IsDetailTitle   bool          `json:"is_detail_title,omitempty"`
-	Stripe          string        `json:"stripe,omitempty"`
-	CountLabel      string        `json:"count_label,omitempty"`
-	BackRoute       string        `json:"back_route,omitempty"`
-	SearchQuery     string        `json:"search_query,omitempty"`
-	ScopePicker     *SelectPicker `json:"scope_picker,omitempty"`
-	MachinePicker   *SelectPicker `json:"machine_picker,omitempty"`
-	Tabs            []Tab         `json:"tabs,omitempty"`
-	FilterChips     []Tab         `json:"filter_chips,omitempty"`
-	ToolbarActions  []Action      `json:"toolbar_actions,omitempty"`
-	HeaderActions   []Action      `json:"header_actions,omitempty"`
-	Banners         []Banner      `json:"banners,omitempty"`
-	AgentTip        *AgentTip     `json:"agent_tip,omitempty"`
-	Sections        []Section     `json:"sections,omitempty"`
-	Aside           []Section     `json:"aside,omitempty"`
-	Board           *BoardScreen  `json:"board,omitempty"`
-	Shell           Shell         `json:"shell"`
-	GeneratedAtUnix int64         `json:"generated_at_unix,omitempty"`
+	Route           string            `json:"route"`
+	Kind            string            `json:"kind"`
+	Title           string            `json:"title"`
+	HideMasthead    bool              `json:"hide_masthead,omitempty"`
+	IsDetailTitle   bool              `json:"is_detail_title,omitempty"`
+	Stripe          string            `json:"stripe,omitempty"`
+	CountLabel      string            `json:"count_label,omitempty"`
+	BackRoute       string            `json:"back_route,omitempty"`
+	SearchQuery     string            `json:"search_query,omitempty"`
+	ScopePicker     *SelectPicker     `json:"scope_picker,omitempty"`
+	MachinePicker   *SelectPicker     `json:"machine_picker,omitempty"`
+	Tabs            []Tab             `json:"tabs,omitempty"`
+	FilterChips     []Tab             `json:"filter_chips,omitempty"`
+	ToolbarActions  []Action          `json:"toolbar_actions,omitempty"`
+	HeaderActions   []Action          `json:"header_actions,omitempty"`
+	BulkSelect      *BulkSelectConfig `json:"bulk_select,omitempty"`
+	Banners         []Banner          `json:"banners,omitempty"`
+	AgentTip        *AgentTip         `json:"agent_tip,omitempty"`
+	Sections        []Section         `json:"sections,omitempty"`
+	Aside           []Section         `json:"aside,omitempty"`
+	Board           *BoardScreen      `json:"board,omitempty"`
+	Shell           Shell             `json:"shell"`
+	GeneratedAtUnix int64             `json:"generated_at_unix,omitempty"`
 }
 
 // StripMarkdownSummary strips raw Markdown formatting (list prefixes, headings,

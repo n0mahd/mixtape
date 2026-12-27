@@ -93,38 +93,142 @@ func newSkillUpdatesCache() *skillUpdatesCache {
 }
 
 func (s *Server) globalLockCandidates() []string {
-	var paths []string
+	var raw []string
 	if xdg := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdg != "" {
-		paths = append(paths, filepath.Join(xdg, "skills", ".skill-lock.json"))
+		raw = append(raw, filepath.Join(xdg, "skills", ".skill-lock.json"))
 	}
-	if s.state.Sources.Home != "" {
-		paths = append(paths,
+	if s.state != nil && s.state.Sources.Home != "" {
+		raw = append(raw,
 			filepath.Join(s.state.Sources.Home, ".local", "state", "skills", ".skill-lock.json"),
 			store.GlobalLockPath(s.state.Sources.Home),
 		)
+	}
+	seen := make(map[string]struct{}, len(raw))
+	paths := make([]string, 0, len(raw))
+	for _, p := range raw {
+		clean := filepath.Clean(p)
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		paths = append(paths, clean)
 	}
 	return paths
 }
 
 func (s *Server) loadGlobalLock() (*store.LockFile, string) {
 	candidates := s.globalLockCandidates()
+	var primary *store.LockFile
+	primaryPath := ""
 	for _, p := range candidates {
 		lf, err := store.ReadLockFile(p, store.LockKindGlobal)
-		if err == nil && lf != nil && len(lf.Records) > 0 {
-			return lf, p
+		if err != nil || lf == nil {
+			continue
 		}
-	}
-	for _, p := range candidates {
-		if _, err := os.Stat(p); err == nil {
-			if lf, rErr := store.ReadLockFile(p, store.LockKindGlobal); rErr == nil && lf != nil {
-				return lf, p
+		if primary == nil {
+			primary = lf
+			primaryPath = p
+			continue
+		}
+		if primary.Records == nil {
+			primary.Records = make(map[string]store.LockRecord, len(lf.Records))
+		}
+		for name, rec := range lf.Records {
+			if _, exists := primary.Records[name]; !exists && rec.Source != "" {
+				primary.Records[name] = rec
 			}
 		}
+	}
+	if primary != nil {
+		return primary, primaryPath
 	}
 	if len(candidates) > 0 {
 		return store.FreshLockFile(candidates[0], store.LockKindGlobal), candidates[0]
 	}
 	return nil, ""
+}
+
+// pruneGlobalLockFiles removes deleted global skill slugs from every existing
+// regular (non-symlink) global lockfile using atomic writes.
+func (s *Server) pruneGlobalLockFiles(names []string) {
+	if len(names) == 0 {
+		return
+	}
+	drop := make(map[string]struct{}, len(names))
+	for _, n := range names {
+		n = strings.TrimSpace(n)
+		if n != "" {
+			drop[n] = struct{}{}
+		}
+	}
+	if len(drop) == 0 {
+		return
+	}
+	for _, p := range s.globalLockCandidates() {
+		fi, err := os.Lstat(p)
+		if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			continue
+		}
+		raw, err := safefs.ReadBoundedRegular(p, store.MaxLockBytes)
+		if err != nil {
+			continue
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			continue
+		}
+		skills, ok := doc["skills"].(map[string]any)
+		if !ok || len(skills) == 0 {
+			continue
+		}
+		changed := false
+		for n := range drop {
+			if _, exists := skills[n]; exists {
+				delete(skills, n)
+				changed = true
+			}
+		}
+		if !changed {
+			continue
+		}
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(doc); err != nil {
+			continue
+		}
+		text := buf.String()
+		if !bytes.HasSuffix(raw, []byte("\n")) {
+			text = strings.TrimSuffix(text, "\n")
+		}
+		ignoreErr(store.WriteGlobalLock(p, text))
+	}
+}
+
+// resolveSkillSources builds a homeKey/name -> normalized GitHub source map
+// across both SKILL.md frontmatter and merged global/project lockfiles.
+func (s *Server) resolveSkillSources(snap *hubapi.Snapshot) map[string]string {
+	if snap == nil || snap.Catalog == nil {
+		return nil
+	}
+	globalLock, _ := s.loadGlobalLock()
+	out := make(map[string]string)
+	for _, sk := range snap.Catalog.Skills {
+		src := ""
+		if sk.Source != nil {
+			src = *sk.Source
+		}
+		if src == "" {
+			if rec, ok := s.skillLockRecord(sk, globalLock); ok {
+				src = rec.Source
+			}
+		}
+		if norm := normalizeGitHubSourceDisplay(src); norm != "" {
+			out[sk.Home.Key()+"/"+sk.Name.String()] = norm
+		}
+	}
+	return out
 }
 
 func (s *Server) skillLockRecord(sk catalog.Skill, globalLock *store.LockFile) (store.LockRecord, bool) {
