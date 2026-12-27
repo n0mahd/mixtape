@@ -591,15 +591,16 @@ func TestProposalDedupeKeyAndConsistentWaitingCounts(t *testing.T) {
 		t.Fatalf("proposals differing only in Project collapsed: got %d want 3", len(gotProj))
 	}
 
-	// 2. Two proposals differing ONLY in f.Executable must NOT collapse.
+	// 2. Interim drafts from the SAME machine/client for the SAME target collapse
+	//    to the newest entry even when file content or flags change (T-199).
 	pNonExec := mkProposal("p-non-exec", 100, nil, nil, nil, false, false)
 	pExec := mkProposal("p-exec", 101, nil, nil, nil, false, true)
 	gotExec := ui.DedupePendingProposals([]hubapi.StoredProposal{pNonExec, pExec})
-	if len(gotExec) != 2 {
-		t.Fatalf("proposals differing only in f.Executable collapsed: got %d want 2", len(gotExec))
+	if len(gotExec) != 1 || gotExec[0].ID != "p-exec" {
+		t.Fatalf("same-machine interim drafts did not collapse to newest: got %+v", gotExec)
 	}
 
-	// 3. Proposals differing ONLY in EditTarget, HookBase, or IsAgent() must NOT collapse.
+	// 3. Proposals differing in EditTarget, IsAgent(), or Machine must NOT collapse.
 	pEditK := mkProposal("p-edit-k", 100, nil, &targetKnowledge, nil, false, false)
 	pEditP := mkProposal("p-edit-p", 101, nil, &targetPublic, nil, false, false)
 	if len(ui.DedupePendingProposals([]hubapi.StoredProposal{pEditK, pEditP})) != 2 {
@@ -607,13 +608,20 @@ func TestProposalDedupeKeyAndConsistentWaitingCounts(t *testing.T) {
 	}
 	pHook1 := mkProposal("p-hook-1", 100, nil, nil, &baseOne, false, false)
 	pHook2 := mkProposal("p-hook-2", 101, nil, nil, &baseTwo, false, false)
-	if len(ui.DedupePendingProposals([]hubapi.StoredProposal{pHook1, pHook2})) != 2 {
-		t.Fatalf("proposals differing only in HookBase must not collapse")
+	gotHookDrafts := ui.DedupePendingProposals([]hubapi.StoredProposal{pHook1, pHook2})
+	if len(gotHookDrafts) != 1 || gotHookDrafts[0].ID != "p-hook-2" {
+		t.Fatalf("same-machine drafts with updated HookBase did not collapse to newest: got %+v", gotHookDrafts)
 	}
 	pHuman := mkProposal("p-human", 100, nil, nil, nil, false, false)
 	pAgent := mkProposal("p-agent", 101, nil, nil, nil, true, false)
 	if len(ui.DedupePendingProposals([]hubapi.StoredProposal{pHuman, pAgent})) != 2 {
 		t.Fatalf("proposals differing only in IsAgent() must not collapse")
+	}
+	pOtherMachine := mkProposal("p-other-machine", 102, nil, nil, nil, false, false)
+	pOtherMachine.ClientID = "client-2"
+	pOtherMachine.Machine = "laptop"
+	if len(ui.DedupePendingProposals([]hubapi.StoredProposal{pHuman, pOtherMachine})) != 2 {
+		t.Fatalf("proposals from different machines must not collapse")
 	}
 
 	// 4. True identical duplicates collapse to the newest entry, and Home notices count matches!
@@ -631,9 +639,9 @@ func TestProposalDedupeKeyAndConsistentWaitingCounts(t *testing.T) {
 		t.Fatalf("buildProposalHomeNotices drifted from deduplicated count: %+v", notices)
 	}
 
-	// Two non-identical proposals (differing only in f.Executable) report count 2 on Home notices.
-	notices2 := buildProposalHomeNotices([]hubapi.StoredProposal{pNonExec, pExec})
+	// Two proposals from distinct projects on the same machine report count 2 on Home notices.
+	notices2 := buildProposalHomeNotices([]hubapi.StoredProposal{pProjA, pProjB})
 	if len(notices2) != 1 || notices2[0].Text != "2 skills from workstation wait to come in" {
-		t.Fatalf("buildProposalHomeNotices for distinct exec proposals: %+v", notices2)
+		t.Fatalf("buildProposalHomeNotices for distinct project proposals: %+v", notices2)
 	}
 }

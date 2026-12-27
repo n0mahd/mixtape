@@ -3,6 +3,7 @@ package hubapi
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -88,6 +89,166 @@ type StoredProposal struct {
 // than a paired machine's mxtp sync pass.
 func (sp StoredProposal) IsAgent() bool {
 	return sp.AgentProposed || strings.HasPrefix(sp.ClientID, AgentClientPrefix)
+}
+
+// ProposalTargetKey returns a canonical, same-machine-scoped identity key for
+// sp covering (origin/machine, kind, normalized scope, target path or slug).
+// Proposals from different machines, different client IDs, or different actor
+// channels (paired client vs agent MCP) never share a key.
+func ProposalTargetKey(sp StoredProposal) string {
+	h := sha256.New()
+	var lenBuf [8]byte
+	writeBytes := func(b []byte) {
+		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(b)))
+		h.Write(lenBuf[:])
+		h.Write(b)
+	}
+	writeStr := func(s string) {
+		writeBytes([]byte(s))
+	}
+	writeBool := func(v bool) {
+		if v {
+			h.Write([]byte{1})
+		} else {
+			h.Write([]byte{0})
+		}
+	}
+
+	isAgent, clientID, machine := proposalOriginKey(sp)
+	writeBool(isAgent)
+	writeStr(clientID)
+	writeStr(machine)
+	writeStr(string(sp.Proposal.Kind))
+	writeStr(proposalScopeKey(sp))
+	writeStr(proposalTargetPathKey(sp))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func proposalOriginKey(sp StoredProposal) (bool, string, string) {
+	isAgent := sp.IsAgent()
+	clientID := strings.TrimSpace(sp.ClientID)
+	machine := strings.ToLower(strings.TrimSpace(sp.Machine))
+	if clientID == "" && machine == "" {
+		// Unidentifiable origin: never collapse across unknown senders.
+		clientID = "unknown:" + sp.ID
+	}
+	return isAgent, clientID, machine
+}
+
+func proposalScopeKey(sp StoredProposal) string {
+	var parts [2]string
+	if sp.Proposal.Project != nil && *sp.Proposal.Project != "" {
+		parts[0] = "project:" + strings.ToLower(strings.TrimSpace(string(*sp.Proposal.Project)))
+	} else {
+		parts[0] = "global"
+	}
+	repo := "knowledge"
+	proj := ""
+	if sp.EditTarget != nil {
+		if r := strings.ToLower(strings.TrimSpace(sp.EditTarget.Repo)); r != "" {
+			repo = r
+		}
+		proj = strings.ToLower(strings.TrimSpace(string(sp.EditTarget.Project)))
+	}
+	if proj != "" {
+		parts[1] = "repo:" + repo + ":" + proj
+	} else {
+		parts[1] = "repo:" + repo
+	}
+	return parts[0] + "|" + parts[1]
+}
+
+func proposalTargetPathKey(sp StoredProposal) string {
+	name := strings.ToLower(strings.TrimSpace(sp.Proposal.Name))
+	switch sp.Proposal.Kind {
+	case catalog.ProposalHook:
+		if name != "" {
+			return "hooks/" + name
+		}
+		return proposalFilesTargetKey(sp)
+	case catalog.ProposalSkill:
+		if name != "" {
+			return "skills/" + name
+		}
+		return proposalFilesTargetKey(sp)
+	case catalog.ProposalNote:
+		if name != "" {
+			return "memory/" + name + ".md"
+		}
+		return proposalFilesTargetKey(sp)
+	case catalog.ProposalInstruction:
+		if name != "" {
+			return "instruction/" + name
+		}
+		return proposalFilesTargetKey(sp)
+	case catalog.ProposalEdit:
+		if fk := proposalFilesTargetKey(sp); fk != "" {
+			return fk
+		}
+		return "edit/" + name
+	default:
+		if name != "" {
+			return string(sp.Proposal.Kind) + "/" + name
+		}
+		return proposalFilesTargetKey(sp)
+	}
+}
+
+func proposalFilesTargetKey(sp StoredProposal) string {
+	if len(sp.Proposal.Files) == 0 {
+		return ""
+	}
+	targetRepo := KnowledgeEditTarget()
+	if sp.EditTarget != nil && sp.EditTarget.Repo != "" {
+		targetRepo = *sp.EditTarget
+	}
+	paths := make([]string, 0, len(sp.Proposal.Files))
+	seen := make(map[string]struct{}, len(sp.Proposal.Files))
+	for _, f := range sp.Proposal.Files {
+		p := strings.TrimSpace(f.Path)
+		if sp.Proposal.Kind == catalog.ProposalEdit {
+			if resolved, err := ResolveEditRepoPath(targetRepo, p); err == nil {
+				p = resolved
+			}
+		}
+		p = strings.ToLower(filepath.ToSlash(p))
+		if p == "" {
+			continue
+		}
+		if _, dup := seen[p]; dup {
+			continue
+		}
+		seen[p] = struct{}{}
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	if len(paths) == 0 {
+		return ""
+	}
+	return "files:" + strings.Join(paths, "\x00")
+}
+
+func supersedeMatchingWaiting(list []StoredProposal, targetKey, supersededByID string, now uint64, maxReceivedAt *uint64) {
+	note := fmt.Sprintf("Superseded by newer proposal %s", supersededByID)
+	if maxReceivedAt != nil {
+		note = fmt.Sprintf("Superseded by proposal %s", supersededByID)
+	}
+	for i := range list {
+		if list[i].State != catalog.ProposalWaiting || list[i].ID == supersededByID {
+			continue
+		}
+		if maxReceivedAt != nil && list[i].ReceivedAt > *maxReceivedAt {
+			continue
+		}
+		if ProposalTargetKey(list[i]) != targetKey {
+			continue
+		}
+		nowCopy := now
+		list[i].State = catalog.ProposalDeclined
+		list[i].DecidedAt = &nowCopy
+		list[i].Note = note
+		list[i].Proposal.Files = nil
+	}
 }
 
 // Status returns the compact machine-visible status summary.
@@ -349,10 +510,19 @@ func (ps *Proposals) Submit(client Client, p catalog.NewProposal, now uint64) (c
 	if err := ValidateProposal(p); err != nil {
 		return catalog.ProposalStatus{}, false, &ProposalRefusalError{Kind: ProposalRefusedRule, Message: err.Error()}
 	}
+	stored := StoredProposal{
+		ClientID:   client.ID,
+		Machine:    client.Machine,
+		User:       client.User,
+		ReceivedAt: now,
+		State:      catalog.ProposalWaiting,
+		Proposal:   p,
+	}
+	targetKey := ProposalTargetKey(stored)
 	openTotal := 0
 	openMine := 0
 	for _, s := range ps.list {
-		if s.State == catalog.ProposalWaiting {
+		if s.State == catalog.ProposalWaiting && ProposalTargetKey(s) != targetKey {
 			openTotal++
 			if s.ClientID == client.ID {
 				openMine++
@@ -375,16 +545,10 @@ func (ps *Proposals) Submit(client Client, p catalog.NewProposal, now uint64) (c
 	if err != nil {
 		return catalog.ProposalStatus{}, false, &ProposalRefusalError{Kind: ProposalRefusedFailed, Message: err.Error()}
 	}
-	stored := StoredProposal{
-		ID:         id,
-		ClientID:   client.ID,
-		Machine:    client.Machine,
-		User:       client.User,
-		ReceivedAt: now,
-		State:      catalog.ProposalWaiting,
-		Proposal:   p,
-	}
-	next := append(append([]StoredProposal(nil), ps.list...), stored)
+	stored.ID = id
+	next := append([]StoredProposal(nil), ps.list...)
+	supersedeMatchingWaiting(next, targetKey, id, now, nil)
+	next = append(next, stored)
 	if err := ps.saveLocked(next, now); err != nil {
 		return catalog.ProposalStatus{}, false, &ProposalRefusalError{Kind: ProposalRefusedFailed, Message: err.Error()}
 	}
@@ -425,10 +589,30 @@ func (ps *Proposals) SubmitAgent(machine string, p catalog.NewProposal, meta Age
 		}
 	}
 
+	stored := StoredProposal{
+		ClientID:      callerID,
+		Machine:       cleanControl(machine, 64),
+		User:          "agent",
+		ReceivedAt:    now,
+		State:         catalog.ProposalWaiting,
+		AgentProposed: true,
+		EditTarget:    meta.EditTarget,
+		EditBase:      meta.EditBase,
+		Proposal:      p,
+	}
+	if meta.HookBase != "" {
+		hb := meta.HookBase
+		stored.HookBase = &hb
+	}
+	if meta.Summary != "" {
+		sm := meta.Summary
+		stored.Summary = &sm
+	}
+	targetKey := ProposalTargetKey(stored)
 	openTotal := 0
 	openAgent := 0
 	for _, s := range ps.list {
-		if s.State == catalog.ProposalWaiting {
+		if s.State == catalog.ProposalWaiting && ProposalTargetKey(s) != targetKey {
 			openTotal++
 			if s.IsAgent() {
 				openAgent++
@@ -451,27 +635,10 @@ func (ps *Proposals) SubmitAgent(machine string, p catalog.NewProposal, meta Age
 	if err != nil {
 		return StoredProposal{}, false, &ProposalRefusalError{Kind: ProposalRefusedFailed, Message: err.Error()}
 	}
-	stored := StoredProposal{
-		ID:            id,
-		ClientID:      callerID,
-		Machine:       cleanControl(machine, 64),
-		User:          "agent",
-		ReceivedAt:    now,
-		State:         catalog.ProposalWaiting,
-		AgentProposed: true,
-		EditTarget:    meta.EditTarget,
-		EditBase:      meta.EditBase,
-		Proposal:      p,
-	}
-	if meta.HookBase != "" {
-		hb := meta.HookBase
-		stored.HookBase = &hb
-	}
-	if meta.Summary != "" {
-		sm := meta.Summary
-		stored.Summary = &sm
-	}
-	next := append(append([]StoredProposal(nil), ps.list...), stored)
+	stored.ID = id
+	next := append([]StoredProposal(nil), ps.list...)
+	supersedeMatchingWaiting(next, targetKey, id, now, nil)
+	next = append(next, stored)
 	if err := ps.saveLocked(next, now); err != nil {
 		return StoredProposal{}, false, &ProposalRefusalError{Kind: ProposalRefusedFailed, Message: err.Error()}
 	}
@@ -517,8 +684,9 @@ func (ps *Proposals) ForClient(clientID string) []catalog.ProposalStatus {
 	return out
 }
 
-// MarkDecided transitions a waiting proposal to Imported or Declined, dropping
-// its file payloads and persisting the compact status.
+// MarkDecided transitions a waiting proposal to Approved or Declined, dropping
+// its file payloads, cascade-superseding any older waiting proposals from the
+// same machine/client for the same target, and persisting the compact status.
 func (ps *Proposals) MarkDecided(id string, state catalog.ProposalState, note string, now uint64) error {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
@@ -533,11 +701,14 @@ func (ps *Proposals) MarkDecided(id string, state catalog.ProposalState, note st
 	if idx < 0 {
 		return errors.New("proposal not found or already decided")
 	}
+	targetKey := ProposalTargetKey(next[idx])
+	decidedReceivedAt := next[idx].ReceivedAt
 	next[idx].State = state
 	nowCopy := now
 	next[idx].DecidedAt = &nowCopy
 	next[idx].Note = note
 	next[idx].Proposal.Files = nil
+	supersedeMatchingWaiting(next, targetKey, id, now, &decidedReceivedAt)
 	return ps.saveLocked(next, now)
 }
 
