@@ -4,16 +4,22 @@ import (
 	"fmt"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	coreagents "github.com/n0mahd/mixtape/internal/core/agents"
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/board"
+	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/cookies"
+	"github.com/n0mahd/mixtape/internal/core/dream"
+	"github.com/n0mahd/mixtape/internal/core/kernel"
 	coreroutines "github.com/n0mahd/mixtape/internal/core/routines"
 	coreui "github.com/n0mahd/mixtape/internal/core/ui"
+	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/hubapi"
+	"github.com/n0mahd/mixtape/internal/webauth"
 )
 
 // ---------------------------------------------------------------- Work Board (/board)
@@ -1654,45 +1660,401 @@ func (c *buildContext) buildMachines(normPath string) coreui.Screen {
 	s.HeaderActions = []coreui.Action{
 		{
 			ID:                 "pair_code_create",
-			Label:              "Pair machine",
+			Label:              "Add a machine",
 			Kind:               coreui.ActionMutate,
 			Tone:               coreui.ActionTonePrimary,
 			RequiresEditUnlock: true,
 		},
+		{
+			ID:                 "send_update",
+			Label:              "Send update",
+			Kind:               coreui.ActionMutate,
+			RequiresEditUnlock: true,
+		},
 	}
 
-	clients := c.state.Writer.Clients.List()
-	s.CountLabel = countLabel(len(clients), "machine", "machines")
-	rows := make([]coreui.ListRow, 0, len(clients))
-	for _, cl := range clients {
-		tone := coreui.ToneNeutral
-		status := "Synced"
-		if cl.Report != nil && len(cl.Report.Problems) > 0 {
-			tone = coreui.ToneProblem
-			status = countLabel(len(cl.Report.Problems), "fault", "faults")
-		} else if cl.NeedsNewerClient() {
-			tone = coreui.ToneWarn
-			status = "Update available"
+	// Optional active pair-code display card (Hub URL, code, mixtape://pair/..., collapsible CLI).
+	if c.pairCode != "" {
+		pairRows := []coreui.ListRow{}
+		if c.hubURL != "" {
+			pairRows = append(pairRows, coreui.ListRow{
+				ID:      "pair-hub-url",
+				Title:   "Hub address",
+				Meta:    c.hubURL,
+				Actions: []coreui.Action{{ID: "copy-pair-hub", Label: "Copy", Kind: coreui.ActionLocalCmd, Payload: map[string]string{"copy": c.hubURL}}},
+			})
 		}
-		meta := ""
-		if cl.ClientVersion != nil && *cl.ClientVersion != "" {
-			meta = "v" + strings.TrimPrefix(*cl.ClientVersion, "v")
+		pairRows = append(pairRows, coreui.ListRow{
+			ID:      "pair-code",
+			Title:   "Pairing code",
+			Meta:    c.pairCode,
+			Actions: []coreui.Action{{ID: "copy-pair-code", Label: "Copy", Kind: coreui.ActionLocalCmd, Payload: map[string]string{"copy": c.pairCode}}},
+		})
+		if c.pairDeepLink != "" {
+			pairRows = append(pairRows, coreui.ListRow{
+				ID:    "pair-deeplink",
+				Title: "Mixtape Desktop link",
+				Meta:  c.pairDeepLink,
+				Actions: []coreui.Action{
+					{ID: "copy-pair-link", Label: "Copy link", Kind: coreui.ActionLocalCmd, Payload: map[string]string{"copy": c.pairDeepLink}},
+				},
+			})
 		}
-		rows = append(rows, coreui.ListRow{
-			ID:         cl.ID,
-			Title:      cl.Machine,
-			Subtitle:   cl.User,
-			Meta:       meta,
-			StatusTone: tone,
-			Badges:     []coreui.Badge{{Label: status, Tone: tone}},
+		pairCLI := c.pairCommand
+		if pairCLI == "" && c.hubURL != "" {
+			pairCLI = fmt.Sprintf("mxtp pair %s %s", c.hubURL, c.pairCode)
+		}
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "pair-card",
+			Title:       "Add a machine",
+			Description: "Single-use, valid for 15 minutes. Open Mixtape Desktop on the other computer and paste your Hub address and pairing code.",
+			AdvancedCLI: pairCLI,
+			Rows:        pairRows,
 		})
 	}
-	s.Sections = append(s.Sections, coreui.Section{
-		ID:        "machines-list",
-		Title:     "Paired machines",
-		Rows:      rows,
-		EmptyText: "No machines paired yet.",
-	})
+
+	wr := c.state.Writer
+	var latestNum uint64
+	if wr.Releases != nil {
+		nums := wr.Releases.Numbers()
+		if len(nums) > 0 {
+			latestNum = nums[len(nums)-1]
+		}
+	}
+	clients := wr.Clients.List()
+	clientsByMachine := map[string][]hubapi.Client{}
+	for _, cl := range clients {
+		k := strings.ToLower(cl.Machine)
+		clientsByMachine[k] = append(clientsByMachine[k], cl)
+	}
+
+	machineNames := c.allMachineNames()
+	s.CountLabel = countLabel(len(machineNames), "machine", "machines")
+
+	nowU64 := uint64(max(c.nowUnix, 0))
+	const quietAfter uint64 = 5 * 60
+
+	buildClientRows := func(machName string, mClients []hubapi.Client) []coreui.ListRow {
+		out := make([]coreui.ListRow, 0, len(mClients))
+		for _, cl := range mClients {
+			var applied uint64
+			hasApplied := false
+			if cl.Report != nil && cl.Report.Release != nil {
+				applied = *cl.Report.Release
+				hasApplied = true
+			}
+			tone := coreui.ToneNeutral
+			status := "No update yet"
+			switch {
+			case latestNum == 0:
+				status = "No update yet"
+			case hasApplied && applied >= latestNum:
+				status = fmt.Sprintf("Update %d, up to date", applied)
+				tone = coreui.ToneLive
+			case hasApplied:
+				status = fmt.Sprintf("Update %d, %d behind", applied, latestNum-applied)
+				tone = coreui.ToneWarn
+			default:
+				status = "Hasn't applied an update"
+				tone = coreui.ToneWarn
+			}
+
+			seen := "never seen"
+			if cl.LastSeen != nil {
+				var quiet uint64
+				if nowU64 > *cl.LastSeen {
+					quiet = nowU64 - *cl.LastSeen
+				}
+				if quiet >= quietAfter {
+					if cl.Report != nil && cl.Report.LastContactError != nil {
+						seen = fmt.Sprintf("can't reach the hub (%s) · last seen %s", cl.Report.LastContactError.Kind.Label(), formatRelTime(*cl.LastSeen, c.nowUnix))
+						tone = coreui.ToneWarn
+					} else {
+						seen = "offline · last seen " + formatRelTime(*cl.LastSeen, c.nowUnix)
+						if tone == coreui.ToneLive {
+							tone = coreui.ToneNeutral
+						}
+					}
+				} else {
+					seen = "seen " + formatRelTime(*cl.LastSeen, c.nowUnix)
+				}
+			}
+
+			var faultRows []coreui.ListRow
+			if cl.Report != nil {
+				if len(cl.Report.ProblemItems) > 0 {
+					for i, item := range cl.Report.ProblemItems {
+						if !item.Kind.IsFault() {
+							continue
+						}
+						tone = coreui.ToneProblem
+						faultRows = append(faultRows, coreui.ListRow{
+							ID:         fmt.Sprintf("fault-%s-%d", cl.ID, i),
+							Title:      item.Text,
+							StatusTone: coreui.ToneProblem,
+							Badges:     []coreui.Badge{{Label: "Fault", Tone: coreui.ToneProblem}},
+						})
+					}
+				} else if len(cl.Report.Problems) > 0 {
+					for i, txt := range cl.Report.Problems {
+						tone = coreui.ToneProblem
+						faultRows = append(faultRows, coreui.ListRow{
+							ID:         fmt.Sprintf("fault-%s-%d", cl.ID, i),
+							Title:      txt,
+							StatusTone: coreui.ToneProblem,
+							Badges:     []coreui.Badge{{Label: "Fault", Tone: coreui.ToneProblem}},
+						})
+					}
+				}
+			}
+			if cl.NeedsNewerClient() && tone != coreui.ToneProblem {
+				tone = coreui.ToneWarn
+			}
+
+			badges := []coreui.Badge{{Label: status, Tone: tone}}
+			if len(faultRows) > 0 {
+				badges = append(badges, coreui.Badge{Label: countLabel(len(faultRows), "fault", "faults"), Tone: coreui.ToneProblem})
+			} else if cl.NeedsNewerClient() {
+				badges = append(badges, coreui.Badge{Label: "Update available", Tone: coreui.ToneWarn})
+			}
+
+			meta := ""
+			if cl.ClientVersion != nil && *cl.ClientVersion != "" {
+				meta = "mxtp " + strings.TrimPrefix(*cl.ClientVersion, "v")
+			}
+
+			gwState := "No gateway token"
+			gwLive := false
+			if c.state.Gateway != nil {
+				if held, ok := c.state.Gateway.Tokens.Held(cl.ID); ok {
+					switch held.Kind {
+					case gateway.HeldNothing:
+					case gateway.HeldActive:
+						gwLive = true
+						gwState = "Gateway token · active"
+					case gateway.HeldRevoked:
+						gwState = "Gateway token revoked"
+					}
+				}
+			}
+
+			facts := []coreui.Fact{
+				{Key: "Account", Value: cl.User},
+				{Key: "Status", Value: status + " · " + seen},
+				{Key: "Gateway", Value: gwState},
+			}
+			if meta != "" {
+				facts = append(facts, coreui.Fact{Key: "Version", Value: meta, Mono: true})
+			}
+			if cl.Report != nil && len(cl.Report.KeptEdits) > 0 {
+				facts = append(facts, coreui.Fact{Key: "Local edits kept", Value: countLabel(len(cl.Report.KeptEdits), "edit", "edits")})
+			}
+
+			var acts []coreui.Action
+			var detailActs []coreui.Action
+			if gwLive {
+				revokeAct := coreui.Action{
+					ID:                 "machines_gateway_revoke",
+					Label:              "Revoke gateway token",
+					Kind:               coreui.ActionMutate,
+					Target:             cl.ID,
+					Payload:            map[string]string{"id": cl.ID},
+					Tone:               coreui.ActionToneDanger,
+					RequiresEditUnlock: true,
+					ConfirmText:        fmt.Sprintf("Revoke gateway token for %s on %s? Its agents lose hub MCP servers.", cl.User, machName),
+				}
+				detailActs = append(detailActs, revokeAct)
+			}
+			unpairAct := coreui.Action{
+				ID:                 "machines_unpair",
+				Label:              "Unpair",
+				Kind:               coreui.ActionMutate,
+				Target:             cl.ID,
+				Payload:            map[string]string{"id": cl.ID},
+				Tone:               coreui.ActionToneDanger,
+				RequiresEditUnlock: true,
+				ConfirmText:        fmt.Sprintf("Unpair %s on %s? Its token stops working; files stay.", cl.User, machName),
+			}
+			acts = append(acts, unpairAct)
+			detailActs = append(detailActs, unpairAct)
+
+			var detailSections []coreui.Section
+			if len(faultRows) > 0 {
+				detailSections = append(detailSections, coreui.Section{
+					ID:    "faults-" + cl.ID,
+					Title: "Faults",
+					Count: len(faultRows),
+					Rows:  faultRows,
+				})
+			}
+
+			out = append(out, coreui.ListRow{
+				ID:         cl.ID,
+				Title:      cl.User,
+				Subtitle:   status + " · " + seen,
+				Meta:       meta,
+				StatusTone: tone,
+				Badges:     badges,
+				Actions:    acts,
+				Details: &coreui.RowDetails{
+					Facts:    facts,
+					Sections: detailSections,
+					Actions:  detailActs,
+				},
+			})
+		}
+		return out
+	}
+
+	buildHarnessRows := func(machName string, isHub bool, mClients []hubapi.Client) []coreui.ListRow {
+		var hRows []coreui.ListRow
+		if isHub {
+			for _, hv := range c.harnesses {
+				if !hv.Present || hv.Kind.IsHost() {
+					continue
+				}
+				fromCnt, outCnt, brokenCnt := 0, 0, 0
+				var dirs []string
+				for _, d := range hv.SkillDirs {
+					if d.Exists && d.Path != "" {
+						dirs = append(dirs, d.Path)
+					}
+					for _, e := range d.Entries {
+						switch e.(type) {
+						case catalog.SkillFromMixtape:
+							fromCnt++
+						case catalog.SkillOutside:
+							outCnt++
+						case catalog.SkillBroken:
+							brokenCnt++
+						case catalog.SkillBuiltIn:
+							// Built-in agent skills are not counted as Mixtape or outside skills.
+						}
+					}
+				}
+				sub := countLabel(fromCnt, "skill from Mixtape", "skills from Mixtape")
+				if outCnt > 0 {
+					sub += fmt.Sprintf(" · %d outside", outCnt)
+				}
+				if brokenCnt > 0 {
+					sub += fmt.Sprintf(" · %d broken", brokenCnt)
+				}
+				if len(hv.Hooks) > 0 {
+					sub += " · " + countLabel(len(hv.Hooks), "hook", "hooks")
+				}
+				hTone := coreui.ToneLive
+				if brokenCnt > 0 {
+					hTone = coreui.ToneWarn
+				}
+				facts := make([]coreui.Fact, 0, len(dirs))
+				for i, d := range dirs {
+					facts = append(facts, coreui.Fact{Key: fmt.Sprintf("Path %d", i+1), Value: d, Mono: true})
+				}
+				hRows = append(hRows, coreui.ListRow{
+					ID:         fmt.Sprintf("harness-%s-%s", machName, hv.Kind.ID()),
+					Title:      hv.Kind.DisplayName(),
+					Subtitle:   sub,
+					StatusTone: hTone,
+					Details:    &coreui.RowDetails{Facts: facts},
+				})
+			}
+			return hRows
+		}
+		for _, cl := range mClients {
+			if cl.Report == nil {
+				continue
+			}
+			for _, hv := range cl.Report.Harnesses {
+				if !hv.Present || hv.Kind.IsHost() {
+					continue
+				}
+				sub := countLabel(int(hv.SkillsFromMixtape), "skill from Mixtape", "skills from Mixtape")
+				if hv.SkillsOutside > 0 {
+					sub += fmt.Sprintf(" · %d outside", hv.SkillsOutside)
+				}
+				if hv.Broken > 0 {
+					sub += fmt.Sprintf(" · %d broken", hv.Broken)
+				}
+				if hv.HooksManaged > 0 {
+					sub += " · " + countLabel(int(hv.HooksManaged), "hook", "hooks")
+				}
+				if hv.MCPFromMixtape > 0 {
+					sub += fmt.Sprintf(" · %d MCP", hv.MCPFromMixtape)
+				}
+				hTone := coreui.ToneLive
+				if hv.Broken > 0 {
+					hTone = coreui.ToneWarn
+				}
+				hRows = append(hRows, coreui.ListRow{
+					ID:         fmt.Sprintf("harness-%s-%s", machName, hv.Kind.ID()),
+					Title:      hv.Kind.DisplayName(),
+					Subtitle:   sub,
+					StatusTone: hTone,
+					Badges:     []coreui.Badge{{Label: hv.Instructions, Tone: coreui.ToneNeutral}},
+				})
+			}
+			break
+		}
+		return hRows
+	}
+
+	for _, machName := range machineNames {
+		isHub := strings.EqualFold(machName, c.hubName) && c.hubName != ""
+		mClients := clientsByMachine[strings.ToLower(machName)]
+		rows := buildClientRows(machName, mClients)
+		rows = append(rows, buildHarnessRows(machName, isHub, mClients)...)
+
+		desc := "Not paired yet"
+		if isHub {
+			desc = "Hub"
+			if len(mClients) > 0 {
+				desc += fmt.Sprintf(" · %d paired", len(mClients))
+			}
+		} else if len(mClients) > 0 {
+			desc = fmt.Sprintf("%d paired", len(mClients))
+		}
+		var secActs []coreui.Action
+		if !isHub {
+			if len(mClients) == 0 {
+				secActs = append(secActs, coreui.Action{
+					ID:                 "pair_code_create",
+					Label:              "Pair",
+					Kind:               coreui.ActionMutate,
+					Tone:               coreui.ActionTonePrimary,
+					RequiresEditUnlock: true,
+				})
+			}
+			secActs = append(secActs, coreui.Action{
+				ID:                 "machines_forget",
+				Label:              "Forget",
+				Kind:               coreui.ActionMutate,
+				Target:             machName,
+				Payload:            map[string]string{"name": machName, "confirm": "1"},
+				Tone:               coreui.ActionToneDanger,
+				RequiresEditUnlock: true,
+				ConfirmText:        fmt.Sprintf("Remove %s? Paired accounts stop working; files on it stay.", machName),
+			})
+		}
+		secID := "machine-" + strings.ToLower(machName)
+		if isHub {
+			secID = "machines-hub"
+		}
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          secID,
+			Title:       machName,
+			Description: desc,
+			Rows:        rows,
+			Actions:     secActs,
+			EmptyText:   "No paired accounts on this machine yet.",
+		})
+	}
+	if len(s.Sections) == 0 {
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:        "machines-list",
+			Title:     "Paired machines",
+			EmptyText: "No machines paired yet.",
+		})
+	}
 	return s
 }
 
@@ -1722,36 +2084,170 @@ func (c *buildContext) findWorkspace(slug string) (coreagents.WorkspaceView, boo
 	return coreagents.WorkspaceView{}, false
 }
 
+func (c *buildContext) agentSyncStateMap() map[kernel.Slug]coreagents.SyncState {
+	out := map[kernel.Slug]coreagents.SyncState{}
+	if !c.live || c.state == nil || c.state.AgentStates == nil {
+		return out
+	}
+	if list, err := c.state.AgentStates.List(); err == nil {
+		for _, st := range list {
+			out[st.Slug] = st
+		}
+	}
+	return out
+}
+
+func workspaceAllFiles(ws coreagents.WorkspaceView) []coreagents.WorkspaceFile {
+	var out []coreagents.WorkspaceFile
+	if ws.Instructions != nil {
+		out = append(out, *ws.Instructions)
+	}
+	if ws.MCPServers != nil {
+		out = append(out, *ws.MCPServers)
+	}
+	if ws.SkillsDoc != nil {
+		out = append(out, *ws.SkillsDoc)
+	}
+	out = append(out, ws.Memory...)
+	out = append(out, ws.Channels...)
+	out = append(out, ws.Routines...)
+	out = append(out, ws.ExtraFiles...)
+	sort.Slice(out, func(i, j int) bool { return out[i].RelPath < out[j].RelPath })
+	return out
+}
+
+func discoveredAgentKey(d coreagents.DiscoveredAgent) string {
+	return strings.ToLower(strings.TrimSpace(d.Machine)) + "|" + d.Provider.ID() + "|" + strings.TrimSpace(d.ExternalID) + "|" + strings.TrimSpace(d.DisplayName)
+}
+
 func (c *buildContext) buildAgentsList(normPath string) coreui.Screen {
 	s := c.baseScreen(normPath, "list", "Agents", "")
-	s.CountLabel = countLabel(len(c.cat.Workspaces), "workspace", "workspaces")
+	s.CountLabel = fmt.Sprintf("%d connected", len(c.cat.Workspaces))
+
+	states := c.agentSyncStateMap()
+	syncedCount := 0
+	attentionCount := 0
 	var rows []coreui.ListRow
 	for _, ws := range c.cat.Workspaces {
-		title := ws.Config.DisplayName
-		if title == "" {
-			title = string(ws.Config.Slug)
+		title := ws.Config.EffectiveDisplayName()
+		st, hasSt := states[ws.Config.Slug]
+		syncLabel := "Synced"
+		syncTone := coreui.ToneLive
+		if ws.Config.Paused {
+			syncLabel = "Paused"
+			syncTone = coreui.ToneNeutral
+		} else if hasSt && st.LastError != "" {
+			syncLabel = "Error"
+			syncTone = coreui.ToneProblem
+			attentionCount++
+		} else if hasSt && len(st.Conflicts) > 0 {
+			syncLabel = countLabel(len(st.Conflicts), "conflict", "conflicts")
+			syncTone = coreui.ToneWarn
+			attentionCount++
+		} else if hasSt && st.LastSyncAt > 0 {
+			syncedCount++
+		} else if len(workspaceAllFiles(ws)) > 0 {
+			syncedCount++
+		} else {
+			syncLabel = "Waiting for sync"
+			syncTone = coreui.ToneNeutral
 		}
-		if !matchesQuery(c.query, title, string(ws.Config.Slug), ws.Config.Provider.ID()) {
+		if !matchesQuery(c.query, title, string(ws.Config.Slug), ws.Config.Provider.ID(), ws.Config.Machine) {
 			continue
+		}
+		badges := []coreui.Badge{
+			{Label: ws.Config.Provider.DisplayName(), Tone: coreui.ToneNeutral},
+			{Label: string(ws.Config.Mode), Tone: coreui.ToneNeutral},
+			{Label: syncLabel, Tone: syncTone},
+		}
+		if hasSt && len(st.Conflicts) > 0 {
+			badges = append(badges, coreui.Badge{Label: countLabel(len(st.Conflicts), "conflict", "conflicts"), Tone: coreui.ToneWarn})
+		}
+		sub := fmt.Sprintf("%s · %s · %s",
+			ws.Config.Provider.DisplayName(),
+			countLabel(len(ws.Memory), "note", "notes"),
+			countLabel(len(ws.Routines), "routine", "routines"),
+		)
+		if ws.Config.Machine != "" {
+			sub = ws.Config.Machine + " · " + sub
 		}
 		rows = append(rows, coreui.ListRow{
 			ID:          string(ws.Config.Slug),
 			Title:       title,
-			Subtitle:    ws.Config.Provider.ID(),
+			Subtitle:    sub,
 			AvatarColor: ws.Config.AvatarColor,
-			Badges:      []coreui.Badge{{Label: string(ws.Config.Mode), Tone: coreui.ToneNeutral}},
+			StatusTone:  syncTone,
+			Badges:      badges,
 			Route:       "/agents/" + url.PathEscape(string(ws.Config.Slug)),
 		})
 	}
+
+	// Summary tiles (Connected / Synced / Attention).
+	s.Sections = append(s.Sections, coreui.Section{
+		ID:    "agents-summary",
+		Title: "Overview",
+		Tiles: []coreui.Tile{
+			{Title: "Connected", Count: len(c.cat.Workspaces), Subtitle: "Agent workspaces", Route: "/agents", Icon: "agents"},
+			{Title: "Synced", Count: syncedCount, Subtitle: "Up to date", Route: "/agents"},
+			{Title: "Attention", Count: attentionCount, Subtitle: "Conflicts or errors", Route: "/agents"},
+		},
+	})
+
+	// Discovered agents ready to import.
+	if c.live && c.state != nil {
+		if disc := c.state.DiscoveredAgents(); len(disc) > 0 {
+			dRows := make([]coreui.ListRow, 0, len(disc))
+			allKeys := make([]string, 0, len(disc))
+			for _, d := range disc {
+				key := discoveredAgentKey(d)
+				allKeys = append(allKeys, key)
+				dRows = append(dRows, coreui.ListRow{
+					ID:         "discovered-" + key,
+					Title:      d.DisplayName,
+					Subtitle:   fmt.Sprintf("%s on %s", d.Provider.DisplayName(), d.Machine),
+					StatusTone: coreui.ToneLive,
+					Badges: []coreui.Badge{
+						{Label: d.Provider.DisplayName(), Tone: coreui.ToneNeutral},
+						{Label: d.Machine, Tone: coreui.ToneNeutral},
+					},
+					Actions: []coreui.Action{{
+						ID:                 "agents_import_discovered",
+						Label:              "Import",
+						Kind:               coreui.ActionMutate,
+						Target:             key,
+						Payload:            map[string]string{"agent": key},
+						Tone:               coreui.ActionTonePrimary,
+						RequiresEditUnlock: true,
+					}},
+				})
+			}
+			s.Sections = append(s.Sections, coreui.Section{
+				ID:          "agents-discovered",
+				Title:       "Discovered agents",
+				Count:       len(dRows),
+				Description: "Detected automatically on your paired machines.",
+				Rows:        dRows,
+				Actions: []coreui.Action{{
+					ID:                 "agents_import_discovered",
+					Label:              fmt.Sprintf("Import all (%d)", len(dRows)),
+					Kind:               coreui.ActionMutate,
+					Payload:            map[string]string{"agents": strings.Join(allKeys, "\n")},
+					Tone:               coreui.ActionTonePrimary,
+					RequiresEditUnlock: true,
+				}},
+			})
+		}
+	}
+
 	var emptyActions []coreui.Action
 	if len(rows) == 0 {
-		if c.hubURL != "" {
+		if c.live {
 			emptyActions = []coreui.Action{{
-				ID:     "connect-agent",
-				Label:  "Connect agent",
-				Kind:   coreui.ActionOpenExternal,
-				Target: c.hubURL + "/agents?connect=1",
-				Tone:   coreui.ActionTonePrimary,
+				ID:    "connect-agent",
+				Label: "Connect agent",
+				Kind:  coreui.ActionNavigate,
+				Route: "/agents?connect=1",
+				Tone:  coreui.ActionTonePrimary,
 			}}
 		} else {
 			emptyActions = []coreui.Action{{
@@ -1768,36 +2264,74 @@ func (c *buildContext) buildAgentsList(normPath string) coreui.Screen {
 		secCount = len(rows)
 	}
 	s.Sections = append(s.Sections, coreui.Section{
-		ID:        "agents-list",
-		Title:     "Agent workspaces",
-		Count:     secCount,
-		Rows:      rows,
-		Actions:   emptyActions,
-		EmptyText: "No agent workspaces connected.",
+		ID:          "agents-list",
+		Title:       "Agent workspaces",
+		Count:       secCount,
+		InfoPopover: "Persistent Agents run continuously with their own workspace (instructions, memory, channels, skills, routines) backed up to Mixtape.",
+		Rows:        rows,
+		Actions:     emptyActions,
+		EmptyText:   "No agent workspaces connected.",
 	})
+
+	if c.live {
+		provOpts := []coreui.FieldOption{
+			{Value: coreagents.ProviderOpenBot.ID(), Label: "OpenBot"},
+			{Value: coreagents.ProviderGrokBot.ID(), Label: "GrokBot"},
+			{Value: coreagents.ProviderMuse.ID(), Label: "Muse"},
+			{Value: coreagents.ProviderDot.ID(), Label: "Dot (MCP push)"},
+		}
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "agents-connect",
+			Title:       "Connect persistent agent",
+			Collapsible: true,
+			Collapsed:   c.param("connect") != "1",
+			Form: &coreui.Form{
+				ID:                 "agent-connect-form",
+				SubmitLabel:        "Connect agent",
+				RequiresEditUnlock: true,
+				Action: coreui.Action{
+					ID:                 "agent_connect",
+					Label:              "Connect agent",
+					Kind:               coreui.ActionMutate,
+					Tone:               coreui.ActionTonePrimary,
+					RequiresEditUnlock: true,
+				},
+				Fields: []coreui.Field{
+					{Name: "provider", Label: "Provider", Kind: coreui.FieldSegmented, Value: coreagents.ProviderOpenBot.ID(), Options: provOpts},
+					{Name: "display_name", Label: "Display name", Kind: coreui.FieldText, Placeholder: "OpenBot · Ops"},
+					{Name: "slug", Label: "Workspace slug", Kind: coreui.FieldText, Placeholder: "openbot-ops", Required: true},
+					{Name: "endpoint", Label: "Endpoint URL (optional)", Kind: coreui.FieldText, Placeholder: "https://agent.example.internal/mcp"},
+					{Name: "machine", Label: "Paired machine (optional)", Kind: coreui.FieldText, Placeholder: "workstation"},
+					{Name: "allow_tailnet", Label: "Allow Tailscale IP (http://)", Kind: coreui.FieldToggle, Value: "false"},
+				},
+			},
+		})
+	}
 	return s
 }
 
 func (c *buildContext) buildAgentDetail(normPath string, ws coreagents.WorkspaceView, tab string) coreui.Screen {
-	title := ws.Config.DisplayName
-	if title == "" {
-		title = string(ws.Config.Slug)
-	}
+	title := ws.Config.EffectiveDisplayName()
 	slug := string(ws.Config.Slug)
 	s := c.baseScreen(normPath, "detail", title, "")
 	s.IsDetailTitle = true
 	s.BackRoute = "/agents"
 	if tab == "" {
-		tab = "instructions"
+		tab = "identity"
 	}
+	allFiles := workspaceAllFiles(ws)
 	base := "/agents/" + url.PathEscape(slug)
 	s.Tabs = []coreui.Tab{
-		{ID: "instructions", Label: "Instructions", Route: base + "?tab=instructions", Active: tab == "instructions"},
+		{ID: "identity", Label: "Identity", Route: base + "?tab=identity", Active: tab == "identity" || tab == "instructions"},
 		{ID: "memory", Label: "Memory", Route: base + "?tab=memory", Count: len(ws.Memory), Active: tab == "memory"},
 		{ID: "skills", Label: "Skills", Route: base + "?tab=skills", Count: len(ws.Config.Skills), Active: tab == "skills"},
 		{ID: "routines", Label: "Routines", Route: base + "?tab=routines", Count: len(ws.Routines), Active: tab == "routines"},
 		{ID: "mcp", Label: "MCP", Route: base + "?tab=mcp", Active: tab == "mcp"},
+		{ID: "files", Label: "Files", Route: base + "?tab=files", Count: len(allFiles), Active: tab == "files"},
 	}
+
+	states := c.agentSyncStateMap()
+	st, hasSt := states[ws.Config.Slug]
 
 	if c.live {
 		if ws.Config.Provider != coreagents.ProviderDot {
@@ -1820,6 +2354,17 @@ func (c *buildContext) buildAgentDetail(normPath string, ws coreagents.Workspace
 				RequiresEditUnlock: true,
 				ConfirmText:        modeConfirm,
 			})
+			if ws.Config.Mode == coreagents.SyncModeTwoWay && (!hasSt || len(st.Conflicts) == 0) {
+				s.HeaderActions = append(s.HeaderActions, coreui.Action{
+					ID:                 "agent_push_preview",
+					Label:              "Review changes",
+					Kind:               coreui.ActionMutate,
+					Target:             slug,
+					Payload:            map[string]string{"slug": slug},
+					Tone:               coreui.ActionTonePrimary,
+					RequiresEditUnlock: true,
+				})
+			}
 		}
 		s.HeaderActions = append(s.HeaderActions, coreui.Action{
 			ID:                 "agent_disconnect",
@@ -1833,23 +2378,132 @@ func (c *buildContext) buildAgentDetail(normPath string, ws coreagents.Workspace
 		})
 	}
 
+	// Open sync conflicts section when present.
+	if hasSt && len(st.Conflicts) > 0 {
+		cRows := make([]coreui.ListRow, 0, len(st.Conflicts))
+		for _, cf := range st.Conflicts {
+			var acts []coreui.Action
+			if c.live {
+				if cf.LocalSHA256 != "" {
+					acts = append(acts, coreui.Action{
+						ID:                 "agent_conflict_resolve",
+						Label:              "Keep Mixtape",
+						Kind:               coreui.ActionMutate,
+						Target:             slug,
+						Payload:            map[string]string{"slug": slug, "rel_path": cf.RelPath, "choice": "keep-local"},
+						RequiresEditUnlock: true,
+					})
+				}
+				acts = append(acts, coreui.Action{
+					ID:                 "agent_conflict_resolve",
+					Label:              "Keep Remote",
+					Kind:               coreui.ActionMutate,
+					Target:             slug,
+					Payload:            map[string]string{"slug": slug, "rel_path": cf.RelPath, "choice": "keep-remote"},
+					Tone:               coreui.ActionTonePrimary,
+					RequiresEditUnlock: true,
+				})
+			}
+			cRows = append(cRows, coreui.ListRow{
+				ID:         "conflict-" + cf.RelPath,
+				Title:      cf.RelPath,
+				Subtitle:   cf.Reason,
+				StatusTone: coreui.ToneWarn,
+				Badges:     []coreui.Badge{{Label: "Conflict", Tone: coreui.ToneWarn}},
+				Actions:    acts,
+			})
+		}
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "agent-conflicts",
+			Title:       "Open sync conflicts",
+			Count:       len(cRows),
+			Description: "Resolve conflicts before pushing edits back to this agent.",
+			Rows:        cRows,
+		})
+	}
+
 	switch tab {
 	case "memory":
 		rows := make([]coreui.ListRow, 0, len(ws.Memory))
 		for _, f := range ws.Memory {
-			rows = append(rows, coreui.ListRow{ID: f.RelPath, Title: f.Name, Subtitle: f.RelPath})
+			rows = append(rows, coreui.ListRow{
+				ID:       f.RelPath,
+				Title:    f.Name,
+				Subtitle: f.RelPath,
+				Meta:     formatHumanBytes(uint64(max(len(f.Body.Raw()), 0))), // #nosec G115 -- non-negative len
+				Route:    base + "?tab=files&file=" + url.QueryEscape(f.RelPath),
+			})
 		}
-		s.Sections = append(s.Sections, coreui.Section{ID: "agent-memory", Title: "Memory", Count: len(rows), Rows: rows, EmptyText: "No memory files."})
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:        "agent-memory",
+			Title:     "Memory",
+			Count:     len(rows),
+			Rows:      rows,
+			Actions:   []coreui.Action{{ID: "open-agent-mem", Label: "Open in Memory", Kind: coreui.ActionNavigate, Route: "/memory?scope=agent:" + url.QueryEscape(slug)}},
+			EmptyText: "No memory files.",
+		})
 	case "skills":
-		rows := make([]coreui.ListRow, 0, len(ws.Config.Skills))
-		for _, sk := range ws.Config.Skills {
-			rows = append(rows, coreui.ListRow{ID: string(sk), Title: string(sk)})
+		if c.live && ws.Config.Provider != coreagents.ProviderDot {
+			skOpts := make([]coreui.FieldOption, 0, len(c.cat.Skills))
+			for _, sk := range c.cat.Skills {
+				if sk.Home.Kind != catalog.SkillHomeProject {
+					skOpts = append(skOpts, coreui.FieldOption{Value: sk.Name.String(), Label: sk.Name.String()})
+				}
+			}
+			selSkills := make([]string, 0, len(ws.Config.Skills))
+			for _, sk := range ws.Config.Skills {
+				selSkills = append(selSkills, sk.String())
+			}
+			s.Sections = append(s.Sections, coreui.Section{
+				ID:    "agent-skills",
+				Title: "Mixtape skills",
+				Count: len(selSkills),
+				Form: &coreui.Form{
+					ID:                 "agent-skills-form",
+					SubmitLabel:        "Save skills",
+					RequiresEditUnlock: true,
+					Action: coreui.Action{
+						ID:                 "agent_skills",
+						Label:              "Save skills",
+						Kind:               coreui.ActionMutate,
+						Target:             slug,
+						Payload:            map[string]string{"slug": slug},
+						Tone:               coreui.ActionTonePrimary,
+						RequiresEditUnlock: true,
+					},
+					Fields: []coreui.Field{{
+						Name:    "skills",
+						Label:   "Skills synced to " + title,
+						Kind:    coreui.FieldCheckboxes,
+						Values:  selSkills,
+						Options: skOpts,
+					}},
+				},
+			})
+		} else {
+			rows := make([]coreui.ListRow, 0, len(ws.Config.Skills))
+			for _, sk := range ws.Config.Skills {
+				rows = append(rows, coreui.ListRow{ID: string(sk), Title: string(sk)})
+			}
+			s.Sections = append(s.Sections, coreui.Section{ID: "agent-skills", Title: "Skills", Count: len(rows), Rows: rows, EmptyText: "No skills attached."})
 		}
-		s.Sections = append(s.Sections, coreui.Section{ID: "agent-skills", Title: "Skills", Count: len(rows), Rows: rows, EmptyText: "No skills attached."})
+		if ws.SkillsDoc != nil {
+			s.Sections = append(s.Sections, coreui.Section{
+				ID:       "agent-skills-doc",
+				Title:    ws.SkillsDoc.RelPath,
+				Markdown: coreui.ParseMarkdown(string(ws.SkillsDoc.Body.Raw())),
+			})
+		}
 	case "routines":
 		rows := make([]coreui.ListRow, 0, len(ws.Routines))
 		for _, f := range ws.Routines {
-			rows = append(rows, coreui.ListRow{ID: f.RelPath, Title: f.Name, Subtitle: f.RelPath})
+			rows = append(rows, coreui.ListRow{
+				ID:       f.RelPath,
+				Title:    f.Name,
+				Subtitle: f.RelPath,
+				Meta:     formatHumanBytes(uint64(max(len(f.Body.Raw()), 0))), // #nosec G115 -- non-negative len
+				Route:    base + "?tab=files&file=" + url.QueryEscape(f.RelPath),
+			})
 		}
 		s.Sections = append(s.Sections, coreui.Section{ID: "agent-routines", Title: "Routines", Count: len(rows), Rows: rows, EmptyText: "No routines."})
 	case "mcp":
@@ -1858,13 +2512,107 @@ func (c *buildContext) buildAgentDetail(normPath string, ws coreagents.Workspace
 			md = string(ws.MCPServers.Body.Raw())
 		}
 		s.Sections = append(s.Sections, coreui.Section{ID: "agent-mcp", Title: "MCP servers", Markdown: coreui.ParseMarkdown(md), EmptyText: "No MCP servers recorded."})
-	default:
-		md := ""
-		if ws.Instructions != nil {
-			md = string(ws.Instructions.Body.Raw())
+	case "files":
+		selFile := c.param("file")
+		var active *coreagents.WorkspaceFile
+		for i := range allFiles {
+			if selFile != "" && allFiles[i].RelPath == selFile {
+				active = &allFiles[i]
+				break
+			}
 		}
-		s.Sections = append(s.Sections, coreui.Section{ID: "agent-instructions", Title: "Instructions", Markdown: coreui.ParseMarkdown(md), EmptyText: "No instructions file."})
+		if active == nil && len(allFiles) > 0 {
+			active = &allFiles[0]
+		}
+		if active != nil {
+			s.Sections = append(s.Sections, coreui.Section{
+				ID:          "agent-file-preview",
+				Title:       active.RelPath,
+				Description: formatHumanBytes(uint64(max(len(active.Body.Raw()), 0))), // #nosec G115 -- non-negative len
+				Markdown:    coreui.ParseMarkdown(string(active.Body.Raw())),
+			})
+		} else {
+			s.Sections = append(s.Sections, coreui.Section{
+				ID:        "agent-file-preview",
+				Title:     "Workspace backup",
+				EmptyText: "No Markdown files have been synced into this workspace yet.",
+			})
+		}
+	default:
+		// Identity tab (default): INSTRUCTIONS.md + extra identity docs (SOUL.md / IDENTITY.md).
+		added := 0
+		if ws.Instructions != nil {
+			s.Sections = append(s.Sections, coreui.Section{
+				ID:          "agent-instructions",
+				Title:       ws.Instructions.RelPath,
+				Description: string(ws.Config.Mode),
+				Markdown:    coreui.ParseMarkdown(string(ws.Instructions.Body.Raw())),
+			})
+			added++
+		}
+		for _, ef := range ws.ExtraFiles {
+			upper := strings.ToUpper(ef.Name)
+			if upper == "SOUL.MD" || upper == "IDENTITY.MD" || upper == "USER.MD" {
+				s.Sections = append(s.Sections, coreui.Section{
+					ID:          "agent-identity-" + ef.RelPath,
+					Title:       ef.RelPath,
+					Description: string(ws.Config.Mode),
+					Markdown:    coreui.ParseMarkdown(string(ef.Body.Raw())),
+				})
+				added++
+			}
+		}
+		if added == 0 {
+			s.Sections = append(s.Sections, coreui.Section{
+				ID:        "agent-instructions",
+				Title:     "Instructions & identity",
+				EmptyText: "No instruction or identity files backed up yet.",
+			})
+		}
 	}
+
+	// 2-col Aside: Workspace metadata + Backed-up files list.
+	wsFacts := []coreui.ListRow{
+		{ID: "ws-slug", Title: "Slug", Meta: slug},
+		{ID: "ws-provider", Title: "Provider", Meta: ws.Config.Provider.DisplayName()},
+		{ID: "ws-mode", Title: "Mode", Meta: string(ws.Config.Mode)},
+		{ID: "ws-files", Title: "Files", Meta: fmt.Sprintf("%d", len(allFiles))},
+	}
+	if ws.Config.Machine != "" {
+		wsFacts = append(wsFacts, coreui.ListRow{ID: "ws-machine", Title: "Machine", Meta: ws.Config.Machine})
+	}
+	if ws.Config.Endpoint != "" {
+		wsFacts = append(wsFacts, coreui.ListRow{ID: "ws-endpoint", Title: "Endpoint", Meta: ws.Config.Endpoint})
+	}
+	if ws.Config.Model != "" {
+		wsFacts = append(wsFacts, coreui.ListRow{ID: "ws-model", Title: "Model", Meta: ws.Config.Model})
+	}
+	if ws.Config.MigratedTo != "" {
+		wsFacts = append(wsFacts, coreui.ListRow{ID: "ws-migrated", Title: "Migrated to", Meta: ws.Config.MigratedTo})
+	}
+	s.Aside = append(s.Aside, coreui.Section{
+		ID:          "agent-workspace-meta",
+		Title:       "Workspace",
+		Rows:        wsFacts,
+		AdvancedCLI: fmt.Sprintf("mxtp agents sync %s", slug),
+	})
+
+	fileRows := make([]coreui.ListRow, 0, len(allFiles))
+	for _, f := range allFiles {
+		fileRows = append(fileRows, coreui.ListRow{
+			ID:    "aside-file-" + f.RelPath,
+			Title: f.RelPath,
+			Meta:  formatHumanBytes(uint64(max(len(f.Body.Raw()), 0))), // #nosec G115 -- non-negative len
+			Route: base + "?tab=files&file=" + url.QueryEscape(f.RelPath),
+		})
+	}
+	s.Aside = append(s.Aside, coreui.Section{
+		ID:        "agent-backed-up-files",
+		Title:     "Backed-up files",
+		Count:     len(fileRows),
+		Rows:      fileRows,
+		EmptyText: "No files backed up yet.",
+	})
 	return s
 }
 
@@ -1887,25 +2635,65 @@ func (c *buildContext) buildRoutinesRoute(normPath string, segs []string) (coreu
 }
 
 func (c *buildContext) buildRoutinesList(normPath string) coreui.Screen {
-	s := c.baseScreen(normPath, "list", "Routines", "")
+	s := c.baseScreen(normPath, "list", "T3 Code tasks", "")
 	s.BackRoute = "/settings"
-	s.CountLabel = countLabel(len(c.cat.Routines), "routine", "routines")
+	s.CountLabel = countLabel(len(c.cat.Routines), "task", "tasks")
+
+	t3Backup := false
+	if c.live && c.state != nil && c.state.Sources.Knowledge != "" {
+		t3Backup = hubapi.ReadRoutineSettings(c.state.Sources.Knowledge).T3Backup
+	}
+	if c.live {
+		nextVal := "true"
+		if t3Backup {
+			nextVal = "false"
+		}
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "t3-backup-settings",
+			Title:       "Automatic T3 Code task backup",
+			InfoPopover: "T3 Code tasks shows read-only git backups of scheduled tasks from T3 Code (routines/). Prompt text and schedules are synced safely; webhook tokens and signing secrets are never backed up.",
+			AdvancedCLI: "mxtp routines sync",
+			Rows: []coreui.ListRow{{
+				ID:       "t3-backup-toggle",
+				Title:    "Back up T3 tasks",
+				Subtitle: "Paired machines automatically back up T3 Code scheduled tasks to Mixtape as read-only git history.",
+				Toggle: &coreui.RowToggle{
+					Checked: t3Backup,
+					Action: coreui.Action{
+						ID:                 "routines_settings",
+						Label:              "Back up T3 tasks",
+						Kind:               coreui.ActionMutate,
+						Payload:            map[string]string{"t3_backup": nextVal, "back": "/routines"},
+						RequiresEditUnlock: true,
+					},
+				},
+			}},
+		})
+	}
+
 	var rows []coreui.ListRow
 	for _, r := range c.cat.Routines {
 		title := r.Config.EffectiveTitle()
-		if !matchesQuery(c.query, title, string(r.Config.Slug), r.Config.Project) {
+		if !matchesQuery(c.query, title, string(r.Config.Slug), r.Config.Project, r.Config.Machine) {
 			continue
 		}
 		tone := coreui.ToneNeutral
-		state := "Off"
+		state := "Paused"
 		if r.Config.Enabled {
 			tone = coreui.ToneLive
-			state = "Active"
+			state = "Enabled"
+		}
+		var subParts []string
+		if r.Config.Machine != "" {
+			subParts = append(subParts, r.Config.Machine)
+		}
+		if r.Config.Project != "" {
+			subParts = append(subParts, r.Config.Project)
 		}
 		rows = append(rows, coreui.ListRow{
 			ID:         string(r.Config.Slug),
 			Title:      title,
-			Subtitle:   r.Config.Project,
+			Subtitle:   strings.Join(subParts, " · "),
 			StatusTone: tone,
 			Badges:     []coreui.Badge{{Label: state, Tone: tone}, {Label: r.Config.Source.DisplayName(), Tone: coreui.ToneNeutral}},
 			Route:      "/routines/" + url.PathEscape(string(r.Config.Slug)),
@@ -1913,13 +2701,14 @@ func (c *buildContext) buildRoutinesList(normPath string) coreui.Screen {
 	}
 	var emptyActions []coreui.Action
 	if len(rows) == 0 {
-		if c.hubURL != "" {
+		if c.live && !t3Backup {
 			emptyActions = []coreui.Action{{
-				ID:     "configure-routines",
-				Label:  "Configure backups",
-				Kind:   coreui.ActionOpenExternal,
-				Target: c.hubURL + "/routines#t3-backup-settings",
-				Tone:   coreui.ActionTonePrimary,
+				ID:                 "routines_settings",
+				Label:              "Turn on task backup",
+				Kind:               coreui.ActionMutate,
+				Payload:            map[string]string{"t3_backup": "true", "back": "/routines"},
+				Tone:               coreui.ActionTonePrimary,
+				RequiresEditUnlock: true,
 			}}
 		} else {
 			emptyActions = []coreui.Action{{
@@ -1937,19 +2726,32 @@ func (c *buildContext) buildRoutinesList(normPath string) coreui.Screen {
 	}
 	s.Sections = append(s.Sections, coreui.Section{
 		ID:        "routines-list",
-		Title:     "Routines",
+		Title:     "Backed-up tasks",
 		Count:     secCount,
 		Rows:      rows,
 		Actions:   emptyActions,
-		EmptyText: "No routines backed up.",
+		EmptyText: "No T3 Code tasks backed up yet.",
 	})
 	return s
 }
 
 func (c *buildContext) buildRoutineDetail(normPath string, r coreroutines.RoutineView) coreui.Screen {
+	slug := string(r.Config.Slug)
 	s := c.baseScreen(normPath, "detail", r.Config.EffectiveTitle(), "")
 	s.IsDetailTitle = true
 	s.BackRoute = "/routines"
+	if c.live {
+		s.HeaderActions = []coreui.Action{{
+			ID:                 "routine_remove",
+			Label:              "Remove backup",
+			Kind:               coreui.ActionMutate,
+			Target:             slug,
+			Payload:            map[string]string{"slug": slug},
+			Tone:               coreui.ActionToneDanger,
+			RequiresEditUnlock: true,
+			ConfirmText:        fmt.Sprintf("Remove %s backup from Mixtape? Git history is preserved.", slug),
+		}}
+	}
 	prompt := ""
 	if r.Prompt != nil {
 		prompt = r.Prompt.Body.Raw()
@@ -1960,6 +2762,33 @@ func (c *buildContext) buildRoutineDetail(normPath string, r coreroutines.Routin
 		Description: r.Config.Source.DisplayName(),
 		Markdown:    coreui.ParseMarkdown(prompt),
 		EmptyText:   "No prompt recorded.",
+	})
+	if r.GateScript != nil && strings.TrimSpace(r.GateScript.Body.Raw()) != "" {
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:       "routine-gate",
+			Title:    "gate.sh",
+			Markdown: coreui.ParseMarkdown("```sh\n" + r.GateScript.Body.Raw() + "\n```"),
+		})
+	}
+	stateLbl := "Paused"
+	if r.Config.Enabled {
+		stateLbl = "Enabled"
+	}
+	metaRows := []coreui.ListRow{
+		{ID: "rt-slug", Title: "Slug", Meta: slug},
+		{ID: "rt-source", Title: "Source", Meta: r.Config.Source.DisplayName()},
+		{ID: "rt-state", Title: "State", Meta: stateLbl},
+	}
+	if r.Config.Machine != "" {
+		metaRows = append(metaRows, coreui.ListRow{ID: "rt-machine", Title: "Machine", Meta: r.Config.Machine})
+	}
+	if r.Config.Project != "" {
+		metaRows = append(metaRows, coreui.ListRow{ID: "rt-project", Title: "Project", Meta: r.Config.Project})
+	}
+	s.Aside = append(s.Aside, coreui.Section{
+		ID:    "routine-meta",
+		Title: "Task details",
+		Rows:  metaRows,
 	})
 	return s
 }
@@ -2001,7 +2830,14 @@ func (c *buildContext) artifactExternalURL(slug string) string {
 func (c *buildContext) buildArtifactsList(normPath string) coreui.Screen {
 	list := c.listArtifacts()
 	s := c.baseScreen(normPath, "list", "Artifacts", "")
-	s.CountLabel = countLabel(len(list), "artifact", "artifacts")
+	quotaSuffix := ""
+	if c.live && c.state != nil && c.state.Artifacts != nil {
+		usage := formatHumanBytes(c.state.Artifacts.UsageBytes())
+		quota := formatHumanBytes(c.state.Artifacts.QuotaBytes())
+		quotaSuffix = fmt.Sprintf(" · %s of %s", usage, quota)
+	}
+	s.CountLabel = countLabel(len(list), "artifact", "artifacts") + quotaSuffix
+
 	if !c.artifactsOn {
 		var bannerActions []coreui.Action
 		if c.live {
@@ -2030,8 +2866,58 @@ func (c *buildContext) buildArtifactsList(normPath string) coreui.Screen {
 			Actions: bannerActions,
 		})
 	}
+
+	visFilter := strings.ToLower(c.param("vis"))
+	if visFilter == "" {
+		visFilter = "all"
+	}
+	nowU64 := uint64(max(c.nowUnix, 0))
+	liveShareCount := func(slug artifacts.SiteSlug) int {
+		if !c.live || c.state == nil || c.state.Artifacts == nil {
+			return 0
+		}
+		shares, err := c.state.Artifacts.Shares(slug)
+		if err != nil {
+			return 0
+		}
+		n := 0
+		for _, sh := range shares {
+			if sh.Live(nowU64) {
+				n++
+			}
+		}
+		return n
+	}
+
+	pubCnt, sharedCnt, privCnt := 0, 0, 0
 	var rows []coreui.ListRow
 	for _, a := range list {
+		vis := a.Visibility.Effective()
+		shares := liveShareCount(a.Slug)
+		switch vis {
+		case artifacts.VisibilityPublic:
+			pubCnt++
+		case artifacts.VisibilityPrivate:
+			if shares > 0 {
+				sharedCnt++
+			} else {
+				privCnt++
+			}
+		}
+		switch visFilter {
+		case "public":
+			if vis != artifacts.VisibilityPublic {
+				continue
+			}
+		case "shared":
+			if shares == 0 {
+				continue
+			}
+		case "private":
+			if vis != artifacts.VisibilityPrivate || shares > 0 {
+				continue
+			}
+		}
 		title := a.Title
 		if title == "" {
 			title = string(a.Slug)
@@ -2039,11 +2925,19 @@ func (c *buildContext) buildArtifactsList(normPath string) coreui.Screen {
 		if !matchesQuery(c.query, title, string(a.Slug), a.Description) {
 			continue
 		}
+		visBadge := string(vis)
+		if shares > 0 {
+			visBadge = fmt.Sprintf("%s · %s", visBadge, countLabel(shares, "link", "links"))
+		}
+		liveVer := fmt.Sprintf("v%d", a.Latest)
+		if a.Live != nil {
+			liveVer = fmt.Sprintf("v%d", *a.Live)
+		}
 		rows = append(rows, coreui.ListRow{
 			ID:       string(a.Slug),
 			Title:    title,
-			Subtitle: a.Description,
-			Badges:   []coreui.Badge{{Label: string(a.Visibility.Effective()), Tone: coreui.ToneNeutral}},
+			Subtitle: fmt.Sprintf("%s · %s · updated %s", a.Slug, liveVer, formatDay(a.UpdatedAt)),
+			Badges:   []coreui.Badge{{Label: visBadge, Tone: coreui.ToneNeutral}},
 			Route:    "/artifacts/" + url.PathEscape(string(a.Slug)),
 			Actions: []coreui.Action{{
 				ID:     "open-artifact",
@@ -2053,6 +2947,14 @@ func (c *buildContext) buildArtifactsList(normPath string) coreui.Screen {
 			}},
 		})
 	}
+
+	s.Tabs = []coreui.Tab{
+		{ID: "all", Label: "All", Route: "/artifacts?vis=all", Count: len(list), Active: visFilter == "all"},
+		{ID: "public", Label: "Public", Route: "/artifacts?vis=public", Count: pubCnt, Active: visFilter == "public"},
+		{ID: "shared", Label: "Shared", Route: "/artifacts?vis=shared", Count: sharedCnt, Active: visFilter == "shared"},
+		{ID: "private", Label: "Private", Route: "/artifacts?vis=private", Count: privCnt, Active: visFilter == "private"},
+	}
+
 	var emptyActions []coreui.Action
 	if len(rows) == 0 {
 		if c.artifactsOn {
@@ -2083,47 +2985,379 @@ func (c *buildContext) buildArtifactsList(normPath string) coreui.Screen {
 		}
 	}
 	secCount := 0
-	if c.query != "" {
+	if c.query != "" || visFilter != "all" {
 		secCount = len(rows)
 	}
 	s.Sections = append(s.Sections, coreui.Section{
-		ID:        "artifacts-list",
-		Title:     "Artifacts",
-		Count:     secCount,
-		Rows:      rows,
-		Actions:   emptyActions,
-		EmptyText: "No artifacts published yet.",
+		ID:          "artifacts-list",
+		Title:       "Artifacts",
+		Count:       secCount,
+		AdvancedCLI: "mxtp artifacts import ./report.html --slug my-report",
+		Rows:        rows,
+		Actions:     emptyActions,
+		EmptyText:   "No artifacts published yet.",
 	})
+
+	// Recently deleted artifacts with Restore action.
+	if c.live && c.state != nil && c.state.Artifacts != nil {
+		if allIncDel, err := c.state.Artifacts.List(true); err == nil {
+			var delRows []coreui.ListRow
+			for _, a := range allIncDel {
+				if a.DeletedAt == nil {
+					continue
+				}
+				title := a.Title
+				if title == "" {
+					title = string(a.Slug)
+				}
+				var acts []coreui.Action
+				if c.live {
+					acts = append(acts, coreui.Action{
+						ID:                 "artifact_restore",
+						Label:              "Restore",
+						Kind:               coreui.ActionMutate,
+						Target:             string(a.Slug),
+						Payload:            map[string]string{"slug": string(a.Slug)},
+						RequiresEditUnlock: true,
+					})
+				}
+				delRows = append(delRows, coreui.ListRow{
+					ID:       "deleted-" + string(a.Slug),
+					Title:    title,
+					Subtitle: fmt.Sprintf("%s · deleted %s", a.Slug, formatDay(*a.DeletedAt)),
+					Actions:  acts,
+					Muted:    true,
+				})
+			}
+			if len(delRows) > 0 {
+				s.Sections = append(s.Sections, coreui.Section{
+					ID:          "artifacts-deleted",
+					Title:       "Recently deleted",
+					Count:       len(delRows),
+					Description: "Kept for 30 days, then removed for good.",
+					Rows:        delRows,
+					Collapsible: true,
+					Collapsed:   true,
+				})
+			}
+		}
+	}
 	return s
 }
 
 func (c *buildContext) buildArtifactDetail(normPath string, a artifacts.Artifact) coreui.Screen {
+	slug := string(a.Slug)
 	title := a.Title
 	if title == "" {
-		title = string(a.Slug)
+		title = slug
 	}
 	s := c.baseScreen(normPath, "detail", title, "")
 	s.IsDetailTitle = true
 	s.BackRoute = "/artifacts"
-	s.HeaderActions = []coreui.Action{{
-		ID:     "open-artifact",
-		Label:  "Open in browser",
-		Kind:   coreui.ActionOpenExternal,
-		Target: c.artifactExternalURL(string(a.Slug)),
-		Tone:   coreui.ActionTonePrimary,
-	}}
-	meta := fmt.Sprintf("**Slug:** `%s`\n\n**Visibility:** `%s`\n\n**Latest version:** `v%d`", a.Slug, a.Visibility.Effective(), a.Latest)
-	s.Sections = append(s.Sections, coreui.Section{
-		ID:          "artifact-summary",
-		Title:       title,
-		Description: a.Description,
-		Markdown:    coreui.ParseMarkdown(meta),
-	})
+
+	extURL := c.artifactExternalURL(slug)
+	s.HeaderActions = []coreui.Action{
+		{
+			ID:     "open-artifact",
+			Label:  "Open in browser",
+			Kind:   coreui.ActionOpenExternal,
+			Target: extURL,
+			Tone:   coreui.ActionTonePrimary,
+		},
+		{
+			ID:      "copy-artifact-link",
+			Label:   "Copy link",
+			Kind:    coreui.ActionLocalCmd,
+			Payload: map[string]string{"copy": extURL},
+		},
+	}
+	if c.live {
+		s.HeaderActions = append(s.HeaderActions, coreui.Action{
+			ID:                 "artifact_delete",
+			Label:              "Delete",
+			Kind:               coreui.ActionMutate,
+			Target:             slug,
+			Payload:            map[string]string{"slug": slug},
+			Tone:               coreui.ActionToneDanger,
+			RequiresEditUnlock: true,
+			ConfirmText:        fmt.Sprintf("Move %s to Recently deleted?", title),
+		})
+	}
+
+	tab := strings.ToLower(strings.TrimSpace(c.tab))
+	if tab != "versions" && tab != "files" && tab != "comments" && tab != "sharing" {
+		tab = "preview"
+	}
+	base := "/artifacts/" + url.PathEscape(slug)
+	var comments []artifacts.Comment
+	var shares []artifacts.ShareLink
 	if c.live && c.state != nil && c.state.Artifacts != nil {
-		if shares, err := c.state.Artifacts.Shares(a.Slug); err == nil && len(shares) > 0 {
-			rows := make([]coreui.ListRow, 0, len(shares))
+		if cl, err := c.state.Artifacts.Comments(a.Slug); err == nil {
+			comments = cl
+		}
+		if sh, err := c.state.Artifacts.Shares(a.Slug); err == nil {
+			shares = sh
+		}
+	}
+	s.Tabs = []coreui.Tab{
+		{ID: "preview", Label: "Preview", Route: base + "?tab=preview", Active: tab == "preview"},
+		{ID: "versions", Label: "Versions", Route: base + "?tab=versions", Count: int(a.Latest), Active: tab == "versions"},
+		{ID: "files", Label: "Files", Route: base + "?tab=files", Active: tab == "files"},
+		{ID: "comments", Label: "Comments", Route: base + "?tab=comments", Count: len(comments), Active: tab == "comments"},
+		{ID: "sharing", Label: "Sharing", Route: base + "?tab=sharing", Count: len(shares), Active: tab == "sharing"},
+	}
+
+	shownVer := artifacts.VersionNo(a.Latest)
+	if a.Live != nil {
+		shownVer = *a.Live
+	}
+	if rawV := c.param("v"); rawV != "" {
+		if n, err := strconv.ParseUint(rawV, 10, 32); err == nil && n >= 1 && n <= uint64(a.Latest) {
+			shownVer = artifacts.VersionNo(n)
+		}
+	}
+
+	switch tab {
+	case "versions":
+		var vRows []coreui.ListRow
+		for v := int(a.Latest); v >= 1; v-- {
+			vn := artifacts.VersionNo(v) // #nosec G115 -- bounded by a.Latest
+			isLive := a.Live != nil && *a.Live == vn
+			isPreview := a.Preview != nil && *a.Preview == vn
+			var badges []coreui.Badge
+			if isLive {
+				badges = append(badges, coreui.Badge{Label: "Live", Tone: coreui.ToneLive})
+			}
+			if isPreview {
+				badges = append(badges, coreui.Badge{Label: "Preview", Tone: coreui.ToneAccent})
+			}
+			sub := fmt.Sprintf("v%d", vn)
+			if c.live && c.state != nil && c.state.Artifacts != nil {
+				if man, mErr := c.state.Artifacts.Manifest(a.Slug, vn); mErr == nil && man != nil {
+					parts := []string{}
+					if man.Message != "" {
+						parts = append(parts, man.Message)
+					}
+					parts = append(parts, formatDay(man.At), countLabel(len(man.Files), "file", "files"), formatHumanBytes(man.TotalBytes))
+					sub = strings.Join(parts, " · ")
+				}
+			}
+			var acts []coreui.Action
+			if c.live && !isLive {
+				lbl := "Promote"
+				if a.Live != nil && vn < *a.Live {
+					lbl = "Roll back"
+				}
+				acts = append(acts, coreui.Action{
+					ID:                 "artifact_promote",
+					Label:              lbl,
+					Kind:               coreui.ActionMutate,
+					Target:             slug,
+					Payload:            map[string]string{"slug": slug, "version": fmt.Sprintf("%d", vn)},
+					RequiresEditUnlock: true,
+				})
+			}
+			vRows = append(vRows, coreui.ListRow{
+				ID:       fmt.Sprintf("v%d", vn),
+				Title:    fmt.Sprintf("v%d", vn),
+				Subtitle: sub,
+				Badges:   badges,
+				Route:    fmt.Sprintf("%s?tab=preview&v=%d", base, vn),
+				Actions:  acts,
+			})
+		}
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:        "artifact-versions",
+			Title:     "Versions",
+			Count:     len(vRows),
+			Rows:      vRows,
+			EmptyText: "No versions yet.",
+		})
+	case "files":
+		var fRows []coreui.ListRow
+		if c.live && c.state != nil && c.state.Artifacts != nil {
+			if man, mErr := c.state.Artifacts.Manifest(a.Slug, shownVer); mErr == nil && man != nil {
+				paths := make([]string, 0, len(man.Files))
+				for fp := range man.Files {
+					paths = append(paths, string(fp))
+				}
+				sort.Strings(paths)
+				for _, fp := range paths {
+					fe := man.Files[artifacts.FilePath(fp)]
+					fRows = append(fRows, coreui.ListRow{
+						ID:       "file-" + fp,
+						Title:    fp,
+						Subtitle: fmt.Sprintf("%s · %s", fe.MIME, formatHumanBytes(fe.Size)),
+						Actions: []coreui.Action{{
+							ID:     "open-file",
+							Label:  "Open",
+							Kind:   coreui.ActionOpenExternal,
+							Target: extURL + fp,
+						}},
+					})
+				}
+			}
+		}
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:        "artifact-files",
+			Title:     fmt.Sprintf("Files in v%d", shownVer),
+			Count:     len(fRows),
+			Rows:      fRows,
+			EmptyText: "No files in this version.",
+		})
+	case "comments":
+		cRows := make([]coreui.ListRow, 0, len(comments))
+		for _, cm := range comments {
+			sub := fmt.Sprintf("v%d · %s", cm.Version, formatDay(cm.At))
+			if cm.Path != nil && *cm.Path != "" {
+				sub = fmt.Sprintf("v%d · %s · %s", cm.Version, *cm.Path, formatDay(cm.At))
+			}
+			var badges []coreui.Badge
+			if cm.Resolved {
+				badges = append(badges, coreui.Badge{Label: "Resolved", Tone: coreui.ToneLive})
+			}
+			var acts []coreui.Action
+			if c.live {
+				lbl := "Resolve"
+				nextRes := "true"
+				if cm.Resolved {
+					lbl = "Reopen"
+					nextRes = "false"
+				}
+				acts = append(acts, coreui.Action{
+					ID:                 "artifact_comment_resolve",
+					Label:              lbl,
+					Kind:               coreui.ActionMutate,
+					Target:             slug + "/" + cm.ID,
+					Payload:            map[string]string{"slug": slug, "id": cm.ID, "resolved": nextRes},
+					RequiresEditUnlock: true,
+				})
+			}
+			cRows = append(cRows, coreui.ListRow{
+				ID:       "comment-" + cm.ID,
+				Title:    cm.Body,
+				Subtitle: sub,
+				Badges:   badges,
+				Actions:  acts,
+				Muted:    cm.Resolved,
+			})
+		}
+		var commentForm *coreui.Form
+		if c.live {
+			commentForm = &coreui.Form{
+				ID:                 "artifact-comment-form",
+				Title:              "Add comment",
+				SubmitLabel:        "Add comment",
+				RequiresEditUnlock: true,
+				Action: coreui.Action{
+					ID:                 "artifact_comment",
+					Label:              "Add comment",
+					Kind:               coreui.ActionMutate,
+					Target:             slug,
+					Payload:            map[string]string{"slug": slug, "version": fmt.Sprintf("%d", shownVer)},
+					Tone:               coreui.ActionToneDefault,
+					RequiresEditUnlock: true,
+				},
+				Fields: []coreui.Field{
+					{Name: "path", Label: "File (optional)", Kind: coreui.FieldText, Placeholder: "index.html"},
+					{Name: "body", Label: "Comment", Kind: coreui.FieldTextarea, Required: true},
+				},
+			}
+		}
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:        "artifact-comments",
+			Title:     "Comments",
+			Count:     len(cRows),
+			Rows:      cRows,
+			Form:      commentForm,
+			EmptyText: "No comments yet.",
+		})
+	case "sharing":
+		vis := a.Visibility.Effective()
+		var visForm *coreui.Form
+		if c.live {
+			visForm = &coreui.Form{
+				ID:                 "artifact-visibility-form",
+				SubmitLabel:        "Save visibility",
+				RequiresEditUnlock: true,
+				Action: coreui.Action{
+					ID:                 "artifact_visibility",
+					Label:              "Save visibility",
+					Kind:               coreui.ActionMutate,
+					Target:             slug,
+					Payload:            map[string]string{"slug": slug},
+					Tone:               coreui.ActionToneDefault,
+					RequiresEditUnlock: true,
+				},
+				Fields: []coreui.Field{{
+					Name:  "visibility",
+					Label: "Visibility",
+					Kind:  coreui.FieldSegmented,
+					Value: string(vis),
+					Options: []coreui.FieldOption{
+						{Value: string(artifacts.VisibilityPrivate), Label: "Private"},
+						{Value: string(artifacts.VisibilityPublic), Label: "Public"},
+					},
+				}},
+			}
+		}
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "artifact-sharing",
+			Title:       "Who can see it",
+			Description: string(vis),
+			Form:        visForm,
+		})
+		nowU64 := uint64(max(c.nowUnix, 0))
+		shRows := make([]coreui.ListRow, 0, len(shares))
+		for _, sh := range shares {
+			isLive := sh.Live(nowU64)
+			stateLbl := "Active"
+			tone := coreui.ToneLive
+			if !isLive {
+				stateLbl = "Revoked/Expired"
+				tone = coreui.ToneNeutral
+			}
+			var acts []coreui.Action
+			if c.live && isLive {
+				acts = append(acts, coreui.Action{
+					ID:                 "artifact_share_revoke",
+					Label:              "Revoke",
+					Kind:               coreui.ActionMutate,
+					Target:             slug + "/" + sh.ID,
+					Payload:            map[string]string{"slug": slug, "id": sh.ID},
+					Tone:               coreui.ActionToneDanger,
+					RequiresEditUnlock: true,
+				})
+			}
+			shRows = append(shRows, coreui.ListRow{
+				ID:         sh.ID,
+				Title:      sh.Label,
+				Subtitle:   fmt.Sprintf("%s · created %s", stateLbl, formatDay(sh.CreatedAt)),
+				StatusTone: tone,
+				Badges:     []coreui.Badge{{Label: stateLbl, Tone: tone}},
+				Actions:    acts,
+				Muted:      !isLive,
+			})
+		}
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:        "artifact-shares",
+			Title:     "Share links",
+			Count:     len(shRows),
+			Rows:      shRows,
+			EmptyText: "No share links yet.",
+		})
+	default:
+		meta := fmt.Sprintf("**Slug:** `%s`\n\n**Visibility:** `%s`\n\n**Showing version:** `v%d` (latest `v%d`)", a.Slug, a.Visibility.Effective(), shownVer, a.Latest)
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "artifact-summary",
+			Title:       title,
+			Description: a.Description,
+			Markdown:    coreui.ParseMarkdown(meta),
+		})
+		if len(shares) > 0 {
+			shRows := make([]coreui.ListRow, 0, len(shares))
 			for _, sh := range shares {
-				rows = append(rows, coreui.ListRow{
+				shRows = append(shRows, coreui.ListRow{
 					ID:       sh.ID,
 					Title:    sh.Label,
 					Subtitle: formatDay(sh.CreatedAt),
@@ -2132,8 +3366,8 @@ func (c *buildContext) buildArtifactDetail(normPath string, a artifacts.Artifact
 			s.Sections = append(s.Sections, coreui.Section{
 				ID:    "artifact-shares",
 				Title: "Share links",
-				Count: len(rows),
-				Rows:  rows,
+				Count: len(shRows),
+				Rows:  shRows,
 			})
 		}
 	}
@@ -2145,8 +3379,9 @@ func (c *buildContext) buildArtifactDetail(normPath string, a artifacts.Artifact
 func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 	s := c.baseScreen(normPath, "settings", "Settings", "")
 
-	// 1. Background sync section.
+	// 1. Sync & updates section.
 	syncActions := []coreui.Action{}
+	var syncRows []coreui.ListRow
 	if c.live {
 		if c.auth.SyncState == coreui.SyncPaused {
 			syncActions = append(syncActions, coreui.Action{
@@ -2164,11 +3399,40 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 				RequiresEditUnlock: true,
 			})
 		}
+		syncActions = append(syncActions, coreui.Action{
+			ID:                 "send_update",
+			Label:              "Send update",
+			Kind:               coreui.ActionMutate,
+			RequiresEditUnlock: true,
+		})
+		autoAll := c.cat.Placements.Updates.AutoUpdateAll
+		nextAuto := "on"
+		if autoAll {
+			nextAuto = "off"
+		}
+		syncRows = append(syncRows, coreui.ListRow{
+			ID:       "auto-update-all",
+			Title:    "Auto-update tracked skills",
+			Subtitle: "Checks GitHub every 6 hours and commits clean, unedited, unflagged updates.",
+			Toggle: &coreui.RowToggle{
+				Checked: autoAll,
+				Action: coreui.Action{
+					ID:                 "skills_updates_auto",
+					Label:              "Auto-update tracked skills",
+					Kind:               coreui.ActionMutate,
+					Target:             "all",
+					Payload:            map[string]string{"scope": "all", "mode": nextAuto, "back": "/settings"},
+					RequiresEditUnlock: true,
+				},
+			},
+		})
 	}
 	s.Sections = append(s.Sections, coreui.Section{
 		ID:          "sync",
-		Title:       "Background sync",
+		Title:       "Sync & updates",
 		Description: c.auth.SyncLabel,
+		InfoPopover: "Every change you save syncs to your machines in the background once background sync is on. Auto-update checks GitHub every 6 hours and holds edited, flagged, or script updates in To review.",
+		Rows:        syncRows,
 		Actions:     syncActions,
 	})
 
@@ -2177,7 +3441,7 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 	if c.auth.EditUnlocked {
 		unlockActions = append(unlockActions, coreui.Action{
 			ID:    "lock_edit",
-			Label: "Lock edits now",
+			Label: "Lock now",
 			Kind:  coreui.ActionLockEdit,
 		})
 	} else {
@@ -2193,18 +3457,18 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 	if c.live {
 		windowForm = &coreui.Form{
 			ID:                 "passkey-window",
-			SubmitLabel:        "Save window",
+			SubmitLabel:        "Save",
 			RequiresEditUnlock: true,
 			Action: coreui.Action{
 				ID:                 "passkey_window_save",
-				Label:              "Save window",
+				Label:              "Save",
 				Kind:               coreui.ActionMutate,
 				Tone:               coreui.ActionToneDefault,
 				RequiresEditUnlock: true,
 			},
 			Fields: []coreui.Field{{
 				Name:    "seconds",
-				Label:   "Passkey verification window",
+				Label:   "Sensitive-action verification window",
 				Kind:    coreui.FieldSelect,
 				Value:   ttlVal,
 				Options: verifyTTLOptions(),
@@ -2212,27 +3476,330 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 		}
 	}
 	s.Sections = append(s.Sections, coreui.Section{
-		ID:      "passkey-window",
-		Title:   "Edit unlock",
-		Actions: unlockActions,
-		Form:    windowForm,
+		ID:          "passkey-window",
+		Title:       "Sensitive-action verification",
+		InfoPopover: "How long one passkey tap covers sensitive actions such as adding or removing passkeys, creating CLI tokens, changing MCP secrets, or enabling cookie sync. Shortening takes effect right away; lengthening asks for your passkey.",
+		Actions:     unlockActions,
+		Form:        windowForm,
 	})
 
 	if !c.live || c.state == nil || c.state.Writer == nil {
 		return s
 	}
 
-	// 3. Dreaming 3-way scopes.
+	wr := c.state.Writer
+
+	// 3. Updates & recent release history (PageLimit: 5).
+	updateActions := []coreui.Action{
+		{
+			ID:                 "check_updates",
+			Label:              "Check for updates",
+			Kind:               coreui.ActionMutate,
+			RequiresEditUnlock: true,
+		},
+		{
+			ID:                 "send_update",
+			Label:              "Send update",
+			Kind:               coreui.ActionMutate,
+			RequiresEditUnlock: true,
+		},
+	}
+	if c.auth.UpdateAvailable {
+		updateActions = append(updateActions, coreui.Action{
+			ID:                 "apply_updates",
+			Label:              "Update to " + c.auth.UpdateVersion,
+			Kind:               coreui.ActionMutate,
+			Tone:               coreui.ActionTonePrimary,
+			RequiresEditUnlock: true,
+		})
+	}
+	var updRows []coreui.ListRow
+	if wr.Releases != nil {
+		keyNames := map[string]string{}
+		if wr.Signer != nil {
+			for _, okKey := range wr.Signer.OwnerKeys() {
+				keyNames[okKey.CredentialID] = okKey.Name
+			}
+		}
+		nums := wr.Releases.Numbers()
+		for i := len(nums) - 1; i >= 0 && len(updRows) < 20; i-- {
+			num := nums[i]
+			dateStr := "unknown"
+			passkeyName := "passkey"
+			autoSynced := false
+			if rel, okRel := wr.Releases.Get(num); okRel {
+				if m, okM := hubapi.DecodeManifest(rel); okM {
+					dateStr = formatDay(m.Created)
+				}
+				if rel.Signature != nil {
+					if name, okN := keyNames[rel.Signature.CredentialID]; okN && name != "" {
+						passkeyName = name
+					}
+				} else if rel.Delegated != nil {
+					autoSynced = true
+					if name, okN := keyNames[rel.Delegated.Delegation.Signature.CredentialID]; okN && name != "" {
+						passkeyName = name
+					} else {
+						passkeyName = "background sync"
+					}
+				}
+			}
+			sub := fmt.Sprintf("%s · %s", dateStr, passkeyName)
+			if autoSynced {
+				sub += " · Auto-synced"
+			}
+			updRows = append(updRows, coreui.ListRow{
+				ID:       fmt.Sprintf("update-%d", num),
+				Title:    fmt.Sprintf("Update %d", num),
+				Subtitle: sub,
+			})
+		}
+	}
+	hubVerDesc := "Mixtape Hub"
+	if c.hubVersion != "" {
+		hubVerDesc = "Mixtape Hub v" + strings.TrimPrefix(c.hubVersion, "v")
+	}
+	s.Sections = append(s.Sections, coreui.Section{
+		ID:          "updates",
+		Title:       "Updates",
+		Count:       len(updRows),
+		Description: hubVerDesc,
+		AdvancedCLI: "curl -fsSL https://mxtp.dev/install.sh | sh",
+		Rows:        updRows,
+		PageLimit:   5,
+		Actions:     updateActions,
+	})
+
+	// 4. Passkeys list (Add / Remove / Sign out everywhere).
+	if wr.Signer != nil {
+		keys := wr.Signer.Keys()
+		kRows := make([]coreui.ListRow, 0, len(keys))
+		for _, k := range keys {
+			addedBy := ""
+			if k.AddedBy != nil {
+				addedBy = *k.AddedBy
+			}
+			lastUsed := "never"
+			if k.LastUsed != nil {
+				lastUsed = formatDay(*k.LastUsed)
+			}
+			sub := fmt.Sprintf("added %s · last used %s", formatDay(k.Added), lastUsed)
+			if addedBy != "" {
+				sub = fmt.Sprintf("added %s (%s) · last used %s", formatDay(k.Added), addedBy, lastUsed)
+			}
+			var kActs []coreui.Action
+			if len(keys) > 1 {
+				kActs = append(kActs, coreui.Action{
+					ID:                 "passkey_remove",
+					Label:              "Remove",
+					Kind:               coreui.ActionMutate,
+					Target:             k.ID,
+					Payload:            map[string]string{"id": k.ID},
+					Tone:               coreui.ActionToneDanger,
+					RequiresEditUnlock: true,
+					ConfirmText:        fmt.Sprintf("Remove passkey %q? Sessions using it will end.", k.Name),
+				})
+			}
+			kRows = append(kRows, coreui.ListRow{
+				ID:       k.ID,
+				Title:    k.Name,
+				Subtitle: sub,
+				Meta:     formatDay(k.Added),
+				Actions:  kActs,
+			})
+		}
+		var passkeyActions []coreui.Action
+		if c.hubURL != "" {
+			passkeyActions = append(passkeyActions, coreui.Action{
+				ID:     "add-passkey",
+				Label:  "Add passkey",
+				Kind:   coreui.ActionOpenExternal,
+				Target: c.hubURL + "/settings#passkeys",
+			})
+		}
+		passkeyActions = append(passkeyActions, coreui.Action{
+			ID:                 "signout_everywhere",
+			Label:              "Sign out all",
+			Kind:               coreui.ActionMutate,
+			Tone:               coreui.ActionToneDanger,
+			RequiresEditUnlock: true,
+			ConfirmText:        "End every passkey session, including this one?",
+		})
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "passkeys",
+			Title:       "Passkeys",
+			Count:       len(kRows),
+			InfoPopover: "Add a backup passkey on your phone, laptop, or security key so losing one device won't lock you out. Sign out all ends every passkey session.",
+			Rows:        kRows,
+			PageLimit:   10,
+			Actions:     passkeyActions,
+			EmptyText:   "No passkeys enrolled.",
+		})
+	}
+
+	// 5. CLI tokens (names only, NEVER secrets; create + revoke).
+	if wr.Tokens != nil {
+		tokens, tokErr := wr.Tokens.List()
+		if tokErr != nil {
+			tokens = nil
+		}
+		sort.Slice(tokens, func(i, j int) bool { return tokens[i].Name < tokens[j].Name })
+		tRows := make([]coreui.ListRow, 0, len(tokens))
+		for _, tok := range tokens {
+			lastUsed := "never"
+			if tok.LastUsed != nil {
+				lastUsed = formatDay(*tok.LastUsed)
+			}
+			tRows = append(tRows, coreui.ListRow{
+				ID:       tok.ID,
+				Title:    tok.Name,
+				Subtitle: fmt.Sprintf("created %s · last used %s", formatDay(tok.Created), lastUsed),
+				Meta:     formatDay(tok.Created),
+				Actions: []coreui.Action{{
+					ID:                 "cli_token_revoke",
+					Label:              "Revoke",
+					Kind:               coreui.ActionMutate,
+					Target:             tok.ID,
+					Payload:            map[string]string{"id": tok.ID},
+					Tone:               coreui.ActionToneDanger,
+					RequiresEditUnlock: true,
+					ConfirmText:        fmt.Sprintf("Revoke %s? Terminals using it stop working immediately.", tok.Name),
+				}},
+			})
+		}
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "cli-tokens",
+			Title:       "CLI tokens",
+			Count:       len(tRows),
+			InfoPopover: "Lets another computer add and remove machines from its terminal. The token is shown once; revoke it here when that computer no longer needs it.",
+			Rows:        tRows,
+			PageLimit:   10,
+			EmptyText:   "No CLI tokens.",
+			Form: &coreui.Form{
+				ID:                 "cli-token-create",
+				Title:              "Create a CLI token",
+				SubmitLabel:        "Create token",
+				RequiresEditUnlock: true,
+				Action: coreui.Action{
+					ID:                 "cli_token_create",
+					Label:              "Create token",
+					Kind:               coreui.ActionMutate,
+					Tone:               coreui.ActionToneDefault,
+					RequiresEditUnlock: true,
+				},
+				Fields: []coreui.Field{
+					{Name: "name", Label: "Token name", Kind: coreui.FieldText, Placeholder: "Name this workstation", Required: true},
+				},
+			},
+		})
+	}
+
+	// 6. Connected apps (Remote MCP).
+	if wr.OAuth != nil {
+		origin := strings.TrimRight(c.hubURL, "/")
+		remoteMCPURL := origin + "/mcp"
+		oauthPRURL := origin + "/.well-known/oauth-protected-resource/mcp"
+		oauthASURL := origin + "/.well-known/oauth-authorization-server"
+		apps := wr.OAuth.ListConnectedApps()
+		appRows := []coreui.ListRow{{
+			ID:       "remote-mcp-url",
+			Title:    "Remote MCP URL",
+			Subtitle: remoteMCPURL,
+			Actions: []coreui.Action{{
+				ID:      "copy-remote-mcp-url",
+				Label:   "Copy URL",
+				Kind:    coreui.ActionLocalCmd,
+				Payload: map[string]string{"copy": remoteMCPURL},
+			}},
+			Details: &coreui.RowDetails{
+				Facts: []coreui.Fact{
+					{Key: "Protected resource", Value: oauthPRURL, Mono: true},
+					{Key: "Authorization server", Value: oauthASURL, Mono: true},
+				},
+			},
+		}}
+		for _, app := range apps {
+			appRows = append(appRows, coreui.ListRow{
+				ID:       "app-" + app.ID,
+				Title:    app.Name,
+				Subtitle: fmt.Sprintf("connected %s · last used %s", app.Created, app.LastUsed),
+				Badges:   []coreui.Badge{{Label: app.ScopeLabel, Tone: coreui.ToneNeutral}},
+				Actions: []coreui.Action{{
+					ID:                 "connected_app_revoke",
+					Label:              "Revoke",
+					Kind:               coreui.ActionMutate,
+					Target:             app.ID,
+					Payload:            map[string]string{"id": app.ID},
+					Tone:               coreui.ActionToneDanger,
+					RequiresEditUnlock: true,
+					ConfirmText:        fmt.Sprintf("Revoke %s?", app.Name),
+				}},
+			})
+		}
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "connected-apps",
+			Title:       "Connected apps (Remote MCP)",
+			Count:       len(apps),
+			InfoPopover: "Connect ChatGPT Desktop (Work), Claude Desktop (Enterprise), or any OAuth 2.1 MCP client privately to this hub. Every connection requires your Hub passkey approval and can be revoked here with one click.",
+			Rows:        appRows,
+			PageLimit:   10,
+		})
+	}
+
+	// 7. Full Dreaming controls (master toggle + cadence/sessions/machine/agent + 3-way scopes + run history).
 	dreamCfg := hubapi.ReadDreamConfig(c.state.Sources.Knowledge)
 	scopeOpts := []coreui.FieldOption{
 		{Value: "off", Label: "Off"},
 		{Value: "suggest", Label: "Suggest"},
 		{Value: "on", Label: "On"},
 	}
+	cadences := dream.AllCadences()
+	cadenceOpts := make([]coreui.FieldOption, 0, len(cadences))
+	for _, cd := range cadences {
+		cadenceOpts = append(cadenceOpts, coreui.FieldOption{Value: cd.ID(), Label: cd.ChoiceLabel()})
+	}
+	machOpts := []coreui.FieldOption{{Value: "", Label: "Any machine"}}
+	for _, m := range c.allMachineNames() {
+		machOpts = append(machOpts, coreui.FieldOption{Value: m, Label: m})
+	}
+	agentOpts := []coreui.FieldOption{{Value: "", Label: "Choose agent…"}}
+	for _, a := range dream.AllAgents() {
+		agentOpts = append(agentOpts, coreui.FieldOption{Value: a.ID(), Label: a.DisplayName()})
+	}
+	dreamMachine := ""
+	if dreamCfg.Machine != nil {
+		dreamMachine = *dreamCfg.Machine
+	}
+	dreamAgent := ""
+	if dreamCfg.Agent != nil {
+		dreamAgent = dreamCfg.Agent.ID()
+	}
+	var dreamRunRows []coreui.ListRow
+	if wr.DreamRuns != nil {
+		runs := wr.DreamRuns.List()
+		for i, rr := range runs {
+			tone := coreui.ToneLive
+			stateLbl := "OK"
+			if !rr.OK {
+				tone = coreui.ToneProblem
+				stateLbl = "Failed"
+			}
+			title := fmt.Sprintf("%s (%s, %s)", formatDay(rr.At), rr.Mode, rr.Machine)
+			dreamRunRows = append(dreamRunRows, coreui.ListRow{
+				ID:         fmt.Sprintf("dream-run-%d", i),
+				Title:      title,
+				Subtitle:   rr.Summary,
+				StatusTone: tone,
+				Badges:     []coreui.Badge{{Label: stateLbl, Tone: tone}},
+			})
+		}
+	}
 	s.Sections = append(s.Sections, coreui.Section{
 		ID:          "dreaming",
 		Title:       "Dreaming",
-		InfoPopover: "Periodically consolidates memory notes, prunes stale instructions, and refines skills across your machines. Off disables consolidation; Suggest queues proposals for review; On applies updates automatically.",
+		InfoPopover: "Reviews recent agent sessions in the background to keep memory, instructions, and skills tidy. Choose Off (skipped), Suggest (sent to Proposals for your review), or On (applied automatically; skills with scripts still go to Proposals) for each area.",
+		Rows:        dreamRunRows,
+		PageLimit:   5,
 		Form: &coreui.Form{
 			ID:                 "dream-settings",
 			SubmitLabel:        "Save dreaming",
@@ -2245,15 +3812,20 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 				RequiresEditUnlock: true,
 			},
 			Fields: []coreui.Field{
+				{Name: "enabled", Label: "Dreaming enabled", Kind: coreui.FieldToggle, Value: boolStr(dreamCfg.Enabled)},
 				{Name: "memory", Label: "Memory", Kind: coreui.FieldSegmented, Value: string(dreamCfg.Scopes.Memory), Options: scopeOpts},
 				{Name: "instructions", Label: "Instructions", Kind: coreui.FieldSegmented, Value: string(dreamCfg.Scopes.Instructions), Options: scopeOpts},
 				{Name: "skills", Label: "Skills", Kind: coreui.FieldSegmented, Value: string(dreamCfg.Scopes.Skills), Options: scopeOpts},
+				{Name: "cadence", Label: "Schedule", Kind: coreui.FieldSelect, Value: dreamCfg.Cadence.ID(), Options: cadenceOpts},
+				{Name: "session_threshold", Label: "Sessions between runs", Kind: coreui.FieldText, Value: fmt.Sprintf("%d", dreamCfg.SessionThreshold), Placeholder: "20"},
+				{Name: "machine", Label: "Run on machine", Kind: coreui.FieldSelect, Value: dreamMachine, Options: machOpts},
+				{Name: "agent", Label: "Agent", Kind: coreui.FieldSelect, Value: dreamAgent, Options: agentOpts},
 			},
 		},
 	})
 
-	// 4. General & opt-in feature switches (Cookies, Artifacts, Push project repos).
-	st := c.state.Writer.Settings()
+	// 8. General & opt-in feature switches (Cookies, Artifacts, Push project repos).
+	st := wr.Settings()
 	s.Sections = append(s.Sections, coreui.Section{
 		ID:          "features",
 		Title:       "Features",
@@ -2277,88 +3849,154 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 		},
 	})
 
-	// 5. Passkeys list.
-	if c.state.Writer.Signer != nil {
-		keys := c.state.Writer.Signer.Keys()
-		kRows := make([]coreui.ListRow, 0, len(keys))
-		for _, k := range keys {
-			addedBy := ""
-			if k.AddedBy != nil {
-				addedBy = *k.AddedBy
+	// 9. Artifacts public listener & storage usage bar.
+	if c.state.Artifacts != nil && c.artifactsOn {
+		usage := c.state.Artifacts.UsageBytes()
+		quota := c.state.Artifacts.QuotaBytes()
+		pct := 0
+		if quota > 0 {
+			pct = int((usage * 100) / quota) // #nosec G115 -- bounded percentage
+		}
+		bindVal := c.artPublicBind
+		if bindVal == "" {
+			bindVal = "127.0.0.1:8787"
+		}
+		listening := c.artPublicBind != ""
+		statusStr := "Off"
+		if listening {
+			statusStr = "On · " + c.artPublicBind
+		}
+		artRows := []coreui.ListRow{
+			{ID: "art-listener-status", Title: "Public listener", Meta: statusStr},
+			{ID: "art-storage", Title: "Storage", Meta: fmt.Sprintf("%s of %s (%d%%)", formatHumanBytes(usage), formatHumanBytes(quota), pct)},
+		}
+		var pubForm *coreui.Form
+		if !c.artBindLocked || !c.artPubLocked {
+			var secActs []coreui.Action
+			if listening && !c.artBindLocked {
+				secActs = append(secActs, coreui.Action{
+					ID:                 "artifacts_public_save",
+					Label:              "Turn off",
+					Kind:               coreui.ActionMutate,
+					Payload:            map[string]string{"action": "disable"},
+					Tone:               coreui.ActionToneDanger,
+					RequiresEditUnlock: true,
+				})
 			}
-			kRows = append(kRows, coreui.ListRow{
-				ID:       k.ID,
-				Title:    k.Name,
-				Subtitle: addedBy,
-				Meta:     formatDay(k.Added),
-			})
-		}
-		var passkeyActions []coreui.Action
-		if c.hubURL != "" {
-			passkeyActions = []coreui.Action{{
-				ID:     "add-passkey",
-				Label:  "Add passkey",
-				Kind:   coreui.ActionOpenExternal,
-				Target: c.hubURL + "/settings#passkeys",
-			}}
+			submitLbl := "Turn on public listener"
+			submitAction := "enable"
+			if listening {
+				submitLbl = "Save"
+				submitAction = "save"
+			}
+			pubForm = &coreui.Form{
+				ID:                 "artifacts-public-form",
+				Title:              "Public serving",
+				SubmitLabel:        submitLbl,
+				RequiresEditUnlock: true,
+				Action: coreui.Action{
+					ID:                 "artifacts_public_save",
+					Label:              submitLbl,
+					Kind:               coreui.ActionMutate,
+					Payload:            map[string]string{"action": submitAction},
+					Tone:               coreui.ActionToneDefault,
+					RequiresEditUnlock: true,
+				},
+				Fields: []coreui.Field{
+					{Name: "bind", Label: "Listener address", Kind: coreui.FieldText, Value: bindVal, Placeholder: "127.0.0.1:8787", ReadOnly: c.artBindLocked, Required: !c.artBindLocked},
+					{Name: "public_url", Label: "Share-link address (optional)", Kind: coreui.FieldText, Value: c.artPublicURL, Placeholder: "https://share.example.org", ReadOnly: c.artPubLocked},
+				},
+				SecondaryActions: secActs,
+			}
 		}
 		s.Sections = append(s.Sections, coreui.Section{
-			ID:        "passkeys",
-			Title:     "Passkeys",
-			Count:     len(kRows),
-			Rows:      kRows,
-			Actions:   passkeyActions,
-			EmptyText: "No passkeys enrolled.",
+			ID:          "artifacts-public",
+			Title:       "Artifacts serving & storage",
+			InfoPopover: "Runs a separate local listener on loopback (127.0.0.1) behind your reverse proxy or tunnel. It serves only public artifacts and share links — never the hub, its pages, or cookies.",
+			Rows:        artRows,
+			Form:        pubForm,
+			Actions:     []coreui.Action{{ID: "open-artifacts", Label: "Open Artifacts →", Kind: coreui.ActionNavigate, Route: "/artifacts"}},
 		})
 	}
 
-	// 6. CLI tokens list (names only, NEVER secrets).
-	if c.state.Writer.Tokens != nil {
-		tokens, tokErr := c.state.Writer.Tokens.List()
-		if tokErr != nil {
-			tokens = nil
-		}
-		sort.Slice(tokens, func(i, j int) bool { return tokens[i].Name < tokens[j].Name })
-		tRows := make([]coreui.ListRow, 0, len(tokens))
-		for _, tok := range tokens {
-			tRows = append(tRows, coreui.ListRow{
-				ID:    tok.ID,
-				Title: tok.Name,
-				Meta:  formatDay(tok.Created),
-			})
-		}
-		s.Sections = append(s.Sections, coreui.Section{
-			ID:        "cli-tokens",
-			Title:     "CLI tokens",
-			Count:     len(tRows),
-			Rows:      tRows,
-			EmptyText: "No CLI tokens.",
-		})
+	// 10. T3 Code tasks backup toggle.
+	t3Backup := hubapi.ReadRoutineSettings(c.state.Sources.Knowledge).T3Backup
+	nextT3 := "true"
+	if t3Backup {
+		nextT3 = "false"
 	}
-
-	// 7. Updates section.
-	updateActions := []coreui.Action{
-		{
-			ID:                 "check_updates",
-			Label:              "Check for updates",
-			Kind:               coreui.ActionMutate,
-			RequiresEditUnlock: true,
-		},
-	}
-	if c.auth.UpdateAvailable {
-		updateActions = append(updateActions, coreui.Action{
-			ID:                 "apply_updates",
-			Label:              "Update to " + c.auth.UpdateVersion,
-			Kind:               coreui.ActionMutate,
-			Tone:               coreui.ActionTonePrimary,
-			RequiresEditUnlock: true,
+	var t3Acts []coreui.Action
+	if t3Backup || len(c.cat.Routines) > 0 {
+		t3Acts = append(t3Acts, coreui.Action{
+			ID:    "open-routines",
+			Label: "Open backed-up tasks →",
+			Kind:  coreui.ActionNavigate,
+			Route: "/routines",
 		})
 	}
 	s.Sections = append(s.Sections, coreui.Section{
-		ID:      "updates",
-		Title:   "Updates",
-		Actions: updateActions,
+		ID:          "t3-routines",
+		Title:       "T3 Code tasks",
+		InfoPopover: "Backs up T3 Code scheduled tasks from paired machines as read-only git history in routines/. Prompt text and schedules are synced safely; webhook tokens, signing secrets, and execution permissions are never backed up.",
+		Rows: []coreui.ListRow{{
+			ID:       "settings-t3-backup",
+			Title:    "Back up T3 tasks",
+			Subtitle: "Read-only git history in routines/.",
+			Toggle: &coreui.RowToggle{
+				Checked: t3Backup,
+				Action: coreui.Action{
+					ID:                 "routines_settings",
+					Label:              "Back up T3 tasks",
+					Kind:               coreui.ActionMutate,
+					Payload:            map[string]string{"t3_backup": nextT3, "back": "/settings"},
+					RequiresEditUnlock: true,
+				},
+			},
+		}},
+		Actions: t3Acts,
 	})
+
+	// 11. Gateway use summary + /mcp/activity link.
+	gwHeadline := "No tool calls yet"
+	gwSub := "Tool calls through the hub's MCP gateway are logged here, newest first. Never arguments or results."
+	gwTotal := 0
+	if c.state.Gateway != nil && c.state.Gateway.Log != nil {
+		entries := c.state.Gateway.Log.Recent(100)
+		gwTotal = len(entries)
+		allowedCnt, deniedCnt := 0, 0
+		for _, e := range entries {
+			if e.EffectiveVerdict().Slug() == "allowed" {
+				allowedCnt++
+			} else {
+				deniedCnt++
+			}
+		}
+		if gwTotal > 0 {
+			gwHeadline = fmt.Sprintf("%d recent calls · %d allowed · %d denied", gwTotal, allowedCnt, deniedCnt)
+			latest := entries[0]
+			gwSub = fmt.Sprintf("Latest: %s · %s · %s · %s", latest.Server, latest.Tool, formatRelTime(latest.At, c.nowUnix), latest.EffectiveVerdict().Label())
+		}
+	}
+	s.Sections = append(s.Sections, coreui.Section{
+		ID:    "gateway-log",
+		Title: "Gateway use",
+		Count: gwTotal,
+		Rows: []coreui.ListRow{{
+			ID:       "gateway-summary",
+			Title:    gwHeadline,
+			Subtitle: gwSub,
+			Route:    "/mcp/activity",
+		}},
+		Actions: []coreui.Action{{
+			ID:    "open-mcp-activity",
+			Label: "Open activity log →",
+			Kind:  coreui.ActionNavigate,
+			Route: "/mcp/activity",
+		}},
+	})
+
+	// Keep unused webauth import clean if needed (verifyTTLOptions is in source.go).
+	_ = webauth.ConfirmUnlockEdit
 
 	return s
 }

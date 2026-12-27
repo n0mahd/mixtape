@@ -1,8 +1,10 @@
 package ui_test
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -513,43 +515,59 @@ func TestT187aAuditFixes(t *testing.T) {
 		t.Fatalf("settings checks failed: dreamPop=%v featPop=%v addPasskey=%v", gotDreamPop, gotFeatPop, gotAddPasskey)
 	}
 
-	// 5. Empty Agents / Routines have primary empty-state Actions.
+	// 5. Empty Agents / Routines have primary empty-state Actions on their list sections.
 	emptySnap := &hubapi.Snapshot{Catalog: &catalog.StoreCatalog{}}
-	for _, route := range []string{"/agents", "/routines"} {
-		sc, rErr := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: emptySnap, NowUnix: 1700000000}, route, "")
+	for _, tc := range []struct {
+		route string
+		secID string
+	}{
+		{"/agents", "agents-list"},
+		{"/routines", "routines-list"},
+	} {
+		sc, rErr := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: emptySnap, NowUnix: 1700000000}, tc.route, "")
 		if rErr != nil {
-			t.Fatalf("BuildHubScreen(%s): %v", route, rErr)
+			t.Fatalf("BuildHubScreen(%s): %v", tc.route, rErr)
 		}
-		if len(sc.Sections) == 0 || len(sc.Sections[0].Actions) == 0 || sc.Sections[0].Actions[0].Tone != coreui.ActionTonePrimary {
-			t.Fatalf("expected primary empty-state action on %s, got %+v", route, sc.Sections)
+		var foundSec *coreui.Section
+		for i := range sc.Sections {
+			if sc.Sections[i].ID == tc.secID {
+				foundSec = &sc.Sections[i]
+				break
+			}
+		}
+		if foundSec == nil || len(foundSec.Actions) == 0 || foundSec.Actions[0].Tone != coreui.ActionTonePrimary {
+			t.Fatalf("expected primary empty-state action on %s section %s, got %+v", tc.route, tc.secID, sc.Sections)
 		}
 	}
 
-	// 6. Hooks "On" badge is ToneNeutral & count deduplicated on single-section lists.
+	// 6. Hooks: In Mixtape section with inline Toggle + Details & deduplicated count.
 	hooksSc, err := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: snap, NowUnix: 1700000000}, "/hooks", "")
 	if err != nil {
 		t.Fatalf("BuildHubScreen(/hooks): %v", err)
 	}
+	if hooksSc.Sections[0].ID != "hooks-list" || hooksSc.Sections[0].Title != "In Mixtape" {
+		t.Fatalf("expected In Mixtape hooks section, got %+v", hooksSc.Sections[0])
+	}
 	if hooksSc.Sections[0].Count != 0 {
 		t.Fatalf("hooks single-section Count = %d, want 0 (deduplicated)", hooksSc.Sections[0].Count)
 	}
-	if hooksSc.Sections[0].Rows[0].Badges[0].Tone != coreui.ToneNeutral {
-		t.Fatalf("hooks On badge tone = %q, want neutral", hooksSc.Sections[0].Rows[0].Badges[0].Tone)
+	if hooksSc.Sections[0].Rows[0].Toggle == nil || !hooksSc.Sections[0].Rows[0].Toggle.Checked {
+		t.Fatalf("expected checked inline Toggle on enabled hook row, got %+v", hooksSc.Sections[0].Rows[0])
 	}
 
-	// 7. Instructions: no duplicate scKey subtitle + primary New instruction action + /instructions/new form.
+	// 7. Instructions: no invented New instruction header button; Scope + Machine pickers + /instructions/new form still routable.
 	instSc, err := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: snap, NowUnix: 1700000000}, "/instructions", "")
 	if err != nil {
 		t.Fatalf("BuildHubScreen(/instructions): %v", err)
 	}
-	if instSc.Sections[0].Count != 0 {
-		t.Fatalf("instructions single-section Count = %d, want 0", instSc.Sections[0].Count)
+	if len(instSc.HeaderActions) != 0 {
+		t.Fatalf("instructions must not have invented New instruction header button, got %+v", instSc.HeaderActions)
+	}
+	if instSc.ScopePicker == nil || instSc.MachinePicker == nil {
+		t.Fatalf("expected ScopePicker and MachinePicker on /instructions")
 	}
 	if instSc.Sections[0].Rows[0].Subtitle == "global" {
 		t.Fatalf("instructions subtitle must not duplicate scKey badge")
-	}
-	if len(instSc.HeaderActions) == 0 || instSc.HeaderActions[0].Route != "/instructions/new" {
-		t.Fatalf("expected New instruction header action, got %+v", instSc.HeaderActions)
 	}
 	instNewSc, err := ui.BuildHubScreen(ui.HubSource{State: st, Snapshot: snap, NowUnix: 1700000000}, "/instructions/new", "")
 	if err != nil || instNewSc.Sections[0].Form == nil || instNewSc.Sections[0].Form.Action.ID != "create_instruction" {
@@ -864,5 +882,494 @@ func TestT190aWebHubParity(t *testing.T) {
 	}
 	if len(form.SecondaryActions) == 0 || form.SecondaryActions[0].Payload["scope"] != "demo-app" {
 		t.Fatalf("expected scope=demo-app in edit delete_memory payload, got %+v", form.SecondaryActions)
+	}
+}
+
+func TestT190bRemainingScreenParity(t *testing.T) {
+	root := t.TempDir()
+	knowledge := filepath.Join(root, "Knowledge")
+	repo, err := git.InitStarter(knowledge)
+	if err != nil {
+		t.Fatalf("InitStarter: %v", err)
+	}
+	if closeErr := repo.Close(); closeErr != nil {
+		t.Fatalf("close repo: %v", closeErr)
+	}
+	stateDir := filepath.Join(root, "state")
+	wr, err := hubapi.OpenWriter("https://hub.example.test", stateDir, 30*time.Minute)
+	if err != nil {
+		t.Fatalf("OpenWriter: %v", err)
+	}
+	st := hubapi.NewState(store.Sources{Home: root, Knowledge: knowledge}, "test-hub", []string{"workstation"}, wr)
+	t.Cleanup(st.Close)
+
+	artStore, err := store.OpenFSArtifactStore(stateDir, artifacts.DefaultQuotaBytes)
+	if err != nil {
+		t.Fatalf("OpenFSArtifactStore: %v", err)
+	}
+	st.WithArtifacts(artStore)
+
+	cat := sampleCatalog()
+	ghSrc := "owner/repo"
+	cat.Skills = append(cat.Skills, catalog.Skill{
+		Name:        kernel.Slug("gh-skill"),
+		Home:        catalog.PrivateHome(),
+		Description: "From GitHub",
+		Source:      &ghSrc,
+		Path:        "skills/gh-skill/SKILL.md",
+		Body:        kernel.NewUntrusted(kernel.Markdown("# GH Skill\n")),
+		Files:       []string{"SKILL.md"},
+		Flags:       []scan.Flag{{Label: "Shell command", Reason: "runs curl"}},
+	})
+	bigBody := strings.Repeat("a", 33*1024)
+	cat.Instructions = append(cat.Instructions, catalog.InstructionFile{
+		Scope:    kernel.ProjectScope(kernel.Slug("demo-app")),
+		FileName: "CLAUDE.md",
+		Path:     "demo-app/CLAUDE.md",
+		Body:     kernel.NewUntrusted(kernel.Markdown(bigBody)),
+	})
+	cat.Memory = append(cat.Memory, catalog.MemoryPage{
+		Name:        "linked-note",
+		Description: "Links to prefs",
+		Kind:        catalog.MemoryKindProject{},
+		Host:        "workstation",
+		File:        "memory/linked-note.md",
+		Body:        kernel.NewUntrusted(kernel.Markdown("See [[prefs]] and [[missing-note]].")),
+	})
+	cat.Hooks[0].ScriptPresent = true
+	cat.Hooks = append(cat.Hooks, catalog.HookDef{
+		Name:  kernel.Slug("custom-paused"),
+		Scope: kernel.GlobalScope(),
+		Manifest: catalog.HookManifest{
+			Description: "Custom paused hook",
+			Mode:        catalog.HookModeCustom,
+			Event:       catalog.HookPreToolUse,
+			Enabled:     false,
+		},
+		ScriptPresent: false,
+	})
+
+	snap := &hubapi.Snapshot{
+		Catalog: cat,
+		Projects: []catalog.ProjectView{{
+			Project: kernel.Slug("demo-app"),
+		}},
+		Harnesses: []catalog.HarnessView{{
+			Kind:    kernel.HarnessClaudeCode,
+			Present: true,
+			SkillDirs: []catalog.SkillDir{{
+				Path:   "~/.claude/skills",
+				Exists: true,
+				Entries: []catalog.InstalledSkill{
+					catalog.SkillBuiltIn{SkillName: "mixtape"},
+				},
+			}},
+		}},
+		Outside: store.Outside{
+			Skills:       []store.OutsideSkill{{Name: "ext-skill", Path: "~/.claude/skills/ext-skill"}},
+			Instructions: []store.OutsideInstruction{{Key: "inst:claude", Kind: kernel.HarnessClaudeCode, Path: "~/.claude/CLAUDE.md", Shown: "~/.claude/CLAUDE.md"}},
+			StrayNotes:   []store.StrayNotes{{Key: "stray:1", Dir: "~/.claude/projects/foo/memory", Files: []string{"stray.md"}}},
+			Hooks:        []store.OutsideHook{{Key: "hook:1", Kind: kernel.HarnessClaudeCode, Event: "PreToolUse", Command: "echo hi", Config: "~/.claude/settings.json"}},
+		},
+	}
+
+	signedIn := coreui.AuthState{SignedIn: true, SyncState: coreui.SyncSynced, SyncLabel: "Synced"}
+	hubSrc := ui.HubSource{
+		State:              st,
+		Snapshot:           snap,
+		Auth:               &signedIn,
+		NowUnix:            1700000000,
+		HubVersion:         "0.9.0",
+		ArtifactPublicBind: "127.0.0.1:8787",
+		PairCode:           "PAIR-1234",
+		PairDeepLink:       "mixtape://pair?hub=https%3A%2F%2Fhub.example.test&code=PAIR-1234",
+		SkillUpdateStatuses: map[string]ui.SkillUpdateStatus{
+			"private/gh-skill": {Status: "clean", Short: "Clean", Source: "owner/repo"},
+		},
+	}
+
+	// 1. Skills list, detail Aside, new, updates, add-github.
+	skList, err := ui.BuildHubScreen(hubSrc, "/skills", "")
+	if err != nil {
+		t.Fatalf("/skills: %v", err)
+	}
+	if skList.ScopePicker == nil || skList.MachinePicker == nil || len(skList.ToolbarActions) < 4 {
+		t.Fatalf("expected ScopePicker, MachinePicker, and 4 ToolbarActions on /skills: %+v", skList.ToolbarActions)
+	}
+	hasGlobal, hasSource, hasOutside, hasBuiltIn := false, false, false, false
+	for _, sec := range skList.Sections {
+		switch {
+		case sec.ID == "skills-global":
+			hasGlobal = true
+			if len(sec.Rows) == 0 || sec.Rows[0].Toggle == nil || sec.Rows[0].Details == nil {
+				t.Fatalf("expected inline Toggle and Details on skill row: %+v", sec.Rows)
+			}
+		case strings.HasPrefix(sec.ID, "skills-source-"):
+			hasSource = true
+		case sec.ID == "skills-outside":
+			hasOutside = true
+		case sec.ID == "skills-built-in":
+			hasBuiltIn = true
+		}
+	}
+	if !hasGlobal || !hasSource || !hasOutside || !hasBuiltIn {
+		t.Fatalf("missing skills sections: global=%v source=%v outside=%v builtin=%v", hasGlobal, hasSource, hasOutside, hasBuiltIn)
+	}
+	skDet, err := ui.BuildHubScreen(hubSrc, "/skills/private/gh-skill", "")
+	if err != nil || len(skDet.Aside) < 4 {
+		t.Fatalf("expected 2-col Aside on skill detail, err=%v aside=%d", err, len(skDet.Aside))
+	}
+	skNew, err := ui.BuildHubScreen(hubSrc, "/skills/new", "")
+	if err != nil || skNew.Sections[0].Form == nil {
+		t.Fatalf("/skills/new: %v", err)
+	}
+	for _, f := range skNew.Sections[0].Form.Fields {
+		if f.Name == "body" && f.Required {
+			t.Fatalf("/skills/new body field must not be forced required")
+		}
+	}
+	skUpd, err := ui.BuildHubScreen(hubSrc, "/skills/updates", "")
+	if err != nil || len(skUpd.Sections) < 2 {
+		t.Fatalf("/skills/updates: err=%v sections=%d", err, len(skUpd.Sections))
+	}
+	skGH, err := ui.BuildHubScreen(hubSrc, "/skills/add-github", "")
+	if err != nil || skGH.Sections[0].Form == nil || skGH.Sections[0].Form.Action.ID != "skill_add_github" {
+		t.Fatalf("/skills/add-github: err=%v", err)
+	}
+
+	// 2. Instructions: Codex 32KB warn, agent:<slug> read-only scope, More settings, detail Aside.
+	instList, err := ui.BuildHubScreen(hubSrc, "/instructions", "")
+	if err != nil {
+		t.Fatalf("/instructions: %v", err)
+	}
+	foundClaudeSetting, foundOutsideInst, foundCodexWarn := false, false, false
+	for _, sec := range instList.Sections {
+		if sec.ID == "claude-agents-md-section" {
+			foundClaudeSetting = true
+		}
+		if sec.ID == "instructions-outside" {
+			foundOutsideInst = true
+		}
+		for _, r := range sec.Rows {
+			for _, b := range r.Badges {
+				if strings.Contains(b.Label, "32 KB") {
+					foundCodexWarn = true
+				}
+			}
+		}
+	}
+	if !foundClaudeSetting || !foundOutsideInst || !foundCodexWarn {
+		t.Fatalf("instructions parity failed: claude=%v outside=%v codex32kb=%v", foundClaudeSetting, foundOutsideInst, foundCodexWarn)
+	}
+	agentInst, err := ui.BuildHubScreen(hubSrc, "/instructions", "scope=agent:galion")
+	if err != nil || len(agentInst.Banners) == 0 {
+		t.Fatalf("expected read-only agent instructions banner for scope=agent:galion: err=%v", err)
+	}
+	instDet, err := ui.BuildHubScreen(hubSrc, "/instructions/demo-app/CLAUDE.md", "")
+	if err != nil || len(instDet.Aside) < 3 {
+		t.Fatalf("expected 2-col Aside on instruction detail: err=%v aside=%d", err, len(instDet.Aside))
+	}
+
+	// 3. Memory: Host/Scope pickers, FilterChips, StrayNotes in Outside, detail Aside wikilinks & backlinks.
+	memList, err := ui.BuildHubScreen(hubSrc, "/memory", "")
+	if err != nil {
+		t.Fatalf("/memory: %v", err)
+	}
+	if memList.ScopePicker == nil || memList.MachinePicker == nil || len(memList.FilterChips) < 5 {
+		t.Fatalf("expected ScopePicker, MachinePicker, and FilterChips on /memory")
+	}
+	foundInMixtape, foundOutsideMem := false, false
+	for _, sec := range memList.Sections {
+		if sec.ID == "memory-list" && sec.Title == "In Mixtape" {
+			foundInMixtape = true
+		}
+		if sec.ID == "memory-outside" && len(sec.Rows) > 0 {
+			foundOutsideMem = true
+		}
+	}
+	if !foundInMixtape || !foundOutsideMem {
+		t.Fatalf("memory sections check failed: inMixtape=%v outside=%v", foundInMixtape, foundOutsideMem)
+	}
+	memDet, err := ui.BuildHubScreen(hubSrc, "/memory/prefs", "")
+	if err != nil {
+		t.Fatalf("/memory/prefs: %v", err)
+	}
+	foundBacklink := false
+	for _, sec := range memDet.Aside {
+		if sec.ID == "memory-linked-from" && len(sec.Rows) == 1 && sec.Rows[0].Title == "linked-note" {
+			foundBacklink = true
+		}
+	}
+	if !foundBacklink {
+		t.Fatalf("expected Linked from backlink in memory Aside, got %+v", memDet.Aside)
+	}
+	linkedDet, err := ui.BuildHubScreen(hubSrc, "/memory/linked-note", "")
+	if err != nil {
+		t.Fatalf("/memory/linked-note: %v", err)
+	}
+	foundLinksTo := false
+	for _, sec := range linkedDet.Aside {
+		if sec.ID == "memory-links-to" && len(sec.Rows) == 2 {
+			foundLinksTo = true
+		}
+	}
+	if !foundLinksTo {
+		t.Fatalf("expected Links to wikilinks in memory Aside, got %+v", linkedDet.Aside)
+	}
+
+	// 4. Hooks: subtitle, Custom/Paused/Script missing badges, Outside Mixtape, empty hook.toml disclosure.
+	hkList, err := ui.BuildHubScreen(hubSrc, "/hooks", "")
+	if err != nil {
+		t.Fatalf("/hooks: %v", err)
+	}
+	if !strings.Contains(hkList.Sections[0].Description, "Global hooks run for every project") {
+		t.Fatalf("missing hooks subtitle: %q", hkList.Sections[0].Description)
+	}
+	foundCustomPaused := false
+	for _, r := range hkList.Sections[0].Rows {
+		if r.Title == "custom-paused" {
+			hasCustom, hasPaused, hasMissing := false, false, false
+			for _, b := range r.Badges {
+				switch b.Label {
+				case "Custom":
+					hasCustom = true
+				case "Paused":
+					hasPaused = true
+				case "Script missing":
+					hasMissing = true
+				}
+			}
+			foundCustomPaused = hasCustom && hasPaused && hasMissing && r.Toggle != nil && !r.Toggle.Checked
+		}
+	}
+	if !foundCustomPaused {
+		t.Fatalf("expected Custom+Paused+Script missing badges and unchecked toggle on custom-paused hook")
+	}
+
+	// 5. Machines: pair card + ledger grouping + Hub + unpaired Forget.
+	machSc, err := ui.BuildHubScreen(hubSrc, "/machines", "")
+	if err != nil {
+		t.Fatalf("/machines: %v", err)
+	}
+	foundPairCard, foundHubLedger, foundUnpaired := false, false, false
+	for _, sec := range machSc.Sections {
+		if sec.ID == "pair-card" {
+			foundPairCard = true
+		}
+		if sec.ID == "machines-hub" {
+			foundHubLedger = true
+		}
+		if sec.ID == "machine-workstation" {
+			foundUnpaired = true
+		}
+	}
+	if !foundPairCard || !foundHubLedger || !foundUnpaired {
+		t.Fatalf("machines parity failed: pair=%v hub=%v unpaired=%v", foundPairCard, foundHubLedger, foundUnpaired)
+	}
+
+	// 6. Agents & Routines: summary tiles, default Identity tab + Aside, /routines backup toggle & detail remove.
+	agList, err := ui.BuildHubScreen(hubSrc, "/agents", "")
+	if err != nil || len(agList.Sections) < 3 || agList.Sections[0].ID != "agents-summary" || len(agList.Sections[0].Tiles) != 3 {
+		t.Fatalf("expected 3 summary tiles on /agents: err=%v sections=%+v", err, agList.Sections)
+	}
+	agDet, err := ui.BuildHubScreen(hubSrc, "/agents/galion", "")
+	if err != nil || len(agDet.Aside) < 2 || !agDet.Tabs[0].Active || agDet.Tabs[0].ID != "identity" {
+		t.Fatalf("expected default identity tab + 2-col Aside on /agents/galion: err=%v tabs=%+v aside=%d", err, agDet.Tabs, len(agDet.Aside))
+	}
+	rtList, err := ui.BuildHubScreen(hubSrc, "/routines", "")
+	if err != nil || rtList.BackRoute != "/settings" || rtList.Sections[0].ID != "t3-backup-settings" {
+		t.Fatalf("expected t3-backup-settings toggle and BackRoute=/settings on /routines: err=%v", err)
+	}
+	rtDet, err := ui.BuildHubScreen(hubSrc, "/routines/morning-scan", "")
+	if err != nil || len(rtDet.HeaderActions) == 0 || rtDet.HeaderActions[0].ID != "routine_remove" {
+		t.Fatalf("expected routine_remove header action on /routines/morning-scan: err=%v", err)
+	}
+
+	// 7. Settings: all Web Hub parity sections present with secondary Save buttons & popovers.
+	setSc, err := ui.BuildHubScreen(hubSrc, "/settings", "")
+	if err != nil {
+		t.Fatalf("/settings: %v", err)
+	}
+	wantSecIDs := map[string]bool{
+		"sync": false, "passkey-window": false, "updates": false, "passkeys": false,
+		"cli-tokens": false, "connected-apps": false, "dreaming": false, "features": false,
+		"t3-routines": false, "gateway-log": false,
+	}
+	for _, sec := range setSc.Sections {
+		if _, ok := wantSecIDs[sec.ID]; ok {
+			wantSecIDs[sec.ID] = true
+		}
+		if sec.Form != nil && sec.Form.Action.Tone != coreui.ActionToneDefault {
+			t.Fatalf("settings form %s should use ActionToneDefault (secondary), got %q", sec.ID, sec.Form.Action.Tone)
+		}
+	}
+	for id, seen := range wantSecIDs {
+		if !seen {
+			t.Fatalf("missing required Settings section %q", id)
+		}
+	}
+}
+
+func TestREV303HookProposalDiffPathPinning(t *testing.T) {
+	root := t.TempDir()
+	knowledge := filepath.Join(root, "Knowledge")
+	repo, err := git.InitStarter(knowledge)
+	if err != nil {
+		t.Fatalf("InitStarter: %v", err)
+	}
+	if closeErr := repo.Close(); closeErr != nil {
+		t.Fatalf("close repo: %v", closeErr)
+	}
+
+	// Seed files outside the hook directory and a legitimate live hook.
+	if wErr := store.WriteFile(knowledge, "memory/sentinel.md", []byte("TOP_SECRET_SENTINEL_LINE\n")); wErr != nil {
+		t.Fatalf("write sentinel.md: %v", wErr)
+	}
+	outsideFile := filepath.Join(root, "outside.txt")
+	if wErr := os.WriteFile(outsideFile, []byte("OUTSIDE_SYMLINK_SENTINEL\n"), 0o600); wErr != nil {
+		t.Fatalf("write outside.txt: %v", wErr)
+	}
+	outsideDir := filepath.Join(root, "outside-dir")
+	if mkErr := os.MkdirAll(outsideDir, 0o750); mkErr != nil {
+		t.Fatalf("mkdir outside-dir: %v", mkErr)
+	}
+	if wErr := os.WriteFile(filepath.Join(outsideDir, "run.sh"), []byte("OUTSIDE_DIR_SENTINEL\n"), 0o600); wErr != nil {
+		t.Fatalf("write outside-dir/run.sh: %v", wErr)
+	}
+	if wErr := store.WriteFile(knowledge, "hooks/real-hook/run.sh", []byte("#!/bin/sh\necho old-hook\n")); wErr != nil {
+		t.Fatalf("write real-hook/run.sh: %v", wErr)
+	}
+	if sErr := os.Symlink(outsideFile, filepath.Join(knowledge, "hooks", "real-hook", "escape.sh")); sErr != nil {
+		t.Fatalf("symlink escape.sh: %v", sErr)
+	}
+	if sErr := os.Symlink(outsideDir, filepath.Join(knowledge, "hooks", "sym-hook")); sErr != nil {
+		t.Fatalf("symlink sym-hook: %v", sErr)
+	}
+
+	stateDir := filepath.Join(root, "state")
+	if mkErr := os.MkdirAll(stateDir, 0o700); mkErr != nil {
+		t.Fatalf("mkdir stateDir: %v", mkErr)
+	}
+	b64 := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+	editTarget := hubapi.KnowledgeEditTarget()
+	proposals := []hubapi.StoredProposal{
+		{
+			ID:         "p-bad-slug",
+			Machine:    "workstation",
+			State:      catalog.ProposalWaiting,
+			ReceivedAt: 1700000100,
+			EditTarget: &editTarget,
+			Proposal: catalog.NewProposal{
+				Key:  "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+				Kind: catalog.ProposalHook,
+				Name: "../memory",
+				Files: []catalog.ProposalFile{
+					{Path: "sentinel.md", Content: b64("replaced\n")},
+				},
+			},
+		},
+		{
+			ID:         "p-dotdot",
+			Machine:    "workstation",
+			State:      catalog.ProposalWaiting,
+			ReceivedAt: 1700000101,
+			EditTarget: &editTarget,
+			Proposal: catalog.NewProposal{
+				Key:  "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+				Kind: catalog.ProposalHook,
+				Name: "real-hook",
+				Files: []catalog.ProposalFile{
+					{Path: "../../memory/sentinel.md", Content: b64("replaced\n")},
+				},
+			},
+		},
+		{
+			ID:         "p-sym-file",
+			Machine:    "workstation",
+			State:      catalog.ProposalWaiting,
+			ReceivedAt: 1700000102,
+			EditTarget: &editTarget,
+			Proposal: catalog.NewProposal{
+				Key:  "cccccccccccccccccccccccccccccccc",
+				Kind: catalog.ProposalHook,
+				Name: "real-hook",
+				Files: []catalog.ProposalFile{
+					{Path: "escape.sh", Content: b64("replaced\n")},
+				},
+			},
+		},
+		{
+			ID:         "p-sym-dir",
+			Machine:    "workstation",
+			State:      catalog.ProposalWaiting,
+			ReceivedAt: 1700000103,
+			EditTarget: &editTarget,
+			Proposal: catalog.NewProposal{
+				Key:  "dddddddddddddddddddddddddddddddd",
+				Kind: catalog.ProposalHook,
+				Name: "sym-hook",
+				Files: []catalog.ProposalFile{
+					{Path: "run.sh", Content: b64("replaced\n")},
+				},
+			},
+		},
+		{
+			ID:         "p-valid",
+			Machine:    "workstation",
+			State:      catalog.ProposalWaiting,
+			ReceivedAt: 1700000104,
+			EditTarget: &editTarget,
+			Proposal: catalog.NewProposal{
+				Key:  "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+				Kind: catalog.ProposalHook,
+				Name: "real-hook",
+				Files: []catalog.ProposalFile{
+					{Path: "run.sh", Content: b64("#!/bin/sh\necho new-hook\n")},
+				},
+			},
+		},
+	}
+	rawProps, mErr := json.Marshal(proposals)
+	if mErr != nil {
+		t.Fatalf("marshal proposals: %v", mErr)
+	}
+	if wErr := os.WriteFile(filepath.Join(stateDir, hubapi.ProposalsFile), rawProps, 0o600); wErr != nil {
+		t.Fatalf("write proposals.json: %v", wErr)
+	}
+
+	wr, err := hubapi.OpenWriter("https://hub.example.test", stateDir, 30*time.Minute)
+	if err != nil {
+		t.Fatalf("OpenWriter: %v", err)
+	}
+	st := hubapi.NewState(store.Sources{Home: root, Knowledge: knowledge}, "test-hub", []string{"workstation"}, wr)
+	t.Cleanup(st.Close)
+
+	signedIn := coreui.AuthState{SignedIn: true, SyncState: coreui.SyncSynced, SyncLabel: "Synced"}
+	screen, err := ui.BuildHubScreen(ui.HubSource{
+		State:    st,
+		Snapshot: &hubapi.Snapshot{Catalog: sampleCatalog()},
+		Auth:     &signedIn,
+		NowUnix:  1700000200,
+	}, "/hooks", "")
+	if err != nil {
+		t.Fatalf("BuildHubScreen /hooks: %v", err)
+	}
+	screenJSON, jErr := json.Marshal(screen)
+	if jErr != nil {
+		t.Fatalf("marshal screen: %v", jErr)
+	}
+	rendered := string(screenJSON)
+	for _, secretLine := range []string{"TOP_SECRET_SENTINEL_LINE", "OUTSIDE_SYMLINK_SENTINEL", "OUTSIDE_DIR_SENTINEL"} {
+		if strings.Contains(rendered, secretLine) {
+			t.Fatalf("hook proposal diff leaked outside file content %q", secretLine)
+		}
+	}
+	for _, badDiffID := range []string{"hook-prop-diff-p-bad-slug", "hook-prop-diff-p-dotdot", "hook-prop-diff-p-sym-file", "hook-prop-diff-p-sym-dir"} {
+		if strings.Contains(rendered, badDiffID) {
+			t.Fatalf("unexpected diff section %q rendered for rejected path/slug/symlink", badDiffID)
+		}
+	}
+	if !strings.Contains(rendered, "hook-prop-diff-p-valid") || !strings.Contains(rendered, "echo old-hook") || !strings.Contains(rendered, "echo new-hook") {
+		t.Fatalf("expected legitimate live hook diff for p-valid")
 	}
 }

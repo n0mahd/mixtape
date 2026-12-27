@@ -20,6 +20,7 @@ import (
 
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
+	"github.com/n0mahd/mixtape/internal/core/kernel"
 	"github.com/n0mahd/mixtape/internal/core/scan"
 	coreui "github.com/n0mahd/mixtape/internal/core/ui"
 	"github.com/n0mahd/mixtape/internal/hubapi"
@@ -53,17 +54,37 @@ type LocalSource struct {
 	NowUnix        int64
 }
 
+// SkillUpdateStatus carries cached GitHub skill update status from the Hub
+// server into BuildHubScreen without coupling internal/ui to internal/web.
+type SkillUpdateStatus struct {
+	Status string
+	Short  string
+	Detail string
+	Source string
+	Flags  []string
+}
+
 // HubSource supplies live Hub state and session metadata for building complete
 // interactive screens served via GET /api/ui/screen.
 type HubSource struct {
-	State      *hubapi.State
-	Snapshot   *hubapi.Snapshot
-	SessionKey string
-	Auth       *coreui.AuthState
-	Theme      coreui.ThemeMode
-	Tab        string
-	ThreadID   string
-	NowUnix    int64
+	State                 *hubapi.State
+	Snapshot              *hubapi.Snapshot
+	SessionKey            string
+	Auth                  *coreui.AuthState
+	Theme                 coreui.ThemeMode
+	Tab                   string
+	ThreadID              string
+	NowUnix               int64
+	HubVersion            string
+	ArtifactPublicBind    string
+	ArtifactPublicURL     string
+	ArtifactBindLocked    bool
+	ArtifactPubLocked     bool
+	PairCode              string
+	PairCommand           string
+	PairDeepLink          string
+	SkillUpdatesCheckedAt int64
+	SkillUpdateStatuses   map[string]SkillUpdateStatus
 }
 
 // BuildAuthState derives a unified coreui.AuthState from Hub state and the
@@ -127,31 +148,41 @@ func BuildAuthState(state *hubapi.State, sessionKey string, nowUnix int64) coreu
 }
 
 type buildContext struct {
-	live           bool
-	state          *hubapi.State
-	cat            *catalog.StoreCatalog
-	outside        *store.Outside
-	dismissedFlags map[string]struct{}
-	harnesses      []catalog.HarnessView
-	projects       []catalog.ProjectView
-	localArts      []artifacts.Artifact
-	hubURL         string
-	hubName        string
-	machineName    string
-	auth           coreui.AuthState
-	theme          coreui.ThemeMode
-	cookiesOn      bool
-	artifactsOn    bool
-	params         url.Values
-	query          string
-	tab            string
-	threadID       string
-	show           string
-	project        string
-	machine        string
-	scope          string
-	host           string
-	nowUnix        int64
+	live                  bool
+	state                 *hubapi.State
+	cat                   *catalog.StoreCatalog
+	outside               *store.Outside
+	dismissedFlags        map[string]struct{}
+	harnesses             []catalog.HarnessView
+	projects              []catalog.ProjectView
+	localArts             []artifacts.Artifact
+	hubURL                string
+	hubName               string
+	hubVersion            string
+	machineName           string
+	auth                  coreui.AuthState
+	theme                 coreui.ThemeMode
+	cookiesOn             bool
+	artifactsOn           bool
+	artPublicBind         string
+	artPublicURL          string
+	artBindLocked         bool
+	artPubLocked          bool
+	pairCode              string
+	pairCommand           string
+	pairDeepLink          string
+	skillUpdatesCheckedAt int64
+	skillUpdateStatuses   map[string]SkillUpdateStatus
+	params                url.Values
+	query                 string
+	tab                   string
+	threadID              string
+	show                  string
+	project               string
+	machine               string
+	scope                 string
+	host                  string
+	nowUnix               int64
 }
 
 func (c *buildContext) param(key string) string {
@@ -310,29 +341,39 @@ func BuildHubScreen(in HubSource, route, query string) (coreui.Screen, error) {
 	}
 
 	ctx := &buildContext{
-		live:           true,
-		state:          in.State,
-		cat:            cat,
-		outside:        &outside,
-		dismissedFlags: dismissedFlags,
-		harnesses:      harnesses,
-		projects:       projects,
-		hubURL:         hubURL,
-		hubName:        hubName,
-		auth:           auth,
-		theme:          theme,
-		cookiesOn:      cookiesOn,
-		artifactsOn:    artifactsOn,
-		params:         qVals,
-		query:          strings.TrimSpace(qVals.Get("q")),
-		tab:            tab,
-		threadID:       threadID,
-		show:           strings.TrimSpace(qVals.Get("show")),
-		project:        strings.TrimSpace(qVals.Get("project")),
-		machine:        strings.TrimSpace(qVals.Get("machine")),
-		scope:          strings.TrimSpace(qVals.Get("scope")),
-		host:           strings.TrimSpace(qVals.Get("host")),
-		nowUnix:        nowUnix,
+		live:                  true,
+		state:                 in.State,
+		cat:                   cat,
+		outside:               &outside,
+		dismissedFlags:        dismissedFlags,
+		harnesses:             harnesses,
+		projects:              projects,
+		hubURL:                hubURL,
+		hubName:               hubName,
+		hubVersion:            in.HubVersion,
+		auth:                  auth,
+		theme:                 theme,
+		cookiesOn:             cookiesOn,
+		artifactsOn:           artifactsOn,
+		artPublicBind:         in.ArtifactPublicBind,
+		artPublicURL:          in.ArtifactPublicURL,
+		artBindLocked:         in.ArtifactBindLocked,
+		artPubLocked:          in.ArtifactPubLocked,
+		pairCode:              in.PairCode,
+		pairCommand:           in.PairCommand,
+		pairDeepLink:          in.PairDeepLink,
+		skillUpdatesCheckedAt: in.SkillUpdatesCheckedAt,
+		skillUpdateStatuses:   in.SkillUpdateStatuses,
+		params:                qVals,
+		query:                 strings.TrimSpace(qVals.Get("q")),
+		tab:                   tab,
+		threadID:              threadID,
+		show:                  strings.TrimSpace(qVals.Get("show")),
+		project:               strings.TrimSpace(qVals.Get("project")),
+		machine:               strings.TrimSpace(qVals.Get("machine")),
+		scope:                 strings.TrimSpace(qVals.Get("scope")),
+		host:                  strings.TrimSpace(qVals.Get("host")),
+		nowUnix:               nowUnix,
 	}
 	return ctx.dispatch(normPath, qVals)
 }
@@ -803,4 +844,228 @@ func verifyTTLOptions() []coreui.FieldOption {
 		})
 	}
 	return opts
+}
+
+func (c *buildContext) pairedClients() []hubapi.Client {
+	if !c.live || c.state == nil || c.state.Writer == nil || c.state.Writer.Clients == nil {
+		return nil
+	}
+	return c.state.Writer.Clients.List()
+}
+
+func (c *buildContext) allMachineNames() []string {
+	seen := map[string]struct{}{}
+	var out []string
+	add := func(n string) {
+		n = strings.TrimSpace(n)
+		if n == "" {
+			return
+		}
+		low := strings.ToLower(n)
+		if _, ok := seen[low]; ok {
+			return
+		}
+		seen[low] = struct{}{}
+		out = append(out, n)
+	}
+	if c.hubName != "" {
+		add(c.hubName)
+	}
+	if c.live && c.state != nil {
+		for _, m := range c.state.KnownMachines() {
+			add(m)
+		}
+		for _, cl := range c.pairedClients() {
+			add(cl.Machine)
+		}
+	} else if c.machineName != "" {
+		add(c.machineName)
+	}
+	return out
+}
+
+func (c *buildContext) scopePicker(route string, includeAgents bool) *coreui.SelectPicker {
+	opts := []coreui.FieldOption{{Value: "global", Label: "Global"}}
+	seenProj := map[string]struct{}{}
+	for _, p := range c.projects {
+		slug := strings.TrimSpace(p.Project.String())
+		if slug == "" {
+			continue
+		}
+		if _, ok := seenProj[slug]; ok {
+			continue
+		}
+		seenProj[slug] = struct{}{}
+		opts = append(opts, coreui.FieldOption{Value: slug, Label: slug})
+	}
+	if includeAgents {
+		for _, ws := range c.cat.Workspaces {
+			slug := ws.Config.Slug.String()
+			if slug == "" {
+				continue
+			}
+			label := ws.Config.EffectiveDisplayName()
+			opts = append(opts, coreui.FieldOption{Value: "agent:" + slug, Label: "Agent: " + label})
+		}
+	}
+	sel := c.scope
+	if sel == "" {
+		sel = "global"
+	}
+	return &coreui.SelectPicker{
+		Name:     "scope",
+		Label:    "Showing",
+		Selected: sel,
+		Options:  opts,
+		Route:    route,
+	}
+}
+
+func (c *buildContext) machinePicker(route string) *coreui.SelectPicker {
+	opts := []coreui.FieldOption{{Value: "", Label: "All machines"}}
+	for _, m := range c.allMachineNames() {
+		opts = append(opts, coreui.FieldOption{Value: m, Label: m})
+	}
+	return &coreui.SelectPicker{
+		Name:     "machine",
+		Label:    "on",
+		Selected: c.machine,
+		Options:  opts,
+		Route:    route,
+	}
+}
+
+func (c *buildContext) waitingProposalsOfKind(kind catalog.ProposalKind) []hubapi.StoredProposal {
+	all := c.waitingProposals()
+	var out []hubapi.StoredProposal
+	for _, p := range all {
+		if p.Proposal.Kind == kind {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func (c *buildContext) isFlagDismissed(target hubapi.AckTarget) bool {
+	if c.dismissedFlags == nil {
+		return false
+	}
+	_, ok := c.dismissedFlags[target.Key()]
+	return ok
+}
+
+func (c *buildContext) buildRiskSection(flags []scan.Flag, target hubapi.AckTarget, backRoute string) *coreui.Section {
+	if len(flags) == 0 {
+		return nil
+	}
+	dismissed := c.isFlagDismissed(target)
+	rows := make([]coreui.ListRow, 0, len(flags))
+	for i, fl := range flags {
+		title := fl.Label
+		if place := fl.Place(); place != "" {
+			title = place + " · " + fl.Label
+		}
+		tone := coreui.ToneWarn
+		if dismissed {
+			tone = coreui.ToneNeutral
+		}
+		rows = append(rows, coreui.ListRow{
+			ID:         fmt.Sprintf("risk-%d", i),
+			Title:      title,
+			Subtitle:   fl.Reason,
+			StatusTone: tone,
+			Muted:      dismissed,
+		})
+	}
+	var actions []coreui.Action
+	if c.live {
+		if dismissed {
+			actions = append(actions, coreui.Action{
+				ID:                 "risk_ack",
+				Label:              "Restore flag",
+				Kind:               coreui.ActionMutate,
+				Target:             target.Key(),
+				Payload:            map[string]string{"key": target.Key(), "mode": "restore", "back": backRoute},
+				RequiresEditUnlock: true,
+			})
+		} else {
+			actions = append(actions, coreui.Action{
+				ID:                 "risk_ack",
+				Label:              "Dismiss flag",
+				Kind:               coreui.ActionMutate,
+				Target:             target.Key(),
+				Payload:            map[string]string{"key": target.Key(), "mode": "dismiss", "back": backRoute},
+				RequiresEditUnlock: true,
+			})
+		}
+	}
+	title := "Risk"
+	if dismissed {
+		title = "Risk (dismissed)"
+	}
+	return &coreui.Section{
+		ID:          "risk",
+		Title:       title,
+		Count:       len(rows),
+		Description: riskSummary(flags),
+		Rows:        rows,
+		Actions:     actions,
+	}
+}
+
+func skillHarnessesList() []kernel.HarnessKind {
+	var out []kernel.HarnessKind
+	for _, k := range kernel.AllHarnesses() {
+		if k.IsHost() || k == kernel.HarnessClaudeDesktop {
+			continue
+		}
+		out = append(out, k)
+	}
+	return out
+}
+
+func formatHumanBytes(n uint64) string {
+	switch {
+	case n < 1024:
+		return fmt.Sprintf("%d B", n)
+	case n < 1024*1024:
+		return fmt.Sprintf("%.1f KB", float64(n)/1024)
+	case n < 1024*1024*1024:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1024*1024))
+	default:
+		return fmt.Sprintf("%.1f GB", float64(n)/(1024*1024*1024))
+	}
+}
+
+func extractWikiLinks(body string) []string {
+	var out []string
+	seen := map[string]struct{}{}
+	rest := body
+	for {
+		start := strings.Index(rest, "[[")
+		if start < 0 {
+			break
+		}
+		after := rest[start+2:]
+		end := strings.Index(after, "]]")
+		if end < 0 {
+			break
+		}
+		raw := strings.TrimSpace(after[:end])
+		if pipe := strings.IndexByte(raw, '|'); pipe >= 0 {
+			raw = strings.TrimSpace(raw[:pipe])
+		}
+		if hash := strings.IndexByte(raw, '#'); hash >= 0 {
+			raw = strings.TrimSpace(raw[:hash])
+		}
+		raw = strings.TrimSuffix(strings.TrimPrefix(raw, "/"), ".md")
+		if raw != "" && !strings.ContainsAny(raw, "\r\n") {
+			if _, ok := seen[raw]; !ok {
+				seen[raw] = struct{}{}
+				out = append(out, raw)
+			}
+		}
+		rest = after[end+2:]
+	}
+	return out
 }
