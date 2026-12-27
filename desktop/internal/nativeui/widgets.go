@@ -1480,10 +1480,10 @@ const (
 
 // DiffView renders unified diff lines on dark CodeBg in IBM Plex Mono.
 // Short diffs (<= 14 lines) size naturally inline; larger diffs virtualize
-// through a bounded-height scrollable widget.List so only visible lines are shaped.
+// through a bounded-height scrollable ScrollList so only visible lines are shaped.
 type DiffView struct {
 	Lines     []string
-	List      *widget.List
+	List      *ScrollList
 	MaxHeight unit.Dp
 }
 
@@ -1533,7 +1533,7 @@ func (d DiffView) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 		return layout.Dimensions{Size: image.Pt(w, lDims.Size.Y)}
 	}
 
-	var list *widget.List
+	var list *ScrollList
 	m := op.Record(gtx.Ops)
 	var dims layout.Dimensions
 	if !virtualized {
@@ -1550,7 +1550,7 @@ func (d DiffView) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 	} else {
 		list = d.List
 		if list == nil {
-			list = &widget.List{}
+			list = &ScrollList{}
 		}
 		list.Axis = layout.Vertical
 		maxH := d.MaxHeight
@@ -1602,17 +1602,18 @@ type MarkdownView struct {
 	Blocks     []coreui.MarkdownBlock
 	OnOpenLink func(url string)
 	linkClicks []widget.Clickable
-	codeLists  map[int]*widget.List
+	codeLists  map[int]*ScrollList
 	codeLines  map[int]cachedCodeLines
 }
 
-func (mv *MarkdownView) codeList(idx int) *widget.List {
+func (mv *MarkdownView) codeList(idx int) *ScrollList {
 	if mv.codeLists == nil {
-		mv.codeLists = make(map[int]*widget.List)
+		mv.codeLists = make(map[int]*ScrollList)
 	}
 	l, ok := mv.codeLists[idx]
 	if !ok {
-		l = &widget.List{List: layout.List{Axis: layout.Vertical}}
+		sl := newVerticalScrollList()
+		l = &sl
 		mv.codeLists[idx] = l
 	}
 	l.Axis = layout.Vertical

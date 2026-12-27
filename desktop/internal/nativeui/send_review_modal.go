@@ -672,6 +672,7 @@ func (d *DesktopApp) layoutSendReviewModal(gtx layout.Context, th *Theme) layout
 
 	if d.sendReviewListGen != sr.gen {
 		d.sendReviewList.Position = layout.Position{}
+		d.sendReviewList.StopMomentum()
 		d.sendReviewListGen = sr.gen
 	}
 

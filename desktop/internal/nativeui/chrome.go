@@ -67,7 +67,7 @@ type ChromeState struct {
 	ThemeMode       ThemeMode
 	DrawerOpen      bool
 
-	navList          widget.List
+	navList          ScrollList
 	brandClick       widget.Clickable
 	mobileBrandClick widget.Clickable
 	mobileMenuClick  widget.Clickable

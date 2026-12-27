@@ -88,9 +88,9 @@ type WorkBoardState struct {
 	OnOpenBrowser    func(url string)
 
 	tabs           SegmentedControl
-	threadList     widget.List
-	readerList     widget.List
-	doneExtrasList widget.List
+	threadList     ScrollList
+	readerList     ScrollList
+	doneExtrasList ScrollList
 	narrowShowRead bool
 	backToListBtn  widget.Clickable
 	projOpen       bool
