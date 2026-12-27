@@ -1942,3 +1942,76 @@ func TestSettingsUpdatesVersionComparisonAndSendUpdateParity(t *testing.T) {
 		}
 	})
 }
+
+func TestSharedProjectionsNavAndHookProposals(t *testing.T) {
+	// 1. ProjectNav canonical order, dividers, Board-only badge, and ArtifactsActive gating.
+	nav := ui.ProjectNav(ui.NavProjectionInput{
+		ActiveRoute:  "/hooks",
+		Scope:        "my-proj",
+		BoardEnabled: true,
+		BoardNeeds:   3,
+		CookiesOn:    true,
+		ArtifactsOn:  true,
+	})
+	wantIDs := []string{"board", "skills", "instructions", "memory", "hooks", "mcp", "cookies", "machines", "agents", "artifacts"}
+	if len(nav) != len(wantIDs) {
+		t.Fatalf("ProjectNav len = %d, want %d (%+v)", len(nav), len(wantIDs), nav)
+	}
+	for i, id := range wantIDs {
+		if nav[i].ID != id {
+			t.Fatalf("nav[%d].ID = %q, want %q", i, nav[i].ID, id)
+		}
+		if id == "board" {
+			if nav[i].Count != 3 || nav[i].BadgeTone != coreui.ToneWarn {
+				t.Fatalf("board nav badge = (%d, %q), want (3, warn)", nav[i].Count, nav[i].BadgeTone)
+			}
+		} else if nav[i].Count != 0 {
+			t.Fatalf("non-board nav %q must have 0 count, got %d", id, nav[i].Count)
+		}
+	}
+	if !nav[1].Sep || !nav[7].Sep {
+		t.Fatalf("expected Sep on skills (1) and machines (7), got %+v", nav)
+	}
+	if nav[1].Route != "/skills?scope=my-proj" || nav[4].Route != "/hooks" || !nav[4].Active {
+		t.Fatalf("unexpected scope carry / active state: skills=%+v hooks=%+v", nav[1], nav[4])
+	}
+
+	// 2. DedupePendingProposals collapses identical retries newest-first.
+	b64 := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+	oldP := hubapi.StoredProposal{
+		ID:         "old",
+		Machine:    "box",
+		State:      catalog.ProposalWaiting,
+		ReceivedAt: 100,
+		Proposal: catalog.NewProposal{
+			Kind:  catalog.ProposalHook,
+			Name:  "lint",
+			Files: []catalog.ProposalFile{{Path: "run.sh", Content: b64("echo hi\n")}},
+		},
+	}
+	newP := oldP
+	newP.ID = "new"
+	newP.ReceivedAt = 200
+	deduped := ui.DedupePendingProposals([]hubapi.StoredProposal{oldP, newP})
+	if len(deduped) != 1 || deduped[0].ID != "new" {
+		t.Fatalf("DedupePendingProposals = %+v, want single newest entry", deduped)
+	}
+
+	// 3. ProjectSettingsUpdates normalizes versions and blocks equal/downgrade updates.
+	upd := ui.ProjectSettingsUpdates(ui.SettingsUpdatesInput{
+		HubVersion:                  "v0.2.2",
+		FallbackAuthUpdateAvailable: true,
+		FallbackAuthUpdateVersion:   "0.2.2",
+	})
+	if upd.HubUpdateAvailable || upd.HubUpdateVersion != "" {
+		t.Fatalf("equal version must not report HubUpdateAvailable: %+v", upd)
+	}
+	updNewer := ui.ProjectSettingsUpdates(ui.SettingsUpdatesInput{
+		HubVersion:                  "v0.2.2",
+		FallbackAuthUpdateAvailable: true,
+		FallbackAuthUpdateVersion:   "0.2.3",
+	})
+	if !updNewer.HubUpdateAvailable || updNewer.HubUpdateVersion != "v0.2.3" || updNewer.HubUpdateActionLabel != "Update to v0.2.3" {
+		t.Fatalf("newer version projection mismatch: %+v", updNewer)
+	}
+}

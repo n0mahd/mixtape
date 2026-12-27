@@ -1,11 +1,8 @@
 package ui
 
 import (
-	"encoding/json"
-	"errors"
 	"fmt"
 	"net/url"
-	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -18,7 +15,6 @@ import (
 	coreui "github.com/n0mahd/mixtape/internal/core/ui"
 	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/hubapi"
-	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
 )
 
@@ -37,147 +33,108 @@ func (c *buildContext) buildHome() coreui.Screen {
 	s := c.baseScreen("/", "home", "Home", "")
 	s.HideMasthead = true
 
-	// Top amber Work Board banner mirroring internal/web/home_handlers.go:397-425.
-	if c.live && c.state != nil && c.state.Board != nil {
-		count := 0
-		topHeadline := ""
-		topContext := ""
-		for _, rep := range c.state.Board.ListReports() {
-			for _, item := range rep.WaitingOnYou {
-				count++
-				if topHeadline == "" {
-					topHeadline = stripInlineMarkdown(item.Headline)
-					if item.ProjectTitle != "" && rep.MachineName != "" {
-						topContext = item.ProjectTitle + " · " + rep.MachineName
-					} else if item.ProjectTitle != "" {
-						topContext = item.ProjectTitle
-					} else {
-						topContext = rep.MachineName
-					}
-				}
-			}
-		}
-		if count > 0 {
-			heading := fmt.Sprintf("%d items need you", count)
-			if count == 1 {
-				heading = "1 item needs you"
-			}
-			body := topHeadline
-			if topHeadline != "" && topContext != "" {
-				body = topHeadline + " · " + topContext
-			} else if topContext != "" {
-				body = topContext
-			}
-			s.Banners = append(s.Banners, coreui.Banner{
-				Tone:  coreui.ToneWarn,
-				Title: heading,
-				Body:  body,
-				Actions: []coreui.Action{{
-					ID:    "open-board",
-					Label: "Open board",
+	proj := ProjectHome(HomeProjectionInput{
+		State:               c.state,
+		Catalog:             c.cat,
+		Outside:             c.outside,
+		DismissedFlags:      c.dismissedFlags,
+		HubName:             c.hubName,
+		SignedIn:            c.auth.SignedIn,
+		SyncState:           c.auth.SyncState,
+		CookiesOn:           c.cookiesOn,
+		ArtifactsOn:         c.artifactsOn,
+		LocalArtifactCount:  len(c.localArts),
+		SkillUpdateStatuses: c.skillUpdateStatuses,
+		NowUnix:             c.nowUnix,
+	})
+
+	if proj.BoardNeeds != nil {
+		s.Banners = append(s.Banners, coreui.Banner{
+			Tone:  coreui.ToneWarn,
+			Title: proj.BoardNeeds.Heading,
+			Body:  proj.BoardNeeds.Body,
+			Actions: []coreui.Action{{
+				ID:    "open-board",
+				Label: "Open board",
+				Kind:  coreui.ActionNavigate,
+				Route: "/board",
+				Tone:  coreui.ActionTonePrimary,
+			}},
+		})
+	}
+
+	if proj.StartGuide != nil {
+		rows := make([]coreui.ListRow, 0, len(proj.StartGuide.Steps))
+		for _, st := range proj.StartGuide.Steps {
+			var acts []coreui.Action
+			switch st.OfferKind {
+			case "link":
+				act := coreui.Action{
+					ID:    st.ID + "-action",
+					Label: st.OfferLabel,
 					Kind:  coreui.ActionNavigate,
-					Route: "/board",
-					Tone:  coreui.ActionTonePrimary,
-				}},
+					Route: st.OfferRoute,
+				}
+				if st.Primary {
+					act.Tone = coreui.ActionTonePrimary
+				}
+				acts = append(acts, act)
+			case "verify":
+				act := coreui.Action{
+					ID:                 st.ActionID,
+					Label:              st.OfferLabel,
+					Kind:               coreui.ActionMutate,
+					RequiresEditUnlock: true,
+				}
+				if st.Primary {
+					act.Tone = coreui.ActionTonePrimary
+				}
+				acts = append(acts, act)
+			}
+			var badges []coreui.Badge
+			tone := coreui.ToneNeutral
+			if st.Done {
+				badges = []coreui.Badge{{Label: "Done", Tone: coreui.ToneLive}}
+				tone = coreui.ToneLive
+			}
+			rows = append(rows, coreui.ListRow{
+				ID:         st.ID,
+				Title:      st.Title,
+				Subtitle:   st.Detail,
+				StatusTone: tone,
+				Badges:     badges,
+				Actions:    acts,
+				Muted:      st.Done,
 			})
 		}
-	}
-
-	// Exact 8-tile order & subtitles mirroring internal/web/home_handlers.go:42-117.
-	// Do NOT populate Tile.Attention so subtitles are never overwritten.
-	tiles := []coreui.Tile{
-		{
-			Title:    "Skills",
-			Count:    len(c.cat.Skills),
-			Subtitle: "Reusable agent playbooks",
-			Route:    "/skills",
-			Stripe:   "skills",
-			Icon:     "skills",
-		},
-		{
-			Title:    "Instructions",
-			Count:    len(c.cat.Instructions),
-			Subtitle: "Global and project rules",
-			Route:    "/instructions",
-			Stripe:   "instructions",
-			Icon:     "instructions",
-		},
-		{
-			Title:    "Memory",
-			Count:    len(c.cat.Memory),
-			Subtitle: "Shared knowledge notes",
-			Route:    "/memory",
-			Stripe:   "memory",
-			Icon:     "memory",
-		},
-		{
-			Title:    "Hooks",
-			Count:    len(c.cat.Hooks),
-			Subtitle: "Lifecycle automation",
-			Route:    "/hooks",
-			Stripe:   "hooks",
-			Icon:     "hooks",
-		},
-		{
-			Title:    "MCP",
-			Count:    len(c.cat.MCPServers) + len(c.cat.MCPGateway),
-			Subtitle: "Tool servers & gateway",
-			Route:    "/mcp",
-			Stripe:   "mcp",
-			Icon:     "mcp",
-		},
-	}
-	if len(c.cat.Workspaces) > 0 {
-		tiles = append(tiles, coreui.Tile{
-			Title:    "Agents",
-			Count:    len(c.cat.Workspaces),
-			Subtitle: "Connected workspaces",
-			Route:    "/agents",
-			Icon:     "agents",
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "get-started",
+			Title:       "Get started",
+			Description: fmt.Sprintf("%d of %d", proj.StartGuide.Done, len(proj.StartGuide.Steps)),
+			Rows:        rows,
 		})
-	}
-	if c.cookiesOn {
-		tiles = append(tiles, coreui.Tile{
-			Title:    "Cookies",
-			Count:    c.cookiesKeptCount(),
-			Subtitle: "Synced browser sign-ins",
-			Route:    "/cookies",
-			Stripe:   "cookies",
-			Icon:     "cookies",
+	} else if (!c.live || c.state == nil || c.state.Writer == nil) &&
+		len(c.cat.Skills) == 0 && len(c.cat.Instructions) == 0 && len(c.cat.Memory) == 0 {
+		s.Sections = append(s.Sections, coreui.Section{
+			ID:          "get-started",
+			Title:       "Get started",
+			Description: "Create your first skill, instruction file, or memory note.",
+			Actions: []coreui.Action{
+				{ID: "new-skill", Label: "New skill", Kind: coreui.ActionNavigate, Route: "/skills/new", Tone: coreui.ActionTonePrimary},
+				{ID: "open-settings", Label: "Settings", Kind: coreui.ActionNavigate, Route: "/settings"},
+			},
 		})
-	}
-	if c.artifactsOn {
-		artCount := c.artifactsCount()
-		artDetail := "None yet"
-		if artCount > 0 {
-			artDetail = countLabel(artCount, "page", "pages")
-		}
-		tiles = append(tiles, coreui.Tile{
-			Title:    "Artifacts",
-			Count:    artCount,
-			Subtitle: artDetail,
-			Route:    "/artifacts",
-			Icon:     "artifacts",
-		})
-	}
-
-	// Get started 3-step checklist mirroring internal/web/home_handlers.go:224-352.
-	startSection, startVerifies := c.buildHomeStartGuide()
-	if startSection != nil {
-		s.Sections = append(s.Sections, *startSection)
 	}
 
 	s.Sections = append(s.Sections, coreui.Section{
 		ID:    "library",
 		Title: "Library",
-		Tiles: tiles,
+		Tiles: proj.Tiles,
 	})
 
-	// Full To review parity mirroring internal/webviews/views_overview.go:178-213
-	// & internal/web/home_handlers.go:119-428.
-	reviewRows := c.buildHomeReviewRows(startVerifies)
+	reviewRows := homeReviewRowsFromProjection(proj)
 	if len(reviewRows) > 0 {
-		if c.auth.SignedIn {
+		if proj.ShowAgentTip {
 			s.AgentTip = &coreui.AgentTip{
 				Title:      "Let your coding agent clean this up",
 				Body:       "Ask any connected agent (Claude Code, Codex, T3 Code, Cursor, etc.) to import outside skills, notes, hooks, and MCPs and fix flagged issues for you.",
@@ -195,6 +152,116 @@ func (c *buildContext) buildHome() coreui.Screen {
 	}
 
 	return s
+}
+
+func homeReviewRowsFromProjection(proj HomeProjection) []coreui.ListRow {
+	var rows []coreui.ListRow
+	if sn := proj.SyncNotice; sn != nil {
+		var act coreui.Action
+		if sn.Sends {
+			act = coreui.Action{
+				ID:                 "send_update",
+				Label:              sn.ActionLabel,
+				Kind:               coreui.ActionMutate,
+				Tone:               coreui.ActionTonePrimary,
+				RequiresEditUnlock: true,
+			}
+		} else {
+			act = coreui.Action{
+				ID:                 "sync_resume",
+				Label:              sn.ActionLabel,
+				Kind:               coreui.ActionMutate,
+				Tone:               coreui.ActionTonePrimary,
+				RequiresEditUnlock: true,
+			}
+		}
+		rows = append(rows, coreui.ListRow{
+			ID:         "sync-notice-" + sn.Kind,
+			Title:      sn.Title,
+			Subtitle:   sn.Text,
+			StatusTone: coreui.ToneWarn,
+			Badges:     []coreui.Badge{{Label: sn.BadgeLabel, Tone: coreui.ToneWarn}},
+			Actions:    []coreui.Action{act},
+		})
+	}
+	if proj.BuildsWaiting != "" {
+		rows = append(rows, coreui.ListRow{
+			ID:         "notice-builds-waiting",
+			Title:      proj.BuildsWaiting,
+			StatusTone: coreui.ToneWarn,
+			Route:      "/settings",
+			Actions:    []coreui.Action{{ID: "review-builds", Label: "Send update", Kind: coreui.ActionNavigate, Route: "/settings"}},
+		})
+	}
+	for _, fl := range proj.Flagged {
+		rows = append(rows, coreui.ListRow{
+			ID:         fl.RowID,
+			Title:      fl.What + " " + fl.Name,
+			Subtitle:   fl.Summary,
+			Stripe:     fl.Stripe,
+			StatusTone: coreui.ToneWarn,
+			Route:      fl.Route,
+			Badges:     []coreui.Badge{{Label: "Flagged", Tone: coreui.ToneWarn}},
+		})
+	}
+	for _, rep := range proj.Repairs {
+		rows = append(rows, coreui.ListRow{
+			ID:         "repair-" + rep.Name,
+			Title:      rep.Title,
+			Subtitle:   rep.Subtitle,
+			Stripe:     "hooks",
+			StatusTone: coreui.ToneWarn,
+			Route:      rep.Route,
+			Badges:     []coreui.Badge{{Label: "Repair", Tone: coreui.ToneWarn}},
+		})
+	}
+	for i, p := range proj.Problems {
+		rows = append(rows, coreui.ListRow{
+			ID:         fmt.Sprintf("problem-%d", i),
+			Title:      p.Message,
+			Subtitle:   p.Path,
+			StatusTone: coreui.ToneProblem,
+			Badges:     []coreui.Badge{{Label: "Problem", Tone: coreui.ToneProblem}},
+		})
+	}
+	for _, h := range proj.HeldUpdates {
+		sub := h.Reason
+		if h.Source != "" {
+			if sub != "" {
+				sub += " · "
+			}
+			sub += h.Source
+		}
+		rows = append(rows, coreui.ListRow{
+			ID:         h.RowID,
+			Title:      fmt.Sprintf("Skill update %s waits for you", h.Name),
+			Subtitle:   sub,
+			Stripe:     "skills",
+			StatusTone: coreui.ToneWarn,
+			Route:      h.Route,
+			Badges:     []coreui.Badge{{Label: "Review", Tone: coreui.ToneWarn}},
+		})
+	}
+	for _, n := range proj.ProposalNotices {
+		rows = append(rows, coreui.ListRow{
+			ID:         n.RowID,
+			Title:      n.Text,
+			Stripe:     n.Stripe,
+			Route:      n.Route,
+			StatusTone: coreui.ToneWarn,
+			Badges:     []coreui.Badge{{Label: n.Action, Tone: coreui.ToneWarn}},
+		})
+	}
+	for _, n := range proj.OutsideNotices {
+		rows = append(rows, coreui.ListRow{
+			ID:     n.RowID,
+			Title:  n.Text,
+			Stripe: n.Stripe,
+			Route:  n.Route,
+			Badges: []coreui.Badge{{Label: n.Action, Tone: coreui.ToneNeutral}},
+		})
+	}
+	return rows
 }
 
 func countedHomeItems(skills, notes, hooks int) string {
@@ -220,397 +287,6 @@ func countedHomeItems(skills, notes, hooks int) string {
 	}
 }
 
-func (c *buildContext) buildHomeStartGuide() (*coreui.Section, bool) {
-	if !c.live || c.state == nil || c.state.Writer == nil {
-		if len(c.cat.Skills) == 0 && len(c.cat.Instructions) == 0 && len(c.cat.Memory) == 0 {
-			return &coreui.Section{
-				ID:          "get-started",
-				Title:       "Get started",
-				Description: "Create your first skill, instruction file, or memory note.",
-				Actions: []coreui.Action{
-					{ID: "new-skill", Label: "New skill", Kind: coreui.ActionNavigate, Route: "/skills/new", Tone: coreui.ActionTonePrimary},
-					{ID: "open-settings", Label: "Settings", Kind: coreui.ActionNavigate, Route: "/settings"},
-				},
-			}, false
-		}
-		return nil, false
-	}
-
-	wr := c.state.Writer
-	hasKey := wr.Signer != nil && wr.Signer.HasKeys()
-	nowU64 := uint64(max(c.nowUnix, 0))
-	syncSettled := wr.Delegation != nil && (wr.Delegation.IsActive(nowU64) || wr.Delegation.IsPaused())
-	paired := c.state.PairedMachines()
-
-	type startStep struct {
-		id       string
-		title    string
-		detail   string
-		done     bool
-		verifies bool
-		action   *coreui.Action
-	}
-
-	var step1 startStep
-	switch {
-	case !hasKey:
-		step1 = startStep{
-			id:     "step-1",
-			title:  "Add your passkey",
-			detail: "Check it once and everything syncs on its own",
-			action: &coreui.Action{ID: "step-create-passkey", Label: "Create passkey", Kind: coreui.ActionNavigate, Route: "/settings"},
-		}
-	case syncSettled:
-		step1 = startStep{
-			id:     "step-1",
-			title:  "Add your passkey",
-			detail: "Added · syncing in the background",
-			done:   true,
-		}
-	case !c.auth.SignedIn:
-		step1 = startStep{
-			id:     "step-1",
-			title:  "Add your passkey",
-			detail: "Sign in once to turn on background sync",
-			action: &coreui.Action{ID: "step-signin", Label: "Sign in", Kind: coreui.ActionNavigate, Route: "/settings"},
-		}
-	default:
-		step1 = startStep{
-			id:       "step-1",
-			title:    "Add your passkey",
-			detail:   "Added · one passkey check turns on background sync",
-			verifies: true,
-			action:   &coreui.Action{ID: "sync_resume", Label: "Turn on sync", Kind: coreui.ActionMutate, RequiresEditUnlock: true},
-		}
-	}
-
-	held := countedHomeItems(len(c.cat.Skills), len(c.cat.Memory), len(c.cat.Hooks))
-	outsideNotes := len(c.outside.ProjectNotes) + len(c.outside.StrayNotes)
-	var step2 startStep
-	switch {
-	case held != "":
-		step2 = startStep{
-			id:     "step-2",
-			title:  "Import what's here",
-			detail: held + " in Mixtape",
-			done:   true,
-		}
-	case len(c.outside.Skills)+outsideNotes+len(c.outside.Hooks) > 0:
-		foundRoute := "/hooks"
-		if len(c.outside.Skills) > 0 {
-			foundRoute = "/skills"
-		} else if outsideNotes > 0 {
-			foundRoute = "/memory"
-		}
-		words := countedHomeItems(len(c.outside.Skills), outsideNotes, len(c.outside.Hooks))
-		step2 = startStep{
-			id:     "step-2",
-			title:  "Import what's here",
-			detail: words + " on this machine",
-			action: &coreui.Action{ID: "step-import", Label: "Import", Kind: coreui.ActionNavigate, Route: foundRoute},
-		}
-	default:
-		step2 = startStep{
-			id:     "step-2",
-			title:  "Import what's here",
-			detail: "Nothing found on this machine",
-			action: &coreui.Action{ID: "step-new-skill", Label: "New skill", Kind: coreui.ActionNavigate, Route: "/skills/new"},
-		}
-	}
-
-	var step3 startStep
-	switch len(paired) {
-	case 0:
-		step3 = startStep{
-			id:     "step-3",
-			title:  "Add a machine",
-			detail: "Each one takes every update you send",
-			action: &coreui.Action{ID: "step-add-machine", Label: "Add", Kind: coreui.ActionNavigate, Route: "/machines"},
-		}
-	case 1:
-		step3 = startStep{
-			id:     "step-3",
-			title:  "Add a machine",
-			detail: paired[0] + " paired",
-			done:   true,
-		}
-	default:
-		step3 = startStep{
-			id:     "step-3",
-			title:  "Add a machine",
-			detail: fmt.Sprintf("%d machines paired", len(paired)),
-			done:   true,
-		}
-	}
-
-	steps := []startStep{step1, step2, step3}
-	done := 0
-	for _, st := range steps {
-		if st.done {
-			done++
-		}
-	}
-	if done >= len(steps) {
-		return nil, false
-	}
-	primarySet := false
-	rows := make([]coreui.ListRow, 0, len(steps))
-	verifies := false
-	for _, st := range steps {
-		var acts []coreui.Action
-		if st.action != nil {
-			act := *st.action
-			if !st.done && !primarySet {
-				act.Tone = coreui.ActionTonePrimary
-				primarySet = true
-			}
-			acts = append(acts, act)
-		}
-		if st.verifies {
-			verifies = true
-		}
-		var badges []coreui.Badge
-		tone := coreui.ToneNeutral
-		if st.done {
-			badges = []coreui.Badge{{Label: "Done", Tone: coreui.ToneLive}}
-			tone = coreui.ToneLive
-		}
-		rows = append(rows, coreui.ListRow{
-			ID:         st.id,
-			Title:      st.title,
-			Subtitle:   st.detail,
-			StatusTone: tone,
-			Badges:     badges,
-			Actions:    acts,
-			Muted:      st.done,
-		})
-	}
-	return &coreui.Section{
-		ID:          "get-started",
-		Title:       "Get started",
-		Description: fmt.Sprintf("%d of %d", done, len(steps)),
-		Rows:        rows,
-	}, verifies
-}
-
-func (c *buildContext) buildHomeReviewRows(startVerifies bool) []coreui.ListRow {
-	var rows []coreui.ListRow
-
-	// 1. Sync notices (when signed in) + staged client builds waiting.
-	if c.live && c.auth.SignedIn {
-		switch c.auth.SyncState {
-		case coreui.SyncPaused:
-			rows = append(rows, coreui.ListRow{
-				ID:         "sync-notice-paused",
-				Title:      "Background sync is paused",
-				Subtitle:   "Changes you save stay on the hub until you resume.",
-				StatusTone: coreui.ToneWarn,
-				Badges:     []coreui.Badge{{Label: "Paused", Tone: coreui.ToneWarn}},
-				Actions: []coreui.Action{{
-					ID:                 "sync_resume",
-					Label:              "Resume",
-					Kind:               coreui.ActionMutate,
-					Tone:               coreui.ActionTonePrimary,
-					RequiresEditUnlock: true,
-				}},
-			})
-		case coreui.SyncAttention:
-			if !startVerifies {
-				rows = append(rows, coreui.ListRow{
-					ID:         "sync-notice-off",
-					Title:      "Background sync needs one passkey check",
-					Subtitle:   "Check your passkey once and every change syncs on its own.",
-					StatusTone: coreui.ToneWarn,
-					Badges:     []coreui.Badge{{Label: "Attention", Tone: coreui.ToneWarn}},
-					Actions: []coreui.Action{{
-						ID:                 "sync_resume",
-						Label:              "Turn on",
-						Kind:               coreui.ActionMutate,
-						Tone:               coreui.ActionTonePrimary,
-						RequiresEditUnlock: true,
-					}},
-				})
-			}
-		case coreui.SyncSynced, coreui.SyncSyncing, coreui.SyncOffline:
-		}
-	}
-	if bw := c.homeBuildsWaitingLine(); bw != "" {
-		rows = append(rows, coreui.ListRow{
-			ID:         "notice-builds-waiting",
-			Title:      bw,
-			StatusTone: coreui.ToneWarn,
-			Route:      "/settings",
-			Actions:    []coreui.Action{{ID: "review-builds", Label: "Send update", Kind: coreui.ActionNavigate, Route: "/settings"}},
-		})
-	}
-
-	// 2. Non-dismissed content-scanner flags across skills, instructions, memory, hooks.
-	for _, sk := range c.cat.Skills {
-		if len(sk.Flags) == 0 {
-			continue
-		}
-		key := (hubapi.AckTarget{Kind: hubapi.AckKindSkill, SkillHome: sk.Home, Name: sk.Name}).Key()
-		if _, dismissed := c.dismissedFlags[key]; dismissed {
-			continue
-		}
-		route := fmt.Sprintf("/skills/%s/%s", url.PathEscape(sk.Home.Key()), url.PathEscape(sk.Name.String()))
-		rows = append(rows, coreui.ListRow{
-			ID:         "flag-skill-" + sk.Home.Key() + "-" + sk.Name.String(),
-			Title:      "Skill " + sk.Name.String(),
-			Subtitle:   riskSummary(sk.Flags),
-			Stripe:     "skills",
-			StatusTone: coreui.ToneWarn,
-			Route:      route,
-			Badges:     []coreui.Badge{{Label: "Flagged", Tone: coreui.ToneWarn}},
-		})
-	}
-	for _, inst := range c.cat.Instructions {
-		if len(inst.Flags) == 0 {
-			continue
-		}
-		key := (hubapi.AckTarget{Kind: hubapi.AckKindInstruction, Scope: inst.Scope, FileName: inst.FileName}).Key()
-		if _, dismissed := c.dismissedFlags[key]; dismissed {
-			continue
-		}
-		scKey := scopeKeyOf(inst.Scope)
-		displayName := "Global " + inst.FileName
-		if !inst.Scope.IsGlobal() {
-			displayName = scKey + " · " + inst.FileName
-		}
-		route := fmt.Sprintf("/instructions/%s/%s", url.PathEscape(scKey), url.PathEscape(inst.FileName))
-		rows = append(rows, coreui.ListRow{
-			ID:         "flag-inst-" + scKey + "-" + inst.FileName,
-			Title:      "Instructions " + displayName,
-			Subtitle:   riskSummary(inst.Flags),
-			Stripe:     "instructions",
-			StatusTone: coreui.ToneWarn,
-			Route:      route,
-			Badges:     []coreui.Badge{{Label: "Flagged", Tone: coreui.ToneWarn}},
-		})
-	}
-	for _, n := range c.cat.Memory {
-		if len(n.Flags) == 0 {
-			continue
-		}
-		claudeLocal := n.KeptBy != nil && *n.KeptBy == kernel.HarnessClaudeCode
-		key := (hubapi.AckTarget{Kind: hubapi.AckKindMemory, Scope: n.Scope, ClaudeLocal: claudeLocal, File: n.File}).Key()
-		if _, dismissed := c.dismissedFlags[key]; dismissed {
-			continue
-		}
-		rows = append(rows, coreui.ListRow{
-			ID:         "flag-memory-" + n.Name,
-			Title:      "Memory note " + n.Name,
-			Subtitle:   riskSummary(n.Flags),
-			Stripe:     "memory",
-			StatusTone: coreui.ToneWarn,
-			Route:      memoryNoteRoute(n),
-			Badges:     []coreui.Badge{{Label: "Flagged", Tone: coreui.ToneWarn}},
-		})
-	}
-	for _, h := range c.cat.Hooks {
-		if len(h.Flags) == 0 {
-			continue
-		}
-		key := (hubapi.AckTarget{Kind: hubapi.AckKindHook, Scope: h.Scope, Name: h.Name}).Key()
-		if _, dismissed := c.dismissedFlags[key]; dismissed {
-			continue
-		}
-		scKey := scopeKeyOf(h.Scope)
-		route := fmt.Sprintf("/hooks/%s/%s", url.PathEscape(scKey), url.PathEscape(h.Name.String()))
-		rows = append(rows, coreui.ListRow{
-			ID:         "flag-hook-" + scKey + "-" + h.Name.String(),
-			Title:      "Hook " + h.Name.String(),
-			Subtitle:   riskSummary(h.Flags),
-			Stripe:     "hooks",
-			StatusTone: coreui.ToneWarn,
-			Route:      route,
-			Badges:     []coreui.Badge{{Label: "Flagged", Tone: coreui.ToneWarn}},
-		})
-	}
-
-	// 3. Hook repairs (global hooks calling scripts outside Mixtape).
-	if c.live && c.state != nil && c.state.Sources.Home != "" {
-		rows = append(rows, c.homeHookRepairRows()...)
-	}
-
-	// 4. Catalog problems.
-	for i, p := range c.cat.Problems {
-		rows = append(rows, coreui.ListRow{
-			ID:         fmt.Sprintf("problem-%d", i),
-			Title:      p.Message,
-			Subtitle:   p.Path,
-			StatusTone: coreui.ToneProblem,
-			Badges:     []coreui.Badge{{Label: "Problem", Tone: coreui.ToneProblem}},
-		})
-	}
-
-	// 5. Held GitHub skill updates persisted in auto-review.json.
-	rows = append(rows, c.homeHeldUpdateRows()...)
-
-	// 6. Deduped machine proposal notices (mirroring buildProposalHomeNotices).
-	rows = append(rows, c.homeProposalNoticeRows()...)
-
-	// 7. Outside skills & hooks summaries (mirroring home_handlers.go:205-221).
-	if outsideSkills := len(c.outside.Skills); outsideSkills > 0 {
-		text := fmt.Sprintf("%s found outside Mixtape", countLabel(outsideSkills, "skill", "skills"))
-		if c.hubName != "" {
-			text = fmt.Sprintf("%s found outside Mixtape on %s", countLabel(outsideSkills, "skill", "skills"), c.hubName)
-		}
-		rows = append(rows, coreui.ListRow{
-			ID:     "notice-outside-skills",
-			Title:  text,
-			Stripe: "skills",
-			Route:  "/skills",
-			Badges: []coreui.Badge{{Label: "Review", Tone: coreui.ToneNeutral}},
-		})
-	}
-	if outsideHooks := len(c.outside.Hooks); outsideHooks > 0 {
-		rows = append(rows, coreui.ListRow{
-			ID:     "notice-outside-hooks",
-			Title:  fmt.Sprintf("%s found outside Mixtape", countLabel(outsideHooks, "hook", "hooks")),
-			Stripe: "hooks",
-			Route:  "/hooks",
-			Badges: []coreui.Badge{{Label: "Review", Tone: coreui.ToneNeutral}},
-		})
-	}
-
-	return rows
-}
-
-func (c *buildContext) homeBuildsWaitingLine() string {
-	if !c.live || c.state == nil || c.state.Writer == nil || c.state.Writer.Releases == nil {
-		return ""
-	}
-	wr := c.state.Writer
-	latest := wr.Releases.Latest()
-	if latest == nil {
-		return ""
-	}
-	m, okM := hubapi.DecodeManifest(latest)
-	if !okM {
-		return ""
-	}
-	staged := hubapi.ClientBuilds(filepath.Join(wr.StateDir, "dist"))
-	if len(staged) == 0 {
-		return ""
-	}
-	var waiting []string
-	for target, sha := range staged {
-		if m.ClientBuilds[target] != sha {
-			waiting = append(waiting, target)
-		}
-	}
-	sort.Strings(waiting)
-	switch len(waiting) {
-	case 0:
-		return ""
-	case 1:
-		return fmt.Sprintf("A new mxtp build for %s is ready. It goes out with your next passkey-signed update.", waiting[0])
-	default:
-		return fmt.Sprintf("New mxtp builds for %s are ready. They go out with your next passkey-signed update.", strings.Join(waiting, ", "))
-	}
-}
-
 func pathInHomeDir(p catalog.PathAt, home string) bool {
 	switch v := p.(type) {
 	case catalog.PathAtHome:
@@ -627,255 +303,6 @@ func pathInHomeDir(p catalog.PathAt, home string) bool {
 	default:
 		return false
 	}
-}
-
-func (c *buildContext) homeHookRepairRows() []coreui.ListRow {
-	home := c.state.Sources.Home
-	paired := c.state.PairedMachines()
-	hubName := strings.TrimSpace(c.hubName)
-	hubPaired := false
-	for _, m := range paired {
-		if strings.EqualFold(strings.TrimSpace(m), hubName) && hubName != "" {
-			hubPaired = true
-			break
-		}
-	}
-	var out []coreui.ListRow
-	for _, h := range c.cat.Hooks {
-		if !h.Scope.IsGlobal() || h.ScriptLine == nil {
-			continue
-		}
-		read, ok := h.Command()
-		if !ok || read == nil {
-			continue
-		}
-		local := false
-		for _, sc := range read.ScriptsOutside() {
-			if pathInHomeDir(sc.Path, home) {
-				local = true
-				break
-			}
-		}
-		if !local {
-			for _, ap := range read.AlsoAt {
-				if pathInHomeDir(ap, home) {
-					local = true
-					break
-				}
-			}
-		}
-		if !local {
-			for _, a := range read.Also {
-				if strings.HasPrefix(a, "~") || strings.HasPrefix(a, ".") || strings.HasPrefix(a, "$") || strings.Contains(a, " ") {
-					local = true
-					break
-				}
-			}
-		}
-		outside := read.Outside()
-		if !local || len(outside) == 0 {
-			continue
-		}
-		carry := store.CarryHook(home, *h.ScriptLine)
-		needsLimit := len(h.Manifest.Machines) == 0 && (carry.File == nil || carry.MachineOnly != nil)
-		title := h.Name.String() + " needs a file outside Mixtape"
-		subtitle := outside[0]
-		if needsLimit && !hubPaired {
-			subtitle = fmt.Sprintf("No paired machine is named %s. Pair this machine's mxtp as %s first to keep this hook here", c.hubName, c.hubName)
-		} else if carry.File != nil {
-			title = h.Name.String() + " calls a script outside Mixtape"
-		} else if len(h.Manifest.Machines) == 0 {
-			if carry.MachineOnly != nil && *carry.MachineOnly != "" {
-				subtitle = *carry.MachineOnly
-			}
-		} else {
-			continue
-		}
-		out = append(out, coreui.ListRow{
-			ID:         "repair-" + h.Name.String(),
-			Title:      title,
-			Subtitle:   subtitle,
-			Stripe:     "hooks",
-			StatusTone: coreui.ToneWarn,
-			Route:      "/hooks/global/" + url.PathEscape(h.Name.String()),
-			Badges:     []coreui.Badge{{Label: "Repair", Tone: coreui.ToneWarn}},
-		})
-	}
-	return out
-}
-
-func (c *buildContext) homeHeldUpdateRows() []coreui.ListRow {
-	if !c.live || c.state == nil || c.state.Writer == nil || c.state.Writer.StateDir == "" {
-		return nil
-	}
-	reviewPath := filepath.Join(c.state.Writer.StateDir, "auto-review.json")
-	raw, err := safefs.ReadBoundedRegular(reviewPath, 1024*1024)
-	if err != nil {
-		return nil
-	}
-	var items []persistedAutoReviewItem
-	if json.Unmarshal(raw, &items) != nil || len(items) == 0 {
-		return nil
-	}
-	liveSkills := make(map[string]catalog.Skill, len(c.cat.Skills))
-	for _, sk := range c.cat.Skills {
-		liveSkills[sk.Home.Key()+"/"+sk.Name.String()] = sk
-	}
-	seen := make(map[string]struct{})
-	var out []coreui.ListRow
-	for _, it := range items {
-		k := it.HomeKey + "/" + it.Name
-		sk, live := liveSkills[k]
-		if !live {
-			continue
-		}
-		if _, dup := seen[k]; dup {
-			continue
-		}
-		seen[k] = struct{}{}
-		sub := it.Reason
-		if it.Source != "" {
-			if sub != "" {
-				sub += " · "
-			}
-			sub += it.Source
-		}
-		out = append(out, coreui.ListRow{
-			ID:         "held-" + k,
-			Title:      fmt.Sprintf("Skill update %s waits for you", it.Name),
-			Subtitle:   sub,
-			Stripe:     "skills",
-			StatusTone: coreui.ToneWarn,
-			Route:      fmt.Sprintf("/skills/%s/%s", url.PathEscape(sk.Home.Key()), url.PathEscape(sk.Name.String())),
-			Badges:     []coreui.Badge{{Label: "Review", Tone: coreui.ToneWarn}},
-		})
-	}
-	return out
-}
-
-func (c *buildContext) homeProposalNoticeRows() []coreui.ListRow {
-	waiting := c.waitingProposals()
-	if len(waiting) == 0 {
-		return nil
-	}
-	var out []coreui.ListRow
-	var agentHooks []hubapi.StoredProposal
-	type machineBucket struct {
-		notes  int
-		others map[string]int
-	}
-	byMachine := make(map[string]*machineBucket)
-	var machines []string
-	bucketOf := func(m string) *machineBucket {
-		if b, ok := byMachine[m]; ok {
-			return b
-		}
-		b := &machineBucket{others: make(map[string]int)}
-		byMachine[m] = b
-		machines = append(machines, m)
-		return b
-	}
-	for _, p := range waiting {
-		if p.AgentProposed && p.Proposal.Kind == catalog.ProposalHook {
-			agentHooks = append(agentHooks, p)
-			continue
-		}
-		b := bucketOf(p.Machine)
-		if p.Proposal.Kind == catalog.ProposalNote {
-			b.notes++
-		} else {
-			b.others[string(p.Proposal.Kind)]++
-		}
-	}
-	if len(agentHooks) == 1 {
-		only := agentHooks[0]
-		text := fmt.Sprintf("Hook proposal %s waits for approval", only.Proposal.Name)
-		if only.Machine != "" {
-			text = fmt.Sprintf("Hook proposal %s from %s waits for approval", only.Proposal.Name, only.Machine)
-		}
-		out = append(out, coreui.ListRow{
-			ID:         "notice-agent-hooks",
-			Title:      text,
-			Stripe:     "hooks",
-			Route:      "/hooks",
-			StatusTone: coreui.ToneWarn,
-			Badges:     []coreui.Badge{{Label: "Review", Tone: coreui.ToneWarn}},
-		})
-	} else if len(agentHooks) > 1 {
-		out = append(out, coreui.ListRow{
-			ID:         "notice-agent-hooks",
-			Title:      fmt.Sprintf("%d hook proposals wait for approval", len(agentHooks)),
-			Stripe:     "hooks",
-			Route:      "/hooks",
-			StatusTone: coreui.ToneWarn,
-			Badges:     []coreui.Badge{{Label: "Review", Tone: coreui.ToneWarn}},
-		})
-	}
-	sort.Strings(machines)
-	for _, machine := range machines {
-		b := byMachine[machine]
-		if b == nil {
-			continue
-		}
-		if b.notes > 0 {
-			text := fmt.Sprintf("%d notes from %s wait to come in", b.notes, machine)
-			if b.notes == 1 {
-				text = fmt.Sprintf("1 note from %s waits to come in", machine)
-			}
-			out = append(out, coreui.ListRow{
-				ID:         "notice-notes-" + machine,
-				Title:      text,
-				Stripe:     "memory",
-				Route:      "/memory/proposals",
-				StatusTone: coreui.ToneWarn,
-				Badges:     []coreui.Badge{{Label: "Review", Tone: coreui.ToneWarn}},
-			})
-		}
-		total := 0
-		var onlyKind string
-		for k, n := range b.others {
-			total += n
-			onlyKind = k
-		}
-		if total > 0 {
-			what := fmt.Sprintf("%d items", total)
-			if len(b.others) == 1 {
-				if total == 1 {
-					what = "1 " + onlyKind
-				} else {
-					what = fmt.Sprintf("%d %ss", total, onlyKind)
-				}
-			}
-			verb := "wait"
-			if total == 1 {
-				verb = "waits"
-			}
-			route := "/memory/proposals"
-			stripe := ""
-			if len(b.others) == 1 {
-				switch onlyKind {
-				case "hook":
-					route = "/hooks"
-					stripe = "hooks"
-				case "skill":
-					route = "/skills"
-					stripe = "skills"
-				case "instruction":
-					route = "/instructions"
-					stripe = "instructions"
-				}
-			}
-			out = append(out, coreui.ListRow{
-				ID:         "notice-items-" + machine,
-				Title:      fmt.Sprintf("%s from %s %s to come in", what, machine, verb),
-				Stripe:     stripe,
-				Route:      route,
-				StatusTone: coreui.ToneWarn,
-				Badges:     []coreui.Badge{{Label: "Review", Tone: coreui.ToneWarn}},
-			})
-		}
-	}
-	return out
 }
 
 // ---------------------------------------------------------------- Skills
@@ -3687,40 +3114,14 @@ func (c *buildContext) buildHooksList(normPath string) coreui.Screen {
 		}
 	}
 
-	// 1. Pending hook proposals (matching _hook_proposal_row.html).
-	if hookProps := c.waitingProposalsOfKind(catalog.ProposalHook); len(hookProps) > 0 {
+	// 1. Pending hook proposals (matching _hook_proposal_row.html via shared ProjectHookProposals).
+	if hookProps := ProjectHookProposals(c.state, c.waitingProposals()); len(hookProps) > 0 {
 		propRows := make([]coreui.ListRow, 0, len(hookProps))
-		for _, p := range hookProps {
-			isEdit := p.EditTarget != nil || (p.HookBase != nil && *p.HookBase != "")
-			title := p.Proposal.Name
-			if title == "" {
-				title = p.ID
-			}
-			var liveRoot *safefs.Root
-			if c.live && c.state != nil && c.state.Sources.Knowledge != "" {
-				if slug, slugErr := kernel.NewSlug(title); slugErr == nil {
-					hooksRoot := filepath.Join(c.state.Sources.Knowledge, store.HooksDir)
-					candDir := filepath.Join(hooksRoot, string(slug))
-					if store.IsRealDir(hooksRoot) && store.IsRealDir(candDir) {
-						if root, rErr := safefs.OpenRootNoSymlinkAncestors(candDir); rErr == nil {
-							if _, mErr := root.ReadFileCapped(store.HookManifestName, store.MaxHookBytes); mErr == nil {
-								isEdit = true
-								liveRoot = root
-							} else if isEdit {
-								liveRoot = root
-							} else if closeErr := root.Close(); closeErr != nil {
-								_ = closeErr
-							}
-						}
-					}
-				}
-			}
-			desc := p.Note
-			if p.Summary != nil && *p.Summary != "" {
-				desc = *p.Summary
-			}
+		for _, hp := range hookProps {
+			p := hp.Proposal
+			title := hp.Title
 			var badges []coreui.Badge
-			if isEdit {
+			if hp.IsEdit {
 				badges = append(badges, coreui.Badge{Label: "Edit", Tone: coreui.ToneWarn})
 			} else {
 				badges = append(badges, coreui.Badge{Label: "New", Tone: coreui.ToneLive})
@@ -3732,48 +3133,29 @@ func (c *buildContext) buildHooksList(normPath string) coreui.Screen {
 				{Key: "From", Value: p.Machine},
 				{Key: "Goes to", Value: "hooks/" + title, Mono: true},
 			}
-			if isEdit {
+			if hp.IsEdit {
 				facts = append(facts, coreui.Fact{Key: "Change", Value: "Edit existing hook"})
 			} else {
 				facts = append(facts, coreui.Fact{Key: "Change", Value: "New hook"})
 			}
 			var detailSections []coreui.Section
-			if files, dErr := p.DecodeFiles(); dErr == nil {
-				var diffs []coreui.DiffHunk
-				var codeBlocks []string
-				for _, f := range files {
-					codeBlocks = append(codeBlocks, fmt.Sprintf("**`%s`**\n\n```\n%s\n```", f.Path, string(f.Data)))
-					if liveRoot != nil && catalog.CheckProposalPath(f.Path) == nil {
-						prev := ""
-						if rawPrev, rErr := liveRoot.ReadFileCapped(f.Path, store.MaxHookBytes); rErr == nil {
-							prev = string(rawPrev)
-						} else if !errors.Is(rErr, os.ErrNotExist) {
-							continue
-						}
-						if prev != string(f.Data) {
-							diffs = append(diffs, simpleLineDiffHunk(f.Path, prev, string(f.Data)))
-						}
-					}
-				}
-				if len(diffs) > 0 {
-					detailSections = append(detailSections, coreui.Section{
-						ID:    "hook-prop-diff-" + p.ID,
-						Title: "Changes against live hook",
-						Diff:  diffs,
-					})
-				}
-				if len(codeBlocks) > 0 {
-					detailSections = append(detailSections, coreui.Section{
-						ID:       "hook-prop-code-" + p.ID,
-						Title:    "Proposed files",
-						Markdown: coreui.ParseMarkdown(strings.Join(codeBlocks, "\n\n")),
-					})
-				}
+			if len(hp.Diffs) > 0 {
+				detailSections = append(detailSections, coreui.Section{
+					ID:    "hook-prop-diff-" + p.ID,
+					Title: "Changes against live hook",
+					Diff:  hp.Diffs,
+				})
 			}
-			if liveRoot != nil {
-				if closeErr := liveRoot.Close(); closeErr != nil {
-					_ = closeErr
+			if len(hp.Files) > 0 {
+				codeBlocks := make([]string, 0, len(hp.Files))
+				for _, f := range hp.Files {
+					codeBlocks = append(codeBlocks, fmt.Sprintf("**`%s`**\n\n```\n%s\n```", f.Path, string(f.Data)))
 				}
+				detailSections = append(detailSections, coreui.Section{
+					ID:       "hook-prop-code-" + p.ID,
+					Title:    "Proposed files",
+					Markdown: coreui.ParseMarkdown(strings.Join(codeBlocks, "\n\n")),
+				})
 			}
 			var acts []coreui.Action
 			if c.live {
@@ -3809,7 +3191,7 @@ func (c *buildContext) buildHooksList(normPath string) coreui.Screen {
 			propRows = append(propRows, coreui.ListRow{
 				ID:         "hook-proposal-" + p.ID,
 				Title:      title,
-				Subtitle:   desc,
+				Subtitle:   hp.Description,
 				Meta:       p.Machine,
 				Stripe:     "hooks",
 				StatusTone: coreui.ToneWarn,

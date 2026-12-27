@@ -14,17 +14,59 @@ import (
 
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
+	coreui "github.com/n0mahd/mixtape/internal/core/ui"
 	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/signer"
 	"github.com/n0mahd/mixtape/internal/store"
+	"github.com/n0mahd/mixtape/internal/ui"
 	"github.com/n0mahd/mixtape/internal/webauth"
 	"github.com/n0mahd/mixtape/internal/webviews"
 )
 
 func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 	s.serveCachedPage(w, r, "/", "", s.handleOverviewInner)
+}
+
+func webSyncStateToCore(st *webviews.SyncState) coreui.SyncState {
+	if st == nil {
+		return coreui.SyncSynced
+	}
+	switch *st {
+	case webviews.SyncStatePaused:
+		return coreui.SyncPaused
+	case webviews.SyncStateOff, webviews.SyncStateHeld:
+		return coreui.SyncAttention
+	case webviews.SyncStateSyncing:
+		return coreui.SyncSyncing
+	case webviews.SyncStateSynced:
+		return coreui.SyncSynced
+	default:
+		return coreui.SyncSynced
+	}
+}
+
+func (s *Server) snapshotSkillUpdateStatuses() map[string]ui.SkillUpdateStatus {
+	if s.skillUpdates == nil {
+		return nil
+	}
+	s.skillUpdates.mu.Lock()
+	defer s.skillUpdates.mu.Unlock()
+	if len(s.skillUpdates.rows) == 0 {
+		return nil
+	}
+	out := make(map[string]ui.SkillUpdateStatus, len(s.skillUpdates.rows))
+	for k, v := range s.skillUpdates.rows {
+		out[k] = ui.SkillUpdateStatus{
+			Status: v.Status,
+			Short:  v.Short,
+			Detail: v.Detail,
+			Source: v.Source,
+			Flags:  v.Flags,
+		}
+	}
+	return out
 }
 
 func (s *Server) handleOverviewInner(w http.ResponseWriter, r *http.Request) {
@@ -38,394 +80,152 @@ func (s *Server) handleOverviewInner(w http.ResponseWriter, r *http.Request) {
 		page.Flash = fl
 	}
 
-	cat := snap.Catalog
-	tiles := []webviews.Tile{
-		{
-			Stripe: webviews.Stripe("/skills"),
-			Label:  "Skills",
-			Count:  len(cat.Skills),
-			Detail: "Reusable agent playbooks",
-			Href:   "/skills",
-		},
-		{
-			Stripe: webviews.Stripe("/instructions"),
-			Label:  "Instructions",
-			Count:  len(cat.Instructions),
-			Detail: "Global and project rules",
-			Href:   "/instructions",
-		},
-		{
-			Stripe: webviews.Stripe("/memory"),
-			Label:  "Memory",
-			Count:  len(cat.Memory),
-			Detail: "Shared knowledge notes",
-			Href:   "/memory",
-		},
-		{
-			Stripe: webviews.Stripe("/hooks"),
-			Label:  "Hooks",
-			Count:  len(cat.Hooks),
-			Detail: "Lifecycle automation",
-			Href:   "/hooks",
-		},
-		{
-			Stripe: webviews.Stripe("/mcp"),
-			Label:  "MCP",
-			Count:  len(cat.MCPServers) + len(cat.MCPGateway),
-			Detail: "Tool servers & gateway",
-			Href:   "/mcp",
-		},
+	unsentCount := 0
+	if page.SignedIn && page.Sync != nil && *page.Sync == webviews.SyncStatePaused {
+		unsentCount = s.unsentChangeCount()
 	}
-	if len(cat.Workspaces) > 0 {
+
+	proj := ui.ProjectHome(ui.HomeProjectionInput{
+		State:               s.state,
+		Catalog:             snap.Catalog,
+		Outside:             &snap.Outside,
+		DismissedFlags:      snap.DismissedFlags,
+		HubName:             s.state.HubName,
+		SignedIn:            page.SignedIn,
+		SyncState:           webSyncStateToCore(page.Sync),
+		UnsentCount:         unsentCount,
+		SkillUpdateStatuses: s.snapshotSkillUpdateStatuses(),
+		NowUnix:             int64(nowUnix()), // #nosec G115 -- unix timestamp in range
+	})
+
+	tiles := make([]webviews.Tile, 0, len(proj.Tiles))
+	for _, t := range proj.Tiles {
 		tiles = append(tiles, webviews.Tile{
-			Stripe: "",
-			Label:  "Agents",
-			Count:  len(cat.Workspaces),
-			Detail: "Connected workspaces",
-			Href:   "/agents",
-		})
-	}
-	if s.state.Writer != nil && s.state.Writer.Settings().Cookies && s.state.Cookies != nil {
-		cookieCount := 0
-		if idx, iErr := s.state.Cookies.Index(); iErr == nil {
-			cookieCount = countSyncedCookieDomains(idx, s.state.Cookies.HubHost())
-		}
-		tiles = append(tiles, webviews.Tile{
-			Stripe: webviews.Stripe("/cookies"),
-			Label:  "Cookies",
-			Count:  cookieCount,
-			Detail: "Synced browser sign-ins",
-			Href:   "/cookies",
-		})
-	}
-	if st := s.state.ArtifactsActive(); st != nil {
-		artCount := 0
-		if list, lErr := st.List(false); lErr == nil {
-			artCount = len(list)
-		}
-		artDetail := "None yet"
-		if artCount > 0 {
-			artDetail = webviews.Plural(artCount, "page", "pages")
-		}
-		tiles = append(tiles, webviews.Tile{
-			Stripe: "",
-			Label:  "Artifacts",
-			Count:  artCount,
-			Detail: artDetail,
-			Href:   "/artifacts",
+			Stripe: t.Stripe,
+			Label:  t.Title,
+			Count:  t.Count,
+			Detail: t.Subtitle,
+			Href:   t.Route,
 		})
 	}
 
-	problems := make([]webviews.ProblemRow, 0, len(cat.Problems))
-	for _, p := range cat.Problems {
+	problems := make([]webviews.ProblemRow, 0, len(proj.Problems))
+	for _, p := range proj.Problems {
 		problems = append(problems, webviews.ProblemRow{
 			Path:    p.Path,
 			Message: p.Message,
 		})
 	}
 
-	var flagged []webviews.FlaggedItem
-	for _, sk := range cat.Skills {
-		if len(sk.Flags) == 0 {
-			continue
-		}
-		key := (hubapi.AckTarget{Kind: hubapi.AckKindSkill, SkillHome: sk.Home, Name: sk.Name}).Key()
-		if _, dismissed := snap.DismissedFlags[key]; dismissed {
-			continue
-		}
-		homeStr := skillHomeKey(sk.Home)
-		risk := webviews.RiskOf(sk.Flags)
+	flagged := make([]webviews.FlaggedItem, 0, len(proj.Flagged))
+	for _, fl := range proj.Flagged {
 		flagged = append(flagged, webviews.FlaggedItem{
-			What:    "Skill",
-			Name:    sk.Name.String(),
-			Summary: risk.Summary,
-			Href:    fmt.Sprintf("/skills/%s/%s", homeStr, sk.Name.String()),
-		})
-	}
-	for _, inst := range cat.Instructions {
-		if len(inst.Flags) == 0 {
-			continue
-		}
-		key := (hubapi.AckTarget{Kind: hubapi.AckKindInstruction, Scope: inst.Scope, FileName: inst.FileName}).Key()
-		if _, dismissed := snap.DismissedFlags[key]; dismissed {
-			continue
-		}
-		scopeKey := scopeURLKey(inst.Scope)
-		displayName := "Global " + inst.FileName
-		if !inst.Scope.IsGlobal() {
-			displayName = scopeKey + " · " + inst.FileName
-		}
-		risk := webviews.RiskOf(inst.Flags)
-		flagged = append(flagged, webviews.FlaggedItem{
-			What:    "Instructions",
-			Name:    displayName,
-			Summary: risk.Summary,
-			Href:    fmt.Sprintf("/instructions/%s/%s", scopeKey, inst.FileName),
-		})
-	}
-	for _, n := range cat.Memory {
-		if len(n.Flags) == 0 {
-			continue
-		}
-		claudeLocal := n.KeptBy != nil && *n.KeptBy == kernel.HarnessClaudeCode
-		key := (hubapi.AckTarget{Kind: hubapi.AckKindMemory, Scope: n.Scope, ClaudeLocal: claudeLocal, File: n.File}).Key()
-		if _, dismissed := snap.DismissedFlags[key]; dismissed {
-			continue
-		}
-		risk := webviews.RiskOf(n.Flags)
-		flagged = append(flagged, webviews.FlaggedItem{
-			What:    "Memory note",
-			Name:    n.Name,
-			Summary: risk.Summary,
-			Href:    memoryNoteHref(n),
-		})
-	}
-	for _, h := range cat.Hooks {
-		if len(h.Flags) == 0 {
-			continue
-		}
-		key := (hubapi.AckTarget{Kind: hubapi.AckKindHook, Scope: h.Scope, Name: h.Name}).Key()
-		if _, dismissed := snap.DismissedFlags[key]; dismissed {
-			continue
-		}
-		sk := scopeURLKey(h.Scope)
-		risk := webviews.RiskOf(h.Flags)
-		flagged = append(flagged, webviews.FlaggedItem{
-			What:    "Hook",
-			Name:    h.Name.String(),
-			Summary: risk.Summary,
-			Href:    fmt.Sprintf("/hooks?open=%s/%s#hook-%s-%s", sk, h.Name.String(), sk, h.Name.String()),
+			What:    fl.What,
+			Name:    fl.Name,
+			Summary: fl.Summary,
+			Href:    fl.WebHref,
 		})
 	}
 
 	var notices []webviews.Notice
-	if s.state.Writer != nil {
-		waitingProps := s.state.Writer.Proposals.Waiting()
-		notices = append(notices, buildProposalHomeNotices(waitingProps)...)
-	}
-	outsideSkills := len(snap.Outside.Skills)
-	if outsideSkills > 0 {
+	for _, n := range proj.ProposalNotices {
 		notices = append(notices, webviews.Notice{
-			Text:     fmt.Sprintf("%s found outside Mixtape on %s", webviews.Plural(outsideSkills, "skill", "skills"), s.state.HubName),
-			Href:     "/skills#outside",
-			Action:   "Review",
-			Category: webviews.NoticeCategoryIncoming,
+			Text:     n.Text,
+			Href:     n.WebHref,
+			Action:   n.Action,
+			Category: webviews.NoticeCategory(n.Category),
 		})
 	}
-	if len(snap.Outside.Hooks) > 0 {
+	for _, n := range proj.OutsideNotices {
 		notices = append(notices, webviews.Notice{
-			Text:     fmt.Sprintf("%s found outside Mixtape", webviews.Plural(len(snap.Outside.Hooks), "hook", "hooks")),
-			Href:     "/hooks#outside",
-			Action:   "Review",
-			Category: webviews.NoticeCategoryIncoming,
+			Text:     n.Text,
+			Href:     n.WebHref,
+			Action:   n.Action,
+			Category: webviews.NoticeCategory(n.Category),
 		})
 	}
-
-	var startGuide *webviews.StartGuide
-	if s.state.Writer != nil {
-		wr := s.state.Writer
-		hasKey := wr.Signer.HasKeys()
-		syncSettled := wr.Delegation.IsActive(nowUnix()) || wr.Delegation.IsPaused()
-		paired := s.state.PairedMachines()
-
-		var step1 webviews.StartStep
-		switch {
-		case !hasKey:
-			step1 = webviews.StartStep{
-				Num:       1,
-				Title:     "Add your passkey",
-				Detail:    "Check it once and everything syncs on its own",
-				OfferKind: webviews.OfferLink,
-				OfferLbl:  "Create passkey",
-				OfferHref: "/signin?next=/",
-			}
-		case syncSettled:
-			step1 = webviews.StartStep{
-				Num:    1,
-				Title:  "Add your passkey",
-				Detail: "Added · syncing in the background",
-				Done:   true,
-			}
-		case !page.SignedIn:
-			step1 = webviews.StartStep{
-				Num:       1,
-				Title:     "Add your passkey",
-				Detail:    "Sign in once to turn on background sync",
-				OfferKind: webviews.OfferLink,
-				OfferLbl:  "Sign in",
-				OfferHref: "/signin?next=/",
-			}
-		default:
-			step1 = webviews.StartStep{
-				Num:       1,
-				Title:     "Add your passkey",
-				Detail:    "Added · one passkey check turns on background sync",
-				OfferKind: webviews.OfferVerify,
-				OfferLbl:  "Turn on sync",
-			}
-		}
-
-		held := countedHomeItems(len(cat.Skills), len(cat.Memory), len(cat.Hooks))
-		var step2 webviews.StartStep
-		outsideNotes := len(snap.Outside.ProjectNotes) + len(snap.Outside.StrayNotes)
-		switch {
-		case held != "":
-			step2 = webviews.StartStep{
-				Num:    2,
-				Title:  "Import what's here",
-				Detail: held + " in Mixtape",
-				Done:   true,
-			}
-		case len(snap.Outside.Skills)+outsideNotes+len(snap.Outside.Hooks) > 0:
-			foundHref := "/hooks#outside"
-			if len(snap.Outside.Skills) > 0 {
-				foundHref = "/skills/tidy"
-			} else if outsideNotes > 0 {
-				foundHref = "/memory#outside"
-			}
-			words := countedHomeItems(len(snap.Outside.Skills), outsideNotes, len(snap.Outside.Hooks))
-			step2 = webviews.StartStep{
-				Num:       2,
-				Title:     "Import what's here",
-				Detail:    words + " on this machine",
-				OfferKind: webviews.OfferLink,
-				OfferLbl:  "Import",
-				OfferHref: foundHref,
-			}
-		default:
-			newHref := "/skills/new"
-			if !page.SignedIn {
-				newHref = "/signin?next=/skills/new"
-			}
-			step2 = webviews.StartStep{
-				Num:       2,
-				Title:     "Import what's here",
-				Detail:    "Nothing found on this machine",
-				OfferKind: webviews.OfferLink,
-				OfferLbl:  "New skill",
-				OfferHref: newHref,
-			}
-		}
-
-		var step3 webviews.StartStep
-		switch len(paired) {
-		case 0:
-			step3 = webviews.StartStep{
-				Num:       3,
-				Title:     "Add a machine",
-				Detail:    "Each one takes every update you send",
-				OfferKind: webviews.OfferLink,
-				OfferLbl:  "Add",
-				OfferHref: "/machines",
-			}
-		case 1:
-			step3 = webviews.StartStep{
-				Num:    3,
-				Title:  "Add a machine",
-				Detail: paired[0] + " paired",
-				Done:   true,
-			}
-		default:
-			step3 = webviews.StartStep{
-				Num:    3,
-				Title:  "Add a machine",
-				Detail: fmt.Sprintf("%d machines paired", len(paired)),
-				Done:   true,
-			}
-		}
-
-		steps := []webviews.StartStep{step1, step2, step3}
-		done := 0
-		for _, st := range steps {
-			if st.Done {
-				done++
-			}
-		}
-		if done < len(steps) {
-			for i := range steps {
-				if !steps[i].Done && steps[i].OfferKind != webviews.OfferNone {
-					steps[i].Primary = true
-					break
-				}
-			}
-			startGuide = &webviews.StartGuide{Done: done, Steps: steps}
-		}
-	}
-
-	if bw := s.buildsWaitingLine(); bw != "" {
+	if proj.BuildsWaiting != "" {
 		notices = append(notices, webviews.Notice{
-			Text:     bw,
+			Text:     proj.BuildsWaiting,
 			Href:     "/settings#updates",
 			Action:   "Send update",
 			Category: webviews.NoticeCategorySync,
 		})
 	}
 
+	var startGuide *webviews.StartGuide
+	if proj.StartGuide != nil {
+		steps := make([]webviews.StartStep, 0, len(proj.StartGuide.Steps))
+		for _, st := range proj.StartGuide.Steps {
+			kind := webviews.OfferNone
+			switch st.OfferKind {
+			case "link":
+				kind = webviews.OfferLink
+			case "verify":
+				kind = webviews.OfferVerify
+			}
+			steps = append(steps, webviews.StartStep{
+				Num:       st.Num,
+				Title:     st.Title,
+				Detail:    st.Detail,
+				Done:      st.Done,
+				Primary:   st.Primary,
+				OfferKind: kind,
+				OfferLbl:  st.OfferLabel,
+				OfferHref: st.OfferWebHref,
+			})
+		}
+		startGuide = &webviews.StartGuide{Done: proj.StartGuide.Done, Steps: steps}
+	}
+
 	var syncNotice *webviews.SyncNotice
-	if page.SignedIn && page.Sync != nil {
-		asksSync := startGuide != nil && startGuide.Verifies()
-		switch *page.Sync {
-		case webviews.SyncStatePaused:
-			pausedText := "Changes you save stay on the hub until you resume."
-			if n := s.unsentChangeCount(); n > 0 {
-				if n == 1 {
-					pausedText = "1 change isn't on your machines yet."
-				} else {
-					pausedText = fmt.Sprintf("%d changes aren't on your machines yet.", n)
-				}
-			}
+	if proj.SyncNotice != nil {
+		var kind webviews.SyncNoticeKind
+		switch proj.SyncNotice.Kind {
+		case "paused":
+			kind = webviews.SyncNoticePaused
+		case "off":
+			kind = webviews.SyncNoticeOff
+		case "needs-tap":
+			kind = webviews.SyncNoticeNeedsTap
+		}
+		if kind != "" {
 			syncNotice = &webviews.SyncNotice{
-				Kind: webviews.SyncNoticePaused,
-				Text: pausedText,
+				Kind: kind,
+				Text: proj.SyncNotice.Text,
 			}
-		case webviews.SyncStateOff:
-			if !asksSync {
-				syncNotice = &webviews.SyncNotice{
-					Kind: webviews.SyncNoticeOff,
-					Text: "Check your passkey once and every change syncs on its own.",
-				}
-			}
-		case webviews.SyncStateHeld:
-			syncNotice = &webviews.SyncNotice{
-				Kind: webviews.SyncNoticeNeedsTap,
-				Text: "Some changes need your passkey before they reach your machines.",
-			}
-		case webviews.SyncStateSynced, webviews.SyncStateSyncing:
 		}
 	}
 
 	var boardBanner *webviews.BoardOverviewBanner
-	if s.state.Board != nil {
-		count := 0
-		topHeadline := ""
-		topContext := ""
-		for _, rep := range s.state.Board.ListReports() {
-			for _, item := range rep.WaitingOnYou {
-				count++
-				if topHeadline == "" {
-					topHeadline = stripInlineMarkdown(item.Headline)
-					if item.ProjectTitle != "" && rep.MachineName != "" {
-						topContext = item.ProjectTitle + " · " + rep.MachineName
-					} else if item.ProjectTitle != "" {
-						topContext = item.ProjectTitle
-					} else {
-						topContext = rep.MachineName
-					}
-				}
-			}
-		}
-		if count > 0 {
-			boardBanner = &webviews.BoardOverviewBanner{
-				Count:       count,
-				TopHeadline: topHeadline,
-				TopContext:  topContext,
-			}
+	if proj.BoardNeeds != nil {
+		boardBanner = &webviews.BoardOverviewBanner{
+			Count:       proj.BoardNeeds.Count,
+			TopHeadline: proj.BoardNeeds.TopHeadline,
+			TopContext:  proj.BoardNeeds.TopContext,
 		}
 	}
 
-	machineName, pairErr := hubPairedMachineName(s.state.HubName, s.state.PairedMachines())
-	repairs := hookRepairRows(s.cachedWrappedHooks(cat), machineName, pairErr)
-	held := s.overviewHeldUpdates(snap)
+	repairs := make([]webviews.HookRepairRow, 0, len(proj.Repairs))
+	for _, rep := range proj.Repairs {
+		repairs = append(repairs, webviews.HookRepairRow{
+			Name:   rep.Name,
+			Script: rep.Script,
+			Action: rep.Action,
+			Why:    rep.Why,
+		})
+	}
+
+	held := make([]webviews.HeldUpdate, 0, len(proj.HeldUpdates))
+	for _, h := range proj.HeldUpdates {
+		held = append(held, webviews.HeldUpdate{
+			Name:   h.Name,
+			Href:   h.WebHref,
+			Reason: h.Reason,
+			Source: normalizeGitHubSourceDisplay(h.Source),
+			Flags:  h.Flags,
+		})
+	}
 
 	s.renderPageForRequest(w, r, "overview.html", page, webviews.OverviewPage{
 		Page: page,
@@ -477,100 +277,6 @@ func (s *Server) readPersistedAutoReview() ([]persistedAutoReviewItem, time.Time
 	return items, modTime
 }
 
-func (s *Server) overviewHeldUpdates(snap *hubapi.Snapshot) []webviews.HeldUpdate {
-	if snap == nil || snap.Catalog == nil {
-		return nil
-	}
-	liveSkills := make(map[string]catalog.Skill, len(snap.Catalog.Skills))
-	for _, sk := range snap.Catalog.Skills {
-		liveSkills[skillHomeKey(sk.Home)+"/"+sk.Name.String()] = sk
-	}
-	seen := make(map[string]struct{})
-	var out []webviews.HeldUpdate
-
-	if items, _ := s.readPersistedAutoReview(); len(items) > 0 {
-		for _, it := range items {
-			k := it.HomeKey + "/" + it.Name
-			sk, live := liveSkills[k]
-			if !live {
-				continue
-			}
-			if _, dup := seen[k]; dup {
-				continue
-			}
-			seen[k] = struct{}{}
-			href := fmt.Sprintf("/skills/%s/%s/update", skillHomeKey(sk.Home), sk.Name.String())
-			out = append(out, webviews.HeldUpdate{
-				Name:   it.Name,
-				Href:   href,
-				Reason: it.Reason,
-				Source: normalizeGitHubSourceDisplay(it.Source),
-				Flags:  it.Flags,
-			})
-		}
-	}
-
-	if s.skillUpdates != nil {
-		s.skillUpdates.mu.Lock()
-		order := append([]string(nil), s.skillUpdates.order...)
-		rows := make(map[string]skillUpdateEntry, len(s.skillUpdates.rows))
-		for k, v := range s.skillUpdates.rows {
-			rows[k] = v
-		}
-		s.skillUpdates.mu.Unlock()
-		if len(order) == 0 && len(rows) > 0 {
-			for k := range rows {
-				order = append(order, k)
-			}
-			sort.Strings(order)
-		}
-		for _, k := range order {
-			if _, dup := seen[k]; dup {
-				continue
-			}
-			entry := rows[k]
-			if entry.Status != "flagged" && entry.Status != "conflict" {
-				continue
-			}
-			sk, live := liveSkills[k]
-			if !live {
-				continue
-			}
-			sc := kernel.GlobalScope()
-			if sk.Home.Kind == catalog.SkillHomeProject {
-				sc = kernel.ProjectScope(sk.Home.Project)
-			}
-			if !snap.Catalog.Placements.AutoUpdatesSkill(sc, sk.Name) {
-				continue
-			}
-			reason := entry.Detail
-			if reason == "" {
-				if entry.Status == "flagged" {
-					reason = "Flagged by content scanner"
-				} else {
-					reason = "Edited locally"
-				}
-			}
-			seen[k] = struct{}{}
-			out = append(out, webviews.HeldUpdate{
-				Name:   entry.Name.String(),
-				Href:   fmt.Sprintf("/skills/%s/%s/update", entry.HomeKey, entry.Name.String()),
-				Reason: reason,
-				Source: entry.Source,
-				Flags:  entry.Flags,
-			})
-		}
-	}
-
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Name != out[j].Name {
-			return out[i].Name < out[j].Name
-		}
-		return out[i].Href < out[j].Href
-	})
-	return out
-}
-
 func homeDoneFlash(q map[string][]string) string {
 	done := ""
 	if vals := q["done"]; len(vals) > 0 {
@@ -590,114 +296,18 @@ func homeDoneFlash(q map[string][]string) string {
 }
 
 func buildProposalHomeNotices(waiting []hubapi.StoredProposal) []webviews.Notice {
-	waiting = dedupePendingProposals(waiting)
-	if len(waiting) == 0 {
+	proj := ui.ProjectProposalHomeNotices(waiting)
+	if len(proj) == 0 {
 		return nil
 	}
-	var out []webviews.Notice
-	var agentHooks []hubapi.StoredProposal
-	type machineBucket struct {
-		notes  int
-		others map[string]int
-	}
-	byMachine := make(map[string]*machineBucket)
-	var machines []string
-	bucketOf := func(m string) *machineBucket {
-		if b, ok := byMachine[m]; ok {
-			return b
-		}
-		b := &machineBucket{others: make(map[string]int)}
-		byMachine[m] = b
-		machines = append(machines, m)
-		return b
-	}
-	for _, p := range waiting {
-		if p.AgentProposed && p.Proposal.Kind == catalog.ProposalHook {
-			agentHooks = append(agentHooks, p)
-			continue
-		}
-		b := bucketOf(p.Machine)
-		if p.Proposal.Kind == catalog.ProposalNote {
-			b.notes++
-		} else {
-			b.others[string(p.Proposal.Kind)]++
-		}
-	}
-	if len(agentHooks) == 1 {
-		only := agentHooks[0]
-		text := fmt.Sprintf("Hook proposal %s waits for approval", only.Proposal.Name)
-		if only.Machine != "" {
-			text = fmt.Sprintf("Hook proposal %s from %s waits for approval", only.Proposal.Name, only.Machine)
-		}
+	out := make([]webviews.Notice, 0, len(proj))
+	for _, n := range proj {
 		out = append(out, webviews.Notice{
-			Text:     text,
-			Href:     "/hooks#hook-proposals",
-			Action:   "Review",
-			Category: webviews.NoticeCategoryIncoming,
+			Text:     n.Text,
+			Href:     n.WebHref,
+			Action:   n.Action,
+			Category: webviews.NoticeCategory(n.Category),
 		})
-	} else if len(agentHooks) > 1 {
-		out = append(out, webviews.Notice{
-			Text:     fmt.Sprintf("%d hook proposals wait for approval", len(agentHooks)),
-			Href:     "/hooks#hook-proposals",
-			Action:   "Review",
-			Category: webviews.NoticeCategoryIncoming,
-		})
-	}
-	sort.Strings(machines)
-	for _, machine := range machines {
-		b, ok := byMachine[machine]
-		if !ok || b == nil {
-			continue
-		}
-		if b.notes > 0 {
-			text := fmt.Sprintf("%d notes from %s wait to come in", b.notes, machine)
-			if b.notes == 1 {
-				text = fmt.Sprintf("1 note from %s waits to come in", machine)
-			}
-			out = append(out, webviews.Notice{
-				Text:     text,
-				Href:     "/memory#from-machines",
-				Action:   "Review",
-				Category: webviews.NoticeCategoryIncoming,
-			})
-		}
-		total := 0
-		var onlyKind string
-		for k, n := range b.others {
-			total += n
-			onlyKind = k
-		}
-		if total > 0 {
-			what := fmt.Sprintf("%d items", total)
-			if len(b.others) == 1 {
-				if total == 1 {
-					what = "1 " + onlyKind
-				} else {
-					what = fmt.Sprintf("%d %ss", total, onlyKind)
-				}
-			}
-			verb := "wait"
-			if total == 1 {
-				verb = "waits"
-			}
-			href := "/proposals"
-			if len(b.others) == 1 {
-				switch onlyKind {
-				case "hook":
-					href = "/hooks#hook-proposals"
-				case "skill":
-					href = "/skills#skill-proposals"
-				case "instruction":
-					href = "/instructions#instruction-proposals"
-				}
-			}
-			out = append(out, webviews.Notice{
-				Text:     fmt.Sprintf("%s from %s %s to come in", what, machine, verb),
-				Href:     href,
-				Action:   "Review",
-				Category: webviews.NoticeCategoryIncoming,
-			})
-		}
 	}
 	return out
 }
@@ -786,27 +396,6 @@ func (s *Server) unsentChangeCount() int {
 	s.unsentAt = time.Now()
 	s.unsentMu.Unlock()
 	return total
-}
-
-func countedHomeItems(skills, notes, hooks int) string {
-	var parts []string
-	if skills > 0 {
-		parts = append(parts, webviews.Plural(skills, "skill", "skills"))
-	}
-	if notes > 0 {
-		parts = append(parts, webviews.Plural(notes, "note", "notes"))
-	}
-	if hooks > 0 {
-		parts = append(parts, webviews.Plural(hooks, "hook", "hooks"))
-	}
-	switch len(parts) {
-	case 0:
-		return ""
-	case 1:
-		return parts[0]
-	default:
-		return strings.Join(parts[:len(parts)-1], ", ") + " and " + parts[len(parts)-1]
-	}
 }
 
 func (s *Server) handleLibraryRedirect(w http.ResponseWriter, r *http.Request) {

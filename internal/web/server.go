@@ -23,6 +23,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/signer"
 	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/tailscale"
+	"github.com/n0mahd/mixtape/internal/ui"
 	"github.com/n0mahd/mixtape/internal/webauth"
 	"github.com/n0mahd/mixtape/internal/webviews"
 )
@@ -1197,74 +1198,21 @@ func (s *Server) syncState() *webviews.SyncState {
 }
 
 func (s *Server) buildNav(section, scope string) []webviews.NavItem {
-	supportsAll := func(href string) bool {
-		return href == "/skills" || href == "/instructions"
-	}
-	supportsAgent := func(href string) bool {
-		return href == "/instructions" || href == "/memory"
-	}
-	carry := func(href string, scopedPage bool) string {
-		if !scopedPage || scope == "" || scope == "global" || (scope == "all" && !supportsAll(href)) {
-			return href
-		}
-		if strings.HasPrefix(scope, "agent:") && !supportsAgent(href) {
-			return href
-		}
-		return href + "?scope=" + url.QueryEscape(scope)
-	}
-	var items []webviews.NavItem
-	if s.state != nil && s.state.Board != nil {
-		needs := 0
-		for _, rep := range s.state.Board.ListReports() {
-			needs += len(rep.WaitingOnYou)
-		}
-		items = append(items, webviews.NavItem{
-			Stripe: webviews.Stripe("/board"),
-			Icon:   webviews.SectionIcon("Board"),
-			Label:  "Board",
-			Href:   "/board",
-			Active: section == "/board",
-			Badge:  needs,
-		})
-	}
-	items = append(items,
-		webviews.NavItem{Stripe: webviews.Stripe("/skills"), Icon: webviews.SectionIcon("Skills"), Label: "Skills", Href: carry("/skills", true), Active: section == "/skills", Sep: len(items) > 0},
-		webviews.NavItem{Stripe: webviews.Stripe("/instructions"), Icon: webviews.SectionIcon("Instructions"), Label: "Instructions", Href: carry("/instructions", true), Active: section == "/instructions"},
-		webviews.NavItem{Stripe: webviews.Stripe("/memory"), Icon: webviews.SectionIcon("Memory"), Label: "Memory", Href: carry("/memory", true), Active: section == "/memory"},
-		webviews.NavItem{Stripe: webviews.Stripe("/hooks"), Icon: webviews.SectionIcon("Hooks"), Label: "Hooks", Href: "/hooks", Active: section == "/hooks"},
-		webviews.NavItem{Stripe: webviews.Stripe("/mcp"), Icon: webviews.SectionIcon("MCP"), Label: "MCP", Href: "/mcp", Active: section == "/mcp"},
-	)
-	if s.state != nil && s.state.Writer != nil && s.state.Writer.Settings().Cookies && s.state.Cookies != nil {
-		items = append(items, webviews.NavItem{
-			Stripe: webviews.Stripe("/cookies"),
-			Icon:   webviews.SectionIcon("Cookies"),
-			Label:  "Cookies",
-			Href:   "/cookies",
-			Active: section == "/cookies",
-		})
-	}
-	items = append(items, webviews.NavItem{
-		Stripe: "",
-		Icon:   webviews.SectionIcon("Machines"),
-		Label:  "Machines",
-		Href:   "/machines",
-		Active: section == "/machines",
-		Sep:    true,
+	proj := ui.ProjectNav(ui.NavProjectionInput{
+		State:       s.state,
+		ActiveRoute: section,
+		Scope:       scope,
 	})
-	items = append(items, webviews.NavItem{
-		Stripe: "",
-		Icon:   webviews.SectionIcon("Agents"),
-		Label:  "Agents",
-		Href:   "/agents",
-		Active: section == "/agents",
-	})
-	if s.state != nil && s.state.ArtifactsActive() != nil {
+	items := make([]webviews.NavItem, 0, len(proj))
+	for _, n := range proj {
 		items = append(items, webviews.NavItem{
-			Stripe: "",
-			Icon:   webviews.SectionIcon("Artifacts"),
-			Label:  "Artifacts",
-			Href:   "/artifacts",
-			Active: section == "/artifacts",
+			Stripe: n.Stripe,
+			Icon:   webviews.SectionIcon(n.Label),
+			Label:  n.Label,
+			Href:   n.Route,
+			Active: n.Active,
+			Sep:    n.Sep,
+			Badge:  n.Count,
 		})
 	}
 	return items

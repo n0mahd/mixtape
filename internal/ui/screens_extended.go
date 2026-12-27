@@ -3,7 +3,6 @@ package ui
 import (
 	"fmt"
 	"net/url"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -3491,7 +3490,15 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 
 	wr := c.state.Writer
 
-	// 3. Updates & recent release history (PageLimit: 5).
+	// 3. Updates & recent release history (PageLimit: 5) via shared ProjectSettingsUpdates.
+	updProj := ProjectSettingsUpdates(SettingsUpdatesInput{
+		State:                       c.state,
+		HubVersion:                  c.hubVersion,
+		SignedIn:                    c.auth.SignedIn,
+		NowUnix:                     c.nowUnix,
+		FallbackAuthUpdateAvailable: c.auth.UpdateAvailable,
+		FallbackAuthUpdateVersion:   c.auth.UpdateVersion,
+	})
 	updateActions := []coreui.Action{
 		{
 			ID:                 "check_updates",
@@ -3500,7 +3507,7 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 			RequiresEditUnlock: true,
 		},
 	}
-	if c.settingsOffersSend() {
+	if updProj.OffersSend {
 		updateActions = append(updateActions, coreui.Action{
 			ID:                 "send_update",
 			Label:              "Send update",
@@ -3508,64 +3515,33 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 			RequiresEditUnlock: true,
 		})
 	}
-	availVer, availOK := c.settingsHubUpdateAvailable()
-	if availOK {
+	if updProj.HubUpdateAvailable {
 		updateActions = append(updateActions, coreui.Action{
 			ID:                 "apply_updates",
-			Label:              "Update to " + availVer,
+			Label:              updProj.HubUpdateActionLabel,
 			Kind:               coreui.ActionMutate,
 			Tone:               coreui.ActionTonePrimary,
 			RequiresEditUnlock: true,
 		})
 	}
-	var updRows []coreui.ListRow
-	if wr.Releases != nil {
-		keyNames := map[string]string{}
-		if wr.Signer != nil {
-			for _, okKey := range wr.Signer.OwnerKeys() {
-				keyNames[okKey.CredentialID] = okKey.Name
-			}
+	updRows := make([]coreui.ListRow, 0, len(updProj.History))
+	for _, h := range updProj.History {
+		sub := fmt.Sprintf("%s · %s", h.Date, h.Passkey)
+		if h.AutoSynced {
+			sub += " · Auto-synced"
 		}
-		nums := wr.Releases.Numbers()
-		for i := len(nums) - 1; i >= 0 && len(updRows) < 20; i-- {
-			num := nums[i]
-			dateStr := "unknown"
-			passkeyName := "passkey"
-			autoSynced := false
-			if rel, okRel := wr.Releases.Get(num); okRel {
-				if m, okM := hubapi.DecodeManifest(rel); okM {
-					dateStr = formatDay(m.Created)
-				}
-				if rel.Signature != nil {
-					if name, okN := keyNames[rel.Signature.CredentialID]; okN && name != "" {
-						passkeyName = name
-					}
-				} else if rel.Delegated != nil {
-					autoSynced = true
-					if name, okN := keyNames[rel.Delegated.Delegation.Signature.CredentialID]; okN && name != "" {
-						passkeyName = name
-					} else {
-						passkeyName = "background sync"
-					}
-				}
-			}
-			sub := fmt.Sprintf("%s · %s", dateStr, passkeyName)
-			if autoSynced {
-				sub += " · Auto-synced"
-			}
-			updRows = append(updRows, coreui.ListRow{
-				ID:       fmt.Sprintf("update-%d", num),
-				Title:    fmt.Sprintf("Update %d", num),
-				Subtitle: sub,
-			})
-		}
+		updRows = append(updRows, coreui.ListRow{
+			ID:       fmt.Sprintf("update-%d", h.Number),
+			Title:    fmt.Sprintf("Update %d", h.Number),
+			Subtitle: sub,
+		})
 	}
 	hubVerDesc := "Mixtape Hub"
 	if c.hubVersion != "" {
 		hubVerDesc = "Mixtape Hub v" + kernel.NormalizeVersionDisplay(c.hubVersion)
 	}
-	if availOK {
-		hubVerDesc += " · " + availVer + " available"
+	if updProj.HubUpdateAvailable {
+		hubVerDesc += " · " + updProj.HubUpdateStatus
 	} else if c.state.HubUpdater != nil && c.state.HubUpdater.Status().State == webauth.HubUpdateUpToDate {
 		hubVerDesc += " · Up to date"
 	}
@@ -4009,81 +3985,6 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 	_ = webauth.ConfirmUnlockEdit
 
 	return s
-}
-
-func (c *buildContext) settingsOffersSend() bool {
-	if !c.live || c.state == nil || c.state.Writer == nil {
-		return false
-	}
-	wr := c.state.Writer
-	if wr.Delegation == nil || wr.Delegation.IsPaused() || !wr.Delegation.IsActive(uint64(max(c.nowUnix, 0))) {
-		return true
-	}
-	if wr.Sync != nil {
-		if _, last := wr.Sync.Activity(); last != nil && last.Status == hubapi.AutoReleaseNeedsPasskey {
-			return true
-		}
-	}
-	if wr.Releases == nil {
-		return false
-	}
-	latest := wr.Releases.Latest()
-	if latest == nil {
-		return false
-	}
-	m, okM := hubapi.DecodeManifest(latest)
-	if !okM {
-		return false
-	}
-	for target, sha := range hubapi.ClientBuilds(filepath.Join(wr.StateDir, "dist")) {
-		if m.ClientBuilds[target] != sha {
-			return true
-		}
-	}
-	if wr.Signer != nil {
-		cur := wr.Signer.OwnerKeys()
-		if len(cur) != len(m.OwnerKeys) {
-			return true
-		}
-		have := make(map[string]string, len(m.OwnerKeys))
-		for _, k := range m.OwnerKeys {
-			have[k.CredentialID] = k.PublicKey
-		}
-		for _, k := range cur {
-			if pub, ok := have[k.CredentialID]; !ok || pub != k.PublicKey {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func (c *buildContext) settingsHubUpdateAvailable() (string, bool) {
-	curVer := strings.TrimSpace(c.hubVersion)
-	var candidate string
-	if c.state != nil && c.state.HubUpdater != nil {
-		ust := c.state.HubUpdater.Status()
-		if curVer == "" {
-			curVer = strings.TrimSpace(ust.CurrentVersion)
-		}
-		if ust.State != webauth.HubUpdateAvailable || ust.LatestVersion == nil {
-			return "", false
-		}
-		candidate = strings.TrimSpace(*ust.LatestVersion)
-	} else if c.auth.UpdateAvailable {
-		candidate = strings.TrimSpace(c.auth.UpdateVersion)
-	}
-	if candidate == "" {
-		return "", false
-	}
-	if curVer != "" && !kernel.IsNewer(curVer, candidate) {
-		return "", false
-	}
-	norm := kernel.NormalizeVersionDisplay(candidate)
-	if norm == "" {
-		return "", false
-	}
-	return "v" + norm, true
 }
 
 func boolStr(v bool) string {
