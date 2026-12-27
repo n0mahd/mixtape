@@ -1,0 +1,36 @@
+{{define "content"}}
+<section class="signin{{if eq .Mode "generated"}} recovery-sheet{{end}}">
+  {{if eq .Mode "generated"}}
+  <p class="signin-lede">Save these one-time recovery codes now.</p>
+  <p class="marginalia warn-note" role="status">These codes are shown only once, and any previous recovery codes have been invalidated. Store them somewhere safe offline.</p>
+  <p class="editor-note">Each code works once to add a replacement passkey if you lose access to all of your passkeys. A recovery code never signs you in directly.</p>
+  <pre class="ink-block recovery-codes-list" id="recovery-codes-list">{{range $i, $c := .Codes}}{{if $i}}
+{{end}}{{printf "%s" $c}}{{end}}</pre>
+  <div class="recovery-actions">
+    <button class="button-ink" type="button" data-print>Print</button>
+    <button class="button-plain" type="button" data-copy-from="#recovery-codes-list">Copy all</button>
+    <a class="link-cap" href="/settings#passkeys">Done — back to Settings</a>
+  </div>
+  {{else}}
+  <p class="signin-lede">Use a one-time recovery code to add a replacement passkey.</p>
+  <p class="editor-note">Enter one of the recovery codes you saved earlier. Each code works once and starts passkey setup.</p>
+  <form class="recovery-form" method="post" action="/auth/recovery/redeem" autocomplete="off">
+    <label class="field">
+      <span>Recovery code</span>
+      <input class="search mono" name="code" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXXX-XXXXX-XXXXX-XXXXX-XXXXXX" maxlength="64" required>
+    </label>
+    <div class="recovery-actions">
+      <button class="button-ink" type="submit">Continue to passkey setup</button>
+      <a class="link-cap" href="/signin">Back to sign in</a>
+    </div>
+  </form>
+  {{if .Error}}<p class="marginalia warn-note" role="alert">{{.Error}}</p>{{end}}
+  <details class="panel-toggle">
+    <summary class="button-plain button-small">No recovery code? / Advanced CLI</summary>
+    <p class="editor-note">On the hub host, run:</p>
+    <pre class="ink-block">mxtp hub setup</pre>
+    <p class="editor-note">It prints a one-time link and QR code that work once, for 15 minutes.</p>
+  </details>
+  {{end}}
+</section>
+{{end}}

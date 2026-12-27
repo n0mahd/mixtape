@@ -6601,3 +6601,16 @@ html:not(.js) .board-drawer-backdrop { display: none; }
     gap: 5px;
   }
 }
+
+.recovery-sheet { max-width: 520px; }
+.recovery-form { display: flex; flex-direction: column; gap: 12px; width: 100%; }
+.recovery-codes-list { width: 100%; font-size: 14px; line-height: 1.85; letter-spacing: 0.06em; user-select: all; }
+.recovery-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; width: 100%; }
+
+@media print {
+  .rail, .mobile-bar, .rail-backdrop, .skip, .recovery-actions, .panel-toggle { display: none !important; }
+  .frame { display: block !important; }
+  #main { padding: 0 !important; }
+  .recovery-sheet { max-width: none; border: 1px solid #000; box-shadow: none; }
+  .recovery-codes-list { border: 1px solid #000; background: #fff; color: #000; }
+}
