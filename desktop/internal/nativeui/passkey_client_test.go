@@ -1111,3 +1111,518 @@ func TestPasskeyClientRealCryptoRoundTripVerifyAssertion(t *testing.T) {
 		t.Fatalf("VerifyAssertion(wrong challenge) = %v, want ErrWrongChallenge", err)
 	}
 }
+
+// 8. Blocker #1a: Concurrent 401 fetchLiveScreen and startSignInIfInactive calls launch
+// strictly ONE passkey_get ceremony (tested under -race).
+func TestConcurrentSignInDeduplicatesPasskeyGet(t *testing.T) {
+	var (
+		screenCalls   atomic.Int32
+		getCalls      atomic.Int32
+		finishCalls   atomic.Int32
+		getEntered    = make(chan struct{}, 4)
+		releaseGet    = make(chan struct{})
+		signedIn      atomic.Bool
+		signedInReady = make(chan struct{}, 1)
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/ui/screen":
+			screenCalls.Add(1)
+			if !signedIn.Load() {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			writeTestJSON(t, w, coreui.Screen{
+				Route: "/skills",
+				Title: "Skills",
+				Shell: coreui.Shell{Auth: coreui.AuthState{SignedIn: true}},
+			})
+			select {
+			case signedInReady <- struct{}{}:
+			default:
+			}
+		case "/auth/signin/start":
+			writeTestJSON(t, w, map[string]any{
+				"flow": "signin-race-1",
+				"options": map[string]any{
+					"publicKey": map[string]any{
+						"challenge":        "cmFjZS1jaGFsbGVuZ2U",
+						"rpId":             "127.0.0.1",
+						"allowCredentials": []map[string]string{{"type": "public-key", "id": "cred-race-1"}},
+					},
+				},
+			})
+		case "/auth/signin/finish":
+			finishCalls.Add(1)
+			signedIn.Store(true)
+			w.Header().Set("Set-Cookie", "mixtape=race-session-1; Path=/; HttpOnly")
+			writeTestJSON(t, w, map[string]string{"next": "/skills"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	mockIPC := &mockPasskeyIPC{
+		handler: func(method, _ string, _ json.RawMessage) (json.RawMessage, error) {
+			switch method {
+			case "passkey_status":
+				return json.Marshal(PasskeyStatus{Available: true, HasCredential: true, Backend: "encrypted-vault"})
+			case "passkey_get":
+				getCalls.Add(1)
+				select {
+				case getEntered <- struct{}{}:
+				default:
+				}
+				<-releaseGet
+				return json.Marshal(PasskeyGetResponse{
+					ID:    "cred-race-1",
+					RawID: "cred-race-1",
+					Type:  "public-key",
+					Response: PasskeyAssertionResponse{
+						AuthenticatorData: "ad-race",
+						ClientDataJSON:    "cd-race",
+						Signature:         "sig-race",
+					},
+				})
+			default:
+				return nil, errors.New("unexpected method: " + method)
+			}
+		},
+	}
+
+	d, openCount, _ := newTestDesktopAppForPasskey(t, srv.URL, mockIPC)
+
+	// Hammer concurrent fetchLiveScreen (401) and direct startSignInIfInactive calls.
+	var wg sync.WaitGroup
+	startCh := make(chan struct{})
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startCh
+			if idx%2 == 0 {
+				d.fetchLiveScreen("/skills")
+			} else {
+				d.startSignInIfInactive("/skills")
+			}
+		}(i)
+	}
+	close(startCh)
+	wg.Wait()
+
+	select {
+	case <-getEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for single passkey_get ceremony")
+	}
+
+	// Give any racing 401 goroutines time to hit startSignInIfInactive while ceremony is active.
+	waitUntil(t, 2*time.Second, "all initial 401 fetchLiveScreen calls completed", func() bool {
+		return screenCalls.Load() >= 3
+	})
+	time.Sleep(50 * time.Millisecond)
+
+	if got := getCalls.Load(); got != 1 {
+		t.Fatalf("passkey_get calls during concurrent 401s = %d, want 1", got)
+	}
+
+	close(releaseGet)
+
+	select {
+	case <-signedInReady:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for signed-in screen load")
+	}
+
+	if got := getCalls.Load(); got != 1 {
+		t.Fatalf("total passkey_get calls = %d, want 1", got)
+	}
+	if got := finishCalls.Load(); got != 1 {
+		t.Fatalf("total /auth/signin/finish calls = %d, want 1", got)
+	}
+	if openCount.Load() != 0 {
+		t.Fatalf("expected 0 browser opens, got %d", openCount.Load())
+	}
+}
+
+// 9. Blocker #1b: Stale finishUnlockWithGrant(oldGen, ...), clearPendingIfGen(oldGen), and
+// closeAuthModalIfGen(oldGen) are strict no-ops when a newer ceremony has incremented authGen.
+func TestStaleAuthGenerationHelpersAreStrictNoOps(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	d, _, _ := newTestDesktopAppForPasskey(t, srv.URL, &mockPasskeyIPC{})
+
+	// Simulate an older ceremony generation, then a newer active enrol ceremony taking over.
+	d.mu.Lock()
+	oldGen := d.bumpAuthGenLocked()
+	newGen := d.bumpAuthGenLocked()
+	d.mu.Unlock()
+
+	enrolSeq, ok := d.beginEnrol()
+	if !ok {
+		t.Fatal("beginEnrol failed")
+	}
+	defer d.endEnrol(enrolSeq)
+
+	var (
+		newGrantCalled  atomic.Bool
+		newCancelCalled atomic.Bool
+		pollCanceled    atomic.Bool
+	)
+	newSecret := []byte("fresh-secret-bytes")
+	newPending := &pendingMutation{
+		act:         coreui.Action{ID: "set_mcp_secret"},
+		secretField: "value",
+		secretBytes: newSecret,
+		onGrant: func(_ string) {
+			newGrantCalled.Store(true)
+		},
+		onCancel: func() {
+			newCancelCalled.Store(true)
+			d.endEnrol(enrolSeq)
+		},
+	}
+
+	d.mu.Lock()
+	d.modalMode = authModalUnlock
+	d.modalConfirmAction = "enrol"
+	d.modalTitle = "CONFIRM ACTION"
+	d.modalBusy = true
+	d.pending = newPending
+	d.pollCancel = func() { pollCanceled.Store(true) }
+	d.mu.Unlock()
+
+	// Stale ceremony calls must all be strict no-ops.
+	if d.finishUnlockWithGrant(oldGen, "stale-grant-1") {
+		t.Fatal("finishUnlockWithGrant(oldGen) returned true, want false")
+	}
+	if d.clearPendingIfGen(oldGen) {
+		t.Fatal("clearPendingIfGen(oldGen) returned true, want false")
+	}
+	if d.closeAuthModalIfGen(oldGen) {
+		t.Fatal("closeAuthModalIfGen(oldGen) returned true, want false")
+	}
+
+	// Verify the newer ceremony's modal, pending secret, pollCancel, and enrolInFlight are untouched.
+	d.mu.RLock()
+	gotMode := d.modalMode
+	gotTitle := d.modalTitle
+	gotPending := d.pending
+	gotGen := d.authGen.Load()
+	d.mu.RUnlock()
+
+	if gotGen != newGen {
+		t.Fatalf("authGen = %d, want %d", gotGen, newGen)
+	}
+	if gotMode != authModalUnlock || gotTitle != "CONFIRM ACTION" {
+		t.Fatalf("newer modal disturbed: mode=%v title=%q", gotMode, gotTitle)
+	}
+	if gotPending != newPending {
+		t.Fatal("stale ceremony cleared or stole newer d.pending")
+	}
+	if string(newSecret) != "fresh-secret-bytes" {
+		t.Fatalf("stale ceremony modified newer secretBytes: %q", string(newSecret))
+	}
+	if newGrantCalled.Load() || newCancelCalled.Load() || pollCanceled.Load() {
+		t.Fatalf("stale ceremony invoked newer callbacks: grant=%v cancel=%v poll=%v",
+			newGrantCalled.Load(), newCancelCalled.Load(), pollCanceled.Load())
+	}
+	if !d.enrolInFlight.Load() {
+		t.Fatal("stale ceremony reset newer enrolInFlight")
+	}
+
+	// Now prove the matching current gen succeeds cleanly.
+	if !d.finishUnlockWithGrant(newGen, "fresh-grant-2") {
+		t.Fatal("finishUnlockWithGrant(newGen) returned false, want true")
+	}
+	if !newGrantCalled.Load() {
+		t.Fatal("expected newPending.onGrant to be invoked for matching gen")
+	}
+	if !pollCanceled.Load() {
+		t.Fatal("expected pollCancel to be invoked when matching gen finished")
+	}
+	for _, b := range newSecret {
+		if b != 0 {
+			t.Fatal("expected secretBytes zeroed after onGrant")
+		}
+	}
+}
+
+// 10. Blocker #2: Tier B PIN prompt OS close ("Passkey prompt was closed.") classifies as
+// ErrPasskeyCancelled, closes modal cleanly, wipes pending secretBytes, and opens 0 browsers.
+func TestPasskeyPromptClosedClassifiesAsCancelledAndWipesSecret(t *testing.T) {
+	closedErr := classifyPasskeyIPCError(&ipc.RPCError{
+		Code:    "not_allowed",
+		DOMName: "NotAllowedError",
+		Msg:     "Passkey prompt was closed.",
+	})
+	if !errors.Is(closedErr, ErrPasskeyCancelled) {
+		t.Fatalf("classifyPasskeyIPCError(closed) = %v, want ErrPasskeyCancelled", closedErr)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/ui/csrf":
+			writeTestJSON(t, w, map[string]any{"csrf": "csrf-closed"})
+		case "/auth/confirm/start":
+			writeTestJSON(t, w, map[string]any{
+				"flow": "cf-closed",
+				"options": map[string]any{
+					"publicKey": map[string]any{
+						"challenge": "Y2xvc2VkLWNoYWxsZW5nZQ",
+						"rpId":      "127.0.0.1",
+					},
+				},
+			})
+		case "/auth/app/confirm/start":
+			t.Errorf("must NOT fall back to browser when Tier B PIN prompt window was closed")
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	mockIPC := &mockPasskeyIPC{
+		handler: func(method, _ string, _ json.RawMessage) (json.RawMessage, error) {
+			switch method {
+			case "passkey_status":
+				return json.Marshal(PasskeyStatus{Available: true, HasCredential: true, Backend: "encrypted-vault"})
+			case "passkey_get":
+				return nil, &ipc.RPCError{
+					Code:    "not_allowed",
+					DOMName: "NotAllowedError",
+					Msg:     "Passkey prompt was closed.",
+				}
+			default:
+				return nil, errors.New("unexpected")
+			}
+		},
+	}
+
+	d, openCount, _ := newTestDesktopAppForPasskey(t, srv.URL, mockIPC)
+	secBytes := []byte("super-secret-pin-closed")
+	d.startUnlockFlow("set_key", "Save key", &pendingMutation{
+		act:         coreui.Action{ID: "set_mcp_secret"},
+		secretField: "value",
+		secretBytes: secBytes,
+	})
+
+	waitUntil(t, 3*time.Second, "modal closed after OS close button", func() bool {
+		d.mu.RLock()
+		defer d.mu.RUnlock()
+		return d.modalMode == authModalNone && d.toastText != ""
+	})
+
+	if openCount.Load() != 0 {
+		t.Fatalf("expected 0 browser opens on prompt close, got %d", openCount.Load())
+	}
+	d.mu.RLock()
+	toast := d.toastText
+	toastErr := d.toastIsErr
+	pend := d.pending
+	d.mu.RUnlock()
+	if toastErr || !strings.Contains(strings.ToLower(toast), "cancelled") {
+		t.Fatalf("expected calm cancel toast, got (%q, isErr=%v)", toast, toastErr)
+	}
+	if pend != nil {
+		t.Fatal("expected pending mutation cleared after prompt close")
+	}
+	for _, b := range secBytes {
+		if b != 0 {
+			t.Fatal("expected pending secretBytes zeroed after prompt close")
+		}
+	}
+}
+
+// 11. Nit #1: Transient StartConfirm error during enrol allows clean Try Again routing back to
+// startDesktopPasskeyEnrol instead of discarding the enrol grant into "Editing unlocked.".
+func TestEnrolTransientConfirmFailureRetriesEnrolCleanly(t *testing.T) {
+	var (
+		confirmAttempts atomic.Int32
+		enrolFinished   atomic.Bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/ui/csrf":
+			writeTestJSON(t, w, map[string]any{"csrf": "csrf-enrol-retry"})
+		case "/auth/confirm/start":
+			if confirmAttempts.Add(1) == 1 {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				writeTestJSON(t, w, map[string]string{"error": "temporary hub hiccup"})
+				return
+			}
+			writeTestJSON(t, w, map[string]string{"grant": "enrol-retry-grant"})
+		case "/auth/enrol/start":
+			writeTestJSON(t, w, map[string]any{
+				"flow": "enrol-retry-flow",
+				"options": map[string]any{
+					"publicKey": map[string]any{
+						"rp":        map[string]string{"id": "127.0.0.1", "name": "Mixtape"},
+						"user":      map[string]string{"id": "dXNlci0x", "name": "owner"},
+						"challenge": "cmV0cnktZW5yb2w",
+						"pubKeyCredParams": []map[string]any{
+							{"type": "public-key", "alg": -7},
+						},
+					},
+				},
+			})
+		case "/auth/enrol/finish":
+			enrolFinished.Store(true)
+			writeTestJSON(t, w, map[string]any{"next": "/settings"})
+		case "/api/ui/screen":
+			writeTestJSON(t, w, coreui.Screen{Route: "/settings", Title: "Settings"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	mockIPC := &mockPasskeyIPC{
+		handler: func(method, _ string, _ json.RawMessage) (json.RawMessage, error) {
+			switch method {
+			case "passkey_status":
+				return json.Marshal(PasskeyStatus{Available: true, HasCredential: false, Backend: "encrypted-vault"})
+			case "passkey_create":
+				return json.Marshal(PasskeyCreateResponse{
+					ID:    "enrol-retry-cred",
+					RawID: "enrol-retry-cred",
+					Type:  "public-key",
+					Response: PasskeyAttestationResponse{
+						AttestationObject: "att-retry",
+						ClientDataJSON:    "cd-retry",
+					},
+				})
+			default:
+				return nil, errors.New("unexpected method: " + method)
+			}
+		},
+	}
+
+	d, _, _ := newTestDesktopAppForPasskey(t, srv.URL, mockIPC)
+	d.startDesktopPasskeyEnrol()
+
+	waitUntil(t, 3*time.Second, "transient confirm error in modal", func() bool {
+		d.mu.RLock()
+		defer d.mu.RUnlock()
+		return d.modalMode == authModalUnlock && !d.modalBusy && d.modalErr != ""
+	})
+	if d.enrolInFlight.Load() {
+		t.Fatal("expected enrolInFlight cleared after transient confirm failure")
+	}
+
+	d.mu.RLock()
+	confirmAct := d.modalConfirmAction
+	isAct := d.modalIsActionConfirm
+	body := d.modalBody
+	d.mu.RUnlock()
+	if confirmAct != "enrol" {
+		t.Fatalf("modalConfirmAction = %q, want enrol", confirmAct)
+	}
+
+	// Simulate clicking "Try again" in layoutAuthModal.
+	d.retryAuthModalUnlock(confirmAct, isAct, body)
+
+	waitUntil(t, 3*time.Second, "enrol retry completion", func() bool {
+		d.mu.RLock()
+		toast := d.toastText
+		d.mu.RUnlock()
+		return enrolFinished.Load() && toast == "Desktop passkey added"
+	})
+	waitUntil(t, 2*time.Second, "enrolInFlight reset after retry", func() bool {
+		return !d.enrolInFlight.Load()
+	})
+}
+
+// 12. Nit #2: 403 "Sign in to add another passkey." triggers CSRF refresh (or ErrSignInRequired
+// if the session itself has expired).
+func TestPostOwnerJSONEnrol403RefreshesCSRFOrReturnsSignInRequired(t *testing.T) {
+	t.Run("stale-csrf-retries-and-succeeds", func(t *testing.T) {
+		var csrfCalls atomic.Int32
+		var enrolCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/ui/csrf":
+				n := csrfCalls.Add(1)
+				if n == 1 {
+					writeTestJSON(t, w, map[string]any{"csrf": "stale-csrf"})
+				} else {
+					writeTestJSON(t, w, map[string]any{"csrf": "fresh-csrf"})
+				}
+			case "/auth/enrol/start":
+				enrolCalls.Add(1)
+				if r.Header.Get("X-Mixtape-CSRF") != "fresh-csrf" {
+					w.WriteHeader(http.StatusForbidden)
+					writeTestJSON(t, w, map[string]string{"error": "Sign in to add another passkey."})
+					return
+				}
+				writeTestJSON(t, w, map[string]any{
+					"flow": "enrol-after-csrf",
+					"options": map[string]any{
+						"publicKey": map[string]any{
+							"rp":        map[string]string{"id": "127.0.0.1", "name": "Mixtape"},
+							"challenge": "Y3NyZi1yZWZyZXNo",
+						},
+					},
+				})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		hc, err := NewHubClient(srv.URL, "test-client", nil)
+		if err != nil {
+			t.Fatalf("NewHubClient: %v", err)
+		}
+		defer hc.Close()
+
+		got, err := hc.StartEnrol(context.Background(), "grant-1", "Laptop (Desktop)")
+		if err != nil {
+			t.Fatalf("StartEnrol with stale CSRF failed: %v", err)
+		}
+		if got.Flow != "enrol-after-csrf" {
+			t.Fatalf("flow = %q, want enrol-after-csrf", got.Flow)
+		}
+		if csrfCalls.Load() != 2 || enrolCalls.Load() != 2 {
+			t.Fatalf("csrfCalls=%d enrolCalls=%d, want 2 and 2", csrfCalls.Load(), enrolCalls.Load())
+		}
+	})
+
+	t.Run("expired-session-maps-to-ErrSignInRequired", func(t *testing.T) {
+		var csrfCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/ui/csrf":
+				if csrfCalls.Add(1) == 1 {
+					writeTestJSON(t, w, map[string]any{"csrf": "initial-csrf"})
+					return
+				}
+				w.WriteHeader(http.StatusUnauthorized)
+				writeTestJSON(t, w, map[string]string{"error": "sign_in_required"})
+			case "/auth/enrol/start":
+				w.WriteHeader(http.StatusForbidden)
+				writeTestJSON(t, w, map[string]string{"error": "Sign in to add another passkey."})
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		hc, err := NewHubClient(srv.URL, "test-client", nil)
+		if err != nil {
+			t.Fatalf("NewHubClient: %v", err)
+		}
+		defer hc.Close()
+
+		_, err = hc.StartEnrol(context.Background(), "grant-1", "Laptop (Desktop)")
+		if !errors.Is(err, ErrSignInRequired) {
+			t.Fatalf("StartEnrol with expired session err = %v, want ErrSignInRequired", err)
+		}
+	})
+}

@@ -398,6 +398,7 @@ func classifyPasskeyIPCError(err error) error {
 			return ErrPasskeyIPCUnavailable
 		case "not_allowed":
 			if strings.Contains(low, "cancel") ||
+				strings.Contains(low, "closed") ||
 				strings.Contains(low, "timed out") ||
 				strings.Contains(low, "timeout") ||
 				strings.Contains(low, "denied") ||

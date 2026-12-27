@@ -669,7 +669,7 @@ func (c *HubClient) postJSONOnce(ctx context.Context, path string, payload any, 
 		}
 		if json.Unmarshal(raw, &errBody) == nil {
 			e := strings.TrimSpace(errBody.Error)
-			if e == "invalid_csrf" || strings.Contains(e, "Your session ended") {
+			if e == "invalid_csrf" || strings.Contains(e, "Your session ended") || strings.Contains(e, "Sign in to add another passkey.") {
 				return nil, true, parseHubError(resp.StatusCode, raw)
 			}
 		}

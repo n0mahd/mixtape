@@ -612,7 +612,7 @@ func TestExecuteMutationRejectedGrantDoesNotLoopAndWipesSecret(t *testing.T) {
 	actionCalls.Store(0)
 	confirmStartCalls.Store(0)
 
-	d.finishUnlockWithGrant("   ")
+	d.finishUnlockWithGrant(d.authGen.Load(), "   ")
 	msg = waitForErrorToast(t, d)
 	if !strings.Contains(msg, "Passkey confirmation failed") {
 		t.Fatalf("case 3 toast = %q, want passkey confirmation failed message", msg)
