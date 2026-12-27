@@ -22,12 +22,14 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/catalog"
 	"github.com/n0mahd/mixtape/internal/core/cookies"
 	"github.com/n0mahd/mixtape/internal/core/dream"
+	"github.com/n0mahd/mixtape/internal/core/kernel"
 	coreui "github.com/n0mahd/mixtape/internal/core/ui"
 	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/git"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/relay"
 	"github.com/n0mahd/mixtape/internal/signer"
+	"github.com/n0mahd/mixtape/internal/store"
 	"github.com/n0mahd/mixtape/internal/webauth"
 )
 
@@ -1779,5 +1781,129 @@ func TestSkillsGitHubParityAndRemoveGroup(t *testing.T) {
 	}
 	if !foundYour || !foundSolo || !foundMulti || !foundBig {
 		t.Fatalf("missing expected Desktop sections: your=%v solo=%v multi=%v big=%v", foundYour, foundSolo, foundMulti, foundBig)
+	}
+}
+
+func TestWebDesktopMemoryScopeAndHostParity(t *testing.T) {
+	env := newTestHub(t)
+	env.enrolAndSignIn()
+	projRoot := t.TempDir()
+	env.state.Sources.Projects = append(env.state.Sources.Projects, store.Project{
+		Name: kernel.Slug("demo-proj"),
+		Root: projRoot,
+	})
+
+	knowledge := env.state.Sources.Knowledge
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(knowledge, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o750); err != nil {
+			t.Fatalf("mkdir %s: %v", rel, err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", rel, err)
+		}
+	}
+
+	writeFile("memory/global-shared.md", "---\ndescription: Global shared note\nmetadata:\n  type: user\n---\n\nShared body.\n")
+	writeFile("memory/host-note.md", "---\ndescription: Host note\nmetadata:\n  type: feedback\n  host: node1\n---\n\nHost body.\n")
+	writeFile("memory/projects/demo-proj/proj-note.md", "---\ndescription: Project note\nmetadata:\n  type: project\n---\n\nProject body.\n")
+
+	repo, err := git.Open(knowledge)
+	if err != nil {
+		t.Fatalf("git.Open: %v", err)
+	}
+	if _, cmErr := repo.CommitPaths([]string{
+		"memory/global-shared.md",
+		"memory/host-note.md",
+		"memory/projects/demo-proj/proj-note.md",
+	}, "Seed memory scope parity fixture", ""); cmErr != nil {
+		t.Fatalf("CommitPaths: %v", cmErr)
+	}
+	if cErr := repo.Close(); cErr != nil {
+		t.Fatalf("repo.Close: %v", cErr)
+	}
+	env.state.Invalidate()
+
+	cases := []struct {
+		name        string
+		webPath     string
+		apiPath     string
+		wantCount   string
+		wantPresent []string
+		wantAbsent  []string
+	}{
+		{
+			name:        "global memory excludes project notes",
+			webPath:     "/memory",
+			apiPath:     "/api/ui/screen?path=/memory",
+			wantCount:   "2 notes",
+			wantPresent: []string{"global-shared", "host-note"},
+			wantAbsent:  []string{"proj-note"},
+		},
+		{
+			name:        "project scope shows only project note",
+			webPath:     "/memory?scope=demo-proj",
+			apiPath:     "/api/ui/screen?path=/memory&scope=demo-proj",
+			wantCount:   "1 note",
+			wantPresent: []string{"proj-note"},
+			wantAbsent:  []string{"global-shared", "host-note"},
+		},
+		{
+			name:        "host shared filters to shared global note",
+			webPath:     "/memory?host=shared",
+			apiPath:     "/api/ui/screen?path=/memory&host=shared",
+			wantCount:   "2 notes",
+			wantPresent: []string{"global-shared"},
+			wantAbsent:  []string{"host-note", "proj-note"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			htmlResp, htmlBody := env.do(http.MethodGet, tc.webPath, nil, map[string]string{"Accept": "text/html"})
+			if htmlResp.StatusCode != http.StatusOK {
+				t.Fatalf("GET %s HTML = %d, want 200", tc.webPath, htmlResp.StatusCode)
+			}
+			apiResp, apiBody := env.do(http.MethodGet, tc.apiPath, nil, map[string]string{"Accept": "application/json"})
+			if apiResp.StatusCode != http.StatusOK {
+				t.Fatalf("GET %s API = %d, want 200 (%s)", tc.apiPath, apiResp.StatusCode, apiBody)
+			}
+			var scr coreui.Screen
+			if err := json.Unmarshal([]byte(apiBody), &scr); err != nil {
+				t.Fatalf("unmarshal %s: %v", tc.apiPath, err)
+			}
+			if scr.CountLabel != tc.wantCount {
+				t.Fatalf("Desktop %s CountLabel = %q, want %q", tc.apiPath, scr.CountLabel, tc.wantCount)
+			}
+			if !strings.Contains(htmlBody, tc.wantCount) {
+				t.Fatalf("Web Hub %s HTML missing count label %q", tc.webPath, tc.wantCount)
+			}
+
+			rowSet := map[string]bool{}
+			for _, sec := range scr.Sections {
+				if sec.ID == "memory-list" {
+					for _, r := range sec.Rows {
+						rowSet[r.Title] = true
+					}
+				}
+			}
+			for _, want := range tc.wantPresent {
+				if !rowSet[want] {
+					t.Fatalf("Desktop %s missing row %q (rows=%v)", tc.apiPath, want, rowSet)
+				}
+				if !strings.Contains(htmlBody, want) {
+					t.Fatalf("Web Hub %s HTML missing note %q", tc.webPath, want)
+				}
+			}
+			for _, bad := range tc.wantAbsent {
+				if rowSet[bad] {
+					t.Fatalf("Desktop %s leaked row %q (rows=%v)", tc.apiPath, bad, rowSet)
+				}
+				if strings.Contains(htmlBody, ">"+bad+"<") {
+					t.Fatalf("Web Hub %s HTML leaked note %q", tc.webPath, bad)
+				}
+			}
+		})
 	}
 }

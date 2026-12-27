@@ -801,6 +801,16 @@ func (c *buildContext) allMachineNames() []string {
 	return out
 }
 
+func routeWithParams(base string, q url.Values) string {
+	if len(q) == 0 {
+		return base
+	}
+	if enc := q.Encode(); enc != "" {
+		return base + "?" + enc
+	}
+	return base
+}
+
 func (c *buildContext) scopePicker(route string, includeAgents bool) *coreui.SelectPicker {
 	opts := []coreui.FieldOption{{Value: "global", Label: "Global"}}
 	seenProj := map[string]struct{}{}
@@ -829,12 +839,28 @@ func (c *buildContext) scopePicker(route string, includeAgents bool) *coreui.Sel
 	if sel == "" {
 		sel = "global"
 	}
+	q := url.Values{}
+	if route == "/memory" {
+		if kind := strings.ToLower(c.param("kind")); kind != "" && kind != "all" {
+			q.Set("kind", kind)
+		}
+	} else {
+		if c.machine != "" {
+			q.Set("machine", c.machine)
+		}
+		if route == "/skills" && c.param("attention") == "1" {
+			q.Set("attention", "1")
+		}
+	}
+	if c.query != "" {
+		q.Set("q", c.query)
+	}
 	return &coreui.SelectPicker{
 		Name:     "scope",
 		Label:    "Showing",
 		Selected: sel,
 		Options:  opts,
-		Route:    route,
+		Route:    routeWithParams(route, q),
 	}
 }
 
@@ -843,12 +869,22 @@ func (c *buildContext) machinePicker(route string) *coreui.SelectPicker {
 	for _, m := range c.allMachineNames() {
 		opts = append(opts, coreui.FieldOption{Value: m, Label: m})
 	}
+	q := url.Values{}
+	if c.scope != "" && c.scope != "global" {
+		q.Set("scope", c.scope)
+	}
+	if route == "/skills" && c.param("attention") == "1" {
+		q.Set("attention", "1")
+	}
+	if c.query != "" {
+		q.Set("q", c.query)
+	}
 	return &coreui.SelectPicker{
 		Name:     "machine",
 		Label:    "on",
 		Selected: c.machine,
 		Options:  opts,
-		Route:    route,
+		Route:    routeWithParams(route, q),
 	}
 }
 

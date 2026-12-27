@@ -9,6 +9,7 @@ import (
 	"image"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -3670,5 +3671,226 @@ func TestSearchAutoExpandsCollapsedSectionWithoutOverwritingFoldState(t *testing
 	afterClearExpandedH := measurePackSection(scr, "")
 	if afterClearExpandedH != expandedAllH {
 		t.Fatalf("after clearing search from manually expanded state, height = %d, want %d", afterClearExpandedH, expandedAllH)
+	}
+}
+
+func TestHubClientFetchScreenForwardsAllQueryParamsAndGuardsPath(t *testing.T) {
+	var gotQuery url.Values
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/ui/screen" {
+			http.NotFound(w, r)
+			return
+		}
+		gotQuery = r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(coreui.Screen{
+			Route: gotQuery.Get("path"),
+			Title: "OK",
+		})
+	}))
+	defer ts.Close()
+
+	hc, err := NewHubClient(ts.URL, "a1b2c3d4", nil)
+	if err != nil {
+		t.Fatalf("NewHubClient: %v", err)
+	}
+
+	cases := []struct {
+		name     string
+		route    string
+		wantPath string
+		wantQ    map[string]string
+	}{
+		{
+			name:     "memory project scope and kind",
+			route:    "/memory?scope=sample-proj&kind=feedback&q=auth",
+			wantPath: "/memory",
+			wantQ:    map[string]string{"scope": "sample-proj", "kind": "feedback", "q": "auth"},
+		},
+		{
+			name:     "memory agent scope",
+			route:    "/memory?scope=agent%3Ahelper",
+			wantPath: "/memory",
+			wantQ:    map[string]string{"scope": "agent:helper"},
+		},
+		{
+			name:     "memory host shared",
+			route:    "/memory?host=shared",
+			wantPath: "/memory",
+			wantQ:    map[string]string{"host": "shared"},
+		},
+		{
+			name:     "skills machine and attention",
+			route:    "/skills?machine=node1&attention=1&scope=sample-proj",
+			wantPath: "/skills",
+			wantQ:    map[string]string{"machine": "node1", "attention": "1", "scope": "sample-proj"},
+		},
+		{
+			name:     "board project and machine",
+			route:    "/board?project=p&machine=node1&tab=done&thread=th-1",
+			wantPath: "/board",
+			wantQ:    map[string]string{"project": "p", "machine": "node1", "tab": "done", "thread": "th-1"},
+		},
+		{
+			name:     "cookies show revoked",
+			route:    "/cookies?show=revoked",
+			wantPath: "/cookies",
+			wantQ:    map[string]string{"show": "revoked"},
+		},
+		{
+			name:     "artifacts vis and version",
+			route:    "/artifacts?vis=public&v=2",
+			wantPath: "/artifacts",
+			wantQ:    map[string]string{"vis": "public", "v": "2"},
+		},
+		{
+			name:     "mcp activity verdict and server",
+			route:    "/mcp/activity?verdict=denied&server=fs",
+			wantPath: "/mcp/activity",
+			wantQ:    map[string]string{"verdict": "denied", "server": "fs"},
+		},
+		{
+			name:     "agent workspace file",
+			route:    "/agents/helper?file=SOUL.md",
+			wantPath: "/agents/helper",
+			wantQ:    map[string]string{"file": "SOUL.md"},
+		},
+		{
+			name:     "guards against path overwrite",
+			route:    "/memory?path=/evil&PATH=/also-evil&scope=sample-proj",
+			wantPath: "/memory",
+			wantQ:    map[string]string{"scope": "sample-proj"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotQuery = nil
+			scr, err := hc.FetchScreen(context.Background(), tc.route)
+			if err != nil {
+				t.Fatalf("FetchScreen(%q): %v", tc.route, err)
+			}
+			if scr.Route != tc.wantPath {
+				t.Fatalf("scr.Route = %q, want %q", scr.Route, tc.wantPath)
+			}
+			if got := gotQuery.Get("path"); got != tc.wantPath {
+				t.Fatalf("query path = %q, want %q (all=%v)", got, tc.wantPath, gotQuery)
+			}
+			if len(gotQuery["path"]) != 1 || len(gotQuery["PATH"]) != 0 {
+				t.Fatalf("path parameter leaked/overwritten: %v", gotQuery)
+			}
+			for k, want := range tc.wantQ {
+				if got := gotQuery.Get(k); got != want {
+					t.Fatalf("query %q = %q, want %q (all=%v)", k, got, want, gotQuery)
+				}
+			}
+		})
+	}
+}
+
+func TestMemoryScopePickerClickAndSearchPreservesScope(t *testing.T) {
+	shaper, err := NewShaper()
+	if err != nil {
+		t.Fatalf("NewShaper: %v", err)
+	}
+	th := NewTheme(shaper, true)
+	scr := coreui.Screen{
+		Route: "/memory",
+		Title: "Memory",
+		Kind:  "list",
+		ScopePicker: &coreui.SelectPicker{
+			Name:     "scope",
+			Label:    "Showing",
+			Selected: "global",
+			Route:    "/memory",
+			Options: []coreui.FieldOption{
+				{Value: "global", Label: "Global"},
+				{Value: "sample-proj", Label: "sample-proj"},
+				{Value: "agent:helper", Label: "Agent: Helper"},
+			},
+		},
+	}
+
+	var sr ScreenRenderer
+	var navigated []string
+	cb := ScreenCallbacks{
+		OnNavigate: func(route string) {
+			navigated = append(navigated, route)
+		},
+	}
+	var router input.Router
+	var ops op.Ops
+
+	render := func(s coreui.Screen) {
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Now:         time.Now(),
+			Source:      router.Source(),
+			Constraints: layout.Exact(image.Pt(1040, 760)),
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+		}
+		sr.Layout(gtx, th, s, cb)
+		router.Frame(&ops)
+	}
+
+	// 1. Open ScopePicker and click project option "sample-proj".
+	sr.ScreenSeq = 1
+	render(scr)
+	sr.click("picker:scope").Click()
+	render(scr)
+	if !sr.pickerOpen["scope"] {
+		t.Fatalf("expected pickerOpen[scope] to be true after clicking picker button")
+	}
+	sr.click("pickeropt:scope:1:sample-proj").Click()
+	render(scr)
+	if sr.pickerOpen["scope"] {
+		t.Fatalf("expected pickerOpen[scope] == false after choosing sample-proj")
+	}
+	if len(navigated) != 1 || navigated[0] != "/memory?scope=sample-proj" {
+		t.Fatalf("navigated = %v, want [/memory?scope=sample-proj]", navigated)
+	}
+
+	// 2. Open ScopePicker again and click agent option "agent:helper".
+	sr.click("picker:scope").Click()
+	render(scr)
+	sr.click("pickeropt:scope:2:agent:helper").Click()
+	render(scr)
+	if sr.pickerOpen["scope"] {
+		t.Fatalf("expected pickerOpen[scope] == false after choosing agent:helper")
+	}
+	if len(navigated) != 2 || navigated[1] != "/memory?scope=agent%3Ahelper" {
+		t.Fatalf("navigated = %v, want [..., /memory?scope=agent%%3Ahelper]", navigated)
+	}
+
+	// 3. Switching back to Global deletes the scope param cleanly.
+	scrProj := scr
+	scrProj.ScopePicker = &coreui.SelectPicker{
+		Name:     "scope",
+		Label:    "Showing",
+		Selected: "sample-proj",
+		Route:    "/memory?kind=feedback",
+		Options:  scr.ScopePicker.Options,
+	}
+	sr.ScreenSeq = 2
+	render(scrProj)
+	sr.click("picker:scope").Click()
+	render(scrProj)
+	sr.click("pickeropt:scope:0:global").Click()
+	render(scrProj)
+	if len(navigated) != 3 || navigated[2] != "/memory?kind=feedback" {
+		t.Fatalf("switching back to global navigated = %v, want /memory?kind=feedback", navigated)
+	}
+
+	// 4. OnSearch preserves active scope query param and clears only q when empty.
+	if got := setRouteQueryParam("/memory?scope=sample-proj", "q", "auth"); got != "/memory?q=auth&scope=sample-proj" {
+		t.Fatalf("OnSearch with active scope = %q, want /memory?q=auth&scope=sample-proj", got)
+	}
+	if got := setRouteQueryParam("/memory?q=auth&scope=sample-proj", "q", ""); got != "/memory?scope=sample-proj" {
+		t.Fatalf("OnSearch clear with active scope = %q, want /memory?scope=sample-proj", got)
+	}
+	// Switching scope away from global also clears host.
+	if got := setRouteQueryParam("/memory?host=shared&kind=user", "scope", "sample-proj"); got != "/memory?kind=user&scope=sample-proj" {
+		t.Fatalf("switching scope away from global = %q, want /memory?kind=user&scope=sample-proj", got)
 	}
 }

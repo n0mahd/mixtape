@@ -1926,12 +1926,7 @@ func (d *DesktopApp) layoutFrame(gtx layout.Context) {
 						return d.renderer.Layout(gtx, th, scr, ScreenCallbacks{
 							OnNavigate: d.navigate,
 							OnSearch: func(q string) {
-								base := stripRouteQuery(curRoute)
-								if q == "" {
-									d.navigate(base)
-								} else {
-									d.navigate(base + "?q=" + url.QueryEscape(q))
-								}
+								d.navigate(setRouteQueryParam(curRoute, "q", strings.TrimSpace(q)))
 							},
 							OnOpenExternal: func(raw string) {
 								if err := d.openExternalURL(raw); err != nil {
@@ -2332,13 +2327,6 @@ func extractRouteFromURL(raw string) string {
 		return norm
 	}
 	return ""
-}
-
-func stripRouteQuery(route string) string {
-	if idx := strings.IndexAny(route, "?#"); idx >= 0 {
-		return route[:idx]
-	}
-	return route
 }
 
 func navSectionForRoute(route string) NavSection {

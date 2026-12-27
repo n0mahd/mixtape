@@ -1303,10 +1303,16 @@ func setRouteQueryParam(route, keyName, val string) string {
 		return base
 	}
 	q := u.Query()
-	if val == "" {
+	clearDefault := val == "" ||
+		(keyName == "scope" && strings.EqualFold(val, "global")) ||
+		(keyName == "host" && strings.EqualFold(val, "all"))
+	if clearDefault {
 		q.Del(keyName)
 	} else {
 		q.Set(keyName, val)
+	}
+	if keyName == "scope" && !clearDefault {
+		q.Del("host")
 	}
 	u.RawQuery = q.Encode()
 	return u.String()
