@@ -132,12 +132,12 @@ func (sl *ScrollList) Layout(gtx layout.Context, length int, w layout.ListElemen
 	}
 
 	var (
-		sawPress            bool
-		sawDiscrete         bool
-		frameContinuousRaw  float32
-		frameContinuousSign int8
-		frameScaledDelta    float32
-		hasNonZeroScroll    bool
+		sawPress              bool
+		sawDiscrete           bool
+		frameContinuousScaled float32
+		frameContinuousSign   int8
+		frameScaledDelta      float32
+		hasNonZeroScroll      bool
 	)
 
 	drainFilter := pointer.Filter{
@@ -170,10 +170,10 @@ func (sl *ScrollList) Layout(gtx layout.Context, length int, w layout.ListElemen
 		if isContinuous {
 			sign := signOf(raw)
 			if frameContinuousSign != 0 && sign != frameContinuousSign {
-				frameContinuousRaw = raw
+				frameContinuousScaled = scaled
 				frameContinuousSign = sign
 			} else {
-				frameContinuousRaw += raw
+				frameContinuousScaled += scaled
 				frameContinuousSign = sign
 			}
 		} else {
@@ -200,8 +200,7 @@ func (sl *ScrollList) Layout(gtx layout.Context, length int, w layout.ListElemen
 		totalDeltaPx += whole
 
 		if mode == scrollModeWayland && !sawDiscrete && !sawPress && frameContinuousSign != 0 && !gtx.Now.IsZero() {
-			contScaled, _ := scaleScrollDelta(mode, pxPerDp, frameContinuousRaw)
-			sl.recordWaylandContinuousSample(gtx.Now, pxPerDp, contScaled, frameContinuousSign)
+			sl.recordWaylandContinuousSample(gtx.Now, pxPerDp, frameContinuousScaled, frameContinuousSign)
 		} else {
 			sl.resetMomentum()
 		}

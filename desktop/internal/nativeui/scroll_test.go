@@ -558,6 +558,61 @@ func TestScrollListWaylandMomentumDecayAndSafety(t *testing.T) {
 			t.Fatalf("stale gaps (>80ms) must not coast: coasting=%v offset=%d want=%d", sl.coasting, sl.Position.Offset, after)
 		}
 	})
+
+	t.Run("coalesced_continuous_samples_preserve_continuous_velocity_scaling", func(t *testing.T) {
+		var router input.Router
+		var ops op.Ops
+		sl := newVerticalScrollList()
+		sl.mode = scrollModeWayland
+		now := time.Unix(1_700_000_000, 0)
+		vp := image.Pt(400, 300)
+
+		renderScrollListFrame(&router, &ops, &sl, now, 2.0, vp, 1, 12000)
+
+		// First continuous sample opens the burst.
+		now = now.Add(16 * time.Millisecond)
+		router.Queue(pointer.Event{
+			Kind:     pointer.Scroll,
+			Source:   pointer.Mouse,
+			Position: f32.Pt(200, 150),
+			Scroll:   f32.Pt(0, 10),
+		})
+		renderScrollListFrame(&router, &ops, &sl, now, 2.0, vp, 1, 12000)
+
+		// Two 50px continuous samples in the same frame sum to 100px raw (>= 80px
+		// discrete threshold), but each sample is continuous so momentum velocity
+		// must accumulate 2 * (50 * 2.0 * 1.4) = 280px instead of re-classifying
+		// the 100px sum as discrete (150px).
+		now = now.Add(50 * time.Millisecond)
+		router.Queue(
+			pointer.Event{
+				Kind:     pointer.Scroll,
+				Source:   pointer.Mouse,
+				Position: f32.Pt(200, 150),
+				Scroll:   f32.Pt(0, 50),
+			},
+			pointer.Event{
+				Kind:     pointer.Scroll,
+				Source:   pointer.Mouse,
+				Position: f32.Pt(200, 150),
+				Scroll:   f32.Pt(0, 50),
+			},
+		)
+		_, _, wakeup := renderScrollListFrame(&router, &ops, &sl, now, 2.0, vp, 1, 12000)
+
+		// Expected offset: 28 (from 10px) + 280 (from 2x 50px) = 308px.
+		if sl.Position.Offset != 308 {
+			t.Fatalf("coalesced offset = %d, want 308", sl.Position.Offset)
+		}
+		// Expected velocity: 280px / 0.05s = 5600 px/s (discrete misclass would give 3000 px/s).
+		wantVel := float32(280.0 / 0.05)
+		if math.Abs(float64(sl.velPxPerSec-wantVel)) > 1.0 {
+			t.Fatalf("coalesced velocity = %.2f px/s, want %.2f px/s", sl.velPxPerSec, wantVel)
+		}
+		if !wakeup {
+			t.Fatalf("expected momentum wakeup after coalesced continuous burst")
+		}
+	})
 }
 
 func TestScrollListNestedDiffViewBubblesAtBounds(t *testing.T) {
