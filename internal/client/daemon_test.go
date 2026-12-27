@@ -83,3 +83,25 @@ func TestRunCookieSyncLoopDoesNotSkipWhenLocalConsentOff(t *testing.T) {
 		t.Fatal("runCookieSyncLoop did not stop on context cancellation")
 	}
 }
+
+func TestDefaultBoardActionRunnerConfig(t *testing.T) {
+	home := t.TempDir()
+
+	cfg := defaultBoardActionRunnerConfig(home, "  studio-box  ")
+	if cfg.Home != home {
+		t.Fatalf("Home = %q, want %q", cfg.Home, home)
+	}
+	if cfg.MachineName != "studio-box" {
+		t.Fatalf("MachineName = %q, want %q", cfg.MachineName, "studio-box")
+	}
+	if cfg.Timeout != 0 {
+		t.Fatalf("Timeout = %v, want 0 (auto headroom)", cfg.Timeout)
+	}
+
+	fallback := defaultBoardActionRunnerConfig(home, "   ")
+	if host, err := os.Hostname(); err == nil && host != "" {
+		if fallback.MachineName == "" {
+			t.Fatal("expected MachineName fallback to hostname when configuredMachine is blank")
+		}
+	}
+}

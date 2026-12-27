@@ -360,6 +360,16 @@ func TestFindT3BinarySecurityHardening(t *testing.T) {
 			t.Fatalf("expected symlinked service-state.json to be refused, got %q", got)
 		}
 
+		// Symlinked runtime/launchers must be refused.
+		outsideLaunchers := filepath.Join(home, "outside-launchers")
+		makeRegularFile(t, outsideLaunchers, realBin+"\n", 0o600)
+		if err := os.Symlink(outsideLaunchers, filepath.Join(t3Dir, "runtime", "launchers")); err != nil {
+			t.Fatal(err)
+		}
+		if got := findLaunchersBinary(t3Dir, home, ""); got != "" {
+			t.Fatalf("expected symlinked runtime/launchers to be refused, got %q", got)
+		}
+
 		// Symlinked version directory must be refused.
 		outsideVerDir := filepath.Join(home, "outside-ver")
 		makeExecFile(t, filepath.Join(outsideVerDir, "t3"))
@@ -368,6 +378,63 @@ func TestFindT3BinarySecurityHardening(t *testing.T) {
 		}
 		if got := runtimeVersionBinary(t3Dir, "0.99.9"); got != "" {
 			t.Fatalf("expected symlinked version dir to be refused, got %q", got)
+		}
+	})
+
+	t.Run("accepts_legitimate_symlinked_local_bin_t3", func(t *testing.T) {
+		home := t.TempDir()
+		targetBin := filepath.Join(home, "opt", "t3-real")
+		makeExecFile(t, targetBin)
+		localBin := filepath.Join(home, ".local", "bin", "t3")
+		if err := os.MkdirAll(filepath.Dir(localBin), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(targetBin, localBin); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("PATH", "")
+		got := findT3BinaryWith(home, "", nil, nil)
+		if got != localBin {
+			t.Fatalf("got %q, want legitimate symlinked ~/.local/bin/t3 %q", got, localBin)
+		}
+	})
+
+	t.Run("rejects_relative_and_control_char_home_dir", func(t *testing.T) {
+		for _, badHome := range []string{"", ".", "./home", "relative/home", "/home/a\x00b", "/home/a\nb", "/home/a\tb"} {
+			if isCleanHomeDir(badHome) {
+				t.Fatalf("expected isCleanHomeDir(%q) == false", badHome)
+			}
+			if dirs := candidateT3Dirs(badHome, ""); len(dirs) != 0 {
+				t.Fatalf("candidateT3Dirs(%q) = %v, want empty", badHome, dirs)
+			}
+		}
+		if !isCleanHomeDir("/home/tester") {
+			t.Fatal("expected absolute clean home dir to be accepted")
+		}
+
+		// Ensure relative home="." never injects .local/bin or .t3/bin into PATH or discovery.
+		env := augmentSubprocessEnv([]string{"PATH=/usr/bin"}, ".")
+		var gotPath string
+		for _, entry := range env {
+			if v, ok := strings.CutPrefix(entry, "PATH="); ok {
+				gotPath = v
+			}
+		}
+		parts := filepath.SplitList(gotPath)
+		for _, forbidden := range []string{".local/bin", ".t3/bin", "./.local/bin", "./.t3/bin"} {
+			if slices.Contains(parts, forbidden) {
+				t.Fatalf("relative home injected %q into PATH: %v", forbidden, parts)
+			}
+		}
+
+		tmp := t.TempDir()
+		makeExecFile(t, filepath.Join(tmp, ".local", "bin", "t3"))
+		makeExecFile(t, filepath.Join(tmp, ".t3", "bin", "t3"))
+		t.Chdir(tmp)
+		t.Setenv("PATH", "")
+		if got := findT3BinaryWith(".", "", nil, nil); got != "" {
+			t.Fatalf("relative home=\".\" unexpectedly discovered %q", got)
 		}
 	})
 
@@ -472,6 +539,72 @@ func TestAugmentSubprocessEnvAndExecutionPATH(t *testing.T) {
 	}
 	if !slices.Equal(filepath.SplitList(addedPath), wantAdded) {
 		t.Fatalf("missing PATH augmentation mismatch:\ngot:  %v\nwant: %v", filepath.SplitList(addedPath), wantAdded)
+	}
+
+	extractSinglePath := func(t *testing.T, env []string) string {
+		t.Helper()
+		var vals []string
+		for _, entry := range env {
+			if v, ok := strings.CutPrefix(entry, "PATH="); ok {
+				vals = append(vals, v)
+			}
+		}
+		if len(vals) != 1 {
+			t.Fatalf("expected exactly 1 PATH= entry, got %d (%v) in env %v", len(vals), vals, env)
+		}
+		return vals[0]
+	}
+
+	// Empty PATH="" yields only canonical absolute entries with zero empty segments.
+	emptyPathEnv := augmentSubprocessEnv([]string{"FOO=1", "PATH="}, home)
+	emptyPathVal := extractSinglePath(t, emptyPathEnv)
+	if strings.HasPrefix(emptyPathVal, ":") || strings.HasSuffix(emptyPathVal, ":") || strings.Contains(emptyPathVal, "::") {
+		t.Fatalf("empty PATH produced unsafe colon padding: %q", emptyPathVal)
+	}
+	if !slices.Equal(filepath.SplitList(emptyPathVal), wantAdded) {
+		t.Fatalf("empty PATH mismatch:\ngot:  %v\nwant: %v", filepath.SplitList(emptyPathVal), wantAdded)
+	}
+
+	// Colon-padded and double-colon PATH strips all empty (POSIX CWD) segments.
+	paddedEnv := augmentSubprocessEnv([]string{"PATH=:/usr/bin::/bin:"}, home)
+	paddedVal := extractSinglePath(t, paddedEnv)
+	if strings.HasPrefix(paddedVal, ":") || strings.HasSuffix(paddedVal, ":") || strings.Contains(paddedVal, "::") {
+		t.Fatalf("colon-padded PATH retained empty segments: %q", paddedVal)
+	}
+	paddedParts := filepath.SplitList(paddedVal)
+	for _, seg := range paddedParts {
+		if seg == "" {
+			t.Fatalf("colon-padded PATH retained empty segment in %v", paddedParts)
+		}
+	}
+	wantPadded := []string{
+		"/usr/bin",
+		"/bin",
+		"/home/tester/.local/bin",
+		"/home/tester/.t3/bin",
+		"/opt/homebrew/bin",
+		"/usr/local/bin",
+	}
+	if !slices.Equal(paddedParts, wantPadded) {
+		t.Fatalf("colon-padded PATH mismatch:\ngot:  %v\nwant: %v", paddedParts, wantPadded)
+	}
+
+	// Duplicate PATH= entries collapse to a single PATH= using the cleaned last value and preserving other vars.
+	dupEnv := augmentSubprocessEnv([]string{"PATH=/bad:", "FOO=1", "PATH=/usr/bin"}, home)
+	if !slices.Contains(dupEnv, "FOO=1") {
+		t.Fatalf("duplicate PATH augmentation dropped FOO=1: %v", dupEnv)
+	}
+	dupPathVal := extractSinglePath(t, dupEnv)
+	wantDup := []string{
+		"/usr/bin",
+		"/home/tester/.local/bin",
+		"/home/tester/.t3/bin",
+		"/opt/homebrew/bin",
+		"/usr/local/bin",
+		"/bin",
+	}
+	if !slices.Equal(filepath.SplitList(dupPathVal), wantDup) {
+		t.Fatalf("duplicate PATH mismatch:\ngot:  %v\nwant: %v", filepath.SplitList(dupPathVal), wantDup)
 	}
 
 	// End-to-end ExecuteBoardAction passes augmented PATH to child without mutating parent PATH.

@@ -178,12 +178,15 @@ func findT3BinaryWith(home, baseDir string, systemBins, appBundles []string) str
 }
 
 func isCleanHomeDir(home string) bool {
-	return home != "" && !strings.ContainsRune(home, 0)
+	if home == "" || !filepath.IsAbs(home) {
+		return false
+	}
+	return !strings.ContainsRune(home, 0) && !strings.ContainsFunc(home, unicode.IsControl)
 }
 
 func candidateT3Dirs(home, baseDir string) []string {
 	dirs := make([]string, 0, 2)
-	if baseDir != "" && !strings.ContainsRune(baseDir, 0) && filepath.IsAbs(baseDir) {
+	if isCleanHomeDir(baseDir) {
 		dirs = append(dirs, filepath.Clean(baseDir))
 	}
 	if isCleanHomeDir(home) {
@@ -464,8 +467,15 @@ func effectiveActionTimeout(cfg ActionRunnerConfig, resolvedBin string) time.Dur
 }
 
 func augmentSubprocessEnv(baseEnv []string, home string) []string {
-	out := make([]string, len(baseEnv), len(baseEnv)+1)
-	copy(out, baseEnv)
+	out := make([]string, 0, len(baseEnv)+1)
+	pathVal := ""
+	for _, entry := range baseEnv {
+		if v, ok := strings.CutPrefix(entry, "PATH="); ok {
+			pathVal = v
+			continue
+		}
+		out = append(out, entry)
+	}
 
 	extraDirs := make([]string, 0, 6)
 	if isCleanHomeDir(home) {
@@ -481,15 +491,6 @@ func augmentSubprocessEnv(baseEnv []string, home string) []string {
 		"/bin",
 	)
 
-	pathIdx := -1
-	pathVal := ""
-	for i, entry := range out {
-		if v, ok := strings.CutPrefix(entry, "PATH="); ok {
-			pathIdx = i
-			pathVal = v
-		}
-	}
-
 	existing := filepath.SplitList(pathVal)
 	parts := make([]string, 0, len(existing)+len(extraDirs))
 	seen := make(map[string]bool, len(existing)+len(extraDirs))
@@ -497,8 +498,12 @@ func augmentSubprocessEnv(baseEnv []string, home string) []string {
 		if p == "" {
 			continue
 		}
+		clean := filepath.Clean(p)
+		if seen[clean] {
+			continue
+		}
 		parts = append(parts, p)
-		seen[filepath.Clean(p)] = true
+		seen[clean] = true
 	}
 	for _, d := range extraDirs {
 		clean := filepath.Clean(d)
@@ -509,12 +514,7 @@ func augmentSubprocessEnv(baseEnv []string, home string) []string {
 		seen[clean] = true
 	}
 
-	newPath := strings.Join(parts, string(os.PathListSeparator))
-	if pathIdx >= 0 {
-		out[pathIdx] = "PATH=" + newPath
-	} else {
-		out = append(out, "PATH="+newPath)
-	}
+	out = append(out, "PATH="+strings.Join(parts, string(os.PathListSeparator)))
 	return out
 }
 

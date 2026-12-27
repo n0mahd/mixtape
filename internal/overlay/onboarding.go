@@ -443,7 +443,7 @@ Description=Mixtape T3 Code overlay proxy
 
 [Service]
 Type=simple
-Environment=PATH=%h/.local/bin:%h/.t3/bin:/usr/local/bin:/usr/bin:/bin
+Environment="PATH=%h/.local/bin:%h/.t3/bin:/usr/local/bin:/usr/bin:/bin"
 ExecStart="%h/.local/bin/mxtp" t3-overlay
 Restart=on-failure
 RestartSec=3

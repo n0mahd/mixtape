@@ -1986,7 +1986,7 @@ console.log("overlay-core layout tests passed");
 func TestRenderServiceUnitsPATHAndHardening(t *testing.T) {
 	unit := RenderSystemdUnit()
 	wantSystemd := []string{
-		"Environment=PATH=%h/.local/bin:%h/.t3/bin:/usr/local/bin:/usr/bin:/bin",
+		`Environment="PATH=%h/.local/bin:%h/.t3/bin:/usr/local/bin:/usr/bin:/bin"`,
 		`ExecStart="%h/.local/bin/mxtp" t3-overlay`,
 		"NoNewPrivileges=yes",
 		"PrivateTmp=yes",

@@ -466,10 +466,15 @@ func runBoardSyncLoop(ctx context.Context, paths Paths) {
 		syncCfg := board.SyncConfig{RemoteActionsEnabled: cfg.BoardRemoteActions}
 		hubClient := NewBoardHubClient(cfg.Hub, cfg.Token)
 		collectorCfg := board.DefaultCollectorConfig(paths.Home, cfg.Machine)
-		runnerCfg := board.DefaultActionRunnerConfig(paths.Home)
-		runnerCfg.MachineName = resolveActionMachineName(cfg.Machine)
+		runnerCfg := defaultBoardActionRunnerConfig(paths.Home, cfg.Machine)
 		return syncCfg, hubClient, collectorCfg, runnerCfg, true
 	})
+}
+
+func defaultBoardActionRunnerConfig(home, configuredMachine string) board.ActionRunnerConfig {
+	runnerCfg := board.DefaultActionRunnerConfig(home)
+	runnerCfg.MachineName = resolveActionMachineName(configuredMachine)
+	return runnerCfg
 }
 
 func resolveActionMachineName(configured string) string {
