@@ -92,6 +92,129 @@ type DelegationStart struct {
 	ExpiresAt uint64
 }
 
+// SendStart holds the response from POST /send/start.
+type SendStart struct {
+	Nothing  bool
+	Message  string
+	Review   string
+	ReviewID string
+	Pending  string
+	Number   uint64
+	Code     string
+	Summary  string
+	Note     string
+	Next     string
+	Options  PasskeyGetOptions
+}
+
+// SendFinishResult holds the response from POST /send/finish.
+type SendFinishResult struct {
+	OK     bool
+	Number uint64
+	Next   string
+}
+
+// SendReviewDiffLine mirrors one diff line returned by GET /api/ui/send/review/{id}.
+type SendReviewDiffLine struct {
+	Class string `json:"class"`
+	Text  string `json:"text"`
+}
+
+// SendReviewFactPair mirrors one structured fact returned by GET /api/ui/send/review/{id}.
+type SendReviewFactPair struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
+// SendReviewKeyRow mirrors a trusted-passkey change row returned by GET /api/ui/send/review/{id}.
+type SendReviewKeyRow struct {
+	Added bool   `json:"added"`
+	Text  string `json:"text"`
+}
+
+// SendReviewBuildRow mirrors a client build row returned by GET /api/ui/send/review/{id}.
+type SendReviewBuildRow struct {
+	Target string `json:"target"`
+	Text   string `json:"text"`
+}
+
+// SendReviewFileView mirrors a hook/plugin file preview returned by GET /api/ui/send/review/{id}.
+type SendReviewFileView struct {
+	Name string `json:"name"`
+	Text string `json:"text"`
+	Note string `json:"note,omitempty"`
+}
+
+// SendReviewHookRow mirrors a hook change row returned by GET /api/ui/send/review/{id}.
+type SendReviewHookRow struct {
+	New         bool                 `json:"new"`
+	Name        string               `json:"name"`
+	Place       string               `json:"place,omitempty"`
+	Description string               `json:"description,omitempty"`
+	When        string               `json:"when,omitempty"`
+	Matcher     string               `json:"matcher,omitempty"`
+	Link        string               `json:"link,omitempty"`
+	NotRunnable bool                 `json:"not_runnable"`
+	Carries     []string             `json:"carries,omitempty"`
+	Outside     []string             `json:"outside,omitempty"`
+	Machines    string               `json:"machines,omitempty"`
+	Files       []SendReviewFileView `json:"files,omitempty"`
+	Diff        []SendReviewDiffLine `json:"diff,omitempty"`
+}
+
+// SendReviewMCPRow mirrors an MCP server change row returned by GET /api/ui/send/review/{id}.
+type SendReviewMCPRow struct {
+	New         bool                 `json:"new"`
+	Name        string               `json:"name"`
+	Description string               `json:"description,omitempty"`
+	Flag        string               `json:"flag,omitempty"`
+	Notes       []string             `json:"notes,omitempty"`
+	Facts       []SendReviewFactPair `json:"facts,omitempty"`
+	Diff        []SendReviewDiffLine `json:"diff,omitempty"`
+}
+
+// SendReviewRiskLine mirrors a single content-scanner risk item returned by GET /api/ui/send/review/{id}.
+type SendReviewRiskLine struct {
+	Place  string `json:"place"`
+	Label  string `json:"label"`
+	Reason string `json:"reason"`
+}
+
+// SendReviewRisk mirrors a content-scanner risk block returned by GET /api/ui/send/review/{id}.
+type SendReviewRisk struct {
+	Summary string               `json:"summary"`
+	Items   []SendReviewRiskLine `json:"items"`
+}
+
+// SendReviewFlaggedFile mirrors a content-scanner flagged file returned by GET /api/ui/send/review/{id}.
+type SendReviewFlaggedFile struct {
+	Name string         `json:"name"`
+	Risk SendReviewRisk `json:"risk"`
+}
+
+// SendReviewOthers mirrors the non-sensitive changed files summary returned by GET /api/ui/send/review/{id}.
+type SendReviewOthers struct {
+	Line  string   `json:"line"`
+	Names []string `json:"names"`
+}
+
+// SendReviewPayload mirrors the JSON contract returned by GET /api/ui/send/review/{id}.
+type SendReviewPayload struct {
+	ID        string                  `json:"id"`
+	Number    uint64                  `json:"number"`
+	Code      string                  `json:"code"`
+	Summary   string                  `json:"summary"`
+	Note      string                  `json:"note"`
+	Keys      []SendReviewKeyRow      `json:"keys"`
+	Trusted   []string                `json:"trusted"`
+	Builds    []SendReviewBuildRow    `json:"builds"`
+	Hooks     []SendReviewHookRow     `json:"hooks"`
+	MCP       []SendReviewMCPRow      `json:"mcp"`
+	Flagged   []SendReviewFlaggedFile `json:"flagged"`
+	Others    *SendReviewOthers       `json:"others"`
+	NeedsLook bool                    `json:"needs_look"`
+}
+
 type hubStatusError struct {
 	status int
 	msg    string
@@ -894,6 +1017,239 @@ func (c *HubClient) FinishDelegation(ctx context.Context, flow string, assertion
 		Credential: assertion,
 	})
 	return err
+}
+
+// ValidateSendReviewID validates a pending Send Update review token fail-closed,
+// rejecting empty values, path traversal, slashes, query/fragment delimiters,
+// percent-encoding, control characters, and non-token characters.
+func ValidateSendReviewID(raw string) (string, error) {
+	if raw == "" || hasASCIIControl(raw) {
+		return "", errors.New("hub returned invalid send review token")
+	}
+	if strings.ContainsAny(raw, " \t/%?#\\.:") || strings.Contains(raw, "..") {
+		return "", errors.New("hub returned invalid send review token")
+	}
+	if !isSafeApproveToken(raw) {
+		return "", errors.New("hub returned invalid send review token")
+	}
+	return raw, nil
+}
+
+// ExtractSendReviewID strictly parses a Hub relative review path of the form
+// "/send/review/<safe-token>", rejecting cross-origin URLs, path traversal,
+// extra slashes, query strings, fragments, percent-encoding, or malformed tokens.
+func ExtractSendReviewID(raw string) (string, error) {
+	if raw == "" || hasASCIIControl(raw) {
+		return "", errors.New("hub returned unsafe send review path")
+	}
+	if strings.ContainsAny(raw, " \t%?#\\") {
+		return "", errors.New("hub returned unsafe send review path")
+	}
+	const prefix = "/send/review/"
+	if !strings.HasPrefix(raw, prefix) {
+		return "", errors.New("hub send review path is not allowlisted")
+	}
+	id := strings.TrimPrefix(raw, prefix)
+	return ValidateSendReviewID(id)
+}
+
+// StartSend starts or resumes a Send Update ceremony via POST /send/start.
+func (c *HubClient) StartSend(ctx context.Context, nextPath, backPath, pending string) (SendStart, error) {
+	if nextPath != "" && !coreui.IsSafeRoute(nextPath) {
+		nextPath = "/settings"
+	}
+	if backPath != "" && !coreui.IsSafeRoute(backPath) {
+		backPath = "/settings"
+	}
+	cleanPending := ""
+	if pending != "" {
+		validID, err := ValidateSendReviewID(pending)
+		if err != nil {
+			return SendStart{}, err
+		}
+		cleanPending = validID
+	}
+	raw, err := c.postOwnerJSON(ctx, "/send/start", struct {
+		Next    string `json:"next,omitempty"`
+		Back    string `json:"back,omitempty"`
+		Pending string `json:"pending,omitempty"`
+	}{
+		Next:    nextPath,
+		Back:    backPath,
+		Pending: cleanPending,
+	})
+	if err != nil {
+		return SendStart{}, err
+	}
+	var parsed struct {
+		Nothing          bool                          `json:"nothing"`
+		Message          string                        `json:"message"`
+		Review           string                        `json:"review"`
+		ID               string                        `json:"id"`
+		Pending          string                        `json:"pending"`
+		Number           uint64                        `json:"number"`
+		Code             string                        `json:"code"`
+		Challenge        string                        `json:"challenge"`
+		RPID             string                        `json:"rpId"`
+		AllowCredentials []PasskeyCredentialDescriptor `json:"allowCredentials"`
+		UserVerification string                        `json:"userVerification"`
+		Timeout          *uint64                       `json:"timeout"`
+		Summary          string                        `json:"summary"`
+		Note             string                        `json:"note"`
+		Next             string                        `json:"next"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return SendStart{}, fmt.Errorf("parse send start response: %w", err)
+	}
+	safeNext := ""
+	if coreui.IsSafeRoute(parsed.Next) {
+		safeNext = parsed.Next
+	}
+	if parsed.Nothing {
+		msg := strings.TrimSpace(parsed.Message)
+		if msg == "" {
+			msg = "Your machines already have everything."
+		}
+		return SendStart{
+			Nothing: true,
+			Message: msg,
+			Note:    strings.TrimSpace(parsed.Note),
+			Next:    safeNext,
+		}, nil
+	}
+	if parsed.Review != "" {
+		reviewID, err := ExtractSendReviewID(parsed.Review)
+		if err != nil {
+			return SendStart{}, err
+		}
+		return SendStart{
+			Review:   "/send/review/" + reviewID,
+			ReviewID: reviewID,
+			Pending:  reviewID,
+		}, nil
+	}
+	pendID := strings.TrimSpace(parsed.Pending)
+	if pendID == "" {
+		pendID = strings.TrimSpace(parsed.ID)
+	}
+	validPend, err := ValidateSendReviewID(pendID)
+	if err != nil {
+		return SendStart{}, errors.New("hub returned incomplete send update token")
+	}
+	challenge := strings.TrimSpace(parsed.Challenge)
+	if challenge == "" {
+		return SendStart{}, errors.New("hub returned incomplete send update challenge")
+	}
+	code := strings.TrimSpace(parsed.Code)
+	if code == "" {
+		if decoded, decErr := mcrypto.DecodeBase64URL(challenge); decErr == nil && len(decoded) >= 4 {
+			code = fmt.Sprintf("%x", decoded[:4])
+		}
+	}
+	return SendStart{
+		Pending: validPend,
+		Number:  parsed.Number,
+		Code:    code,
+		Summary: strings.TrimSpace(parsed.Summary),
+		Note:    strings.TrimSpace(parsed.Note),
+		Next:    safeNext,
+		Options: PasskeyGetOptions{
+			Challenge:        challenge,
+			RPID:             strings.TrimSpace(parsed.RPID),
+			AllowCredentials: parsed.AllowCredentials,
+			UserVerification: strings.TrimSpace(parsed.UserVerification),
+			Timeout:          parsed.Timeout,
+		},
+	}, nil
+}
+
+// FetchSendReview retrieves the structured pending update review via
+// GET /api/ui/send/review/{id}, marking the review as shown on the Hub.
+func (c *HubClient) FetchSendReview(ctx context.Context, id string) (SendReviewPayload, error) {
+	safeID, err := ValidateSendReviewID(id)
+	if err != nil {
+		return SendReviewPayload{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.origin+"/api/ui/send/review/"+safeID, nil)
+	if err != nil {
+		return SendReviewPayload{}, err
+	}
+	c.applyHeaders(req, false)
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return SendReviewPayload{}, err
+	}
+	defer closeBody(resp.Body)
+	c.captureResponseHeaders(resp)
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxHubJSONBytes))
+	if err != nil {
+		return SendReviewPayload{}, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return SendReviewPayload{}, ErrSignInRequired
+	}
+	if resp.StatusCode != http.StatusOK {
+		return SendReviewPayload{}, parseHubError(resp.StatusCode, raw)
+	}
+	var payload SendReviewPayload
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return SendReviewPayload{}, fmt.Errorf("parse send review JSON: %w", err)
+	}
+	if strings.TrimSpace(payload.ID) == "" {
+		payload.ID = safeID
+	} else {
+		validID, vErr := ValidateSendReviewID(payload.ID)
+		if vErr != nil {
+			return SendReviewPayload{}, vErr
+		}
+		payload.ID = validID
+	}
+	return payload, nil
+}
+
+// FinishSend completes a signed Send Update ceremony via POST /send/finish
+// using the snake_case internal/crypto.Assertion wire format.
+func (c *HubClient) FinishSend(ctx context.Context, pending, nextPath string, assertion mcrypto.Assertion) (SendFinishResult, error) {
+	safeID, err := ValidateSendReviewID(pending)
+	if err != nil {
+		return SendFinishResult{}, err
+	}
+	if nextPath != "" && !coreui.IsSafeRoute(nextPath) {
+		nextPath = "/settings"
+	}
+	raw, err := c.postOwnerJSON(ctx, "/send/finish", struct {
+		ID         string            `json:"id"`
+		Pending    string            `json:"pending"`
+		Next       string            `json:"next,omitempty"`
+		Credential mcrypto.Assertion `json:"credential"`
+	}{
+		ID:         safeID,
+		Pending:    safeID,
+		Next:       nextPath,
+		Credential: assertion,
+	})
+	if err != nil {
+		return SendFinishResult{}, err
+	}
+	var parsed struct {
+		OK     bool   `json:"ok"`
+		Number uint64 `json:"number"`
+		Next   string `json:"next"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return SendFinishResult{}, fmt.Errorf("parse send finish response: %w", err)
+	}
+	safeNext := ""
+	if coreui.IsSafeRoute(parsed.Next) {
+		safeNext = parsed.Next
+	}
+	return SendFinishResult{
+		OK:     parsed.OK,
+		Number: parsed.Number,
+		Next:   safeNext,
+	}, nil
 }
 
 // StartAppSignIn begins a browser passkey sign-in hand-off via POST /auth/app/start.

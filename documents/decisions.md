@@ -5535,3 +5535,33 @@ machine fault at all: a global skill whose only project has its own skill of tha
   access and Recovery codes (enforced by `TestParitySettingsRemoteAccessAndRecovery` and
   `TestUIAPITunnelAndRecoveryActions`), Mixtape stays strictly self-hosted, and owners have
   both zero-terminal remote access and offline passkey recovery.
+
+## 00XX · 2026-12-27 · Native Desktop In-App Send Update Review Sheet & Signing Modal
+
+- **Context.** Mixtape Desktop previously handled `send_update` (`403 passkey_required` with
+  `send_review_url`) by opening the user's system browser, even when a local Desktop passkey
+  (macOS Touch ID / Secure Enclave, Linux Polkit fingerprint/password helper, or encrypted
+  PIN vault) was already enrolled. Users updating `mxtp` builds, rotating passkeys, or sending
+  paused updates had to leave the native app.
+- **Decision.**
+  - Extend `desktop/internal/nativeui/hubclient.go` with `StartSend` (`POST /send/start`),
+    `FetchSendReview` (`GET /api/ui/send/review/{id}`), and `FinishSend` (`POST /send/finish`,
+    sending snake_case `internal/crypto.Assertion`), backed by fail-closed `/send/review/<token>`
+    path and token validators (`ExtractSendReviewID`, `ValidateSendReviewID`).
+  - Add a native Gio review sheet and signing modal (`desktop/internal/nativeui/send_review_modal.go`)
+    wired through `authGen`-guarded ceremonies in `desktop/internal/nativeui/app.go`:
+    - Preserves the mandatory server-side review-before-sign security gate by fetching
+      `GET /api/ui/send/review/{id}` (setting `pr.shown = true`) whenever `needsLook()` is
+      true before requesting a signing challenge via `POST /send/start` (`pending`).
+    - Renders the update number, spaced 4-byte hex verification code, and bounded scrollable
+      change cards (Client builds, Passkeys, Hooks with `Not runnable` pills and bounded diff
+      previews, MCP servers, Content-scanner flags, and Other changes) so large updates never
+      overflow or thrash Gio's text shaper LRU.
+    - Signs directly in-app with the active local Desktop passkey backend (`Touch ID`,
+      `Fingerprint`, or `Passkey PIN`), offers 1-click `Enroll this device` when no local
+      credential is enrolled, keeps quiet browser fallback (`Open in browser` / `Review & sign
+      in browser`) for hardware YubiKeys and phone passkeys or network errors, and settles
+      cleanly on `ErrPasskeyCancelled` with zero error loop or surprise browser popup.
+- **Consequences.** Owners can review and cryptographically sign updates end-to-end inside
+  Mixtape Desktop without touching a browser or terminal, while keeping the review-before-sign
+  invariant and browser fallback intact.

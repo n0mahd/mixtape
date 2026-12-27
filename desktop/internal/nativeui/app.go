@@ -129,6 +129,7 @@ type DesktopApp struct {
 	modalPoll            string
 	modalBusy            bool
 	modalErr             string
+	sendReview           *sendReviewState
 	pending              *pendingMutation
 	confirmAct           *coreui.Action
 	confirmSecF          string
@@ -138,16 +139,19 @@ type DesktopApp struct {
 	systemDark           bool
 	dismissedTips        map[string]bool
 
-	chrome              ChromeState
-	unpairedThemeClicks [3]widget.Clickable
-	modalPrimaryBtn     widget.Clickable
-	modalCancelBtn      widget.Clickable
-	modalReopenBtn      widget.Clickable
-	openExternalFn      func(string) error
-	ctx                 context.Context
-	cancel              context.CancelFunc
-	freeMemMu           sync.Mutex
-	freeMemCancel       context.CancelFunc
+	chrome               ChromeState
+	unpairedThemeClicks  [3]widget.Clickable
+	modalPrimaryBtn      widget.Clickable
+	modalCancelBtn       widget.Clickable
+	modalReopenBtn       widget.Clickable
+	sendReviewBrowserBtn widget.Clickable
+	sendReviewList       widget.List
+	sendReviewListGen    uint64
+	openExternalFn       func(string) error
+	ctx                  context.Context
+	cancel               context.CancelFunc
+	freeMemMu            sync.Mutex
+	freeMemCancel        context.CancelFunc
 }
 
 type ipcAdapter struct {
@@ -732,6 +736,7 @@ func (d *DesktopApp) takeAndResetAuthModalLocked() (context.CancelFunc, *pending
 	d.modalPoll = ""
 	d.modalErr = ""
 	d.modalBusy = false
+	d.sendReview = nil
 	return oldPoll, oldPending
 }
 
@@ -1662,34 +1667,6 @@ func (d *DesktopApp) lockEdits() {
 	}()
 }
 
-func (d *DesktopApp) openSendReviewModal(summary, reviewURL string) {
-	if d.hub == nil {
-		d.setToast("Connect to your Hub to review and sign updates.", true)
-		return
-	}
-	safeURL, err := d.hub.validateSameOriginSendReviewURL(reviewURL)
-	if err != nil {
-		d.setToast(err.Error(), true)
-		return
-	}
-	if strings.TrimSpace(summary) == "" {
-		summary = "Signing and sending this update requires your passkey. Review and sign it in your browser."
-	}
-	d.mu.Lock()
-	oldPoll, oldPending := d.takeAndResetAuthModalLocked()
-	d.bumpAuthGenLocked()
-	d.modalMode = authModalSendReview
-	d.modalTitle = "SIGN UPDATE WITH PASSKEY"
-	d.modalBody = summary
-	d.modalURL = safeURL
-	d.mu.Unlock()
-	if oldPoll != nil {
-		oldPoll()
-	}
-	oldPending.cancel()
-	d.invalidate()
-}
-
 func (d *DesktopApp) openExternalURL(raw string) error {
 	if d != nil && d.openExternalFn != nil {
 		return d.openExternalFn(raw)
@@ -2109,6 +2086,10 @@ func (d *DesktopApp) layoutAuthModal(gtx layout.Context, th *Theme) layout.Dimen
 	errMsg := d.modalErr
 	d.mu.RUnlock()
 
+	if mode == authModalSendReview {
+		return d.layoutSendReviewModal(gtx, th)
+	}
+
 	if d.modalCancelBtn.Clicked(gtx) {
 		d.closeAuthModal()
 		return layout.Dimensions{}
@@ -2125,8 +2106,8 @@ func (d *DesktopApp) layoutAuthModal(gtx layout.Context, th *Theme) layout.Dimen
 
 	if !busy && d.modalPrimaryBtn.Clicked(gtx) {
 		switch mode {
-		case authModalNone, authModalEnrol:
-			// Closed or progress-only enrollment modal; no primary click action.
+		case authModalNone, authModalEnrol, authModalSendReview:
+			// Closed, progress-only enrollment, or Send Review (handled above in layoutSendReviewModal).
 		case authModalSignIn:
 			if approveURL != "" {
 				if openErr := d.openExternalURL(approveURL); openErr != nil {
@@ -2151,19 +2132,6 @@ func (d *DesktopApp) layoutAuthModal(gtx layout.Context, th *Theme) layout.Dimen
 			}
 		case authModalDelegation:
 			d.startDelegationFlow(body)
-		case authModalSendReview:
-			if approveURL != "" {
-				if err := d.openExternalURL(approveURL); err != nil {
-					d.mu.Lock()
-					d.modalErr = err.Error()
-					d.mu.Unlock()
-					d.invalidate()
-				} else {
-					d.closeAuthModal()
-					d.setToast("Opened Send review in your browser.", false)
-					return layout.Dimensions{}
-				}
-			}
 		case authModalConfirmAction:
 			d.mu.Lock()
 			act := d.confirmAct

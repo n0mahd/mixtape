@@ -123,8 +123,10 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   `nativeui` imports), disposable `mixtape-desktop-ui` stays `< 100 MiB` PSS while open and
   exits completely on window close, Frame 1 loads instantaneously offline via a byte-only
   allowlisted `client.toml` parser that never copies `token` into a Go `string`, and unified
-  passkey auth signs in once and unlocks edits via `/api/ui/action` without any Local-vs-Live
-  origin split.
+  passkey auth signs in once, unlocks edits via `/api/ui/action`, enrolls device passkeys in
+  one click, and reviews and signs **Send update** releases in-app (`GET /api/ui/send/review/{id}`
+  before `POST /send/finish`, with browser fallback for external security keys) without any
+  Local-vs-Live origin split.
 - Remote access stays 100% self-hosted (Tailscale, Cloudflare Named Tunnel, or the user's
   own `mxtp relay` — never a Mixtape-hosted multi-tenant relay). Outbound tunnel tokens are
   write-only, held strictly in wiped `[]byte` buffers and `0600` files, and never echoed in
