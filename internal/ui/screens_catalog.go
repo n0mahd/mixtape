@@ -2836,6 +2836,29 @@ func (c *buildContext) findMemory(name string) (catalog.MemoryPage, bool) {
 	return catalog.MemoryPage{}, false
 }
 
+func formatDreamLastRun(run dream.RunReport) string {
+	date := formatDay(run.At)
+	mode := run.Mode.DisplayName()
+	if mode == "" {
+		mode = string(run.Mode)
+	}
+	var meta []string
+	if mode != "" {
+		meta = append(meta, mode)
+	}
+	if run.Machine != "" {
+		meta = append(meta, run.Machine)
+	}
+	out := " · Last dreamed " + date
+	if len(meta) > 0 {
+		out += " (" + strings.Join(meta, ", ") + ")"
+	}
+	if !run.OK {
+		out += " · failed"
+	}
+	return out
+}
+
 func dreamScopesSummary(cfg dream.Config) string {
 	var parts []string
 	if cfg.Scopes.Memory != dream.ScopeOff {
@@ -2987,10 +3010,17 @@ func (c *buildContext) buildMemoryList(normPath string) coreui.Screen {
 		statusLabel := "Off"
 		statusTone := coreui.ToneNeutral
 		btnLabel := "Configure in Settings →"
+		sub := "Reviews recent sessions in the background to tidy memory, instructions, and skills."
 		if cfg.Enabled {
 			statusLabel = "On"
 			statusTone = coreui.ToneLive
 			btnLabel = "Manage in Settings →"
+			sub = dreamScopesSummary(cfg)
+			if c.state.Writer != nil && c.state.Writer.DreamRuns != nil {
+				if last := c.state.Writer.DreamRuns.LastRun(); last != nil {
+					sub += formatDreamLastRun(*last)
+				}
+			}
 		}
 		s.Sections = append(s.Sections, coreui.Section{
 			ID:    "dreaming",
@@ -2998,7 +3028,7 @@ func (c *buildContext) buildMemoryList(normPath string) coreui.Screen {
 			Rows: []coreui.ListRow{{
 				ID:         "dreaming-summary",
 				Title:      "Dreaming",
-				Subtitle:   dreamScopesSummary(cfg),
+				Subtitle:   sub,
 				StatusTone: statusTone,
 				Badges:     []coreui.Badge{{Label: statusLabel, Tone: statusTone}},
 				Route:      "/settings",
@@ -3661,10 +3691,29 @@ func (c *buildContext) buildHooksList(normPath string) coreui.Screen {
 	if hookProps := c.waitingProposalsOfKind(catalog.ProposalHook); len(hookProps) > 0 {
 		propRows := make([]coreui.ListRow, 0, len(hookProps))
 		for _, p := range hookProps {
-			isEdit := p.EditTarget != nil
+			isEdit := p.EditTarget != nil || (p.HookBase != nil && *p.HookBase != "")
 			title := p.Proposal.Name
 			if title == "" {
 				title = p.ID
+			}
+			var liveRoot *safefs.Root
+			if c.live && c.state != nil && c.state.Sources.Knowledge != "" {
+				if slug, slugErr := kernel.NewSlug(title); slugErr == nil {
+					hooksRoot := filepath.Join(c.state.Sources.Knowledge, store.HooksDir)
+					candDir := filepath.Join(hooksRoot, string(slug))
+					if store.IsRealDir(hooksRoot) && store.IsRealDir(candDir) {
+						if root, rErr := safefs.OpenRootNoSymlinkAncestors(candDir); rErr == nil {
+							if _, mErr := root.ReadFileCapped(store.HookManifestName, store.MaxHookBytes); mErr == nil {
+								isEdit = true
+								liveRoot = root
+							} else if isEdit {
+								liveRoot = root
+							} else if closeErr := root.Close(); closeErr != nil {
+								_ = closeErr
+							}
+						}
+					}
+				}
 			}
 			desc := p.Note
 			if p.Summary != nil && *p.Summary != "" {
@@ -3692,18 +3741,6 @@ func (c *buildContext) buildHooksList(normPath string) coreui.Screen {
 			if files, dErr := p.DecodeFiles(); dErr == nil {
 				var diffs []coreui.DiffHunk
 				var codeBlocks []string
-				var liveRoot *safefs.Root
-				if isEdit && c.live && c.state != nil && c.state.Sources.Knowledge != "" {
-					if slug, slugErr := kernel.NewSlug(title); slugErr == nil {
-						hooksRoot := filepath.Join(c.state.Sources.Knowledge, store.HooksDir)
-						candDir := filepath.Join(hooksRoot, string(slug))
-						if store.IsRealDir(hooksRoot) && store.IsRealDir(candDir) {
-							if root, rErr := safefs.OpenRootNoSymlinkAncestors(candDir); rErr == nil {
-								liveRoot = root
-							}
-						}
-					}
-				}
 				for _, f := range files {
 					codeBlocks = append(codeBlocks, fmt.Sprintf("**`%s`**\n\n```\n%s\n```", f.Path, string(f.Data)))
 					if liveRoot != nil && catalog.CheckProposalPath(f.Path) == nil {
@@ -3716,11 +3753,6 @@ func (c *buildContext) buildHooksList(normPath string) coreui.Screen {
 						if prev != string(f.Data) {
 							diffs = append(diffs, simpleLineDiffHunk(f.Path, prev, string(f.Data)))
 						}
-					}
-				}
-				if liveRoot != nil {
-					if closeErr := liveRoot.Close(); closeErr != nil {
-						_ = closeErr
 					}
 				}
 				if len(diffs) > 0 {
@@ -3736,6 +3768,11 @@ func (c *buildContext) buildHooksList(normPath string) coreui.Screen {
 						Title:    "Proposed files",
 						Markdown: coreui.ParseMarkdown(strings.Join(codeBlocks, "\n\n")),
 					})
+				}
+			}
+			if liveRoot != nil {
+				if closeErr := liveRoot.Close(); closeErr != nil {
+					_ = closeErr
 				}
 			}
 			var acts []coreui.Action

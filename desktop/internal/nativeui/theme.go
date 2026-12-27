@@ -117,16 +117,16 @@ type Palette struct {
 	NavBezel color.NRGBA
 	BrandInk color.NRGBA
 
-	KeyBgTop        color.NRGBA
-	KeyBgBottom     color.NRGBA
-	KeyBgHoverTop   color.NRGBA
+	KeyBgTop         color.NRGBA
+	KeyBgBottom      color.NRGBA
+	KeyBgHoverTop    color.NRGBA
 	KeyBgHoverBottom color.NRGBA
-	KeyActiveTop    color.NRGBA
-	KeyActiveBottom color.NRGBA
-	KeyBorder       color.NRGBA
-	KeyBorderHover  color.NRGBA
-	KeyHighlight    color.NRGBA
-	KeyExtrude      color.NRGBA
+	KeyActiveTop     color.NRGBA
+	KeyActiveBottom  color.NRGBA
+	KeyBorder        color.NRGBA
+	KeyBorderHover   color.NRGBA
+	KeyHighlight     color.NRGBA
+	KeyExtrude       color.NRGBA
 
 	BtnInkTop     color.NRGBA
 	BtnInkBottom  color.NRGBA
@@ -260,7 +260,7 @@ func DarkPalette() Palette {
 
 	return Palette{
 		Ground:      mustHexNRGBA(p.Ground),
-		Grain:       withAlpha(cream, 0x08), // rgba(255, 244, 220, 0.032) anodized grain
+		Grain:       withAlpha(cream, 0x08),   // rgba(255, 244, 220, 0.032) anodized grain
 		Wash:        hexNRGBA(0xFFECC8, 0x09), // rgba(255, 236, 200, 0.035)
 		Surface:     mustHexNRGBA(p.Surface),
 		SurfaceHead: mustHexNRGBA(p.SurfaceHead),

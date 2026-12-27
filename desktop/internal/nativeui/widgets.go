@@ -1053,19 +1053,20 @@ func (r ListRow) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 					}),
 				)
 			}),
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				if !r.Expandable {
-					return layout.Dimensions{}
-				}
-				icon := IconChevronRight
-				if r.Expanded {
-					icon = IconChevronDown
-				}
-				return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return DrawIcon(gtx, icon, unit.Dp(12), th.Palette.Muted)
-				})
-			}),
 		)
+	}
+
+	chevronBlock := func(gtx layout.Context) layout.Dimensions {
+		if !r.Expandable {
+			return layout.Dimensions{}
+		}
+		icon := IconChevronRight
+		if r.Expanded {
+			icon = IconChevronDown
+		}
+		return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			return DrawIcon(gtx, icon, unit.Dp(12), th.Palette.Muted)
+		})
 	}
 
 	m := op.Record(gtx.Ops)
@@ -1077,7 +1078,12 @@ func (r ListRow) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 	}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		if narrow && r.Trailing != nil {
 			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-				layout.Rigid(mainBlock),
+				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+						layout.Flexed(1, mainBlock),
+						layout.Rigid(chevronBlock),
+					)
+				}),
 				layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
 				layout.Rigid(r.Trailing),
 			)
@@ -1090,6 +1096,7 @@ func (r ListRow) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 				}
 				return layout.Inset{Left: unit.Dp(12)}.Layout(gtx, r.Trailing)
 			}),
+			layout.Rigid(chevronBlock),
 		)
 	})
 	call := m.Stop()
@@ -1400,7 +1407,7 @@ func (mv *MarkdownView) Layout(gtx layout.Context, th *Theme) layout.Dimensions 
 				size = unit.Sp(13.5)
 			}
 			children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return th.Text(gtx, FontUIBold(), size, th.Palette.Ink, b.Text)
+				return th.Text(gtx, FontUIBold(), size, th.Palette.Ink, stripInlineMarkdownEmphasis(b.Text))
 			}))
 		case coreui.MarkdownList:
 			for idx, item := range b.Items {
@@ -1408,7 +1415,7 @@ func (mv *MarkdownView) Layout(gtx layout.Context, th *Theme) layout.Dimensions 
 				if b.Ordered {
 					prefix = strconv.Itoa(idx+1) + "."
 				}
-				it := item
+				it := stripInlineMarkdownEmphasis(item)
 				pref := prefix
 				if idx > 0 {
 					children = append(children, layout.Rigid(layout.Spacer{Height: unit.Dp(4)}.Layout))
@@ -1454,7 +1461,7 @@ func (mv *MarkdownView) Layout(gtx layout.Context, th *Theme) layout.Dimensions 
 					Left:   unit.Dp(12),
 					Right:  unit.Dp(8),
 				}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return th.Text(gtx, FontUI(), unit.Sp(13), th.Palette.Muted, b.Text)
+					return th.Text(gtx, FontUI(), unit.Sp(13), th.Palette.Muted, stripInlineMarkdownEmphasis(b.Text))
 				})
 				call := m.Stop()
 				bar := clip.Rect(image.Rect(0, 0, gtx.Dp(unit.Dp(3)), dims.Size.Y)).Push(gtx.Ops)
@@ -1482,14 +1489,14 @@ func (mv *MarkdownView) Layout(gtx layout.Context, th *Theme) layout.Dimensions 
 				}
 				children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 					return clk.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-						return th.Text(gtx, FontUIMedium(), unit.Sp(13.5), th.Palette.Accent, sp.Text)
+						return th.Text(gtx, FontUIMedium(), unit.Sp(13.5), th.Palette.Accent, stripInlineMarkdownEmphasis(sp.Text))
 					})
 				}))
 				continue
 			}
 			// Render paragraph text, plus clickable link pills for any inline external links.
 			children = append(children, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				return th.Text(gtx, FontUI(), unit.Sp(13.5), th.Palette.InkSoft, b.Text)
+				return th.Text(gtx, FontUI(), unit.Sp(13.5), th.Palette.InkSoft, stripInlineMarkdownEmphasis(b.Text))
 			}))
 			for _, sp := range b.Spans {
 				if sp.Href == "" {
@@ -1513,6 +1520,101 @@ func (mv *MarkdownView) Layout(gtx layout.Context, th *Theme) layout.Dimensions 
 		}
 	}
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
+}
+
+// stripInlineMarkdownEmphasis removes matched inline **bold**, *italic*, and
+// ***bold italic*** markers while preserving literal backtick code spans and
+// standalone asterisks (such as multiplication or bullet prefixes).
+func stripInlineMarkdownEmphasis(s string) string {
+	if !strings.ContainsRune(s, '*') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] == '`' {
+			if end := strings.IndexByte(s[i+1:], '`'); end >= 0 {
+				b.WriteString(s[i : i+1+end+1])
+				i += end + 2
+				continue
+			}
+		}
+		if strings.HasPrefix(s[i:], "***") {
+			if closeIdx := findClosingEmphasis(s, i+3, "***"); closeIdx > i+3 {
+				b.WriteString(stripInlineMarkdownEmphasis(s[i+3 : closeIdx]))
+				i = closeIdx + 3
+				continue
+			}
+		}
+		if strings.HasPrefix(s[i:], "**") {
+			if closeIdx := findClosingEmphasis(s, i+2, "**"); closeIdx > i+2 {
+				b.WriteString(stripInlineMarkdownEmphasis(s[i+2 : closeIdx]))
+				i = closeIdx + 2
+				continue
+			}
+		}
+		if s[i] == '*' && i+1 < len(s) && s[i+1] != '*' && !isEmphasisSpace(s[i+1]) {
+			if closeIdx := findClosingSingleStar(s, i+1); closeIdx > i+1 {
+				b.WriteString(stripInlineMarkdownEmphasis(s[i+1 : closeIdx]))
+				i = closeIdx + 1
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+func isEmphasisSpace(ch byte) bool {
+	return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r'
+}
+
+func findClosingEmphasis(s string, start int, delim string) int {
+	if start >= len(s) || isEmphasisSpace(s[start]) {
+		return -1
+	}
+	for j := start; j < len(s); {
+		if s[j] == '\n' {
+			return -1
+		}
+		if s[j] == '`' {
+			if end := strings.IndexByte(s[j+1:], '`'); end >= 0 {
+				j += end + 2
+				continue
+			}
+		}
+		if strings.HasPrefix(s[j:], delim) && j > start && !isEmphasisSpace(s[j-1]) {
+			return j
+		}
+		j++
+	}
+	return -1
+}
+
+func findClosingSingleStar(s string, start int) int {
+	for j := start; j < len(s); {
+		if s[j] == '\n' {
+			return -1
+		}
+		if s[j] == '`' {
+			if end := strings.IndexByte(s[j+1:], '`'); end >= 0 {
+				j += end + 2
+				continue
+			}
+		}
+		if s[j] == '*' {
+			if j+1 < len(s) && s[j+1] == '*' {
+				j += 2
+				continue
+			}
+			if j > start && !isEmphasisSpace(s[j-1]) {
+				return j
+			}
+		}
+		j++
+	}
+	return -1
 }
 
 // CodeEditor provides a scrollable monospace editor with Cmd/Ctrl+S save

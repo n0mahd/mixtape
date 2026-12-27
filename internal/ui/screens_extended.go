@@ -1585,6 +1585,9 @@ func (c *buildContext) buildDiscoveredCookieRowsUI(idx cookies.CookieIndex, hubH
 	out := make([]coreui.ListRow, 0, len(domains))
 	for _, d := range domains {
 		entry := grouped[d]
+		if entry == nil {
+			continue
+		}
 		machines := make([]string, 0, len(entry.machines))
 		for m := range entry.machines {
 			machines = append(machines, m)
@@ -1780,6 +1783,7 @@ func (c *buildContext) buildMachines(normPath string) coreui.Screen {
 				}
 			}
 
+			statusBadgeTone := tone
 			var faultRows []coreui.ListRow
 			if cl.Report != nil {
 				if len(cl.Report.ProblemItems) > 0 {
@@ -1810,8 +1814,11 @@ func (c *buildContext) buildMachines(normPath string) coreui.Screen {
 			if cl.NeedsNewerClient() && tone != coreui.ToneProblem {
 				tone = coreui.ToneWarn
 			}
+			if hasApplied && applied >= latestNum && len(faultRows) > 0 && statusBadgeTone == coreui.ToneLive {
+				statusBadgeTone = coreui.ToneNeutral
+			}
 
-			badges := []coreui.Badge{{Label: status, Tone: tone}}
+			badges := []coreui.Badge{{Label: status, Tone: statusBadgeTone}}
 			if len(faultRows) > 0 {
 				badges = append(badges, coreui.Badge{Label: countLabel(len(faultRows), "fault", "faults"), Tone: coreui.ToneProblem})
 			} else if cl.NeedsNewerClient() {
