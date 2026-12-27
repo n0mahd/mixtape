@@ -57,6 +57,7 @@ type ScreenRenderer struct {
 	disclosures     map[string]*CollapsibleDisclosure
 	popovers        map[string]*InfoPopover
 	mdViews         map[string]*MarkdownView
+	diffStates      map[string]*diffViewState
 	dirty           map[string]bool
 	sectionFolded   map[string]bool
 	sectionFoldInit map[string]bool
@@ -65,6 +66,14 @@ type ScreenRenderer struct {
 	pageShown       map[string]int
 	rowExpanded     map[string]bool
 	pickerOpen      map[string]bool
+}
+
+type diffViewState struct {
+	list      widget.List
+	screenKey string
+	hunksPtr  *coreui.DiffHunk
+	hunksLen  int
+	lines     []string
 }
 
 func (sr *ScreenRenderer) ensureMaps() {
@@ -79,6 +88,7 @@ func (sr *ScreenRenderer) ensureMaps() {
 		sr.disclosures = make(map[string]*CollapsibleDisclosure)
 		sr.popovers = make(map[string]*InfoPopover)
 		sr.mdViews = make(map[string]*MarkdownView)
+		sr.diffStates = make(map[string]*diffViewState)
 		sr.dirty = make(map[string]bool)
 		sr.sectionFolded = make(map[string]bool)
 		sr.sectionFoldInit = make(map[string]bool)
@@ -129,6 +139,7 @@ func (sr *ScreenRenderer) ResetForScreen(scr coreui.Screen) {
 		clear(sr.disclosures)
 		clear(sr.popovers)
 		clear(sr.mdViews)
+		clear(sr.diffStates)
 		clear(sr.dirty)
 		clear(sr.sectionFolded)
 		clear(sr.sectionFoldInit)
@@ -429,6 +440,53 @@ func (sr *ScreenRenderer) mdView(k string, blocks []coreui.MarkdownBlock, onOpen
 	mv.Blocks = blocks
 	mv.OnOpenLink = onOpen
 	return mv
+}
+
+func (sr *ScreenRenderer) diffState(k string, hunks []coreui.DiffHunk) (*widget.List, []string) {
+	sr.ensureMaps()
+	st, ok := sr.diffStates[k]
+	if !ok {
+		st = &diffViewState{
+			list: widget.List{List: layout.List{Axis: layout.Vertical}},
+		}
+		sr.diffStates[k] = st
+	}
+	st.list.Axis = layout.Vertical
+	var ptr *coreui.DiffHunk
+	if len(hunks) > 0 {
+		ptr = &hunks[0]
+	}
+	if st.screenKey != sr.lastScreenK || st.hunksPtr != ptr || st.hunksLen != len(hunks) {
+		total := 0
+		for _, h := range hunks {
+			if h.Header != "" {
+				total++
+			}
+			total += len(h.Lines)
+		}
+		lines := make([]string, 0, total)
+		for _, h := range hunks {
+			if h.Header != "" {
+				lines = append(lines, h.Header)
+			}
+			for _, ln := range h.Lines {
+				prefix := " "
+				switch ln.Kind {
+				case coreui.DiffLineAdd:
+					prefix = "+"
+				case coreui.DiffLineDel:
+					prefix = "-"
+				case coreui.DiffLineContext:
+				}
+				lines = append(lines, prefix+ln.Text)
+			}
+		}
+		st.screenKey = sr.lastScreenK
+		st.hunksPtr = ptr
+		st.hunksLen = len(hunks)
+		st.lines = lines
+	}
+	return &st.list, st.lines
 }
 
 func buildBoardFilterRoute(tab BoardTab, project, machine, thread string) string {
@@ -1218,11 +1276,12 @@ func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, secKey st
 		}
 	}
 
-	var collapseClk *widget.Clickable
+	var collapseClk, collapseChevClk *widget.Clickable
 	collapsed := false
 	if sec.Collapsible {
 		collapseClk = sr.click("secfold:" + secKey + ":" + sec.ID)
-		if collapseClk.Clicked(gtx) {
+		collapseChevClk = sr.click("secfoldchev:" + secKey + ":" + sec.ID)
+		if collapseClk.Clicked(gtx) || collapseChevClk.Clicked(gtx) {
 			sr.sectionFolded[sec.ID] = !sr.sectionFolded[sec.ID]
 		}
 		collapsed = sr.sectionFolded[sec.ID]
@@ -1239,6 +1298,7 @@ func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, secKey st
 		Collapsible:    sec.Collapsible,
 		Collapsed:      collapsed,
 		CollapseClick:  collapseClk,
+		ChevronClick:   collapseChevClk,
 	}
 
 	renderFormBlock := func() layout.FlexChild {
@@ -1409,25 +1469,9 @@ func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, secKey st
 
 			// Diff hunks.
 			if len(sec.Diff) > 0 {
-				var lines []string
-				for _, h := range sec.Diff {
-					if h.Header != "" {
-						lines = append(lines, h.Header)
-					}
-					for _, ln := range h.Lines {
-						prefix := " "
-						switch ln.Kind {
-						case coreui.DiffLineAdd:
-							prefix = "+"
-						case coreui.DiffLineDel:
-							prefix = "-"
-						case coreui.DiffLineContext:
-						}
-						lines = append(lines, prefix+ln.Text)
-					}
-				}
+				diffList, lines := sr.diffState("diff:"+secKey+":"+sec.ID, sec.Diff)
 				body = append(body, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return DiffView{Lines: lines}.Layout(gtx, th)
+					return DiffView{Lines: lines, List: diffList}.Layout(gtx, th)
 				}))
 			}
 
@@ -1723,7 +1767,26 @@ func (sr *ScreenRenderer) layoutListRow(gtx layout.Context, th *Theme, secKey, s
 	expandKey := secKey + ":rowexp:" + strconv.Itoa(rIdx) + ":" + row.ID
 	expanded := hasDetails && sr.rowExpanded[expandKey]
 
-	drawRowHeader := func(gtx layout.Context) layout.Dimensions {
+	var rowClick, chevronClick *widget.Clickable
+	switch {
+	case hasDetails:
+		expClick := sr.click(expandKey)
+		chevClick := sr.click(expandKey + ":chev")
+		if expClick.Clicked(gtx) || chevClick.Clicked(gtx) {
+			sr.rowExpanded[expandKey] = !sr.rowExpanded[expandKey]
+			expanded = sr.rowExpanded[expandKey]
+		}
+		rowClick = expClick
+		chevronClick = chevClick
+	case row.Route != "" && cb.OnNavigate != nil:
+		navClick := sr.click("row:" + secKey + ":" + strconv.Itoa(rIdx) + ":" + row.ID)
+		if navClick.Clicked(gtx) {
+			cb.OnNavigate(row.Route)
+		}
+		rowClick = navClick
+	}
+
+	headerWidget := func(gtx layout.Context) layout.Dimensions {
 		return ListRow{
 			Title:          row.Title,
 			Subtitle:       row.Subtitle,
@@ -1737,32 +1800,11 @@ func (sr *ScreenRenderer) layoutListRow(gtx layout.Context, th *Theme, secKey, s
 			Expandable:     hasDetails,
 			Expanded:       expanded,
 			WrapText:       row.WrapText,
+			Click:          rowClick,
+			ChevronClick:   chevronClick,
 			Trailing:       trailing,
 			Below:          below,
 		}.Layout(gtx, th)
-	}
-
-	var headerWidget layout.Widget
-	switch {
-	case hasDetails:
-		expClick := sr.click(expandKey)
-		if expClick.Clicked(gtx) {
-			sr.rowExpanded[expandKey] = !sr.rowExpanded[expandKey]
-			expanded = sr.rowExpanded[expandKey]
-		}
-		headerWidget = func(gtx layout.Context) layout.Dimensions {
-			return expClick.Layout(gtx, drawRowHeader)
-		}
-	case row.Route != "" && cb.OnNavigate != nil:
-		rowClick := sr.click("row:" + secKey + ":" + strconv.Itoa(rIdx) + ":" + row.ID)
-		if rowClick.Clicked(gtx) {
-			cb.OnNavigate(row.Route)
-		}
-		headerWidget = func(gtx layout.Context) layout.Dimensions {
-			return rowClick.Layout(gtx, drawRowHeader)
-		}
-	default:
-		headerWidget = drawRowHeader
 	}
 
 	if !expanded {
