@@ -1982,3 +1982,68 @@ console.log("overlay-core layout tests passed");
 		t.Fatalf("node overlay-core layout tests failed: %v\n%s", runErr, string(out))
 	}
 }
+
+func TestRenderServiceUnitsPATHAndHardening(t *testing.T) {
+	unit := RenderSystemdUnit()
+	wantSystemd := []string{
+		"Environment=PATH=%h/.local/bin:%h/.t3/bin:/usr/local/bin:/usr/bin:/bin",
+		`ExecStart="%h/.local/bin/mxtp" t3-overlay`,
+		"NoNewPrivileges=yes",
+		"PrivateTmp=yes",
+		"ProtectSystem=strict",
+		"LockPersonality=yes",
+		"RestrictRealtime=yes",
+		"ProtectKernelTunables=yes",
+		"SystemCallArchitectures=native",
+	}
+	for _, want := range wantSystemd {
+		if !strings.Contains(unit, want) {
+			t.Fatalf("systemd unit missing %q:\n%s", want, unit)
+		}
+	}
+
+	plist, err := RenderLaunchdPlist("/Users/alice")
+	if err != nil {
+		t.Fatalf("RenderLaunchdPlist failed: %v", err)
+	}
+	wantPath := "<string>/Users/alice/.local/bin:/Users/alice/.t3/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>"
+	if !strings.Contains(plist, wantPath) {
+		t.Fatalf("launchd plist missing expected PATH %q:\n%s", wantPath, plist)
+	}
+
+	escapedPlist, err := RenderLaunchdPlist("/Users/a&b<c>")
+	if err != nil {
+		t.Fatalf("RenderLaunchdPlist with special chars failed: %v", err)
+	}
+	wantEscapedPath := "<string>/Users/a&amp;b&lt;c&gt;/.local/bin:/Users/a&amp;b&lt;c&gt;/.t3/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>"
+	if !strings.Contains(escapedPlist, wantEscapedPath) {
+		t.Fatalf("launchd plist did not escape PATH home:\n%s", escapedPlist)
+	}
+}
+
+func TestResolveLocalMachineName(t *testing.T) {
+	tmp := t.TempDir()
+	paths := NewPaths(tmp)
+	st, err := NewState(paths, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Without client.toml, falls back to hostname (non-empty on standard Unix hosts).
+	if host, hErr := os.Hostname(); hErr == nil && strings.TrimSpace(host) != "" {
+		if got := st.resolveLocalMachineName(); got != strings.TrimSpace(host) {
+			t.Fatalf("fallback machine name = %q, want hostname %q", got, strings.TrimSpace(host))
+		}
+	}
+
+	// With client.toml machine configured, prefers cfg.machine.
+	if err := os.MkdirAll(filepath.Dir(paths.Config), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(paths.Config, []byte("hub = \"https://hub.example.ts.net\"\nmachine = \"studio-mac\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := st.resolveLocalMachineName(); got != "studio-mac" {
+		t.Fatalf("configured machine name = %q, want %q", got, "studio-mac")
+	}
+}
