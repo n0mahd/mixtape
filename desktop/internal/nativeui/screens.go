@@ -50,7 +50,7 @@ type screenViewState struct {
 type ScreenRenderer struct {
 	ScreenSeq uint64
 
-	scroll              widget.List
+	scroll              ScrollList
 	backClick           widget.Clickable
 	search              SearchInput
 	tabs                SegmentedControl
@@ -91,7 +91,7 @@ type ScreenRenderer struct {
 }
 
 type diffViewState struct {
-	list      widget.List
+	list      ScrollList
 	screenKey string
 	hunksPtr  *coreui.DiffHunk
 	hunksLen  int
@@ -208,6 +208,7 @@ func (sr *ScreenRenderer) restoreRouteState(route string) bool {
 	sr.routeStates[route] = st
 
 	sr.scroll.Position = st.scrollPos
+	sr.scroll.StopMomentum()
 	sr.rowExpanded = cloneBoolMap(st.rowExpanded)
 	sr.sectionFolded = cloneBoolMap(st.sectionFolded)
 	sr.sectionFoldInit = cloneBoolMap(st.sectionFoldInit)
@@ -276,6 +277,7 @@ func (sr *ScreenRenderer) ResetForScreen(scr coreui.Screen) {
 		sr.pendingRestoreRoute = ""
 		if !shouldRestore || !sr.restoreRouteState(scr.Route) {
 			sr.scroll.Position = layout.Position{}
+			sr.scroll.StopMomentum()
 			sr.search.Editor.SetText(scr.SearchQuery)
 		}
 		sr.lastRoute = scr.Route
@@ -572,12 +574,12 @@ func (sr *ScreenRenderer) mdView(k string, blocks []coreui.MarkdownBlock, onOpen
 	return mv
 }
 
-func (sr *ScreenRenderer) diffState(k string, hunks []coreui.DiffHunk) (*widget.List, []string) {
+func (sr *ScreenRenderer) diffState(k string, hunks []coreui.DiffHunk) (*ScrollList, []string) {
 	sr.ensureMaps()
 	st, ok := sr.diffStates[k]
 	if !ok {
 		st = &diffViewState{
-			list: widget.List{List: layout.List{Axis: layout.Vertical}},
+			list: newVerticalScrollList(),
 		}
 		sr.diffStates[k] = st
 	}

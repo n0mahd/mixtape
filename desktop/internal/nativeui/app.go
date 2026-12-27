@@ -145,7 +145,7 @@ type DesktopApp struct {
 	modalCancelBtn       widget.Clickable
 	modalReopenBtn       widget.Clickable
 	sendReviewBrowserBtn widget.Clickable
-	sendReviewList       widget.List
+	sendReviewList       ScrollList
 	sendReviewListGen    uint64
 	openExternalFn       func(string) error
 	ctx                  context.Context

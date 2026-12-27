@@ -137,7 +137,7 @@ type ThisMachineView struct {
 	onSignOut  func()
 	onNavigate func(string)
 
-	scroll              widget.List
+	scroll              ScrollList
 	syncBtn             widget.Clickable
 	cliStatusBtn        widget.Clickable
 	bgSyncRepairBtn     widget.Clickable

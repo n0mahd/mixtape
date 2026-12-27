@@ -88,9 +88,9 @@ type WorkBoardState struct {
 	OnOpenBrowser    func(url string)
 
 	tabs           SegmentedControl
-	threadList     widget.List
-	readerList     widget.List
-	doneExtrasList widget.List
+	threadList     ScrollList
+	readerList     ScrollList
+	doneExtrasList ScrollList
 	narrowShowRead bool
 	backToListBtn  widget.Clickable
 	projOpen       bool
@@ -845,6 +845,7 @@ func (wb *WorkBoardState) layoutThreadList(gtx layout.Context, th *Theme, thread
 			clk := wb.threadClick(t.ID)
 			if clk.Clicked(gtx) {
 				wb.SelectedID = t.ID
+				wb.readerList.StopMomentum()
 				if narrow {
 					wb.narrowShowRead = true
 				}

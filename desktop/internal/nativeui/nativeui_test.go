@@ -2717,7 +2717,7 @@ func TestVirtualizedDiffAndCodePerfAndSizing(t *testing.T) {
 	unbounded := layout.Constraints{Min: image.Pt(640, 0), Max: image.Pt(640, 1_000_000)}
 	shortDiff := DiffView{
 		Lines: []string{"@@ -1,2 +1,3 @@", " line one", "+line two"},
-		List:  &widget.List{},
+		List:  &ScrollList{},
 	}.Layout(layout.Context{
 		Ops:         &ops,
 		Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
@@ -2750,7 +2750,7 @@ func TestVirtualizedDiffAndCodePerfAndSizing(t *testing.T) {
 	ops.Reset()
 	longDiffDims := DiffView{
 		Lines: longDiffLines,
-		List:  &widget.List{},
+		List:  &ScrollList{},
 	}.Layout(layout.Context{
 		Ops:         &ops,
 		Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
