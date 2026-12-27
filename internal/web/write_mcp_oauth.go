@@ -134,7 +134,7 @@ func (s *Server) readOwnerSecretForm(w http.ResponseWriter, r *http.Request) (pa
 	if csrf == "" {
 		csrf = csrfHeader(r.Header)
 	}
-	sessKey, _, ok := s.state.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.state.Writer.Origin, csrf)
+	sessKey, _, ok := s.state.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.state.Writer.CurrentOrigin(), csrf)
 	if !ok {
 		parsed.clear()
 		s.writeForbiddenOrJSON(w, r, http.StatusForbidden, "Your session ended. Sign in again; nothing changed.")
@@ -206,7 +206,7 @@ func (s *Server) startMCPOAuth(ctx context.Context, w http.ResponseWriter, name 
 	callbackPath := "/mcp/" + url.PathEscape(name) + "/oauth/callback"
 	origin := strings.TrimRight(s.state.Gateway.HubOrigin(), "/")
 	if origin == "" && s.state.Writer != nil {
-		origin = strings.TrimRight(s.state.Writer.Origin, "/")
+		origin = strings.TrimRight(s.state.Writer.CurrentOrigin(), "/")
 	}
 	redirectURI := origin + callbackPath
 	clientID := spec.ClientID
@@ -247,7 +247,7 @@ func (s *Server) startMCPOAuth(ctx context.Context, w http.ResponseWriter, name 
 		Path:     callbackPath,
 		MaxAge:   int(gateway.OAuthStateTTLSecs),
 		HttpOnly: true,
-		Secure:   s.state.Writer == nil || !webauth.IsLocalHTTPOrigin(s.state.Writer.Origin),
+		Secure:   s.state.Writer == nil || !webauth.IsLocalHTTPOrigin(s.state.Writer.CurrentOrigin()),
 		SameSite: http.SameSiteLaxMode,
 	})
 	return mcpOAuthStartResult{

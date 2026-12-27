@@ -379,3 +379,65 @@ token_file = "/tmp/tunnel.token"
 		t.Fatal("expected plaintext token in [tunnel] to be rejected")
 	}
 }
+
+func TestSanitizeTunnelErrorQuotesEmptyMarkersAndMultibyteUTF8(t *testing.T) {
+	liveTok, err := AdoptTunnelTokenBytes([]byte("raw-live-secret-token-7777"))
+	if err != nil {
+		t.Fatalf("AdoptTunnelTokenBytes: %v", err)
+	}
+	defer liveTok.Zero()
+
+	cases := []struct {
+		name           string
+		raw            string
+		mustNotContain []string
+		mustContain    []string
+	}{
+		{
+			name:           "quoted token and TUNNEL_TOKEN and Bearer",
+			raw:            `ERR failed token="secret123" TUNNEL_TOKEN="eyJabc.def.ghi" Bearer "quoted-bearer-999" token='single-quoted-888'`,
+			mustNotContain: []string{"secret123", "eyJabc.def.ghi", "quoted-bearer-999", "single-quoted-888"},
+			mustContain:    []string{`token="<redacted>"`, `TUNNEL_TOKEN="<redacted>"`, `Bearer "<redacted>"`, `token='<redacted>'`},
+		},
+		{
+			name:           "escaped quote inside quoted token",
+			raw:            `ERR token="part1\"part2" after`,
+			mustNotContain: []string{"part1", "part2"},
+			mustContain:    []string{`token="<redacted>"`, "after"},
+		},
+		{
+			name:           "empty token assignment does not abort later redaction",
+			raw:            `ERR token= ; token=secret123 , token="" TUNNEL_TOKEN=eyJlater Bearer	tabsecret`,
+			mustNotContain: []string{"secret123", "eyJlater", "tabsecret"},
+			mustContain:    []string{"token=<redacted>", "TUNNEL_TOKEN=<redacted>"},
+		},
+		{
+			name:           "multibyte UTF-8 runes that change length under Unicode ToLower",
+			raw:            "İK prefix İİİ token=secret123 Bearer \"bearer-utf8-secret\" TUNNEL_TOKEN=\"eyJutf8\" raw-live-secret-token-7777 Kİ",
+			mustNotContain: []string{"secret123", "bearer-utf8-secret", "eyJutf8", "raw-live-secret-token-7777"},
+			mustContain:    []string{"İK", "token=<redacted>", `Bearer "<redacted>"`, `TUNNEL_TOKEN="<redacted>"`},
+		},
+		{
+			name:           "raw live token without marker",
+			raw:            "İ upstream rejected raw-live-secret-token-7777 immediately K",
+			mustNotContain: []string{"raw-live-secret-token-7777"},
+			mustContain:    []string{"İ", "<redacted>", "K"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SanitizeTunnelError(tc.raw, liveTok)
+			for _, bad := range tc.mustNotContain {
+				if strings.Contains(got, bad) {
+					t.Fatalf("SanitizeTunnelError(%q) leaked %q in %q", tc.raw, bad, got)
+				}
+			}
+			for _, want := range tc.mustContain {
+				if !strings.Contains(got, want) {
+					t.Fatalf("SanitizeTunnelError(%q) = %q, want substring %q", tc.raw, got, want)
+				}
+			}
+		})
+	}
+}

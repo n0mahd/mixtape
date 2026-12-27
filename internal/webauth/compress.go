@@ -63,6 +63,7 @@ var neverCompressExact = map[string]struct{}{
 	"/api/gateway/token":   {},
 	"/api/admin/pair-code": {},
 	"/settings/tokens":     {},
+	"/settings/tunnel":     {},
 	"/machines/pair":       {},
 	"/preview/markdown":    {},
 }
@@ -571,11 +572,23 @@ func ApplySecurityHeaders(h http.Header, opts SecurityHeadersOptions) {
 // headers on every response (skipping Cache-Control: no-store on /static/* and
 // /sw.js).
 func SecurityHeadersMiddleware(emitHSTS bool) func(http.Handler) http.Handler {
+	return SecurityHeadersMiddlewareDynamic(func() bool { return emitHSTS })
+}
+
+// SecurityHeadersMiddlewareDynamic wraps next to apply Mixtape's exact security
+// headers on every response, evaluating emitHSTS dynamically per request so
+// live origin migrations (e.g. http://localhost -> https://<host>) take effect
+// immediately.
+func SecurityHeadersMiddlewareDynamic(emitHSTS func() bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			isStatic := strings.HasPrefix(r.URL.Path, "/static/") || r.URL.Path == "/sw.js"
+			hsts := true
+			if emitHSTS != nil {
+				hsts = emitHSTS()
+			}
 			ApplySecurityHeaders(w.Header(), SecurityHeadersOptions{
-				EmitHSTS:  emitHSTS,
+				EmitHSTS:  hsts,
 				Immutable: isStatic,
 			})
 			next.ServeHTTP(w, r)

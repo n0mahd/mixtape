@@ -791,14 +791,18 @@ func PauseSyncDelegation(s *State) error {
 // RemovePasskey removes an owner passkey, ends all sessions tied to it, and
 // invalidates Hub views/SSE listeners.
 func RemovePasskey(s *State, keyID string) error {
-	if s == nil || s.Writer == nil || s.Writer.Signer == nil {
+	if s == nil || s.Writer == nil {
+		return &WriteError{Status: http.StatusNotFound, Message: "Passkeys unavailable."}
+	}
+	sig := s.Writer.CurrentSigner()
+	if sig == nil {
 		return &WriteError{Status: http.StatusNotFound, Message: "Passkeys unavailable."}
 	}
 	id := strings.TrimSpace(keyID)
 	if id == "" {
 		return &WriteError{Status: http.StatusBadRequest, Message: "Passkey ID is required."}
 	}
-	if err := s.Writer.Signer.Remove(id); err != nil {
+	if err := sig.Remove(id); err != nil {
 		return &WriteError{Status: http.StatusBadRequest, Message: err.Error(), Wrapped: err}
 	}
 	if s.Writer.Auth != nil {

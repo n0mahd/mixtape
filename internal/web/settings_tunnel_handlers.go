@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"html/template"
 	"io"
 	"net/http"
 	"strings"
@@ -12,9 +13,33 @@ import (
 
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/webauth"
+	"github.com/n0mahd/mixtape/internal/webviews"
 )
 
 const maxTunnelBodyBytes int64 = 32 * 1024
+
+var tunnelMigratedTmpl = template.Must(template.New("tunnel_migrated").Parse(`<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Hub address updated · Mixtape</title>
+<link rel="stylesheet" href="{{.CSSURL}}">
+</head>
+<body>
+<main class="main" id="main">
+  <section class="card">
+    <h1>Hub address updated</h1>
+    <p>Mixtape moved from <code>{{.PreviousOrigin}}</code> to <code>{{.NewOrigin}}</code>. Existing sessions on the old address were signed out.</p>
+    <p>Open this one-time setup link (valid for 15 minutes) on the new HTTPS address to enroll your passkey:</p>
+    <p><code>{{.SetupLink}}</code></p>
+    {{if .HasSafeLink}}<p><a class="btn primary" href="{{.SetupLink}}" rel="noopener noreferrer">Open one-time setup link</a></p>{{end}}
+  </section>
+</main>
+</body>
+</html>
+`))
 
 type parsedTunnelRequest struct {
 	apply      hubapi.TunnelApplyRequest
@@ -42,7 +67,7 @@ func (s *Server) handleSettingsTunnelApply(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	parsed, err := parseTunnelApplyBody(r)
-	defer clear(parsed.tokenBytes)
+	defer func() { clear(parsed.tokenBytes) }()
 	if err != nil {
 		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, err.Error())
 		return
@@ -95,7 +120,35 @@ func (s *Server) handleSettingsTunnelApply(w http.ResponseWriter, r *http.Reques
 		writeJSONNoCompress(w, http.StatusOK, res)
 		return
 	}
+	if res.Migrated && res.SetupLink != "" {
+		renderTunnelMigratedPage(w, res)
+		return
+	}
 	http.Redirect(w, r, "/settings?flash=tunnel_saved#tunnel", http.StatusSeeOther)
+}
+
+func renderTunnelMigratedPage(w http.ResponseWriter, res hubapi.TunnelApplyResult) {
+	var buf bytes.Buffer
+	data := struct {
+		CSSURL         string
+		PreviousOrigin string
+		NewOrigin      string
+		SetupLink      string
+		HasSafeLink    bool
+	}{
+		CSSURL:         webviews.AssetURL("mixtape.css"),
+		PreviousOrigin: res.PreviousOrigin,
+		NewOrigin:      res.NewOrigin,
+		SetupLink:      res.SetupLink,
+		HasSafeLink:    strings.HasPrefix(res.SetupLink, "https://"),
+	}
+	if err := tunnelMigratedTmpl.Execute(&buf, data); err != nil {
+		writePlain(w, http.StatusInternalServerError, "Something went wrong.\n")
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	ignoreErr(writeAll(w, buf.Bytes()))
 }
 
 func (s *Server) handleSettingsTunnelDisconnect(w http.ResponseWriter, r *http.Request) {
@@ -178,7 +231,7 @@ func isJSONContentType(ct string) bool {
 // token strictly into a []byte buffer without ever converting it to a Go string.
 func parseTunnelApplyBody(r *http.Request) (parsedTunnelRequest, error) {
 	rawBody, err := io.ReadAll(io.LimitReader(r.Body, maxTunnelBodyBytes+1))
-	defer clear(rawBody)
+	defer func() { clear(rawBody) }()
 	if err != nil {
 		return parsedTunnelRequest{}, errors.New("could not read request body")
 	}
@@ -196,7 +249,7 @@ func parseTunnelApplyBody(r *http.Request) (parsedTunnelRequest, error) {
 			Grant     string          `json:"grant"`
 			Token     json.RawMessage `json:"token"`
 		}
-		defer clear(payload.Token)
+		defer func() { clear(payload.Token) }()
 		if jErr := json.Unmarshal(rawBody, &payload); jErr != nil {
 			return parsedTunnelRequest{}, errors.New("invalid JSON request")
 		}

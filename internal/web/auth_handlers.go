@@ -96,7 +96,7 @@ func (s *Server) handleSignInPage(w http.ResponseWriter, r *http.Request) {
 	}
 	var mode webviews.SignInMode
 	switch {
-	case wr.Signer.HasKeys():
+	case wr.CurrentSigner().HasKeys():
 		mode = webviews.SignInModeSignIn
 	case s.state.PasskeyOnly:
 		mode = webviews.SignInModeSetupRequired
@@ -184,7 +184,7 @@ func (s *Server) handleEnrolStart(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if !webauth.SameOrigin(r.Header, wr.Origin) {
+	if !webauth.SameOrigin(r.Header, wr.CurrentOrigin()) {
 		writeJSONError(w, http.StatusForbidden, "Wrong origin.")
 		return
 	}
@@ -206,8 +206,8 @@ func (s *Server) handleEnrolStart(w http.ResponseWriter, r *http.Request) {
 		}
 		addedBy = "setup link"
 		authority = webauth.Authority{Kind: webauth.AuthoritySetupLink, Token: webauth.NewSecretString(req.Token)}
-	case wr.Signer.HasKeys():
-		sessKey, _, ok := wr.Auth.ValidateSessionAndCSRF(r.Header, wr.Origin, csrfHeader(r.Header))
+	case wr.CurrentSigner().HasKeys():
+		sessKey, _, ok := wr.Auth.ValidateSessionAndCSRF(r.Header, wr.CurrentOrigin(), csrfHeader(r.Header))
 		if !ok {
 			writeJSONError(w, http.StatusForbidden, "Sign in to add another passkey.")
 			return
@@ -229,7 +229,7 @@ func (s *Server) handleEnrolStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	options, regState, err := wr.Signer.StartEnrol()
+	options, regState, err := wr.CurrentSigner().StartEnrol()
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -265,7 +265,7 @@ func (s *Server) handleEnrolFinish(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if !webauth.SameOrigin(r.Header, wr.Origin) {
+	if !webauth.SameOrigin(r.Header, wr.CurrentOrigin()) {
 		writeJSONError(w, http.StatusForbidden, "Wrong origin.")
 		return
 	}
@@ -301,7 +301,7 @@ func (s *Server) handleEnrolFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	key, err := wr.Signer.FinishEnrol(req.Credential, regState, flow.Name, flow.AddedBy)
+	key, err := wr.CurrentSigner().FinishEnrol(req.Credential, regState, flow.Name, flow.AddedBy)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -335,7 +335,7 @@ func (s *Server) handleSignInStart(w http.ResponseWriter, r *http.Request) {
 		webauth.WriteRetryAfter(w, http.StatusTooManyRequests, "60", "Too many requests. Wait a minute and try again.\n")
 		return
 	}
-	if !webauth.SameOrigin(r.Header, wr.Origin) {
+	if !webauth.SameOrigin(r.Header, wr.CurrentOrigin()) {
 		writeJSONError(w, http.StatusForbidden, "Wrong origin.")
 		return
 	}
@@ -345,10 +345,10 @@ func (s *Server) handleSignInStart(w http.ResponseWriter, r *http.Request) {
 		req = nextReq{}
 	}
 	next := webauth.SafeNext(req.Next)
-	keys := wr.Signer.OwnerKeys()
+	keys := wr.CurrentSigner().OwnerKeys()
 	if len(keys) > 0 && wr.Delegation.WantsActivation(nowUnix()) {
 		bind := webauth.Token()
-		pending, digest, _, err := wr.Delegation.StartSignInCeremony(wr.Origin, bind, nowUnix(), nil)
+		pending, digest, _, err := wr.Delegation.StartSignInCeremony(wr.CurrentOrigin(), bind, nowUnix(), nil)
 		if err != nil {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
@@ -375,7 +375,7 @@ func (s *Server) handleSignInStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	options, authState, err := wr.Signer.StartSignIn()
+	options, authState, err := wr.CurrentSigner().StartSignIn()
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -424,7 +424,7 @@ func (s *Server) handleSignInFinish(w http.ResponseWriter, r *http.Request) {
 		webauth.WriteRetryAfter(w, http.StatusTooManyRequests, "60", "Too many requests. Wait a minute and try again.\n")
 		return
 	}
-	if !webauth.SameOrigin(r.Header, wr.Origin) {
+	if !webauth.SameOrigin(r.Header, wr.CurrentOrigin()) {
 		writeJSONError(w, http.StatusForbidden, "Wrong origin.")
 		return
 	}
@@ -447,7 +447,7 @@ func (s *Server) handleSignInFinish(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusForbidden, "That sign-in expired. Try again.")
 			return
 		}
-		key, err := wr.Signer.FinishSignIn(req.Credential, authState)
+		key, err := wr.CurrentSigner().FinishSignIn(req.Credential, authState)
 		if err != nil {
 			writeJSONError(w, http.StatusForbidden, "That passkey didn't check out.")
 			return
@@ -459,8 +459,8 @@ func (s *Server) handleSignInFinish(w http.ResponseWriter, r *http.Request) {
 			flow.Pending.Expose(),
 			flow.Bind.Expose(),
 			assertion,
-			wr.Origin,
-			wr.Signer,
+			wr.CurrentOrigin(),
+			wr.CurrentSigner(),
 			nowUnix(),
 			false,
 		)
@@ -477,7 +477,7 @@ func (s *Server) handleSignInFinish(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		found := false
-		for _, k := range wr.Signer.Keys() {
+		for _, k := range wr.CurrentSigner().Keys() {
 			if k.ID == assertion.CredentialID {
 				keyID = k.ID
 				found = true
@@ -497,7 +497,7 @@ func (s *Server) handleSignInFinish(w http.ResponseWriter, r *http.Request) {
 	}
 
 	notice := ""
-	if added, err := wr.Signer.TakeNewKeys(keyID); err == nil && len(added) > 0 {
+	if added, err := wr.CurrentSigner().TakeNewKeys(keyID); err == nil && len(added) > 0 {
 		parts := make([]string, 0, len(added))
 		for _, k := range added {
 			parts = append(parts, fmt.Sprintf("A passkey was added: %s, %s.", k.Name, formatDay(k.Added)))
@@ -539,6 +539,7 @@ func (s *Server) knownConfirmAction(action string) bool {
 		webauth.ConfirmImportToolSkill,
 		webauth.ConfirmImportAllSkills,
 		webauth.ConfirmHubUpdate,
+		webauth.ConfirmTunnelConfig,
 		webauth.ConfirmUnlockEdit,
 		confirmDream,
 		confirmSetKey,
@@ -548,7 +549,7 @@ func (s *Server) knownConfirmAction(action string) bool {
 		return s.state.Cookies != nil
 	}
 	if keyID, ok := strings.CutPrefix(action, "remove_key:"); ok {
-		for _, k := range wr.Signer.Keys() {
+		for _, k := range wr.CurrentSigner().Keys() {
 			if k.ID == keyID {
 				return true
 			}
@@ -614,7 +615,7 @@ func (s *Server) handleConfirmStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	options, authState, err := wr.Signer.StartSignIn()
+	options, authState, err := wr.CurrentSigner().StartSignIn()
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -657,7 +658,7 @@ func (s *Server) handleConfirmFinish(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "Sign in again first.")
 		return
 	}
-	if _, err := wr.Signer.FinishSignIn(req.Credential, authState); err != nil {
+	if _, err := wr.CurrentSigner().FinishSignIn(req.Credential, authState); err != nil {
 		writeJSONError(w, http.StatusForbidden, "That passkey didn't check out.")
 		return
 	}
@@ -680,11 +681,11 @@ func (s *Server) handleAppSignInStart(w http.ResponseWriter, r *http.Request) {
 		webauth.WriteRetryAfter(w, http.StatusTooManyRequests, "60", "Too many requests. Wait a minute and try again.\n")
 		return
 	}
-	if !webauth.SameOrigin(r.Header, wr.Origin) {
+	if !webauth.SameOrigin(r.Header, wr.CurrentOrigin()) {
 		writeJSONError(w, http.StatusForbidden, "Wrong origin.")
 		return
 	}
-	if !wr.Signer.HasKeys() {
+	if !wr.CurrentSigner().HasKeys() {
 		writeJSONError(w, http.StatusForbidden, "This hub has no passkey yet. Set it up in your browser first.")
 		return
 	}
@@ -695,7 +696,7 @@ func (s *Server) handleAppSignInStart(w http.ResponseWriter, r *http.Request) {
 	started := wr.Auth.Handoffs.Start(webauth.SafeNext(req.Next))
 	writeJSONNoCompress(w, http.StatusOK, map[string]string{
 		"poll":    started.PollSecret.Expose(),
-		"approve": strings.TrimRight(wr.Origin, "/") + "/auth/app/approve/" + started.ApprovalID.Expose(),
+		"approve": strings.TrimRight(wr.CurrentOrigin(), "/") + "/auth/app/approve/" + started.ApprovalID.Expose(),
 		"code":    started.Code,
 	})
 }
@@ -714,7 +715,7 @@ func (s *Server) handleAppSignInPoll(w http.ResponseWriter, r *http.Request) {
 		webauth.WriteRetryAfter(w, http.StatusTooManyRequests, "60", "Too many requests. Wait a minute and try again.\n")
 		return
 	}
-	if !webauth.SameOrigin(r.Header, wr.Origin) {
+	if !webauth.SameOrigin(r.Header, wr.CurrentOrigin()) {
 		writeJSONError(w, http.StatusForbidden, "Wrong origin.")
 		return
 	}
@@ -731,7 +732,7 @@ func (s *Server) handleAppSignInPoll(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusGone, "That sign-in expired. Try again.")
 	case webauth.PollApproved:
 		keyValid := false
-		for _, k := range wr.Signer.Keys() {
+		for _, k := range wr.CurrentSigner().Keys() {
 			if k.ID == credID {
 				keyValid = true
 				break
@@ -832,7 +833,7 @@ func (s *Server) handleAppConfirmStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	summary := webauth.DescribeAction(req.Action, func(id string) (string, bool) {
-		for _, k := range wr.Signer.Keys() {
+		for _, k := range wr.CurrentSigner().Keys() {
 			if k.ID == id {
 				return k.Name, true
 			}
@@ -842,7 +843,7 @@ func (s *Server) handleAppConfirmStart(w http.ResponseWriter, r *http.Request) {
 	started := wr.Auth.ConfirmHandoffs.Start(webauth.NewConfirmPayload(req.Action, summary, sessKey))
 	writeJSONNoCompress(w, http.StatusOK, map[string]string{
 		"poll":    started.PollSecret.Expose(),
-		"approve": strings.TrimRight(wr.Origin, "/") + "/auth/app/confirm/" + started.ApprovalID.Expose(),
+		"approve": strings.TrimRight(wr.CurrentOrigin(), "/") + "/auth/app/confirm/" + started.ApprovalID.Expose(),
 		"code":    started.Code,
 	})
 }
@@ -1072,7 +1073,7 @@ func (s *Server) handleUpdatesApply(w http.ResponseWriter, r *http.Request) {
 			csrf = vals.Get("csrf")
 		}
 	}
-	sessKey, _, ok := s.state.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.state.Writer.Origin, csrf)
+	sessKey, _, ok := s.state.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.state.Writer.CurrentOrigin(), csrf)
 	if !ok {
 		writeJSONError(w, http.StatusForbidden, "Your session ended. Sign in again; nothing changed.")
 		return
@@ -1157,7 +1158,7 @@ func (s *Server) handleUpdatesRestart(w http.ResponseWriter, r *http.Request) {
 			csrf = vals.Get("csrf")
 		}
 	}
-	sessKey, _, ok := s.state.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.state.Writer.Origin, csrf)
+	sessKey, _, ok := s.state.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.state.Writer.CurrentOrigin(), csrf)
 	if !ok {
 		writeJSONError(w, http.StatusForbidden, "Your session ended. Sign in again; nothing changed.")
 		return

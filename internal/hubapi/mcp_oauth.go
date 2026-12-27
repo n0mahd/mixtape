@@ -691,7 +691,7 @@ func (s *State) HandleOAuthProtectedResource(w http.ResponseWriter, _ *http.Requ
 		writePlain(w, http.StatusNotFound, "Not in the mixtape.\n")
 		return
 	}
-	origin := strings.TrimRight(s.Writer.Origin, "/")
+	origin := strings.TrimRight(s.Writer.CurrentOrigin(), "/")
 	writeJSONNoCompress(w, http.StatusOK, map[string]any{
 		"resource":                 origin + "/mcp",
 		"authorization_servers":    []string{origin},
@@ -706,7 +706,7 @@ func (s *State) HandleOAuthAuthServerMetadata(w http.ResponseWriter, _ *http.Req
 		writePlain(w, http.StatusNotFound, "Not in the mixtape.\n")
 		return
 	}
-	origin := strings.TrimRight(s.Writer.Origin, "/")
+	origin := strings.TrimRight(s.Writer.CurrentOrigin(), "/")
 	writeJSONNoCompress(w, http.StatusOK, map[string]any{
 		"issuer":                                origin,
 		"authorization_endpoint":                origin + "/oauth/authorize",
@@ -803,7 +803,7 @@ func (s *State) validateAuthorizeParams(clientID, redirectURI, responseType, cha
 	if !validPKCEChallenge(challenge) {
 		return oauthClientRecord{}, "", errors.New("invalid PKCE code_challenge")
 	}
-	if !oauthResourceMatches(s.Writer.Origin, resource) {
+	if !oauthResourceMatches(s.Writer.CurrentOrigin(), resource) {
 		return oauthClientRecord{}, "", errors.New("requested resource does not match this hub's Remote MCP endpoint")
 	}
 	scope, err := parseOAuthScope(scopeStr)
@@ -1013,7 +1013,7 @@ func (s *State) HandleOAuthToken(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if !oauthResourceMatches(s.Writer.Origin, params["resource"]) {
+	if !oauthResourceMatches(s.Writer.CurrentOrigin(), params["resource"]) {
 		writeOAuthError(w, http.StatusBadRequest, "invalid_target", "Requested resource does not match this hub's Remote MCP endpoint.")
 		return
 	}
@@ -1109,7 +1109,7 @@ func (s *State) HandleRemoteMCP(w http.ResponseWriter, r *http.Request) {
 		writePlain(w, http.StatusNotFound, "Not in the mixtape.\n")
 		return
 	}
-	origin := strings.TrimRight(s.Writer.Origin, "/")
+	origin := strings.TrimRight(s.Writer.CurrentOrigin(), "/")
 	wwwAuth := fmt.Sprintf(`Bearer resource_metadata="%s/.well-known/oauth-protected-resource/mcp"`, origin)
 
 	tok, ok := bearerFromHeader(r.Header)

@@ -21,14 +21,19 @@ const maxSignedMCPTOMLBytes uint64 = 256 * 1024
 // signature-verified update's pinned Knowledge commit `mcp.toml` (never from
 // the working copy or an unsent commit).
 func SignedServers(w *Writer, knowledge string) ([]*gateway.Server, []string) {
-	if w == nil || w.Releases == nil || w.Signer == nil {
+	if w == nil || w.Releases == nil {
+		return nil, nil
+	}
+	sig := w.CurrentSigner()
+	if sig == nil {
 		return nil, nil
 	}
 	latest := w.Releases.Latest()
 	if latest == nil {
 		return nil, nil
 	}
-	ownerKeys := w.Signer.OwnerKeys()
+	origin := w.CurrentOrigin()
+	ownerKeys := sig.OwnerKeys()
 	rpID := w.RPID()
 	refuse := func(num uint64, why string) ([]*gateway.Server, []string) {
 		return nil, []string{fmt.Sprintf("Update %d isn't used for MCP servers: %s", num, why)}
@@ -41,13 +46,13 @@ func SignedServers(w *Writer, knowledge string) ([]*gateway.Server, []string) {
 			p := latest.Number - 1
 			prev = &p
 		}
-		v, err := signer.VerifyStoredRelease(*latest, w.Origin, ownerKeys, prev)
+		v, err := signer.VerifyStoredRelease(*latest, origin, ownerKeys, prev)
 		if err != nil {
 			ownerRel := w.Releases.LatestOwner()
 			if ownerRel == nil {
 				return refuse(latest.Number, err.Error())
 			}
-			ov, oerr := signer.VerifyRelease(*ownerRel, ownerKeys, w.Origin, rpID)
+			ov, oerr := signer.VerifyRelease(*ownerRel, ownerKeys, origin, rpID)
 			if oerr != nil {
 				return refuse(ownerRel.Number, oerr.Error())
 			}
@@ -56,7 +61,7 @@ func SignedServers(w *Writer, knowledge string) ([]*gateway.Server, []string) {
 			verified = v
 		}
 	} else {
-		v, err := signer.VerifyRelease(*latest, ownerKeys, w.Origin, rpID)
+		v, err := signer.VerifyRelease(*latest, ownerKeys, origin, rpID)
 		if err != nil {
 			return refuse(latest.Number, err.Error())
 		}
@@ -335,6 +340,6 @@ func (s *State) HandleAPIGatewayToken(w http.ResponseWriter, r *http.Request) {
 	s.UIEvents.Bump()
 	writeJSONNoCompress(w, http.StatusOK, map[string]any{
 		"token": tok,
-		"url":   strings.TrimRight(s.Writer.Origin, "/") + "/gateway/",
+		"url":   strings.TrimRight(s.Writer.CurrentOrigin(), "/") + "/gateway/",
 	})
 }

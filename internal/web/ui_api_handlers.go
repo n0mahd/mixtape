@@ -57,7 +57,7 @@ func (s *Server) writeUINoStoreJSON(w http.ResponseWriter, status int, payload a
 func (s *Server) requireUISession(w http.ResponseWriter, r *http.Request) (string, webauth.Session, bool) {
 	hubURL := ""
 	if s.state != nil && s.state.Writer != nil {
-		hubURL = strings.TrimRight(s.state.Writer.Origin, "/")
+		hubURL = strings.TrimRight(s.state.Writer.CurrentOrigin(), "/")
 	}
 	if s.state == nil || s.state.Writer == nil || s.state.Writer.Auth == nil {
 		s.writeUINoStoreJSON(w, http.StatusUnauthorized, map[string]string{
@@ -185,7 +185,7 @@ func (s *Server) handleAPIAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	wr := s.state.Writer
-	if !webauth.SameOrigin(r.Header, wr.Origin) || !webauth.CSRFMatches(sess.CSRF.Expose(), csrfHeader(r.Header)) {
+	if !webauth.SameOrigin(r.Header, wr.CurrentOrigin()) || !webauth.CSRFMatches(sess.CSRF.Expose(), csrfHeader(r.Header)) {
 		s.writeUINoStoreJSON(w, http.StatusForbidden, map[string]string{
 			"error": "invalid_csrf",
 		})
@@ -269,10 +269,14 @@ func (s *Server) handleAPIAction(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) writePasskeyRequired(w http.ResponseWriter, confirmAction string, freshTap bool) {
 	summary := webauth.DescribeAction(confirmAction, func(id string) (string, bool) {
-		if s.state == nil || s.state.Writer == nil || s.state.Writer.Signer == nil {
+		if s.state == nil || s.state.Writer == nil {
 			return "", false
 		}
-		for _, k := range s.state.Writer.Signer.Keys() {
+		sig := s.state.Writer.CurrentSigner()
+		if sig == nil {
+			return "", false
+		}
+		for _, k := range sig.Keys() {
 			if k.ID == id {
 				return k.Name, true
 			}
@@ -2094,7 +2098,7 @@ func (s *Server) uiPairCodeCreate(w http.ResponseWriter, sessKey string) {
 		return
 	}
 	code := tok.Expose()
-	origin := s.state.Writer.Origin
+	origin := s.state.Writer.CurrentOrigin()
 	cmd := fmt.Sprintf("mxtp pair %s %s", origin, code)
 	if hubapi.HasBuilds(s.state.Writer.StateDir) {
 		cmd = hubapi.InstallCommand(origin, code)
@@ -2737,7 +2741,7 @@ func (s *Server) uiSendUpdate(w http.ResponseWriter, sessKey string) {
 			"error":           "passkey_required",
 			"summary":         msg,
 			"message":         msg,
-			"send_review_url": strings.TrimRight(wr.Origin, "/") + "/settings#updates",
+			"send_review_url": strings.TrimRight(wr.CurrentOrigin(), "/") + "/settings#updates",
 		})
 		return
 	}
@@ -3077,7 +3081,7 @@ func (s *Server) uiCLITokenCreate(w http.ResponseWriter, sessKey string, req uiA
 	s.uiOK(w, sessKey, "CLI token created (shown once).", "/settings", map[string]any{
 		"id":      rec.ID,
 		"name":    rec.Name,
-		"command": "mxtp login " + s.state.Writer.Origin,
+		"command": "mxtp login " + s.state.Writer.CurrentOrigin(),
 		"token":   rawTok.Expose(),
 	})
 }

@@ -2447,7 +2447,7 @@ func (s *State) toolBackupAgentWorkspace(machine string, args map[string]any) To
 	}
 
 	hubURL := "/agents/" + string(slug)
-	if origin := strings.TrimRight(s.Writer.Origin, "/"); origin != "" {
+	if origin := strings.TrimRight(s.Writer.CurrentOrigin(), "/"); origin != "" {
 		hubURL = origin + hubURL
 	}
 	var commitSHA any

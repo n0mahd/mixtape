@@ -32,6 +32,9 @@ Only the secrets journey looks at files on disk, because leaked files are its su
 - `POST /settings/keys/{id}/remove`
 - `POST /settings/tokens`
 - `POST /settings/tokens/{id}/remove`
+- `GET /settings/tunnel/status`
+- `POST /settings/tunnel`
+- `POST /settings/tunnel/disconnect`
 - `GET /releases`
 - `POST /send/start`
 - `POST /send/finish`

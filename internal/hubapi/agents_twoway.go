@@ -186,7 +186,7 @@ func (s *State) HandleAdminAgentMode(w http.ResponseWriter, r *http.Request) {
 			csrf = strings.TrimSpace(req.CSRF)
 		}
 		if csrf != "" {
-			if sessKey, _, okSess := s.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.Writer.Origin, csrf); okSess {
+			if sessKey, _, okSess := s.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.Writer.CurrentOrigin(), csrf); okSess {
 				actor = OwnerActor(r.Header, csrf)
 				if req.PasskeyGrant != "" {
 					passkeyVerified = s.Writer.Auth.UseGrant(req.PasskeyGrant, sessKey, ConfirmAgentTwoWay(slug))
@@ -413,7 +413,7 @@ func (s *State) HandleAdminAgentSkills(w http.ResponseWriter, r *http.Request) {
 			csrf = strings.TrimSpace(req.CSRF)
 		}
 		if csrf != "" {
-			if _, _, okSess := s.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.Writer.Origin, csrf); okSess {
+			if _, _, okSess := s.Writer.Auth.ValidateSessionAndCSRF(r.Header, s.Writer.CurrentOrigin(), csrf); okSess {
 				actor = OwnerActor(r.Header, csrf)
 			}
 		}

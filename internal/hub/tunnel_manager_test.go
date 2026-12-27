@@ -552,3 +552,300 @@ func TestTunnelManagerSafeLocalhostToHTTPSOriginMigration(t *testing.T) {
 		t.Fatalf("hub.toml public_url = %q, want https://alice.relay.example.test", cfgAfter.PublicURL)
 	}
 }
+
+func TestTunnelManagerApplyDisconnectApplyCycle(t *testing.T) {
+	fx := newTunnelTestFixture(t, "https://alice.relay.example.test", true)
+	mgr := hub.NewTunnelManager(hub.TunnelManagerOptions{
+		Home:       fx.root,
+		ConfigPath: fx.configPath,
+		StateDir:   fx.stateDir,
+		AuthMode:   hub.AuthModePasskey,
+		BindAddr:   fx.bindAddr,
+		State:      fx.state,
+	})
+	t.Cleanup(mgr.Stop)
+	fx.state.WithTunnelManager(mgr)
+
+	waitConnected := func(round string) {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		for time.Now().Before(deadline) {
+			st := mgr.Status()
+			if st.State == string(relay.TunnelStateConnected) {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("%s: timed out waiting for connected status (got %+v)", round, mgr.Status())
+	}
+
+	probeRelay := func(round string) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, fx.relayBase+"/cycle", http.NoBody)
+		if err != nil {
+			t.Fatalf("%s NewRequest: %v", round, err)
+		}
+		req.Host = "alice.relay.example.test"
+		resp, err := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if err != nil {
+			t.Fatalf("%s GET via relay: %v", round, err)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		if cErr := resp.Body.Close(); cErr != nil {
+			t.Fatalf("%s close body: %v", round, cErr)
+		}
+		if readErr != nil || resp.StatusCode != http.StatusOK || string(body) != "hub-loopback-ok" {
+			t.Fatalf("%s relay response = (%d, %q, %v), want 200 hub-loopback-ok", round, resp.StatusCode, string(body), readErr)
+		}
+	}
+
+	// Cycle 1: Apply -> connected -> HTTP OK -> Disconnect -> stopped.
+	if _, err := mgr.Apply(context.Background(), hubapi.TunnelApplyRequest{
+		Provider:  "relay",
+		PublicURL: "https://alice.relay.example.test",
+		RelayURL:  fx.relayBase,
+		Subdomain: "alice",
+	}, []byte(fx.relayToken)); err != nil {
+		t.Fatalf("Apply #1: %v", err)
+	}
+	waitConnected("cycle 1")
+	probeRelay("cycle 1")
+
+	if err := mgr.Disconnect(context.Background()); err != nil {
+		t.Fatalf("Disconnect #1: %v", err)
+	}
+	stDisc := mgr.Status()
+	if stDisc.Enabled || stDisc.State != string(relay.TunnelStateStopped) || stDisc.HasToken {
+		t.Fatalf("status after Disconnect #1 = %+v, want stopped/disabled/no-token", stDisc)
+	}
+
+	// Cycle 2: Apply again -> connected -> HTTP OK -> Disconnect.
+	if _, err := mgr.Apply(context.Background(), hubapi.TunnelApplyRequest{
+		Provider:  "relay",
+		PublicURL: "https://alice.relay.example.test",
+		RelayURL:  fx.relayBase,
+		Subdomain: "alice",
+	}, []byte(fx.relayToken)); err != nil {
+		t.Fatalf("Apply #2: %v", err)
+	}
+	waitConnected("cycle 2")
+	probeRelay("cycle 2")
+
+	if err := mgr.Disconnect(context.Background()); err != nil {
+		t.Fatalf("Disconnect #2: %v", err)
+	}
+	if st := mgr.Status(); st.Enabled || st.State != string(relay.TunnelStateStopped) || st.HasToken {
+		t.Fatalf("status after Disconnect #2 = %+v, want stopped/disabled/no-token", st)
+	}
+}
+
+func TestTunnelManagerRollbackOnFailureAndSetupLinkCleanup(t *testing.T) {
+	// Subcase A: PrepareTunnel failure rolls back pre-existing tunnel.token and leaves hub.toml untouched.
+	fx := newTunnelTestFixture(t, "https://alice.relay.example.test", true)
+	mgr := hub.NewTunnelManager(hub.TunnelManagerOptions{
+		Home:       fx.root,
+		ConfigPath: fx.configPath,
+		StateDir:   fx.stateDir,
+		AuthMode:   hub.AuthModePasskey,
+		BindAddr:   fx.bindAddr,
+		State:      fx.state,
+	})
+	t.Cleanup(mgr.Stop)
+
+	tokenPath := filepath.Join(fx.stateDir, "tunnel.token")
+	const priorToken = "prior-valid-tunnel-token-999999" // #nosec G101 -- synthetic test token
+	if err := safefs.WriteAtomicPath(tokenPath, []byte(priorToken), 0o600); err != nil {
+		t.Fatalf("seed prior tunnel.token: %v", err)
+	}
+	origCfg, err := os.ReadFile(fx.configPath) // #nosec G304 -- test temp path
+	if err != nil {
+		t.Fatalf("read orig hub.toml: %v", err)
+	}
+
+	t.Setenv("MIXTAPE_CLOUDFLARED", filepath.Join(fx.root, "does-not-exist-cloudflared"))
+	if _, applyErr := mgr.Apply(context.Background(), hubapi.TunnelApplyRequest{
+		Provider:  "cloudflared",
+		PublicURL: "https://alice.relay.example.test",
+	}, []byte("replacement-token-that-must-rollback")); applyErr == nil {
+		t.Fatal("expected PrepareTunnel failure for missing cloudflared binary")
+	}
+	gotTok, err := os.ReadFile(tokenPath) // #nosec G304 -- test temp path
+	if err != nil || string(gotTok) != priorToken {
+		t.Fatalf("expected prior tunnel.token restored on rollback, got (%q, %v)", string(gotTok), err)
+	}
+	gotCfg, err := os.ReadFile(fx.configPath) // #nosec G304 -- test temp path
+	if err != nil || !bytes.Equal(gotCfg, origCfg) {
+		t.Fatalf("expected hub.toml untouched after PrepareTunnel failure")
+	}
+
+	// Subcase B: Origin migration failure rolls back hub.toml, removes newly written tunnel.token,
+	// AND revokes the freshly minted 15-minute setup link so no orphaned link stays on disk.
+	migFx := newTunnelTestFixture(t, "http://localhost:7443", true)
+	migMgr := hub.NewTunnelManager(hub.TunnelManagerOptions{
+		Home:       migFx.root,
+		ConfigPath: migFx.configPath,
+		StateDir:   migFx.stateDir,
+		AuthMode:   hub.AuthModePasskey,
+		BindAddr:   migFx.bindAddr,
+		State:      migFx.state,
+	})
+	t.Cleanup(migMgr.Stop)
+
+	origMigCfg, err := os.ReadFile(migFx.configPath) // #nosec G304 -- test temp path
+	if err != nil {
+		t.Fatalf("read orig mig hub.toml: %v", err)
+	}
+	// Corrupt passkeys.json on disk so in-memory HasKeys() passes guard #4,
+	// but signer.Open inside MigrateOrigin fails after IssueSetupLink + UpdateConfigFileTunnel!
+	passkeysPath := filepath.Join(migFx.stateDir, signer.PasskeysFile)
+	if wErr := safefs.WriteAtomicPath(passkeysPath, []byte("{corrupt-json"), 0o600); wErr != nil {
+		t.Fatalf("corrupt passkeys.json: %v", wErr)
+	}
+
+	if _, migErr := migMgr.Apply(context.Background(), hubapi.TunnelApplyRequest{
+		Provider:  "relay",
+		PublicURL: "https://alice.relay.example.test",
+		RelayURL:  migFx.relayBase,
+		Subdomain: "alice",
+	}, []byte(migFx.relayToken)); migErr == nil {
+		t.Fatal("expected Apply to fail when MigrateOrigin cannot open signer")
+	}
+
+	// Verify hub.toml rolled back.
+	afterMigCfg, err := os.ReadFile(migFx.configPath) // #nosec G304 -- test temp path
+	if err != nil || !bytes.Equal(afterMigCfg, origMigCfg) {
+		t.Fatalf("expected hub.toml rolled back on MigrateOrigin failure:\ngot:\n%s\nwant:\n%s", string(afterMigCfg), string(origMigCfg))
+	}
+	// Verify newly written tunnel.token removed on rollback.
+	if _, stErr := os.Lstat(filepath.Join(migFx.stateDir, "tunnel.token")); !errors.Is(stErr, os.ErrNotExist) {
+		t.Fatalf("expected tunnel.token removed on MigrateOrigin rollback, got err=%v", stErr)
+	}
+	// Verify zero active setup links remain on disk.
+	setupRaw, err := os.ReadFile(filepath.Join(migFx.stateDir, signer.SetupLinksFile)) // #nosec G304 -- test temp path
+	if err == nil {
+		var parsed struct {
+			Links []struct {
+				Hash string `json:"hash"`
+			} `json:"links"`
+		}
+		if uErr := json.Unmarshal(setupRaw, &parsed); uErr != nil {
+			t.Fatalf("parse setup-links.json: %v", uErr)
+		}
+		if len(parsed.Links) != 0 {
+			t.Fatalf("expected freshly minted setup link revoked on MigrateOrigin failure, found %d links", len(parsed.Links))
+		}
+	}
+}
+
+func TestTunnelManagerDisconnectResetsStatusOnConfigError(t *testing.T) {
+	fx := newTunnelTestFixture(t, "https://alice.relay.example.test", true)
+	mgr := hub.NewTunnelManager(hub.TunnelManagerOptions{
+		Home:       fx.root,
+		ConfigPath: fx.configPath,
+		StateDir:   fx.stateDir,
+		AuthMode:   hub.AuthModePasskey,
+		BindAddr:   fx.bindAddr,
+		State:      fx.state,
+	})
+	t.Cleanup(mgr.Stop)
+	fx.state.WithTunnelManager(mgr)
+
+	if _, err := mgr.Apply(context.Background(), hubapi.TunnelApplyRequest{
+		Provider:  "relay",
+		PublicURL: "https://alice.relay.example.test",
+		RelayURL:  fx.relayBase,
+		Subdomain: "alice",
+	}, []byte(fx.relayToken)); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+
+	// Corrupt hub.toml so UpdateConfigFileTunnel fails during Disconnect.
+	if err := safefs.WriteAtomicPath(fx.configPath, []byte("not valid toml === [[["), 0o600); err != nil {
+		t.Fatalf("corrupt hub.toml: %v", err)
+	}
+
+	genBefore := fx.state.UIEvents.Current()
+	if err := mgr.Disconnect(context.Background()); err == nil {
+		t.Fatal("expected Disconnect to surface config update error")
+	}
+
+	// Status MUST still be reset to stopped/disabled/no-token and UIEvents bumped!
+	st := mgr.Status()
+	if st.Enabled || st.State != string(relay.TunnelStateStopped) || st.HasToken || st.Provider != "" {
+		t.Fatalf("expected status reset despite config error, got %+v", st)
+	}
+	if fx.state.UIEvents.Current() <= genBefore {
+		t.Fatal("expected UIEvents generation bumped on Disconnect even when config update fails")
+	}
+	if _, err := os.Lstat(filepath.Join(fx.stateDir, "tunnel.token")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected tunnel.token deleted during Disconnect, got err=%v", err)
+	}
+}
+
+func TestValidateTunnelPublicURLAndArtifactBindParsing(t *testing.T) {
+	invalidURLs := []string{
+		"https://..",
+		"https://.",
+		"https://.example.test",
+		"https://example.test.",
+		"https://a..b.test",
+		"https://-bad.example.test",
+		"https://hub.example.test:",
+		"https://hub.example.test:0",
+		"https://hub.example.test:99999",
+		"https://hub.example.test:abc",
+	}
+	for _, raw := range invalidURLs {
+		if got, err := hub.ValidateTunnelPublicURL(raw); err == nil {
+			t.Fatalf("ValidateTunnelPublicURL(%q) = %q, want error", raw, got)
+		}
+	}
+	validURLs := map[string]string{
+		"https://Hub.Example.Test":      "https://hub.example.test",
+		"https://hub.example.test:8443": "https://hub.example.test:8443",
+	}
+	for raw, want := range validURLs {
+		got, err := hub.ValidateTunnelPublicURL(raw)
+		if err != nil || got != want {
+			t.Fatalf("ValidateTunnelPublicURL(%q) = (%q, %v), want (%q, nil)", raw, got, err, want)
+		}
+	}
+
+	// Verify equivalent netip.AddrPort representations of artifact_bind are caught.
+	fx := newTunnelTestFixture(t, "https://alice.relay.example.test", true)
+	v6Mgr := hub.NewTunnelManager(hub.TunnelManagerOptions{
+		Home:         fx.root,
+		ConfigPath:   fx.configPath,
+		StateDir:     fx.stateDir,
+		AuthMode:     hub.AuthModePasskey,
+		BindAddr:     netip.MustParseAddrPort("[::1]:7443"),
+		ArtifactBind: "[0:0:0:0:0:0:0:1]:7443",
+		State:        fx.state,
+	})
+	if _, err := v6Mgr.Apply(context.Background(), hubapi.TunnelApplyRequest{
+		Provider:  "relay",
+		PublicURL: "https://alice.relay.example.test",
+		RelayURL:  fx.relayBase,
+		Subdomain: "alice",
+	}, []byte(fx.relayToken)); err == nil {
+		t.Fatal("expected refusal when IPv6 loopback bind equals expanded artifact_bind")
+	}
+
+	wildMgr := hub.NewTunnelManager(hub.TunnelManagerOptions{
+		Home:         fx.root,
+		ConfigPath:   fx.configPath,
+		StateDir:     fx.stateDir,
+		AuthMode:     hub.AuthModePasskey,
+		BindAddr:     netip.MustParseAddrPort("127.0.0.1:7443"),
+		ArtifactBind: "0.0.0.0:7443",
+		State:        fx.state,
+	})
+	if _, err := wildMgr.Apply(context.Background(), hubapi.TunnelApplyRequest{
+		Provider:  "relay",
+		PublicURL: "https://alice.relay.example.test",
+		RelayURL:  fx.relayBase,
+		Subdomain: "alice",
+	}, []byte(fx.relayToken)); err == nil {
+		t.Fatal("expected refusal when loopback bind port collides with unspecified artifact_bind")
+	}
+}

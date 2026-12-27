@@ -1529,7 +1529,7 @@ func artifactDomainTargetLabels(t artifacts.DomainTarget) (label, value string) 
 func artifactOwnHosts(s *Server) []string {
 	var out []string
 	if s.state != nil && s.state.Writer != nil {
-		if u, err := url.Parse(s.state.Writer.Origin); err == nil && u.Hostname() != "" {
+		if u, err := url.Parse(s.state.Writer.CurrentOrigin()); err == nil && u.Hostname() != "" {
 			out = append(out, strings.ToLower(u.Hostname()))
 		}
 	}

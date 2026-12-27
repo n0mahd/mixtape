@@ -275,7 +275,7 @@ func (s *Server) saveArtifactsPublicListener(ctx context.Context, req artifactPu
 		} else {
 			var hubHost string
 			if s.state.Writer != nil {
-				if u, uErr := url.Parse(strings.TrimSpace(s.state.Writer.Origin)); uErr == nil {
+				if u, uErr := url.Parse(strings.TrimSpace(s.state.Writer.CurrentOrigin())); uErr == nil {
 					hubHost = strings.ToLower(u.Hostname())
 				}
 			}

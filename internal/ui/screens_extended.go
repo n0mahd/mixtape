@@ -3273,8 +3273,8 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 	})
 
 	// 4. Passkeys list (Add / Remove / Sign out everywhere).
-	if wr.Signer != nil {
-		keys := wr.Signer.Keys()
+	if sig := wr.CurrentSigner(); sig != nil {
+		keys := sig.Keys()
 		kRows := make([]coreui.ListRow, 0, len(keys))
 		for _, k := range keys {
 			addedBy := ""

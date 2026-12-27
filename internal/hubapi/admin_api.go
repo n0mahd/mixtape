@@ -51,7 +51,7 @@ type SavedResponse struct {
 func (s *State) savedResponse(ctx context.Context, outcome store.ChangeOutcome, files []string) SavedResponse {
 	hubURL := ""
 	if s.Writer != nil {
-		hubURL = s.Writer.Origin
+		hubURL = s.Writer.CurrentOrigin()
 	}
 	if files == nil {
 		files = []string{}
@@ -1499,8 +1499,8 @@ func (s *State) HandleAdminSyncStatus(w http.ResponseWriter, r *http.Request) {
 		"latest_update":  latest,
 		"latest_release": latest,
 		"waiting":        waiting,
-		"hub_url":        s.Writer.Origin,
-		"unlock":         fmt.Sprintf("Background sync is turned on only with your passkey: open %s/settings#sync.", s.Writer.Origin),
+		"hub_url":        s.Writer.CurrentOrigin(),
+		"unlock":         fmt.Sprintf("Background sync is turned on only with your passkey: open %s/settings#sync.", s.Writer.CurrentOrigin()),
 	})
 }
 

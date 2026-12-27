@@ -332,7 +332,11 @@ func (w *Writer) SaveSettings(next Settings) error {
 // FirstRunOpen reports whether the first passkey can still be enrolled without
 // a setup link.
 func (w *Writer) FirstRunOpen() bool {
-	if w == nil || w.Signer == nil || w.Signer.HasKeys() || w.firstRun <= 0 {
+	if w == nil || w.firstRun <= 0 {
+		return false
+	}
+	sig := w.CurrentSigner()
+	if sig == nil || sig.HasKeys() {
 		return false
 	}
 	elapsed := webauth.Now().Sub(w.started)
@@ -527,12 +531,13 @@ func NewState(sources store.Sources, hubName string, others []string, writer *Wr
 	if writer != nil {
 		stateDir = writer.StateDir
 		writer.Machines.Seed(others)
+		origin := writer.CurrentOrigin()
 		if openedGW, err := gateway.Open(writer.StateDir, sources.Home); err == nil {
-			openedGW.SetHubOrigin(writer.Origin)
+			openedGW.SetHubOrigin(origin)
 			openedGW.SetGuard(NewGatewayGuard(sources))
 			gw = openedGW
 		}
-		if openedCookies, err := OpenCookieHub(writer.StateDir, writer.Origin, uiEvents); err == nil {
+		if openedCookies, err := OpenCookieHub(writer.StateDir, origin, uiEvents); err == nil {
 			cookieHub = openedCookies
 		}
 		if openedBoard, err := store.OpenFSBoardStore(writer.StateDir); err == nil {

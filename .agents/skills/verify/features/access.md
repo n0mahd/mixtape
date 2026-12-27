@@ -27,6 +27,9 @@
 - `POST /settings/keys/{id}/remove`
 - `POST /settings/tokens`
 - `POST /settings/tokens/{id}/remove`
+- `GET /settings/tunnel/status` (passkey-authenticated read-only, secret-free live outbound tunnel telemetry, `no-store`, `NoCompress`)
+- `POST /settings/tunnel` (live runtime outbound tunnel apply/origin migration; requires session + CSRF + fresh-tap `tunnel_config` passkey confirmation, `no-store`, `NoCompress`)
+- `POST /settings/tunnel/disconnect` (1-click outbound tunnel disconnect; requires session + CSRF only, no passkey tap)
 - `GET /api/ui/csrf` (passkey-authenticated masked CSRF + unified `AuthState`, `no-store`, `NoCompress`)
 - `GET /api/ui/screen` (passkey-authenticated declarative `core/ui.Screen` JSON for all 13 Hub surfaces, `no-store`, `NoCompress`)
 - `POST /api/ui/action` (CSRF-checked & passkey edit-unlock gated JSON mutations, `lock_edit`, `board_reply`, `unlock_edit` handoff)

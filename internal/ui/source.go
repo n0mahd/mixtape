@@ -100,7 +100,7 @@ func BuildAuthState(state *hubapi.State, sessionKey string, nowUnix int64) coreu
 	}
 	if state.Writer != nil {
 		wr := state.Writer
-		auth.HubURL = strings.TrimRight(wr.Origin, "/")
+		auth.HubURL = strings.TrimRight(wr.CurrentOrigin(), "/")
 		if wr.Auth != nil {
 			auth.VerifyTTLSecs = int64(wr.Auth.VerifyTTLSecs()) // #nosec G115 -- verify TTL <= 7d
 			if sessionKey != "" && wr.Auth.HasSessionKey(sessionKey) {
@@ -323,7 +323,7 @@ func BuildHubScreen(in HubSource, route, query string) (coreui.Screen, error) {
 		if in.State.Writer != nil {
 			cookiesOn = in.State.Writer.Settings().Cookies && in.State.Cookies != nil
 			if hubURL == "" {
-				hubURL = strings.TrimRight(in.State.Writer.Origin, "/")
+				hubURL = strings.TrimRight(in.State.Writer.CurrentOrigin(), "/")
 			}
 		}
 		artifactsOn = in.State.ArtifactsActive() != nil

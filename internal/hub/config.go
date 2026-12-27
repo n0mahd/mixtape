@@ -168,7 +168,8 @@ func ValidatePublicURL(raw string) error {
 
 // ValidateTunnelPublicURL enforces strict HTTPS origin rules for outbound
 // tunnels: must pass ValidatePublicURL, must use https:// (never http:// or
-// localhost), and returns the canonical lowercased origin ("https://<host>").
+// localhost), must have valid DNS labels and optional valid TCP port, and
+// returns the canonical lowercased origin ("https://<host>").
 func ValidateTunnelPublicURL(raw string) (string, error) {
 	if err := ValidatePublicURL(raw); err != nil {
 		return "", err
@@ -184,10 +185,51 @@ func ValidateTunnelPublicURL(raw string) (string, error) {
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return "", errors.New("outbound tunnel public_url must use a stable public domain, not localhost")
 	}
-	if !strings.Contains(host, ".") {
-		return "", fmt.Errorf("outbound tunnel public_url host %q must be a fully qualified domain name", host)
+	if !isValidPublicFQDN(host) {
+		return "", fmt.Errorf("outbound tunnel public_url host %q must be a valid fully qualified domain name", host)
+	}
+	if strings.Contains(u.Host, ":") {
+		portStr := u.Port()
+		if portStr == "" {
+			return "", fmt.Errorf("outbound tunnel public_url %q has an empty port", raw)
+		}
+		port, pErr := strconv.ParseUint(portStr, 10, 16)
+		if pErr != nil || port == 0 {
+			return "", fmt.Errorf("outbound tunnel public_url %q has an invalid port %q", raw, portStr)
+		}
 	}
 	return "https://" + strings.ToLower(u.Host), nil
+}
+
+func isValidPublicFQDN(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	if strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	isAlnum := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+	}
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		if !isAlnum(label[0]) || !isAlnum(label[len(label)-1]) {
+			return false
+		}
+		for i := range len(label) {
+			b := label[i]
+			if !isAlnum(b) && b != '-' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // ValidateConfig validates mode-specific invariants before opening state or binding sockets.

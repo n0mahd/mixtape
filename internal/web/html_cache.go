@@ -260,7 +260,7 @@ func (s *Server) buildHTMLCacheKey(r *http.Request, route string, signedIn bool,
 		if ws.Cookies {
 			bits |= 1 << 1
 		}
-		if s.state.Writer.Signer != nil && s.state.Writer.Signer.HasKeys() {
+		if sig := s.state.Writer.CurrentSigner(); sig != nil && sig.HasKeys() {
 			bits |= 1 << 3
 		}
 	}
@@ -600,7 +600,11 @@ func (s *Server) settingsCacheExtra(sessKey string) string {
 		if rem, unlocked := wr.Auth.VerifiedRemainingSecs(sessKey); unlocked {
 			fmt.Fprintf(&b, "u=%d;", (rem+59)/60)
 		}
-		fmt.Fprintf(&b, "ttl=%d;fr=%d;k=%d;", wr.Auth.VerifyTTLSecs(), wr.FirstRunMinutesLeft(), len(wr.Signer.Keys()))
+		keyCount := 0
+		if sig := wr.CurrentSigner(); sig != nil {
+			keyCount = len(sig.Keys())
+		}
+		fmt.Fprintf(&b, "ttl=%d;fr=%d;k=%d;", wr.Auth.VerifyTTLSecs(), wr.FirstRunMinutesLeft(), keyCount)
 		if toks, err := wr.Tokens.List(); err == nil {
 			fmt.Fprintf(&b, "t=%d;", len(toks))
 		}

@@ -347,7 +347,7 @@ func (s *Server) unsentChangeCount() int {
 	}
 	s.unsentMu.Unlock()
 
-	manifest, _, err := hubapi.BuildManifest(s.state.Sources, wr.Repo, latest.Number+1, wr.Origin, wr.Signer.OwnerKeys(), nowUnix())
+	manifest, _, err := hubapi.BuildManifest(s.state.Sources, wr.Repo, latest.Number+1, wr.CurrentOrigin(), wr.CurrentSigner().OwnerKeys(), nowUnix())
 	if err != nil {
 		return 0
 	}
@@ -522,7 +522,7 @@ func (s *Server) handleDelegationStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	wr := s.state.Writer
-	ceremonyID, challenge, expiresAt, err := wr.Delegation.StartCeremony(wr.Origin, sessKey, nowUnix(), nil)
+	ceremonyID, challenge, expiresAt, err := wr.Delegation.StartCeremony(wr.CurrentOrigin(), sessKey, nowUnix(), nil)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -560,7 +560,7 @@ func (s *Server) handleDelegationFinish(w http.ResponseWriter, r *http.Request) 
 	if ceremonyID == "" {
 		ceremonyID = req.Flow
 	}
-	res, err := wr.Delegation.FinishCeremony(ceremonyID, sessKey, req.Credential, wr.Origin, wr.Signer, nowUnix(), true)
+	res, err := wr.Delegation.FinishCeremony(ceremonyID, sessKey, req.Credential, wr.CurrentOrigin(), wr.CurrentSigner(), nowUnix(), true)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -621,7 +621,7 @@ func (s *Server) buildPendingSend(sessKey, next, back string) (*pendingSendRevie
 			}
 		}
 	}
-	manifest, skipped, err := hubapi.BuildManifest(s.state.Sources, wr.Repo, nextNum, wr.Origin, wr.Signer.OwnerKeys(), nowUnix())
+	manifest, skipped, err := hubapi.BuildManifest(s.state.Sources, wr.Repo, nextNum, wr.CurrentOrigin(), wr.CurrentSigner().OwnerKeys(), nowUnix())
 	if err != nil {
 		return nil, err
 	}
@@ -978,7 +978,7 @@ func (s *Server) handleSendFinish(w http.ResponseWriter, r *http.Request) {
 		Manifest:  mcrypto.EncodeBase64URL(pr.manifestBytes),
 		Signature: &sig,
 	}
-	verified, err := signer.VerifyRelease(signed, wr.Signer.OwnerKeys(), wr.Origin, wr.RPID())
+	verified, err := signer.VerifyRelease(signed, wr.CurrentSigner().OwnerKeys(), wr.CurrentOrigin(), wr.RPID())
 	if err != nil {
 		writeJSONError(w, http.StatusForbidden, "That signature didn't check out, so nothing was sent.")
 		return
@@ -1074,7 +1074,7 @@ func (s *Server) handleSendReviewPage(w http.ResponseWriter, r *http.Request) {
 	page.BackHref = pr.back
 	digest := sha256.Sum256(pr.manifestBytes)
 	trusted := make([]string, 0)
-	for _, k := range s.state.Writer.Signer.Keys() {
+	for _, k := range s.state.Writer.CurrentSigner().Keys() {
 		trusted = append(trusted, k.Name)
 	}
 	sort.Strings(trusted)

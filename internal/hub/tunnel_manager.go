@@ -160,7 +160,7 @@ func (m *TunnelManager) StartBootTunnel(prepared *relay.PreparedTunnel, cfg rela
 // origin migration when needed, and starts or reloads the live outbound tunnel
 // without restarting the Hub.
 func (m *TunnelManager) Apply(_ context.Context, req hubapi.TunnelApplyRequest, tokenBytes []byte) (hubapi.TunnelApplyResult, error) {
-	defer clear(tokenBytes)
+	defer func() { clear(tokenBytes) }()
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -208,7 +208,7 @@ func (m *TunnelManager) Apply(_ context.Context, req hubapi.TunnelApplyRequest, 
 		prevTokenBytes []byte
 		prevTokenExist bool
 	)
-	defer clear(prevTokenBytes)
+	defer func() { clear(prevTokenBytes) }()
 
 	if len(trimmedTok) > 0 {
 		if vErr := relay.ValidateTunnelTokenBytes(trimmedTok); vErr != nil {
@@ -372,6 +372,8 @@ func (m *TunnelManager) migrateOriginLocked(canonicalURL string) (setupLink, pre
 
 	prevOrigin, err := m.state.MigrateOrigin(canonicalURL)
 	if err != nil {
+		_, revokeErr := hubapi.RedeemSetupLink(m.stateDir, tok.Expose())
+		ignoreErr(revokeErr)
 		return "", "", err
 	}
 	return strings.TrimRight(canonicalURL, "/") + "/setup/" + tok.Expose(), prevOrigin, nil
@@ -386,24 +388,45 @@ func (m *TunnelManager) Disconnect(_ context.Context) error {
 
 	m.stopRunningLocked()
 
-	if err := wipeAndRemoveTunnelToken(m.stateDir); err != nil {
-		return err
-	}
-
-	if strings.TrimSpace(m.configPath) != "" {
-		if _, stErr := os.Lstat(m.configPath); stErr == nil {
-			if _, _, err := UpdateConfigFileTunnel(m.configPath, "", nil); err != nil {
-				return err
-			}
-		} else if !errors.Is(stErr, os.ErrNotExist) {
-			return fmt.Errorf("inspect config %s: %w", m.configPath, stErr)
-		}
-	}
-
 	pubURL := ""
 	if m.state != nil && m.state.Writer != nil {
 		pubURL = m.state.Writer.CurrentOrigin()
 	}
+
+	if err := wipeAndRemoveTunnelToken(m.stateDir); err != nil {
+		found, cfPath := relay.DetectCloudflared()
+		m.statusMu.Lock()
+		m.runGen++
+		m.status = hubapi.TunnelStatus{
+			Enabled:          false,
+			Provider:         "",
+			State:            string(relay.TunnelStateStopped),
+			PublicURL:        pubURL,
+			RelayURL:         "",
+			Subdomain:        "",
+			LastError:        "",
+			HasToken:         tunnelTokenExists(m.stateDir),
+			CloudflaredFound: found,
+			CloudflaredPath:  cfPath,
+		}
+		m.statusMu.Unlock()
+		if m.state != nil {
+			m.state.Invalidate()
+		}
+		return err
+	}
+
+	var cfgErr error
+	if strings.TrimSpace(m.configPath) != "" {
+		if _, stErr := os.Lstat(m.configPath); stErr == nil {
+			if _, _, err := UpdateConfigFileTunnel(m.configPath, "", nil); err != nil {
+				cfgErr = err
+			}
+		} else if !errors.Is(stErr, os.ErrNotExist) {
+			cfgErr = fmt.Errorf("inspect config %s: %w", m.configPath, stErr)
+		}
+	}
+
 	found, cfPath := relay.DetectCloudflared()
 	m.statusMu.Lock()
 	m.runGen++
@@ -424,7 +447,7 @@ func (m *TunnelManager) Disconnect(_ context.Context) error {
 	if m.state != nil {
 		m.state.Invalidate()
 	}
-	return nil
+	return cfgErr
 }
 
 // Stop halts the running tunnel supervisor cleanly during Hub shutdown without
@@ -452,8 +475,16 @@ func (m *TunnelManager) validateGuardsLocked(publicURL string) (string, error) {
 	if !m.bindAddr.Addr().IsLoopback() {
 		return "", fmt.Errorf("outbound tunnel requires a loopback bind address (127.0.0.1 or [::1]), refusing %s", m.bindAddr.Addr())
 	}
-	if m.artifactBind != "" && m.bindAddr.String() == m.artifactBind {
-		return "", errors.New("outbound tunnel bind address must not match artifact_bind")
+	if m.artifactBind != "" {
+		if artAP, parseErr := netip.ParseAddrPort(m.artifactBind); parseErr == nil {
+			bindNorm := netip.AddrPortFrom(m.bindAddr.Addr().Unmap(), m.bindAddr.Port())
+			artNorm := netip.AddrPortFrom(artAP.Addr().Unmap(), artAP.Port())
+			if bindNorm == artNorm || (artNorm.Addr().IsUnspecified() && bindNorm.Port() == artNorm.Port()) {
+				return "", errors.New("outbound tunnel bind address must not match artifact_bind")
+			}
+		} else if m.bindAddr.String() == m.artifactBind {
+			return "", errors.New("outbound tunnel bind address must not match artifact_bind")
+		}
 	}
 	// Guard 3: public_url MUST pass ValidatePublicURL AND be strict https://.
 	canonicalURL, err := ValidateTunnelPublicURL(publicURL)
@@ -553,8 +584,14 @@ func (m *TunnelManager) stopRunningLocked() {
 		select {
 		case <-r.done:
 			timer.Stop()
+			r.prepared.Close()
 		case <-timer.C:
+			go func(done <-chan struct{}, prep *relay.PreparedTunnel) {
+				<-done
+				prep.Close()
+			}(r.done, r.prepared)
 		}
+		return
 	}
 	r.prepared.Close()
 }

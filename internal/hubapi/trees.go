@@ -332,15 +332,16 @@ func (s *State) serveTreePack(w http.ResponseWriter, r *http.Request, key, commi
 		writePlain(w, http.StatusNotFound, "This hub has no such source.\n")
 		return
 	}
-	ownerKeys := s.Writer.Signer.OwnerKeys()
+	ownerKeys := s.Writer.CurrentSigner().OwnerKeys()
+	origin := s.Writer.CurrentOrigin()
 	rpID := s.Writer.RPID()
-	tree, pinned := PinnedTree(s.Writer.Releases, ownerKeys, s.Writer.Origin, rpID, id, commit)
+	tree, pinned := PinnedTree(s.Writer.Releases, ownerKeys, origin, rpID, id, commit)
 	if !pinned {
 		writePlain(w, http.StatusNotFound, "No update pins that commit for this source, or the hub no longer has it.\n")
 		return
 	}
 	if have != "" {
-		if have == tree || git.CheckOID(have) != nil || !TreeIsPinned(s.Writer.Releases, ownerKeys, s.Writer.Origin, rpID, id, have) {
+		if have == tree || git.CheckOID(have) != nil || !TreeIsPinned(s.Writer.Releases, ownerKeys, origin, rpID, id, have) {
 			have = ""
 		}
 	}

@@ -454,101 +454,197 @@ func DetectCloudflared() (found bool, resolvedPath string) {
 
 // SanitizeTunnelError removes raw token values, Bearer/TUNNEL_TOKEN fragments,
 // stack traces, and control characters from a supervisor error message so it is
-// safe to surface in TunnelStatus.LastError.
+// safe to surface in TunnelStatus.LastError. Redaction runs strictly on []byte
+// buffers so token bytes are never copied into a Go string.
 func SanitizeTunnelError(raw string, token TunnelToken) string {
-	s := raw
-	if token.Len() > 0 {
-		tok := token.Expose()
-		if tok != "" {
-			s = strings.ReplaceAll(s, tok, "<redacted>")
+	buf := []byte(raw)
+	defer func() { clear(buf) }()
+
+	if token.raw != nil {
+		if tokBytes := token.raw.Bytes(); len(tokBytes) > 0 {
+			replaced := bytes.ReplaceAll(buf, tokBytes, []byte("<redacted>"))
+			clear(buf)
+			buf = replaced
 		}
 	}
-	s = scrubSecretAssignments(s)
+	scrubbed := scrubSecretAssignments(buf)
+	clear(buf)
+	buf = scrubbed
 
-	var chosen string
-	for line := range strings.SplitSeq(s, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
+	var chosen []byte
+	for line := range bytes.SplitSeq(buf, []byte{'\n'}) {
+		line = bytes.TrimSpace(line)
+		if len(line) == 0 {
 			continue
 		}
-		if isStackTraceLine(line) {
+		if isStackTraceLineBytes(line) {
 			continue
 		}
 		chosen = line
 		break
 	}
-	if chosen == "" {
+	if len(chosen) == 0 {
 		return ""
 	}
 	var b strings.Builder
 	b.Grow(min(len(chosen), 200))
 	prevSpace := false
-	for i := 0; i < len(chosen); i++ {
+	for i := 0; i < len(chosen); {
 		c := chosen[i]
 		if c < 0x20 || c == 0x7f {
 			if !prevSpace {
+				if b.Len()+1 > 200 {
+					break
+				}
 				b.WriteByte(' ')
 				prevSpace = true
 			}
+			i++
 			continue
 		}
 		if c == ' ' {
 			if prevSpace {
+				i++
 				continue
 			}
+			if b.Len()+1 > 200 {
+				break
+			}
+			b.WriteByte(' ')
 			prevSpace = true
-		} else {
-			prevSpace = false
+			i++
+			continue
 		}
-		if b.Len() >= 200 {
+		prevSpace = false
+		if c < utf8.RuneSelf {
+			if b.Len()+1 > 200 {
+				break
+			}
+			b.WriteByte(c)
+			i++
+			continue
+		}
+		_, size := utf8.DecodeRune(chosen[i:])
+		if size <= 0 {
+			size = 1
+		}
+		if b.Len()+size > 200 {
 			break
 		}
-		b.WriteByte(c)
+		b.Write(chosen[i : i+size])
+		i += size
 	}
 	return strings.TrimSpace(b.String())
 }
 
-func isStackTraceLine(line string) bool {
-	if strings.HasPrefix(line, "goroutine ") {
+func isStackTraceLineBytes(line []byte) bool {
+	if bytes.HasPrefix(line, []byte("goroutine ")) {
 		return true
 	}
-	if strings.HasPrefix(line, "panic:") || strings.HasPrefix(line, "runtime.") {
+	if bytes.HasPrefix(line, []byte("panic:")) || bytes.HasPrefix(line, []byte("runtime.")) {
 		return true
 	}
-	if strings.Contains(line, ".go:") && (strings.Contains(line, "/") || strings.Contains(line, "+0x")) {
+	if bytes.Contains(line, []byte(".go:")) && (bytes.Contains(line, []byte("/")) || bytes.Contains(line, []byte("+0x"))) {
 		return true
 	}
 	return false
 }
 
-func scrubSecretAssignments(s string) string {
-	lower := strings.ToLower(s)
-	markers := []string{"tunnel_token=", "bearer ", "token="}
-	for _, m := range markers {
-		for {
-			idx := strings.Index(lower, m)
-			if idx < 0 {
-				break
-			}
-			start := idx + len(m)
-			end := start
-			for end < len(s) && s[end] > 0x20 && s[end] != '"' && s[end] != '\'' && s[end] != ',' && s[end] != ';' {
-				end++
-			}
-			if end == start {
-				break
-			}
-			// Avoid infinite loop if already redacted.
-			if s[start:end] == "<redacted>" {
-				// Advance past this occurrence by masking only in lower copy.
-				lower = lower[:idx] + strings.Repeat("_", len(m)) + lower[start:]
-				continue
-			}
-			s = s[:start] + "<redacted>" + s[end:]
-			lower = strings.ToLower(s)
+func asciiLowerByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b + ('a' - 'A')
+	}
+	return b
+}
+
+func hasASCIIPrefixFold(b, lowerPrefix []byte) bool {
+	if len(b) < len(lowerPrefix) {
+		return false
+	}
+	for i := range len(lowerPrefix) {
+		if asciiLowerByte(b[i]) != lowerPrefix[i] {
+			return false
 		}
 	}
-	return s
+	return true
+}
+
+func isSecretValueDelimiter(b byte) bool {
+	return b <= 0x20 || b == '"' || b == '\'' || b == ',' || b == ';' || b == ')' || b == ']' || b == '}'
+}
+
+func scrubSecretAssignments(in []byte) []byte {
+	markers := [][]byte{
+		[]byte("tunnel_token="),
+		[]byte("bearer "),
+		[]byte("bearer\t"),
+		[]byte("token="),
+	}
+	out := make([]byte, 0, len(in))
+	for i := 0; i < len(in); {
+		var matched []byte
+		for _, m := range markers {
+			if hasASCIIPrefixFold(in[i:], m) {
+				matched = m
+				break
+			}
+		}
+		if matched == nil {
+			out = append(out, in[i])
+			i++
+			continue
+		}
+
+		pos := i + len(matched)
+		out = append(out, in[i:pos]...)
+
+		wsStart := pos
+		for pos < len(in) && (in[pos] == ' ' || in[pos] == '\t') {
+			pos++
+		}
+		out = append(out, in[wsStart:pos]...)
+
+		if pos >= len(in) {
+			i = pos
+			break
+		}
+
+		if in[pos] == '"' || in[pos] == '\'' {
+			quote := in[pos]
+			out = append(out, quote)
+			pos++
+			valStart := pos
+			for pos < len(in) && in[pos] != quote && in[pos] != '\n' && in[pos] != '\r' {
+				if in[pos] == '\\' && pos+1 < len(in) && in[pos+1] != '\n' && in[pos+1] != '\r' {
+					pos += 2
+					continue
+				}
+				pos++
+			}
+			if pos > valStart {
+				out = append(out, "<redacted>"...)
+			}
+			if pos < len(in) && in[pos] == quote {
+				out = append(out, quote)
+				pos++
+			}
+			i = pos
+			continue
+		}
+
+		end := pos
+		for end < len(in) && !isSecretValueDelimiter(in[end]) {
+			end++
+		}
+		if end == pos {
+			// Empty value (e.g. "token= ; token=secret"); advance past marker/ws without breaking.
+			i = pos
+			continue
+		}
+		out = append(out, "<redacted>"...)
+		i = end
+	}
+	return out
 }
 
 func sameStatDevIno(a, b os.FileInfo) bool {

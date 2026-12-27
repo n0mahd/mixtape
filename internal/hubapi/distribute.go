@@ -278,7 +278,12 @@ func runAutoReleaseRound(ctx context.Context, s *State, w *Writer) AutoReleaseOu
 		prevNum = nums[len(nums)-1]
 	}
 	nextNum := prevNum + 1
-	ownerKeys := w.Signer.OwnerKeys()
+	sig := w.CurrentSigner()
+	origin := w.CurrentOrigin()
+	var ownerKeys []mcrypto.OwnerKey
+	if sig != nil {
+		ownerKeys = sig.OwnerKeys()
+	}
 	if len(ownerKeys) == 0 {
 		w.GitLock.Unlock()
 		return AutoReleaseOutcome{
@@ -292,7 +297,7 @@ func runAutoReleaseRound(ctx context.Context, s *State, w *Writer) AutoReleaseOu
 		w.GitLock.Unlock()
 		return AutoReleaseOutcome{Status: AutoReleaseFailed, Err: err.Error()}
 	}
-	manifest, _, err := BuildManifestFrom(read, s.Sources, w.Repo, nextNum, w.Origin, ownerKeys, now)
+	manifest, _, err := BuildManifestFrom(read, s.Sources, w.Repo, nextNum, origin, ownerKeys, now)
 	if err != nil {
 		w.GitLock.Unlock()
 		return AutoReleaseOutcome{Status: AutoReleaseFailed, Err: err.Error()}
@@ -350,7 +355,7 @@ func runAutoReleaseRound(ctx context.Context, s *State, w *Writer) AutoReleaseOu
 		p := prevNum
 		prior = &p
 	}
-	verified, err := signer.VerifyStoredRelease(signed, w.Origin, ownerKeys, prior)
+	verified, err := signer.VerifyStoredRelease(signed, origin, ownerKeys, prior)
 	if err != nil {
 		w.GitLock.Unlock()
 		return AutoReleaseOutcome{Status: AutoReleaseFailed, Err: fmt.Sprintf("delegated release failed verification: %v", err)}
@@ -424,8 +429,9 @@ func (s *State) HandleAPIPair(w http.ResponseWriter, r *http.Request) {
 		writePlain(w, http.StatusBadRequest, "Invalid pairing request.\n")
 		return
 	}
-	if req.Hub != "" && strings.TrimRight(req.Hub, "/") != s.Writer.Origin {
-		writePlain(w, http.StatusBadRequest, fmt.Sprintf("This hub's address is %s; pair using that.\n", s.Writer.Origin))
+	hubOrigin := s.Writer.CurrentOrigin()
+	if req.Hub != "" && strings.TrimRight(req.Hub, "/") != hubOrigin {
+		writePlain(w, http.StatusBadRequest, fmt.Sprintf("This hub's address is %s; pair using that.\n", hubOrigin))
 		return
 	}
 	outcome, err := RedeemPairingCode(s.Writer.StateDir, req.Code)
@@ -455,13 +461,15 @@ func (s *State) HandleAPIPair(w http.ResponseWriter, r *http.Request) {
 	s.UIEvents.Bump()
 
 	ownerKeys := make([]catalog.OwnerKey, 0)
-	for _, k := range s.Writer.Signer.OwnerKeys() {
-		ownerKeys = append(ownerKeys, catalog.OwnerKey{
-			CredentialID: k.CredentialID,
-			Name:         k.Name,
-			Alg:          k.Alg,
-			PublicKey:    k.PublicKey,
-		})
+	if sig := s.Writer.CurrentSigner(); sig != nil {
+		for _, k := range sig.OwnerKeys() {
+			ownerKeys = append(ownerKeys, catalog.OwnerKey{
+				CredentialID: k.CredentialID,
+				Name:         k.Name,
+				Alg:          k.Alg,
+				PublicKey:    k.PublicKey,
+			})
+		}
 	}
 	var latestNum *uint64
 	if latest := s.Writer.Releases.Latest(); latest != nil {
@@ -472,7 +480,7 @@ func (s *State) HandleAPIPair(w http.ResponseWriter, r *http.Request) {
 	resp := catalog.PairResponse{
 		ClientID:      paired.ID,
 		Token:         paired.Token,
-		Hub:           s.Writer.Origin,
+		Hub:           hubOrigin,
 		OwnerKeys:     ownerKeys,
 		Machine:       &machineName,
 		LatestRelease: latestNum,
@@ -688,7 +696,7 @@ func (s *State) HandleAdminMachinesList(w http.ResponseWriter, r *http.Request) 
 	}
 	writeJSON(w, http.StatusOK, catalog.MachinesListResponse{
 		Hub:           s.HubName,
-		Origin:        s.Writer.Origin,
+		Origin:        s.Writer.CurrentOrigin(),
 		LatestRelease: latestRelease,
 		Machines:      machines,
 	})
@@ -705,7 +713,7 @@ func (s *State) HandleAdminPairCode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	code := tok.Expose()
-	origin := s.Writer.Origin
+	origin := s.Writer.CurrentOrigin()
 	cmd := fmt.Sprintf("mxtp pair %s %s", origin, code)
 	if HasBuilds(s.Writer.StateDir) {
 		cmd = InstallCommand(origin, code)
@@ -821,7 +829,7 @@ func (s *State) HandleDelegationStart(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "Sign in with a passkey first.")
 		return
 	}
-	ceremonyID, challenge, expiresAt, err := s.Writer.Delegation.StartCeremony(s.Writer.Origin, sessID, nowUnix(), nil)
+	ceremonyID, challenge, expiresAt, err := s.Writer.Delegation.StartCeremony(s.Writer.CurrentOrigin(), sessID, nowUnix(), nil)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -862,8 +870,8 @@ func (s *State) HandleDelegationFinish(w http.ResponseWriter, r *http.Request) {
 		req.Flow,
 		sessID,
 		req.Credential,
-		s.Writer.Origin,
-		s.Writer.Signer,
+		s.Writer.CurrentOrigin(),
+		s.Writer.CurrentSigner(),
 		nowUnix(),
 		true,
 	)
@@ -925,7 +933,7 @@ func (s *State) HandleSendStart(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, kerr.Error())
 		return
 	}
-	manifest, skipped, err := BuildManifestFrom(read, s.Sources, s.Writer.Repo, nextNum, s.Writer.Origin, s.Writer.Signer.OwnerKeys(), nowUnix())
+	manifest, skipped, err := BuildManifestFrom(read, s.Sources, s.Writer.Repo, nextNum, s.Writer.CurrentOrigin(), s.Writer.CurrentSigner().OwnerKeys(), nowUnix())
 	s.Writer.GitLock.Unlock()
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
@@ -1011,7 +1019,7 @@ func (s *State) HandleSendFinish(w http.ResponseWriter, r *http.Request) {
 		Manifest:  base64.StdEncoding.EncodeToString(pending.ManifestBytes),
 		Signature: &sigCopy,
 	}
-	verified, err := signer.VerifyRelease(signed, s.Writer.Signer.OwnerKeys(), s.Writer.Origin, s.Writer.RPID())
+	verified, err := signer.VerifyRelease(signed, s.Writer.CurrentSigner().OwnerKeys(), s.Writer.CurrentOrigin(), s.Writer.RPID())
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("Signature verification failed: %v", err))
 		return
