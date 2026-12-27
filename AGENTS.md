@@ -23,6 +23,12 @@ merge, so two branches never claim the same one.
 - Major or net-new UI flows: prototype first, matching the approved design direction (a quiet working
   interface, with the cassette emblem and slab wordmark kept for the brand and Home; see
   `documents/design.md`). Straightforward UX polish and bug fixes ship directly.
+- **Real-instance side-by-side visual verification:** Whenever a host has a real local Mixtape
+  instance (`~/.local/state/mixtape-hub` and `~/Knowledge`), verify UI, layout, CSS, Desktop,
+  and overlay changes against a disposable read-only non-secret snapshot of that real instance
+  (never mutating live state and never committing private data), captured side-by-side against
+  the reference Web Hub at both realistic laptop (`1280×760`) and narrow responsive (`720×760`)
+  viewports — never relying solely on empty synthetic fixtures.
 - **CLI-first foundation, zero-terminal UI parity:** Keep capabilities scriptable and CLI-first
   under the hood (`mxtp ...`), and always assume the end user is not comfortable opening a
   terminal or editing config files by hand. Every user-facing feature, setup step, recovery flow,

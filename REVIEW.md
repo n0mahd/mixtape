@@ -47,9 +47,15 @@ Flag any of the following as **Important**:
    proof for `internal/web/`, `internal/webviews/`, `desktop/`,
    `internal/overlay/`, `ios/`, `site/`, or `docs/`. Reviewers **MUST**
    independently open and inspect preserved real-app PNG screenshots via
-   `read_file` — never trusting the implementer's self-report — and **MUST**
-   block merge if PNGs are missing, blank, mock-rendered, or show clipping,
-   contrast, alignment, font, state, or overflow defects.
+   `read_file` — never trusting the implementer's self-report — and for
+   Desktop/UI changes **MUST** compare paired side-by-side Web Hub (`web-*.png`)
+   vs Desktop (`*.png`) captures at both realistic laptop (`1280×760`) and
+   narrow responsive (`720×760`) viewports on real-instance data whenever
+   available (never relying solely on empty synthetic fixtures). Reviewers
+   **MUST** block merge if PNGs are missing, blank, mock-rendered, or show
+   clipped sidebar/footer controls, wrong nav order/badges, missing Dark Mode,
+   unaligned Web Hub parity, contrast, alignment, font, state, or overflow
+   defects.
 
 ## Review Rules
 

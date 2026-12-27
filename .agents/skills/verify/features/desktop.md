@@ -26,22 +26,22 @@ Mixtape Desktop is a two-process Pure-Go Gio native desktop app (`mixtape-deskto
 Use `.agents/skills/verify/bin/verify-desktop` as the primary verification command on both headless Linux / CI and macOS:
 
 ```sh
-# Headless Linux / CI (isolated Hyprland + isolated control-mixtape Hub + real Gio binaries):
-.agents/skills/verify/bin/verify-desktop --run-id "desktop-$(date +%s)" --mode linux-headless
+# Headless Linux / CI (auto-selects real-instance disposable snapshot when present, else synthetic):
+.agents/skills/verify/bin/verify-desktop --run-id "desktop-$(date +%s)" --mode linux-headless --source auto --viewport 1280x760
 
 # Active Linux Wayland/Hyprland desktop (isolated Hub + HOME + control.sock):
-.agents/skills/verify/bin/verify-desktop --run-id "desktop-$(date +%s)" --mode linux-live
+.agents/skills/verify/bin/verify-desktop --run-id "desktop-$(date +%s)" --mode linux-live --source auto --viewport 1280x760
 
 # macOS Aqua session (CGO_ENABLED=1 binaries + screencapture -l + otool -L + vmmap):
-.agents/skills/verify/bin/verify-desktop --run-id "desktop-$(date +%s)" --mode macos
+.agents/skills/verify/bin/verify-desktop --run-id "desktop-$(date +%s)" --mode macos --source auto --viewport 1280x760
 ```
 
 What `verify-desktop` enforces end to end:
-1. Launches an isolated `control-mixtape` Hub world (`--run-id <run-id>-hub`), pairs an isolated `HOME` via real `mxtp pair` + `mxtp run`, and authenticates through the real `/auth/app/start` → virtual passkey approve → `/auth/app/poll` flow.
+1. **Allowlist-only real-instance snapshot (`--source auto|real-instance|synthetic`):** When `real-instance` is active (default via `auto` whenever `~/.local/state/mixtape-hub` and `~/Knowledge` exist), creates a disposable read-only non-secret snapshot containing ONLY allowlisted metadata (`settings.json` forced to `push_after_save=false`, `machines.json`, `proposals.json`, `dream-runs.json`, `auto-review.json`, `flag-acks.json`, `clients.json` with all `token_hash`/secret fields scrubbed to synthetic placeholders, `brought-in/`, `agents/`, `routines/`, `mcp-servers/`, `board/{contexts,previews,state.json}`, `cookies/index.json`, `artifacts/{generation,sites}`), plus a copy of `~/Knowledge` with all git remotes stripped and an empty `Projects/` dir. Strictly excludes `keystore/`, `passkeys.json`, `sessions.json`, `cli-tokens.json`, `gateway-tokens.json`, `cookies/vault/`, `artifacts/grant.key`, `artifacts/blobs/`, and `delegation*.json`. Pairs an isolated `HOME` via real `mxtp pair` + `mxtp run`, and authenticates through `/auth/app/start` → virtual passkey approve → `/auth/app/poll`.
 2. Builds real `mixtape-desktop` and `mixtape-desktop-ui` binaries and verifies zero WebKit / GTK3 dynamic links (`ldd` / `otool -L`).
-3. Drives routes over the isolated `control.sock`, verifies real HTTP `200` `/api/ui/screen` responses from Hub, captures real compositor/window PNGs (`grim -g` on Linux, `screencapture -l` on macOS) in Light & Dark plus signed-out onboarding, and rejects blank/solid-color PNGs via pixel-variance checks.
-4. Verifies close-to-tray + reopen (window close → UI child exits cleanly while daemon stays alive → `control.sock` `open /` respawns UI → captures `reopen-<theme>.png`), records `smaps_rollup` PSS/RSS (Linux) or `vmmap --summary` `phys_footprint` (macOS), and cleans up every spawned PID while preserving `target/verify/<run-id>/evidence/desktop/*.png` and `summary.json`.
-5. **Independent reviewer inspection:** Both the implementer and the reviewer **MUST** independently open and inspect the preserved `target/verify/<run-id>/evidence/desktop/*.png` files via `read_file` before marking a PR Ready or merging.
+3. **Paired side-by-side Web Hub vs Desktop captures:** Captures Playwright Web Hub reference PNGs (`web-<slug>-<theme>.png`) against the **exact same** disposable Hub at `--viewport` (default `1280x760`) plus narrow responsive (`720x760`, `web-home-dark-narrow.png` & `web-skills-dark-narrow.png`), then drives Desktop routes over isolated `control.sock`, verifies real HTTP `200` `/api/ui/screen` responses, captures matching Desktop compositor/window PNGs (`<slug>-<theme>.png`, `home-dark-narrow.png`, `skills-dark-narrow.png`, plus signed-out onboarding), and rejects blank/solid-color PNGs via pixel-variance checks.
+4. Verifies close-to-tray + reopen (window close → UI child exits cleanly while daemon stays alive → `control.sock` `open /` respawns UI → captures `reopen-<theme>.png`), records `smaps_rollup` PSS/RSS (Linux) or `vmmap --summary` `phys_footprint` (macOS), and unconditionally deletes the disposable snapshot and every spawned PID while preserving `target/verify/<run-id>/evidence/desktop/*.png` and sanitized `summary.json`.
+5. **Independent reviewer side-by-side inspection:** Both the implementer and the reviewer **MUST** independently open and compare the preserved paired `web-*.png` vs `*.png` screenshots in `target/verify/<run-id>/evidence/desktop/` via `read_file` at both laptop (`1280×760`) and narrow (`720×760`) viewports before marking a PR Ready or merging.
 
 ## Gotchas
 - Build both `mixtape-desktop` (`CGO_ENABLED=0` on Linux, `CGO_ENABLED=1` on macOS) and `mixtape-desktop-ui` (`CGO_ENABLED=1`, adding `-tags novulkan` on Linux when Vulkan headers are absent).
