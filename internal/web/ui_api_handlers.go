@@ -29,11 +29,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/dream"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	coreroutines "github.com/n0mahd/mixtape/internal/core/routines"
-	"github.com/n0mahd/mixtape/internal/core/scan"
-	"github.com/n0mahd/mixtape/internal/core/secret"
 	coreui "github.com/n0mahd/mixtape/internal/core/ui"
-	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
-	"github.com/n0mahd/mixtape/internal/gateway"
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
@@ -808,12 +804,6 @@ func parseUISkillHome(homeKey string) (catalog.SkillHome, error) {
 }
 
 func (s *Server) uiCreateSkill(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
-	nameRaw := strings.TrimSpace(payloadString(req.Payload, "name"))
-	slug, err := kernel.NewSlug(nameRaw)
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid skill name."})
-		return
-	}
 	homeKey := strings.TrimSpace(payloadString(req.Payload, "home"))
 	if homeKey == "" {
 		homeKey = "private"
@@ -823,36 +813,18 @@ func (s *Server) uiCreateSkill(w http.ResponseWriter, r *http.Request, sessKey s
 		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid skill home."})
 		return
 	}
-	body := payloadString(req.Payload, "body")
-	if strings.TrimSpace(body) == "" {
-		desc := strings.TrimSpace(payloadString(req.Payload, "description"))
-		body = fmt.Sprintf("---\nname: %s\ndescription: %s\n---\n", slug, desc)
-	}
-	if secErr := hubapi.NoSecret("SKILL.md", body); secErr != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
-		return
-	}
-	root, rel, ok := store.LocateSkillFolder(s.state.Sources, home, string(slug))
-	if !ok {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Skill home repository is not configured."})
-		return
-	}
-	fileRel := filepath.ToSlash(filepath.Join(rel, "SKILL.md"))
-	repoKind := repoKindForSkillHome(home)
-	_, err = hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-		Kind:    repoKind,
-		Root:    root,
-		Paths:   []string{fileRel},
-		Message: "Add skill " + string(slug),
-	}}, func() error {
-		return store.WriteFile(root, fileRel, []byte(body))
+	res, createErr := hubapi.CreateSkill(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), hubapi.CreateSkillRequest{
+		Home:        home,
+		Name:        payloadString(req.Payload, "name"),
+		Description: payloadString(req.Payload, "description"),
+		Body:        payloadString(req.Payload, "body"),
 	})
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+	if createErr != nil {
+		s.writeUIChangeError(w, createErr)
 		return
 	}
 	hubapi.NudgeSync(s.state)
-	s.uiOK(w, sessKey, "Skill created.", "/skills/"+home.Key()+"/"+string(slug), nil)
+	s.uiOK(w, sessKey, "Skill created.", "/skills/"+home.Key()+"/"+res.Slug.String(), nil)
 }
 
 func (s *Server) uiSaveSkill(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
@@ -867,41 +839,26 @@ func (s *Server) uiSaveSkill(w http.ResponseWriter, r *http.Request, sessKey str
 			nameRaw = parts[1]
 		}
 	}
-	slug, err := kernel.NewSlug(nameRaw)
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid skill name."})
-		return
-	}
 	home, err := parseUISkillHome(homeKey)
 	if err != nil {
 		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid skill home."})
 		return
 	}
-	body := payloadString(req.Payload, "body")
-	if secErr := hubapi.NoSecret("SKILL.md", body); secErr != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
-		return
-	}
-	root, rel, ok := store.LocateSkillFolder(s.state.Sources, home, string(slug))
-	if !ok {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Skill not found."})
-		return
-	}
-	fileRel := filepath.ToSlash(filepath.Join(rel, "SKILL.md"))
-	_, err = hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-		Kind:    repoKindForSkillHome(home),
-		Root:    root,
-		Paths:   []string{fileRel},
-		Message: "Update skill " + string(slug),
-	}}, func() error {
-		return store.WriteFile(root, fileRel, []byte(body))
+	res, saveErr := hubapi.SaveSkill(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), hubapi.SaveSkillRequest{
+		Home:     home,
+		Name:     nameRaw,
+		Text:     payloadString(req.Payload, "body"),
+		BaseHash: strings.TrimSpace(payloadString(req.Payload, "base")),
+		Message:  "Update skill " + strings.TrimSpace(nameRaw),
 	})
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+	if saveErr != nil {
+		s.writeUIChangeError(w, saveErr)
 		return
 	}
-	hubapi.NudgeSync(s.state)
-	s.uiOK(w, sessKey, "Skill saved.", "/skills/"+home.Key()+"/"+string(slug), nil)
+	if !res.Unchanged {
+		hubapi.NudgeSync(s.state)
+	}
+	s.uiOK(w, sessKey, "Skill saved.", "/skills/"+home.Key()+"/"+res.Slug.String(), nil)
 }
 
 func (s *Server) uiDeleteSkill(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
@@ -926,21 +883,11 @@ func (s *Server) uiDeleteSkill(w http.ResponseWriter, r *http.Request, sessKey s
 		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid skill home."})
 		return
 	}
-	root, rel, ok := store.LocateSkillFolder(s.state.Sources, home, string(slug))
-	if !ok {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Skill not found."})
-		return
-	}
-	_, err = hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-		Kind:    repoKindForSkillHome(home),
-		Root:    root,
-		Paths:   []string{rel},
-		Message: "Delete skill " + string(slug),
-	}}, func() error {
-		return store.RemoveTree(root, rel)
-	})
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+	if _, delErr := hubapi.DeleteSkills(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), []hubapi.SkillTarget{{
+		Home: home,
+		Name: slug,
+	}}); delErr != nil {
+		s.writeUIChangeError(w, delErr)
 		return
 	}
 	hubapi.NudgeSync(s.state)
@@ -961,80 +908,18 @@ func repoKindForSkillHome(home catalog.SkillHome) catalog.RepoKind {
 }
 
 func (s *Server) uiCreateInstruction(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
-	scopeKey := strings.TrimSpace(payloadString(req.Payload, "scope"))
-	fileName := strings.TrimSpace(payloadString(req.Payload, "file"))
-	if fileName == "" {
-		fileName = "AGENTS.md"
-	}
-	if strings.ContainsAny(fileName, "/\\") || fileName == ".." {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid instruction file."})
-		return
-	}
-	body := payloadString(req.Payload, "body")
-	prepared, err := catalog.PrepareEdit(body, false)
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid instruction content."})
-		return
-	}
-	if secErr := hubapi.NoSecret(fileName, prepared); secErr != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
-		return
-	}
-	var (
-		repoKind catalog.RepoKind
-		root     string
-	)
-	if scopeKey == "" || strings.EqualFold(scopeKey, "global") {
-		if fileName != "AGENTS.md" {
-			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Global instructions only support AGENTS.md."})
-			return
-		}
-		scopeKey = "global"
-		repoKind = catalog.RepoKnowledge{}
-		root = s.state.Sources.Knowledge
-	} else {
-		sl, slErr := kernel.NewSlug(scopeKey)
-		if slErr != nil {
-			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid scope."})
-			return
-		}
-		if fileName != "AGENTS.md" && fileName != "CLAUDE.md" {
-			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Project instruction file must be AGENTS.md or CLAUDE.md."})
-			return
-		}
-		found := false
-		for _, p := range s.state.Sources.Projects {
-			if p.Name == sl {
-				root = p.Root
-				found = true
-				break
-			}
-		}
-		if !found || root == "" {
-			s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Project not found."})
-			return
-		}
-		scopeKey = string(sl)
-		repoKind = catalog.RepoProject{Slug: sl}
-	}
-	if root == "" {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Instruction repository is not configured."})
-		return
-	}
-	_, err = hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-		Kind:    repoKind,
-		Root:    root,
-		Paths:   []string{fileName},
-		Message: "Add " + fileName,
-	}}, func() error {
-		return store.WriteFile(root, fileName, []byte(prepared))
+	res, err := hubapi.CreateInstruction(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), hubapi.CreateInstructionRequest{
+		Scope:       payloadString(req.Payload, "scope"),
+		File:        payloadString(req.Payload, "file"),
+		Body:        payloadString(req.Payload, "body"),
+		PrepareBody: true,
 	})
 	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		s.writeUIChangeError(w, err)
 		return
 	}
 	hubapi.NudgeSync(s.state)
-	s.uiOK(w, sessKey, "Instruction created.", "/instructions/"+scopeKey+"/"+fileName, nil)
+	s.uiOK(w, sessKey, "Instruction created.", res.Redirect, nil)
 }
 
 func (s *Server) uiSaveInstruction(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
@@ -1049,153 +934,35 @@ func (s *Server) uiSaveInstruction(w http.ResponseWriter, r *http.Request, sessK
 			fileName = parts[1]
 		}
 	}
-	if fileName == "" || strings.ContainsAny(fileName, "/\\") || fileName == ".." {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid instruction file."})
-		return
-	}
-	body := payloadString(req.Payload, "body")
-	if err := hubapi.NoSecret(fileName, body); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
-		return
-	}
-	var sc kernel.Scope
-	if scopeKey == "" || scopeKey == "global" {
-		scopeKey = "global"
-		sc = kernel.GlobalScope()
-	} else {
-		sl, err := kernel.NewSlug(scopeKey)
-		if err != nil {
-			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid scope."})
-			return
-		}
-		scopeKey = string(sl)
-		sc = kernel.ProjectScope(sl)
-	}
-	loc, ok := store.LocateEdit(s.state.Sources, catalog.EditInstructions{Scope: sc, File: fileName})
-	if !ok {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Instruction file not found."})
-		return
-	}
-	_, err := hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-		Kind:    loc.Kind,
-		Root:    loc.Root,
-		Paths:   []string{loc.Rel},
-		Message: "Update " + fileName,
-	}}, func() error {
-		return store.WriteFile(loc.Root, loc.Rel, []byte(body))
+	res, err := hubapi.SaveInstruction(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), hubapi.SaveInstructionRequest{
+		Scope:    scopeKey,
+		File:     fileName,
+		Text:     payloadString(req.Payload, "body"),
+		BaseHash: strings.TrimSpace(payloadString(req.Payload, "base")),
+		Message:  "Update " + fileName,
 	})
 	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		s.writeUIChangeError(w, err)
 		return
 	}
-	hubapi.NudgeSync(s.state)
-	s.uiOK(w, sessKey, "Instructions saved.", "/instructions/"+scopeKey+"/"+fileName, nil)
+	if !res.Unchanged {
+		hubapi.NudgeSync(s.state)
+	}
+	s.uiOK(w, sessKey, "Instructions saved.", res.Redirect, nil)
 }
 
 func (s *Server) uiCreateMemory(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
-	nameRaw := strings.TrimSpace(payloadString(req.Payload, "name"))
-	nameRaw = strings.TrimSuffix(nameRaw, ".md")
-	slug, err := kernel.NewSlug(nameRaw)
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid memory note name."})
-		return
-	}
-	body := payloadString(req.Payload, "body")
-	prepared, err := catalog.PrepareEdit(body, true)
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid memory note content."})
-		return
-	}
-	rel := "memory/" + string(slug) + ".md"
-	if secErr := hubapi.NoSecret(rel, prepared); secErr != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
-		return
-	}
-	if s.state.Sources.Knowledge == "" {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Knowledge repository is not configured."})
-		return
-	}
-	_, err = hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
-		Paths:   []string{rel},
-		Message: "Add memory " + string(slug),
-	}}, func() error {
-		return store.WriteFile(s.state.Sources.Knowledge, rel, []byte(prepared))
+	res, err := hubapi.CreateMemory(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), hubapi.CreateMemoryRequest{
+		Name:  payloadString(req.Payload, "name"),
+		Scope: payloadString(req.Payload, "scope"),
+		Body:  payloadString(req.Payload, "body"),
 	})
 	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		s.writeUIChangeError(w, err)
 		return
 	}
 	hubapi.NudgeSync(s.state)
-	s.uiOK(w, sessKey, "Memory note created.", "/memory/"+string(slug), nil)
-}
-
-func (s *Server) resolveStoreMemoryRelPath(name, scopeParam string) (string, string, bool) {
-	if strings.Contains(name, "..") || strings.Contains(name, "/") || strings.Contains(name, "\\") || name == "" {
-		return "", "", false
-	}
-	scopeParam = strings.TrimSpace(scopeParam)
-	if strings.HasPrefix(scopeParam, "agent:") {
-		return "", "", false
-	}
-	wantProject := ""
-	if scopeParam != "" && scopeParam != "global" {
-		sl, err := kernel.NewSlug(scopeParam)
-		if err != nil {
-			return "", "", false
-		}
-		wantProject = sl.String()
-	}
-	if cat, err := s.state.Catalog(); err == nil && cat != nil {
-		var unscopedFallbackRel, unscopedFallbackFull string
-		for _, n := range cat.Memory {
-			if n.Name != name || n.File == "" || !n.InStore() {
-				continue
-			}
-			rel := filepath.ToSlash(filepath.Clean(n.File))
-			if !strings.HasPrefix(rel, "memory/") || strings.HasPrefix(rel, "..") {
-				continue
-			}
-			full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel))
-			if wantProject != "" {
-				if !n.Scope.IsGlobal() && n.Scope.Project.String() == wantProject {
-					return rel, full, true
-				}
-				continue
-			}
-			if scopeParam == "global" {
-				if n.Scope.IsGlobal() {
-					return rel, full, true
-				}
-				continue
-			}
-			if n.Scope.IsGlobal() {
-				return rel, full, true
-			}
-			if unscopedFallbackRel == "" {
-				unscopedFallbackRel = rel
-				unscopedFallbackFull = full
-			}
-		}
-		if unscopedFallbackRel != "" {
-			return unscopedFallbackRel, unscopedFallbackFull, true
-		}
-	}
-	if wantProject != "" {
-		rel := "memory/projects/" + wantProject + "/" + name + ".md"
-		full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel))
-		if _, err := os.Lstat(full); err == nil { // #nosec G703 -- name & project slug validated under Knowledge/memory
-			return rel, full, true
-		}
-		return "", "", false
-	}
-	rel := "memory/" + name + ".md"
-	full := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(rel))
-	if _, err := os.Lstat(full); err == nil { // #nosec G703 -- name validated under Knowledge/memory
-		return rel, full, true
-	}
-	return "", "", false
+	s.uiOK(w, sessKey, "Memory note created.", "/memory/"+res.Name, nil)
 }
 
 func (s *Server) uiSaveMemory(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
@@ -1204,37 +971,20 @@ func (s *Server) uiSaveMemory(w http.ResponseWriter, r *http.Request, sessKey st
 		name = strings.TrimSpace(req.Target)
 	}
 	scopeParam := strings.TrimSpace(payloadString(req.Payload, "scope"))
-	if strings.HasPrefix(name, "agent:") || strings.HasPrefix(scopeParam, "agent:") {
-		s.writeUINoStoreJSON(w, http.StatusForbidden, map[string]string{"error": "Agent workspace memory notes are read-only."})
-		return
-	}
-	if name == "" || strings.Contains(name, "..") || strings.Contains(name, "/") || strings.Contains(name, "\\") {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid memory note name."})
-		return
-	}
-	body := payloadString(req.Payload, "body")
-	if err := hubapi.NoSecret(name+".md", body); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
-		return
-	}
-	rel, _, ok := s.resolveStoreMemoryRelPath(name, scopeParam)
-	if !ok {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Memory note not found."})
-		return
-	}
-	_, err := hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
-		Paths:   []string{rel},
-		Message: "Update memory " + name,
-	}}, func() error {
-		return store.WriteFile(s.state.Sources.Knowledge, rel, []byte(body))
+	res, err := hubapi.SaveMemory(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), hubapi.SaveMemoryRequest{
+		Name:     name,
+		Scope:    scopeParam,
+		Text:     payloadString(req.Payload, "body"),
+		BaseHash: strings.TrimSpace(payloadString(req.Payload, "base")),
+		Message:  "Update memory " + name,
 	})
 	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		s.writeUIChangeError(w, err)
 		return
 	}
-	hubapi.NudgeSync(s.state)
+	if !res.Unchanged {
+		hubapi.NudgeSync(s.state)
+	}
 	redirect := "/memory/" + url.PathEscape(name)
 	if scopeParam != "" && scopeParam != "global" {
 		redirect += "?scope=" + url.QueryEscape(scopeParam)
@@ -1248,25 +998,11 @@ func (s *Server) uiDeleteMemory(w http.ResponseWriter, r *http.Request, sessKey 
 		name = strings.TrimSpace(req.Target)
 	}
 	scopeParam := strings.TrimSpace(payloadString(req.Payload, "scope"))
-	if strings.HasPrefix(name, "agent:") || strings.HasPrefix(scopeParam, "agent:") {
-		s.writeUINoStoreJSON(w, http.StatusForbidden, map[string]string{"error": "Agent workspace memory notes are read-only."})
-		return
-	}
-	rel, _, ok := s.resolveStoreMemoryRelPath(name, scopeParam)
-	if !ok {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Memory note not found."})
-		return
-	}
-	_, err := hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
-		Paths:   []string{rel},
-		Message: "Delete memory " + name,
-	}}, func() error {
-		return store.RemoveFile(s.state.Sources.Knowledge, rel)
-	})
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+	if _, err := hubapi.DeleteMemory(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), hubapi.DeleteMemoryRequest{
+		Name:  name,
+		Scope: scopeParam,
+	}); err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
 	hubapi.NudgeSync(s.state)
@@ -1283,78 +1019,21 @@ func (s *Server) uiDuplicateMemory(w http.ResponseWriter, r *http.Request, sessK
 		name = strings.TrimSpace(req.Target)
 	}
 	scopeParam := strings.TrimSpace(payloadString(req.Payload, "scope"))
-	if strings.HasPrefix(name, "agent:") || strings.HasPrefix(scopeParam, "agent:") {
-		s.writeUINoStoreJSON(w, http.StatusForbidden, map[string]string{"error": "Agent workspace memory notes are read-only."})
-		return
-	}
-	rel, src, ok := s.resolveStoreMemoryRelPath(name, scopeParam)
-	if !ok {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Memory note not found."})
-		return
-	}
-	raw, err := safefs.ReadBoundedRegular(src, 1024*1024)
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Memory note not found."})
-		return
-	}
-	dstName := strings.TrimSpace(payloadString(req.Payload, "new_name"))
-	if dstName == "" {
-		dstName = name + "-copy"
-	}
-	dstSlug, sErr := kernel.NewSlug(dstName)
-	if sErr != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Memory note name must be a lowercase slug."})
-		return
-	}
-	dstName = dstSlug.String()
-	dstDir := filepath.ToSlash(filepath.Dir(filepath.FromSlash(rel)))
-	dstRel := filepath.ToSlash(filepath.Clean(dstDir + "/" + dstName + ".md"))
-	if !strings.HasPrefix(dstRel, "memory/") {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid memory note path."})
-		return
-	}
-	dstFull := filepath.Join(s.state.Sources.Knowledge, filepath.FromSlash(dstRel))
-	if _, statErr := os.Lstat(dstFull); statErr == nil { // #nosec G703 -- dstName validated as slug under Knowledge/memory
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": "A memory note with that name already exists."})
-		return
-	}
-	body := string(raw)
-	if strings.HasPrefix(body, "---\n") {
-		if endIdx := strings.Index(body[4:], "\n---"); endIdx >= 0 {
-			fm := body[4 : 4+endIdx]
-			rest := body[4+endIdx:]
-			lines := strings.Split(fm, "\n")
-			for i, l := range lines {
-				if strings.HasPrefix(strings.TrimSpace(l), "name:") {
-					lines[i] = "name: " + dstName
-					break
-				}
-			}
-			body = "---\n" + strings.Join(lines, "\n") + rest
-		}
-	}
-	if secErr := hubapi.NoSecret(dstRel, body); secErr != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
-		return
-	}
-	_, err = hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
-		Paths:   []string{dstRel},
-		Message: fmt.Sprintf("Duplicate memory %s as %s", name, dstName),
-	}}, func() error {
-		return store.WriteFile(s.state.Sources.Knowledge, dstRel, []byte(body))
+	res, err := hubapi.DuplicateMemory(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), hubapi.DuplicateMemoryRequest{
+		Name:    name,
+		Scope:   scopeParam,
+		NewName: payloadString(req.Payload, "new_name"),
 	})
 	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		s.writeUIChangeError(w, err)
 		return
 	}
 	hubapi.NudgeSync(s.state)
-	redirect := "/memory/" + url.PathEscape(dstName)
+	redirect := "/memory/" + url.PathEscape(res.Name)
 	if scopeParam != "" && scopeParam != "global" {
 		redirect += "?scope=" + url.QueryEscape(scopeParam)
 	}
-	s.uiOK(w, sessKey, "Memory note duplicated.", redirect, map[string]any{"name": dstName})
+	s.uiOK(w, sessKey, "Memory note duplicated.", redirect, map[string]any{"name": res.Name})
 }
 
 func (s *Server) uiSaveHook(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
@@ -1379,10 +1058,18 @@ func (s *Server) uiSaveHook(w http.ResponseWriter, r *http.Request, sessKey stri
 		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid hook name."})
 		return
 	}
-	repoKind, repoRoot, hooksDir, scopeErrMsg := s.resolveHookRepoScope(scope)
-	if scopeErrMsg != "" {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": scopeErrMsg})
+	_, repoRoot, hooksDir, scopeErr := hubapi.ResolveHookRepoScope(s.state, scope)
+	if scopeErr != nil {
+		s.writeUIChangeError(w, scopeErr)
 		return
+	}
+
+	isNewFlag, hasIsNew := payloadBool(req.Payload, "is_new")
+	if !hasIsNew {
+		if c, okC := payloadBool(req.Payload, "create"); okC {
+			isNewFlag = c
+			hasIsNew = true
+		}
 	}
 
 	// Preserve existing hook manifest fields when editing if not explicitly overridden.
@@ -1390,9 +1077,13 @@ func (s *Server) uiSaveHook(w http.ResponseWriter, r *http.Request, sessKey stri
 	if loaded, rErr := store.ReadHookIn(repoRoot, hooksDir, slug); rErr == nil {
 		existing = &loaded
 	}
+	isNew := existing == nil
+	if hasIsNew {
+		isNew = isNewFlag
+	}
 
 	var fields store.HookFields
-	if existing != nil {
+	if existing != nil && !isNew {
 		fields = store.HookFieldsOf(existing.Manifest)
 	} else {
 		fields = store.HookFields{
@@ -1439,22 +1130,26 @@ func (s *Server) uiSaveHook(w http.ResponseWriter, r *http.Request, sessKey stri
 			fields.Events = customEvs
 		}
 		fields.Replaces = nil
-	} else {
-		if payloadHas(req.Payload, "event") {
-			evRaw := strings.TrimSpace(payloadString(req.Payload, "event"))
-			if evRaw == "" {
-				evRaw = catalog.HookPreToolUse.ID()
-			}
-			ev, evErr := catalog.ParseHookEvent(evRaw)
-			if evErr != nil {
-				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": evErr.Error()})
-				return
-			}
-			fields.Event = ev
+	} else if payloadHas(req.Payload, "event") {
+		evRaw := strings.TrimSpace(payloadString(req.Payload, "event"))
+		if evRaw == "" {
+			evRaw = catalog.HookPreToolUse.ID()
 		}
+		ev, evErr := catalog.ParseHookEvent(evRaw)
+		if evErr != nil {
+			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": evErr.Error()})
+			return
+		}
+		fields.Event = ev
+	}
+	rawMatcher := ""
+	if fields.Matcher != nil {
+		rawMatcher = *fields.Matcher
 	}
 	if payloadHas(req.Payload, "matcher") {
-		if m := strings.TrimSpace(payloadString(req.Payload, "matcher")); m != "" {
+		rawMatcher = strings.TrimSpace(payloadString(req.Payload, "matcher"))
+		if rawMatcher != "" {
+			m := rawMatcher
 			fields.Matcher = &m
 		} else {
 			fields.Matcher = nil
@@ -1491,7 +1186,7 @@ func (s *Server) uiSaveHook(w http.ResponseWriter, r *http.Request, sessKey stri
 		}
 		fields.Harnesses = chosen
 	}
-	if payloadHas(req.Payload, "run") && existing == nil {
+	if payloadHas(req.Payload, "run") && isNew {
 		runFile := strings.TrimSpace(payloadString(req.Payload, "run"))
 		if runFile != "" {
 			if runErr := store.CheckHookRun(runFile); runErr != nil {
@@ -1510,9 +1205,9 @@ func (s *Server) uiSaveHook(w http.ResponseWriter, r *http.Request, sessKey stri
 
 	folder := store.HookFolderRelIn(hooksDir, slug)
 	script := payloadString(req.Payload, "script")
-	if !payloadHas(req.Payload, "script") && existing != nil {
+	if !payloadHas(req.Payload, "script") && existing != nil && !isNew {
 		scriptFull := filepath.Join(repoRoot, filepath.FromSlash(folder), fields.Run)
-		if rawScript, sErr := safefs.ReadBoundedRegular(scriptFull, store.MaxHookBytes); sErr == nil {
+		if rawScript, sErr := safefs.ReadBoundedRegularUnder(repoRoot, scriptFull, store.MaxHookBytes); sErr == nil {
 			script = string(rawScript)
 		}
 	}
@@ -1520,53 +1215,23 @@ func (s *Server) uiSaveHook(w http.ResponseWriter, r *http.Request, sessKey stri
 	if strings.TrimSpace(script) == "" {
 		script = "#!/bin/sh\n"
 	}
-	if chkErr := store.CheckHookScript(script); chkErr != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": chkErr.Error()})
-		return
-	}
-	manifestText, err := store.HookManifestText(fields)
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	if secErr := hubapi.NoSecret("hook.toml", manifestText); secErr != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
-		return
-	}
-	if secErr := hubapi.NoSecret(fields.Run, script); secErr != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
-		return
-	}
-	if secErr := hubapi.NoSecret("description", fields.Description); secErr != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
-		return
-	}
-	if fields.Matcher != nil {
-		if secErr := hubapi.NoSecret("matcher", *fields.Matcher); secErr != nil {
-			s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
-			return
-		}
-	}
 
-	manifestRel := folder + "/hook.toml"
-	scriptRel := folder + "/" + fields.Run
-	_, err = hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-		Kind:    repoKind,
-		Root:    repoRoot,
-		Paths:   []string{manifestRel, scriptRel},
-		Message: "Save hook " + string(slug),
-	}}, func() error {
-		if wErr := store.WriteFile(repoRoot, manifestRel, []byte(manifestText)); wErr != nil {
-			return wErr
-		}
-		return store.WriteFileMode(repoRoot, scriptRel, []byte(script), true)
+	res, saveErr := hubapi.SaveHook(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), hubapi.SaveHookRequest{
+		Scope:      scope,
+		Name:       slug.String(),
+		IsNew:      isNew,
+		BaseHash:   strings.TrimSpace(payloadString(req.Payload, "base")),
+		Fields:     fields,
+		Script:     script,
+		RawMatcher: rawMatcher,
+		Message:    "Save hook " + slug.String(),
 	})
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+	if saveErr != nil {
+		s.writeUIChangeError(w, saveErr)
 		return
 	}
 	hubapi.NudgeSync(s.state)
-	s.uiOK(w, sessKey, "Hook saved.", "/hooks/"+url.PathEscape(scope)+"/"+string(slug), nil)
+	s.uiOK(w, sessKey, "Hook saved.", "/hooks/"+url.PathEscape(scope)+"/"+res.Slug.String(), nil)
 }
 
 func (s *Server) uiToggleHook(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
@@ -1584,50 +1249,23 @@ func (s *Server) uiToggleHook(w http.ResponseWriter, r *http.Request, sessKey st
 	if scope == "" {
 		scope = "global"
 	}
-	slug, err := kernel.NewSlug(nameRaw)
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid hook name."})
-		return
-	}
-	repoKind, repoRoot, hooksDir, scopeErrMsg := s.resolveHookRepoScope(scope)
-	if scopeErrMsg != "" {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": scopeErrMsg})
-		return
-	}
-	loaded, err := store.ReadHookIn(repoRoot, hooksDir, slug)
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Hook not found."})
-		return
-	}
-	fields := store.HookFieldsOf(loaded.Manifest)
+	var enabledPtr *bool
 	if b, has := payloadBool(req.Payload, "enabled"); has {
-		fields.Enabled = b
-	} else {
-		fields.Enabled = !fields.Enabled
+		enabledPtr = &b
 	}
-	manifestText, err := store.HookManifestText(fields)
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-		return
-	}
-	if secErr := hubapi.NoSecret("hook.toml", manifestText); secErr != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
-		return
-	}
-	manifestRel := store.HookFolderRelIn(hooksDir, slug) + "/hook.toml"
-	_, err = hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-		Kind:    repoKind,
-		Root:    repoRoot,
-		Paths:   []string{manifestRel},
-		Message: "Toggle hook " + string(slug),
-	}}, func() error {
-		return store.WriteFile(repoRoot, manifestRel, []byte(manifestText))
+	res, err := hubapi.ToggleHook(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), hubapi.ToggleHookRequest{
+		Scope:    scope,
+		Name:     nameRaw,
+		Enabled:  enabledPtr,
+		BaseHash: strings.TrimSpace(payloadString(req.Payload, "base")),
 	})
 	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		s.writeUIChangeError(w, err)
 		return
 	}
-	hubapi.NudgeSync(s.state)
+	if !res.Unchanged {
+		hubapi.NudgeSync(s.state)
+	}
 	s.uiOK(w, sessKey, "Hook updated.", "/hooks", nil)
 }
 
@@ -1643,147 +1281,18 @@ func (s *Server) uiDeleteHook(w http.ResponseWriter, r *http.Request, sessKey st
 			nameRaw = strings.TrimSpace(parts[1])
 		}
 	}
-	if scope != "" && scope != "global" {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Only global hooks can be deleted here."})
-		return
+	if scope == "" {
+		scope = "global"
 	}
-	slug, err := kernel.NewSlug(nameRaw)
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid hook name."})
-		return
-	}
-	folderRel := store.HookFolderRel(slug)
-	_, err = hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
-		Paths:   []string{folderRel},
-		Message: "Delete hook " + string(slug),
-	}}, func() error {
-		return store.RemoveTree(s.state.Sources.Knowledge, folderRel)
-	})
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+	if _, err := hubapi.DeleteHook(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), hubapi.DeleteHookRequest{
+		Scope: scope,
+		Name:  nameRaw,
+	}); err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
 	hubapi.NudgeSync(s.state)
 	s.uiOK(w, sessKey, "Hook deleted.", "/hooks", nil)
-}
-
-func serverInputFromExisting(parsed store.MCPList, name string) (store.ServerInput, bool) {
-	for _, srv := range parsed.Servers {
-		if srv.Name.String() != name {
-			continue
-		}
-		desc := ""
-		if srv.Description != nil {
-			desc = *srv.Description
-		}
-		envCopy := make(map[string]string, len(srv.Env))
-		for k, v := range srv.Env {
-			envCopy[k] = v
-		}
-		machines := make([]string, 0, len(srv.Machines))
-		for m := range srv.Machines {
-			machines = append(machines, m)
-		}
-		slices.Sort(machines)
-		return store.ServerInput{
-			Name:        name,
-			Kind:        catalog.MCPKindLocal,
-			Command:     srv.Command,
-			Args:        slices.Clone(srv.Args),
-			Env:         envCopy,
-			Requires:    slices.Clone(srv.Requires),
-			Machines:    machines,
-			Harnesses:   srv.Harnesses,
-			Description: desc,
-		}, true
-	}
-	for _, gs := range parsed.Gateway {
-		if gs.Name.String() != name {
-			continue
-		}
-		desc := ""
-		if gs.Description != nil {
-			desc = *gs.Description
-		}
-		tools := make([]string, 0, len(gs.Tools))
-		for t := range gs.Tools {
-			tools = append(tools, t)
-		}
-		slices.Sort(tools)
-		approveTools := make([]string, 0, len(gs.ApproveTools))
-		for t := range gs.ApproveTools {
-			approveTools = append(approveTools, t)
-		}
-		slices.Sort(approveTools)
-		machines := make([]string, 0, len(gs.Machines))
-		for m := range gs.Machines {
-			machines = append(machines, m)
-		}
-		slices.Sort(machines)
-		in := store.ServerInput{
-			Name:               name,
-			Tools:              tools,
-			ApproveTools:       approveTools,
-			ApproveDestructive: gs.ApproveDestructive,
-			Machines:           machines,
-			Harnesses:          gs.Harnesses,
-			Description:        desc,
-		}
-		switch k := gs.Kind.(type) {
-		case catalog.GatewayHub:
-			in.Kind = catalog.MCPKindHub
-			in.Command = k.Command
-			in.Args = slices.Clone(k.Args)
-			netCopy := k.Network
-			in.Network = &netCopy
-			envCopy := make(map[string]string, len(k.Env))
-			for ek, ev := range k.Env {
-				switch v := ev.(type) {
-				case catalog.EnvPlain:
-					envCopy[ek] = v.Value
-				case catalog.EnvSecret:
-					envCopy[ek] = fmt.Sprintf("{secret:%s}", v.KeyName)
-				}
-			}
-			in.Env = envCopy
-		case catalog.GatewayRemote:
-			in.Kind = catalog.MCPKindRemote
-			in.URL = k.URL
-			if k.OAuth != nil {
-				auth := store.RemoteAuth{
-					OAuth:       true,
-					Key:         k.OAuth.TokenKey,
-					OAuthScopes: slices.Clone(k.OAuth.Scopes),
-				}
-				if k.OAuth.ClientID != nil {
-					auth.OAuthClientID = *k.OAuth.ClientID
-				}
-				if k.OAuth.ClientSecretKey != nil {
-					auth.OAuthClientSecret = *k.OAuth.ClientSecretKey
-				}
-				if k.OAuth.AuthorizeURL != nil {
-					auth.OAuthAuthorizeURL = *k.OAuth.AuthorizeURL
-				}
-				if k.OAuth.TokenURL != nil {
-					auth.OAuthTokenURL = *k.OAuth.TokenURL
-				}
-				in.Auth = auth
-			} else if k.Key != nil {
-				headerName := ""
-				if named, okN := k.Header.(catalog.KeyHeaderNamed); okN {
-					headerName = named.Name
-				}
-				in.Auth = store.RemoteAuth{
-					Key:    *k.Key,
-					Header: headerName,
-				}
-			}
-		}
-		return in, true
-	}
-	return store.ServerInput{}, false
 }
 
 func parseUIArgs(m map[string]json.RawMessage) []string {
@@ -1811,17 +1320,8 @@ func parseUIArgs(m map[string]json.RawMessage) []string {
 	return strings.Fields(rawStr)
 }
 
-func mcpPayloadHasSecret(m map[string]json.RawMessage, target string) bool {
-	hasSecretText := func(v string) bool {
-		v = strings.TrimSpace(v)
-		if v == "" {
-			return false
-		}
-		return secret.LooksLikeSecret(v) || hubapi.NoSecret(catalog.MCPFile, v) != nil
-	}
-	if hasSecretText(target) {
-		return true
-	}
+func (s *Server) uiSaveMCP(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
+	rawExtras := []string{req.Target}
 	for _, field := range []string{
 		"name",
 		"old",
@@ -1838,94 +1338,30 @@ func mcpPayloadHasSecret(m map[string]json.RawMessage, target string) bool {
 		"oauth_token_url",
 		"machines_extra",
 	} {
-		if hasSecretText(payloadString(m, field)) {
-			return true
-		}
+		rawExtras = append(rawExtras, payloadString(req.Payload, field))
 	}
 	for _, field := range []string{"machines", "machine"} {
-		for _, item := range payloadStringSlice(m, field) {
-			if hasSecretText(item) {
-				return true
-			}
-		}
+		rawExtras = append(rawExtras, payloadStringSlice(req.Payload, field)...)
 	}
-	for _, part := range strings.FieldsFunc(payloadString(m, "machines_extra"), func(r rune) bool {
+	rawExtras = append(rawExtras, strings.FieldsFunc(payloadString(req.Payload, "machines_extra"), func(r rune) bool {
 		return r == ',' || r == '\n' || r == '\r'
-	}) {
-		if hasSecretText(part) {
-			return true
-		}
-	}
-	cmd := strings.TrimSpace(payloadString(m, "command"))
-	args := parseUIArgs(m)
-	if hasSecretText(cmd) {
-		return true
-	}
-	checkCmd := cmd
-	if checkCmd == "" {
-		checkCmd = "mcp"
-	}
-	if secret.InCommand(checkCmd, args) {
-		return true
-	}
-	for _, a := range args {
-		if hasSecretText(a) {
-			return true
-		}
-	}
-	for _, line := range strings.Split(payloadString(m, "env"), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		if k, v, ok := strings.Cut(line, "="); ok {
-			k = strings.TrimSpace(k)
-			if secret.KeyLikeName(k) || secret.LooksLikeSecret(k) {
-				return true
-			}
-			if ref, isRef := catalog.SecretRef(v); isRef {
-				if secret.LooksLikeSecret(ref) {
-					return true
-				}
-				continue
-			}
-			if secret.InEnv(k, v) || hasSecretText(v) {
-				return true
-			}
-		} else if hasSecretText(line) {
-			return true
-		}
-	}
+	})...)
 	for _, field := range []string{"requires", "tools", "approve_tools"} {
-		for _, item := range parseLineList(payloadString(m, field)) {
-			if hasSecretText(item) {
-				return true
-			}
-		}
-		for _, item := range payloadStringSlice(m, field) {
-			if hasSecretText(item) {
-				return true
-			}
-		}
+		rawExtras = append(rawExtras, parseLineList(payloadString(req.Payload, field))...)
+		rawExtras = append(rawExtras, payloadStringSlice(req.Payload, field)...)
 	}
-	for _, scope := range parseOAuthScopes(payloadString(m, "oauth_scopes")) {
-		if hasSecretText(scope) {
-			return true
-		}
-	}
-	for _, scope := range payloadStringSlice(m, "oauth_scopes") {
-		if hasSecretText(scope) {
-			return true
-		}
-	}
-	return false
-}
+	rawExtras = append(rawExtras, parseOAuthScopes(payloadString(req.Payload, "oauth_scopes"))...)
+	rawExtras = append(rawExtras, payloadStringSlice(req.Payload, "oauth_scopes")...)
 
-func (s *Server) uiSaveMCP(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
-	if mcpPayloadHasSecret(req.Payload, req.Target) {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": mcpSecretRefusalMsg})
+	rawEnv := payloadString(req.Payload, "env")
+	if secErr := hubapi.ValidateNoMCPSecret(store.ServerInput{
+		Command: strings.TrimSpace(payloadString(req.Payload, "command")),
+		Args:    parseUIArgs(req.Payload),
+	}, rawEnv, rawExtras...); secErr != nil {
+		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": hubapi.MCPSecretRefusalMsg})
 		return
 	}
+
 	nameRaw := strings.TrimSpace(payloadString(req.Payload, "name"))
 	if nameRaw == "" {
 		nameRaw = strings.TrimSpace(req.Target)
@@ -1940,277 +1376,236 @@ func (s *Server) uiSaveMCP(w http.ResponseWriter, r *http.Request, sessKey strin
 		return
 	}
 
-	current, readErr := store.ReadMCPFile(s.state.Sources.Knowledge)
-	if readErr != nil {
-		current = ""
-	}
-	parsedCurrent := store.ParseMCP(current)
-	var in store.ServerInput
-	var existed bool
-	if oldName == "" {
-		if mcpServerExistsInText(current, slug.String()) {
-			s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("server named %s is already in Mixtape", slug.String())})
-			return
-		}
-		in.Kind = catalog.MCPKindLocal
-	} else {
-		in, existed = serverInputFromExisting(parsedCurrent, oldName)
-		if !existed {
-			in.Kind = catalog.MCPKindLocal
-		}
-	}
-	in.Name = slug.String()
-
-	if payloadHas(req.Payload, "kind") {
-		if kRaw := strings.TrimSpace(payloadString(req.Payload, "kind")); kRaw != "" {
-			in.Kind = catalog.MCPKind(kRaw)
-		}
-	}
-	if payloadHas(req.Payload, "description") {
-		in.Description = strings.TrimSpace(payloadString(req.Payload, "description"))
-	}
-	if payloadHas(req.Payload, "command") {
-		in.Command = strings.TrimSpace(payloadString(req.Payload, "command"))
-	}
-	if payloadHas(req.Payload, "args") {
-		in.Args = parseUIArgs(req.Payload)
-	}
-	if payloadHas(req.Payload, "url") {
-		in.URL = strings.TrimSpace(payloadString(req.Payload, "url"))
-	}
-	if payloadHas(req.Payload, "env") {
-		envMap, eErrMsg := parseEnvLinesStrict(payloadString(req.Payload, "env"))
-		if eErrMsg != "" {
-			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": eErrMsg})
-			return
-		}
-		in.Env = envMap
-	}
-	if payloadHas(req.Payload, "requires") {
-		in.Requires = parseLineList(payloadString(req.Payload, "requires"))
-	}
-	if b, okB := payloadBool(req.Payload, "network"); okB {
-		netCopy := b
-		in.Network = &netCopy
-	}
-	if payloadHas(req.Payload, "tools") {
-		in.Tools = parseLineList(payloadString(req.Payload, "tools"))
-	}
-	if payloadHas(req.Payload, "approve_tools") {
-		in.ApproveTools = parseLineList(payloadString(req.Payload, "approve_tools"))
-	}
-	if b, okB := payloadBool(req.Payload, "approve_destructive"); okB {
-		in.ApproveDestructive = b
-	}
-
-	// Remote auth preservation & updates.
-	if in.Kind == catalog.MCPKindRemote && (payloadHas(req.Payload, "auth_mode") || payloadHas(req.Payload, "key") || payloadHas(req.Payload, "key_select") || payloadHas(req.Payload, "key_custom") || payloadHas(req.Payload, "header_mode") || payloadHas(req.Payload, "header_name") || payloadHas(req.Payload, "oauth_token_key") || payloadHas(req.Payload, "oauth_scopes") || payloadHas(req.Payload, "oauth_client_id") || payloadHas(req.Payload, "oauth_client_secret") || payloadHas(req.Payload, "oauth_authorize_url") || payloadHas(req.Payload, "oauth_token_url")) {
-		authMode := strings.TrimSpace(payloadString(req.Payload, "auth_mode"))
-		if authMode == "" {
-			switch {
-			case in.Auth.OAuth:
-				authMode = "oauth2"
-			case in.Auth.Key != "":
-				authMode = "key"
-			default:
-				authMode = "none"
-			}
-		}
-		switch authMode {
-		case "none":
-			in.Auth = store.RemoteAuth{}
-		case "key":
-			keyName := strings.TrimSpace(payloadString(req.Payload, "key"))
-			if keyName == "" {
-				sel := strings.TrimSpace(payloadString(req.Payload, "key_select"))
-				if sel != "" && sel != "__custom__" {
-					keyName = sel
-				} else {
-					keyName = strings.TrimSpace(payloadString(req.Payload, "key_custom"))
+	_, saveErr := hubapi.SaveMCPServer(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), hubapi.SaveMCPServerRequest{
+		OldName:   oldName,
+		BaseHash:  strings.TrimSpace(payloadString(req.Payload, "base")),
+		RawEnv:    rawEnv,
+		RawExtras: rawExtras,
+		Message:   "Save MCP server " + slug.String(),
+		Build: func(current string) (string, store.ServerInput, error) {
+			parsedCurrent := store.ParseMCP(current)
+			var in store.ServerInput
+			var existed bool
+			if oldName == "" {
+				if hubapi.MCPServerExistsInText(current, slug.String()) {
+					return "", store.ServerInput{}, &hubapi.WriteError{
+						Status:  http.StatusConflict,
+						Message: fmt.Sprintf("server named %s is already in Mixtape", slug.String()),
+					}
 				}
-			}
-			if keyName == "" && !payloadHas(req.Payload, "key") && !payloadHas(req.Payload, "key_select") && !payloadHas(req.Payload, "key_custom") {
-				if !in.Auth.OAuth {
-					keyName = in.Auth.Key
-				}
-			}
-			if keyName == "" {
-				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Specify a secret key name or choose None for Remote auth."})
-				return
-			}
-			headerMode := strings.TrimSpace(payloadString(req.Payload, "header_mode"))
-			headerName := strings.TrimSpace(payloadString(req.Payload, "header_name"))
-			if headerMode == "bearer" {
-				headerName = ""
-			} else if headerMode == "custom" && headerName == "" {
-				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Give the custom header name or choose Authorization: Bearer."})
-				return
-			} else if headerMode == "" && !payloadHas(req.Payload, "header_name") {
-				headerName = in.Auth.Header
-			}
-			in.Auth = store.RemoteAuth{Key: keyName, Header: headerName}
-		case "oauth2":
-			var auth store.RemoteAuth
-			if in.Auth.OAuth {
-				auth = in.Auth
-			}
-			auth.OAuth = true
-			auth.Header = ""
-			if payloadHas(req.Payload, "oauth_token_key") {
-				auth.Key = strings.TrimSpace(payloadString(req.Payload, "oauth_token_key"))
-			}
-			if payloadHas(req.Payload, "oauth_scopes") {
-				auth.OAuthScopes = parseOAuthScopes(payloadString(req.Payload, "oauth_scopes"))
-			}
-			if payloadHas(req.Payload, "oauth_client_id") {
-				auth.OAuthClientID = strings.TrimSpace(payloadString(req.Payload, "oauth_client_id"))
-			}
-			if payloadHas(req.Payload, "oauth_client_secret") {
-				auth.OAuthClientSecret = strings.TrimSpace(payloadString(req.Payload, "oauth_client_secret"))
-			}
-			if payloadHas(req.Payload, "oauth_authorize_url") {
-				auth.OAuthAuthorizeURL = strings.TrimSpace(payloadString(req.Payload, "oauth_authorize_url"))
-			}
-			if payloadHas(req.Payload, "oauth_token_url") {
-				auth.OAuthTokenURL = strings.TrimSpace(payloadString(req.Payload, "oauth_token_url"))
-			}
-			in.Auth = auth
-		default:
-			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Choose none, key, or oauth2 for auth_mode."})
-			return
-		}
-	}
-
-	// Harnesses filter preservation & updates.
-	if payloadHas(req.Payload, "harnesses_mode") || payloadHas(req.Payload, "harnesses") {
-		hMode := strings.TrimSpace(payloadString(req.Payload, "harnesses_mode"))
-		rawHs := payloadStringSlice(req.Payload, "harnesses")
-		if hMode == "" {
-			if len(rawHs) > 0 {
-				hMode = "only"
+				in.Kind = catalog.MCPKindLocal
 			} else {
-				hMode = "all"
-			}
-		}
-		switch hMode {
-		case "all":
-			in.Harnesses = nil
-		case "only", "except":
-			chosen := make([]kernel.HarnessKind, 0, len(rawHs))
-			for _, h := range rawHs {
-				hk, hErr := kernel.ParseHarnessKind(h)
-				if hErr != nil {
-					s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": fmt.Sprintf("Unknown agent %q.", h)})
-					return
-				}
-				chosen = append(chosen, hk)
-			}
-			if len(chosen) == 0 {
-				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Pick at least one agent, or choose Every agent."})
-				return
-			}
-			if hMode == "only" {
-				hf := catalog.HarnessFilter{Value: catalog.HarnessFilterOnly{Harnesses: chosen}}
-				in.Harnesses = &hf
-			} else {
-				hf := catalog.HarnessFilter{Value: catalog.HarnessFilterExcept{Harnesses: chosen}}
-				in.Harnesses = &hf
-			}
-		default:
-			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid harnesses_mode."})
-			return
-		}
-	}
-
-	// Machines filter preservation & updates.
-	if payloadHas(req.Payload, "machines_mode") || payloadHas(req.Payload, "machines") {
-		mMode := strings.TrimSpace(payloadString(req.Payload, "machines_mode"))
-		rawMs := payloadStringSlice(req.Payload, "machines")
-		if mMode == "" {
-			if len(rawMs) > 0 {
-				mMode = "only"
-			} else {
-				mMode = "all"
-			}
-		}
-		switch mMode {
-		case "all":
-			in.Machines = nil
-		case "only":
-			if len(rawMs) == 0 {
-				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Pick at least one machine, or choose All machines."})
-				return
-			}
-			for _, m := range rawMs {
-				if secret.LooksLikeSecret(m) {
-					s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": mcpSecretRefusalMsg})
-					return
+				in, existed = hubapi.ServerInputFromExisting(parsedCurrent, oldName)
+				if !existed {
+					in.Kind = catalog.MCPKindLocal
 				}
 			}
-			in.Machines = rawMs
-		default:
-			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid machines_mode."})
-			return
-		}
-	}
+			in.Name = slug.String()
 
-	// Clear irrelevant fields when switching kinds cleanly.
-	switch in.Kind {
-	case catalog.MCPKindLocal:
-		in.URL = ""
-		in.Auth = store.RemoteAuth{}
-		in.Tools = nil
-		in.ApproveTools = nil
-		in.ApproveDestructive = false
-		in.Network = nil
-	case catalog.MCPKindHub:
-		in.URL = ""
-		in.Auth = store.RemoteAuth{}
-		in.Requires = nil
-	case catalog.MCPKindRemote:
-		in.Command = ""
-		in.Args = nil
-		in.Env = nil
-		in.Requires = nil
-		in.Network = nil
-	}
+			if payloadHas(req.Payload, "kind") {
+				if kRaw := strings.TrimSpace(payloadString(req.Payload, "kind")); kRaw != "" {
+					in.Kind = catalog.MCPKind(kRaw)
+				}
+			}
+			if payloadHas(req.Payload, "description") {
+				in.Description = strings.TrimSpace(payloadString(req.Payload, "description"))
+			}
+			if payloadHas(req.Payload, "command") {
+				in.Command = strings.TrimSpace(payloadString(req.Payload, "command"))
+			}
+			if payloadHas(req.Payload, "args") {
+				in.Args = parseUIArgs(req.Payload)
+			}
+			if payloadHas(req.Payload, "url") {
+				in.URL = strings.TrimSpace(payloadString(req.Payload, "url"))
+			}
+			if payloadHas(req.Payload, "env") {
+				envMap, eErrMsg := parseEnvLinesStrict(rawEnv)
+				if eErrMsg != "" {
+					return "", store.ServerInput{}, &hubapi.WriteError{Status: http.StatusBadRequest, Message: eErrMsg}
+				}
+				in.Env = envMap
+			}
+			if payloadHas(req.Payload, "requires") {
+				in.Requires = parseLineList(payloadString(req.Payload, "requires"))
+			}
+			if b, okB := payloadBool(req.Payload, "network"); okB {
+				netCopy := b
+				in.Network = &netCopy
+			}
+			if payloadHas(req.Payload, "tools") {
+				in.Tools = parseLineList(payloadString(req.Payload, "tools"))
+			}
+			if payloadHas(req.Payload, "approve_tools") {
+				in.ApproveTools = parseLineList(payloadString(req.Payload, "approve_tools"))
+			}
+			if b, okB := payloadBool(req.Payload, "approve_destructive"); okB {
+				in.ApproveDestructive = b
+			}
 
-	for _, v := range in.Env {
-		if _, isRef := catalog.SecretRef(v); isRef {
-			continue
-		}
-		if sErr := hubapi.NoSecret(catalog.MCPFile, v); sErr != nil {
-			s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": mcpSecretRefusalMsg})
-			return
-		}
-	}
-	if valErr := validateMCPServerInput(in); valErr != nil {
-		status := http.StatusBadRequest
-		if isMCPSecretErr(valErr) {
-			status = http.StatusConflict
-		}
-		s.writeUINoStoreJSON(w, status, map[string]string{"error": valErr.Error()})
-		return
-	}
-	saveOld := ""
-	if existed {
-		saveOld = oldName
-	}
-	updated, err := applyMCPServerSave(current, saveOld, in)
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
-		return
-	}
-	_, err = hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
-		Paths:   []string{catalog.MCPFile},
-		Message: "Save MCP server " + slug.String(),
-	}}, func() error {
-		return store.WriteFile(s.state.Sources.Knowledge, catalog.MCPFile, []byte(updated))
+			if in.Kind == catalog.MCPKindRemote && (payloadHas(req.Payload, "auth_mode") || payloadHas(req.Payload, "key") || payloadHas(req.Payload, "key_select") || payloadHas(req.Payload, "key_custom") || payloadHas(req.Payload, "header_mode") || payloadHas(req.Payload, "header_name") || payloadHas(req.Payload, "oauth_token_key") || payloadHas(req.Payload, "oauth_scopes") || payloadHas(req.Payload, "oauth_client_id") || payloadHas(req.Payload, "oauth_client_secret") || payloadHas(req.Payload, "oauth_authorize_url") || payloadHas(req.Payload, "oauth_token_url")) {
+				authMode := strings.TrimSpace(payloadString(req.Payload, "auth_mode"))
+				if authMode == "" {
+					switch {
+					case in.Auth.OAuth:
+						authMode = "oauth2"
+					case in.Auth.Key != "":
+						authMode = "key"
+					default:
+						authMode = "none"
+					}
+				}
+				switch authMode {
+				case "none":
+					in.Auth = store.RemoteAuth{}
+				case "key":
+					keyName := strings.TrimSpace(payloadString(req.Payload, "key"))
+					if keyName == "" {
+						sel := strings.TrimSpace(payloadString(req.Payload, "key_select"))
+						if sel != "" && sel != "__custom__" {
+							keyName = sel
+						} else {
+							keyName = strings.TrimSpace(payloadString(req.Payload, "key_custom"))
+						}
+					}
+					if keyName == "" && !payloadHas(req.Payload, "key") && !payloadHas(req.Payload, "key_select") && !payloadHas(req.Payload, "key_custom") {
+						if !in.Auth.OAuth {
+							keyName = in.Auth.Key
+						}
+					}
+					if keyName == "" {
+						return "", store.ServerInput{}, &hubapi.WriteError{Status: http.StatusBadRequest, Message: "Specify a secret key name or choose None for Remote auth."}
+					}
+					headerMode := strings.TrimSpace(payloadString(req.Payload, "header_mode"))
+					headerName := strings.TrimSpace(payloadString(req.Payload, "header_name"))
+					if headerMode == "bearer" {
+						headerName = ""
+					} else if headerMode == "custom" && headerName == "" {
+						return "", store.ServerInput{}, &hubapi.WriteError{Status: http.StatusBadRequest, Message: "Give the custom header name or choose Authorization: Bearer."}
+					} else if headerMode == "" && !payloadHas(req.Payload, "header_name") {
+						headerName = in.Auth.Header
+					}
+					in.Auth = store.RemoteAuth{Key: keyName, Header: headerName}
+				case "oauth2":
+					var auth store.RemoteAuth
+					if in.Auth.OAuth {
+						auth = in.Auth
+					}
+					auth.OAuth = true
+					auth.Header = ""
+					if payloadHas(req.Payload, "oauth_token_key") {
+						auth.Key = strings.TrimSpace(payloadString(req.Payload, "oauth_token_key"))
+					}
+					if payloadHas(req.Payload, "oauth_scopes") {
+						auth.OAuthScopes = parseOAuthScopes(payloadString(req.Payload, "oauth_scopes"))
+					}
+					if payloadHas(req.Payload, "oauth_client_id") {
+						auth.OAuthClientID = strings.TrimSpace(payloadString(req.Payload, "oauth_client_id"))
+					}
+					if payloadHas(req.Payload, "oauth_client_secret") {
+						auth.OAuthClientSecret = strings.TrimSpace(payloadString(req.Payload, "oauth_client_secret"))
+					}
+					if payloadHas(req.Payload, "oauth_authorize_url") {
+						auth.OAuthAuthorizeURL = strings.TrimSpace(payloadString(req.Payload, "oauth_authorize_url"))
+					}
+					if payloadHas(req.Payload, "oauth_token_url") {
+						auth.OAuthTokenURL = strings.TrimSpace(payloadString(req.Payload, "oauth_token_url"))
+					}
+					in.Auth = auth
+				default:
+					return "", store.ServerInput{}, &hubapi.WriteError{Status: http.StatusBadRequest, Message: "Choose none, key, or oauth2 for auth_mode."}
+				}
+			}
+
+			if payloadHas(req.Payload, "harnesses_mode") || payloadHas(req.Payload, "harnesses") {
+				hMode := strings.TrimSpace(payloadString(req.Payload, "harnesses_mode"))
+				rawHs := payloadStringSlice(req.Payload, "harnesses")
+				if hMode == "" {
+					if len(rawHs) > 0 {
+						hMode = "only"
+					} else {
+						hMode = "all"
+					}
+				}
+				switch hMode {
+				case "all":
+					in.Harnesses = nil
+				case "only", "except":
+					chosen := make([]kernel.HarnessKind, 0, len(rawHs))
+					for _, h := range rawHs {
+						hk, hErr := kernel.ParseHarnessKind(h)
+						if hErr != nil {
+							return "", store.ServerInput{}, &hubapi.WriteError{Status: http.StatusBadRequest, Message: fmt.Sprintf("Unknown agent %q.", h)}
+						}
+						chosen = append(chosen, hk)
+					}
+					if len(chosen) == 0 {
+						return "", store.ServerInput{}, &hubapi.WriteError{Status: http.StatusBadRequest, Message: "Pick at least one agent, or choose Every agent."}
+					}
+					if hMode == "only" {
+						hf := catalog.HarnessFilter{Value: catalog.HarnessFilterOnly{Harnesses: chosen}}
+						in.Harnesses = &hf
+					} else {
+						hf := catalog.HarnessFilter{Value: catalog.HarnessFilterExcept{Harnesses: chosen}}
+						in.Harnesses = &hf
+					}
+				default:
+					return "", store.ServerInput{}, &hubapi.WriteError{Status: http.StatusBadRequest, Message: "Invalid harnesses_mode."}
+				}
+			}
+
+			if payloadHas(req.Payload, "machines_mode") || payloadHas(req.Payload, "machines") {
+				mMode := strings.TrimSpace(payloadString(req.Payload, "machines_mode"))
+				rawMs := payloadStringSlice(req.Payload, "machines")
+				if mMode == "" {
+					if len(rawMs) > 0 {
+						mMode = "only"
+					} else {
+						mMode = "all"
+					}
+				}
+				switch mMode {
+				case "all":
+					in.Machines = nil
+				case "only":
+					if len(rawMs) == 0 {
+						return "", store.ServerInput{}, &hubapi.WriteError{Status: http.StatusBadRequest, Message: "Pick at least one machine, or choose All machines."}
+					}
+					in.Machines = rawMs
+				default:
+					return "", store.ServerInput{}, &hubapi.WriteError{Status: http.StatusBadRequest, Message: "Invalid machines_mode."}
+				}
+			}
+
+			switch in.Kind {
+			case catalog.MCPKindLocal:
+				in.URL = ""
+				in.Auth = store.RemoteAuth{}
+				in.Tools = nil
+				in.ApproveTools = nil
+				in.ApproveDestructive = false
+				in.Network = nil
+			case catalog.MCPKindHub:
+				in.URL = ""
+				in.Auth = store.RemoteAuth{}
+				in.Requires = nil
+			case catalog.MCPKindRemote:
+				in.Command = ""
+				in.Args = nil
+				in.Env = nil
+				in.Requires = nil
+				in.Network = nil
+			}
+
+			saveOld := ""
+			if existed {
+				saveOld = oldName
+			}
+			return saveOld, in, nil
+		},
 	})
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+	if saveErr != nil {
+		s.writeUIChangeError(w, saveErr)
 		return
 	}
 	hubapi.NudgeSync(s.state)
@@ -2222,26 +1617,8 @@ func (s *Server) uiDeleteMCP(w http.ResponseWriter, r *http.Request, sessKey str
 	if nameRaw == "" {
 		nameRaw = strings.TrimSpace(req.Target)
 	}
-	current, err := store.ReadMCPFile(s.state.Sources.Knowledge)
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "mcp.toml not found."})
-		return
-	}
-	updated, removed, err := store.RemoveMCPServer(current, nameRaw)
-	if err != nil || !removed {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "MCP server not found."})
-		return
-	}
-	_, err = hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-		Kind:    catalog.RepoKnowledge{},
-		Root:    s.state.Sources.Knowledge,
-		Paths:   []string{catalog.MCPFile},
-		Message: "Remove MCP server " + nameRaw,
-	}}, func() error {
-		return store.WriteFile(s.state.Sources.Knowledge, catalog.MCPFile, []byte(updated))
-	})
-	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+	if _, err := hubapi.DeleteMCPServer(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), nameRaw); err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
 	hubapi.NudgeSync(s.state)
@@ -2249,158 +1626,67 @@ func (s *Server) uiDeleteMCP(w http.ResponseWriter, r *http.Request, sessKey str
 }
 
 func (s *Server) uiSetMCPSecret(w http.ResponseWriter, sessKey string, req uiActionRequest) {
-	if s.state.Gateway == nil || s.state.Gateway.Keystore() == nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Keystore is unavailable."})
-		return
-	}
 	name := strings.TrimSpace(payloadString(req.Payload, "name"))
-	if !catalog.ValidKeyName(name) {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid secret key name."})
-		return
-	}
 	valBuf, err := decodePayloadSecretBytes(req.Payload, "value")
 	defer clear(valBuf)
-	if err != nil || len(bytes.TrimSpace(valBuf)) == 0 {
+	if err != nil {
 		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Secret value is required."})
 		return
 	}
-	sec := mcrypto.NewSecretBytes(valBuf)
-	defer sec.Zero()
-	if err := s.state.Gateway.Keystore().Set(name, sec); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": "Could not save secret."})
+	if _, setErr := hubapi.SetMCPSecret(s.state, name, valBuf); setErr != nil {
+		s.writeUIChangeError(w, setErr)
 		return
 	}
-	s.state.Gateway.KeyChanged(name)
 	// Never echo the secret value in the response!
 	s.uiOK(w, sessKey, "Secret saved.", "/mcp", map[string]any{"name": name})
 }
 
 func (s *Server) uiDropMCPSecret(w http.ResponseWriter, sessKey string, req uiActionRequest) {
-	if s.state.Gateway == nil || s.state.Gateway.Keystore() == nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Keystore is unavailable."})
-		return
-	}
 	name := strings.TrimSpace(payloadString(req.Payload, "name"))
 	if name == "" {
 		name = strings.TrimSpace(req.Target)
 	}
-	if !catalog.ValidKeyName(name) {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid secret key name."})
+	if err := hubapi.DeleteMCPSecret(s.state, name); err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
-	if _, err := s.state.Gateway.Keystore().Delete(name); err != nil {
-		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": "Could not remove secret."})
-		return
-	}
-	s.state.Gateway.KeyChanged(name)
 	s.uiOK(w, sessKey, "Secret removed.", "/mcp", map[string]any{"name": name})
 }
 
 func (s *Server) uiMCPProbe(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
-	if s.state.Gateway == nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "MCP gateway is unavailable."})
-		return
-	}
 	name := strings.TrimSpace(payloadString(req.Payload, "name"))
 	if name == "" {
 		name = strings.TrimSpace(req.Target)
 	}
-	if name == "" {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Server name is required."})
+	res, err := s.probeMCPServer(r.Context(), name)
+	if err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
-	if _, ok := s.state.Gateway.Servers()[name]; !ok {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Gateway server not found."})
-		return
-	}
-	s.state.Gateway.ProbeServer(r.Context(), name)
-	data := map[string]any{"name": name}
-	if s.state.Gateway.Catalog != nil {
-		if cached, ok := s.state.Gateway.Catalog.Snapshot(name); ok {
-			data["health"] = cached.Health.Status.Label()
-			data["tool_count"] = len(cached.Tools)
-			if cached.Health.Error != "" {
-				data["health_error"] = cached.Health.Error
-			}
+	data := map[string]any{"name": res.Name}
+	if res.HasSnapshot {
+		data["health"] = res.Health
+		data["tool_count"] = res.ToolCount
+		if res.HealthError != "" {
+			data["health_error"] = res.HealthError
 		}
 	}
 	s.uiOK(w, sessKey, "Server tested.", "/mcp", data)
 }
 
 func (s *Server) uiMCPOAuthStart(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
-	if s.state.Gateway == nil || s.state.Gateway.OAuth == nil || s.state.Gateway.Keystore() == nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "MCP OAuth is unavailable."})
-		return
-	}
 	name := strings.TrimSpace(payloadString(req.Payload, "name"))
 	if name == "" {
 		name = strings.TrimSpace(req.Target)
 	}
-	sv, ok := s.state.Gateway.Servers()[name]
-	if !ok || sv == nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Gateway server not found."})
+	res, err := s.startMCPOAuth(r.Context(), w, name)
+	if err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
-	if sv.Kind != gateway.ServerKindRemote || sv.Remote == nil || sv.Remote.OAuth == nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": `This server isn't configured with auth = "oauth2".`})
-		return
-	}
-	spec := sv.Remote.OAuth
-	discovered, dErr := gateway.DiscoverOAuth(r.Context(), s.state.Gateway.HTTPClient(), sv.Remote.URL, spec)
-	if dErr != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": dErr.Error()})
-		return
-	}
-	callbackPath := "/mcp/" + url.PathEscape(name) + "/oauth/callback"
-	origin := strings.TrimRight(s.state.Gateway.HubOrigin(), "/")
-	if origin == "" && s.state.Writer != nil {
-		origin = strings.TrimRight(s.state.Writer.Origin, "/")
-	}
-	redirectURI := origin + callbackPath
-	clientID := spec.ClientID
-	if clientID == "" {
-		if discovered.RegistrationURL != "" {
-			regID, regErr := gateway.RegisterDynamicClient(r.Context(), s.state.Gateway.HTTPClient(), discovered.RegistrationURL, redirectURI)
-			if regErr != nil {
-				s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": regErr.Error()})
-				return
-			}
-			clientID = regID
-		} else {
-			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Server does not advertise dynamic client registration; set its OAuth Client ID in Edit."})
-			return
-		}
-	}
-	verifier, challenge, pErr := gateway.PKCEPair()
-	if pErr != nil {
-		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": "Could not start OAuth sign-in."})
-		return
-	}
-	state := gateway.NewOAuthState()
-	authURL := gateway.BuildAuthorizeURL(discovered.AuthorizeURL, clientID, redirectURI, state, challenge, discovered.Scopes)
-	s.state.Gateway.OAuth.SavePending(gateway.PendingOAuth{
-		State:           state,
-		Server:          name,
-		TokenKey:        spec.TokenKey,
-		Verifier:        verifier,
-		TokenURL:        discovered.TokenURL,
-		ClientID:        clientID,
-		ClientSecretKey: spec.ClientSecretKey,
-		RedirectURI:     redirectURI,
-		ExpiresAt:       nowUnix() + gateway.OAuthStateTTLSecs,
-	})
-	http.SetCookie(w, &http.Cookie{ // #nosec G124 -- Secure is true on all non-loopback origins; HttpOnly and SameSite=Lax are always set
-		Name:     mcpOAuthStateCookie,
-		Value:    state,
-		Path:     callbackPath,
-		MaxAge:   int(gateway.OAuthStateTTLSecs),
-		HttpOnly: true,
-		Secure:   s.state.Writer == nil || !webauth.IsLocalHTTPOrigin(s.state.Writer.Origin),
-		SameSite: http.SameSiteLaxMode,
-	})
 	s.uiOK(w, sessKey, "OAuth sign-in started.", "/mcp", map[string]any{
-		"auth_url":        authURL,
-		"oauth_tools_url": origin + "/mcp/" + url.PathEscape(name) + "/tools",
+		"auth_url":        res.AuthURL,
+		"oauth_tools_url": res.ToolsURL,
 	})
 }
 
@@ -2510,9 +1796,14 @@ func (s *Server) uiDecideProposal(w http.ResponseWriter, r *http.Request, sessKe
 
 func (s *Server) writeUIChangeError(w http.ResponseWriter, err error) {
 	status := http.StatusBadRequest
-	var ce *hubapi.ChangeError
-	if errors.As(err, &ce) {
-		status = ce.HTTPStatus()
+	var we *hubapi.WriteError
+	if errors.As(err, &we) {
+		status = we.HTTPStatus()
+	} else {
+		var ce *hubapi.ChangeError
+		if errors.As(err, &ce) {
+			status = ce.HTTPStatus()
+		}
 	}
 	s.writeUINoStoreJSON(w, status, map[string]string{"error": err.Error()})
 }
@@ -3194,111 +2485,21 @@ func (s *Server) uiSkillUse(w http.ResponseWriter, r *http.Request, sessKey stri
 func (s *Server) uiSkillDuplicate(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
 	homeKey, nameRaw := extractUISkillTarget(req)
 	home, err := parseUISkillHome(homeKey)
-	name, sErr := kernel.NewSlug(nameRaw)
-	if err != nil || sErr != nil {
+	if err != nil {
 		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid skill target."})
 		return
 	}
-	root, repoKind, hasRoot := s.skillRepoRoot(home)
-	if !hasRoot {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Repository not found."})
-		return
-	}
-	srcFolderRel := skillFolderRel(home, name)
-	srcDir := filepath.Join(root, filepath.FromSlash(srcFolderRel))
-	if _, oErr := store.ReadSkillFileText(root, srcFolderRel, "SKILL.md"); oErr != nil {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Skill not found."})
-		return
-	}
-	rawDst := strings.TrimSpace(payloadString(req.Payload, "new_name"))
-	if rawDst == "" {
-		rawDst = name.String() + "-copy"
-	}
-	copySlug, cErr := kernel.NewSlug(rawDst)
-	if cErr != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Skill name must be a lowercase slug."})
-		return
-	}
-	dstFolderRel := skillFolderRel(home, copySlug)
-	dstDir := filepath.Join(root, filepath.FromSlash(dstFolderRel))
-	if _, statErr := os.Lstat(dstDir); statErr == nil { // #nosec G703 -- validated kernel.Slug under repo root
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": "A skill with that name already exists."})
-		return
-	}
-	type copiedFile struct {
-		rel  string
-		data []byte
-		exec bool
-	}
-	var toWrite []copiedFile
-	var touched []string
-	walkErr := filepath.WalkDir(srcDir, func(p string, d os.DirEntry, wErr error) error { // #nosec G703 -- validated skill dir under repo root
-		if wErr != nil || d.IsDir() {
-			return wErr
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		info, iErr := d.Info()
-		if iErr != nil || !info.Mode().IsRegular() {
-			return iErr
-		}
-		relFromSrc, rErr := filepath.Rel(srcDir, p)
-		if rErr != nil {
-			return rErr
-		}
-		relSlash := filepath.ToSlash(relFromSrc)
-		raw, rdErr := safefs.ReadBoundedRegularUnder(root, p, 4*1024*1024)
-		if rdErr != nil {
-			return rdErr
-		}
-		if relSlash == "SKILL.md" {
-			body := string(raw)
-			if strings.HasPrefix(body, "---\n") {
-				if endIdx := strings.Index(body[4:], "\n---"); endIdx >= 0 {
-					fm := body[4 : 4+endIdx]
-					rest := body[4+endIdx:]
-					lines := strings.Split(fm, "\n")
-					for i, l := range lines {
-						if strings.HasPrefix(strings.TrimSpace(l), "name:") {
-							lines[i] = "name: " + copySlug.String()
-							break
-						}
-					}
-					raw = []byte("---\n" + strings.Join(lines, "\n") + rest)
-				}
-			}
-		}
-		if secErr := hubapi.NoSecret(relSlash, string(raw)); secErr != nil {
-			return secErr
-		}
-		dstRel := dstFolderRel + "/" + relSlash
-		toWrite = append(toWrite, copiedFile{rel: dstRel, data: raw, exec: info.Mode()&0o111 != 0})
-		touched = append(touched, dstRel)
-		return nil
+	res, dupErr := hubapi.DuplicateSkill(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), hubapi.DuplicateSkillRequest{
+		Home:    home,
+		Name:    nameRaw,
+		NewName: payloadString(req.Payload, "new_name"),
 	})
-	if walkErr != nil || len(toWrite) == 0 {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": "Could not duplicate skill files."})
-		return
-	}
-	if _, cmErr := hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-		Kind:    repoKind,
-		Root:    root,
-		Paths:   touched,
-		Message: fmt.Sprintf("Duplicate skill %s as %s", name.String(), copySlug.String()),
-	}}, func() error {
-		for _, cf := range toWrite {
-			if wErr := store.WriteFileMode(root, cf.rel, cf.data, cf.exec); wErr != nil {
-				return wErr
-			}
-		}
-		return nil
-	}); cmErr != nil {
-		s.writeUIChangeError(w, cmErr)
+	if dupErr != nil {
+		s.writeUIChangeError(w, dupErr)
 		return
 	}
 	hubapi.NudgeSync(s.state)
-	s.uiOK(w, sessKey, "Skill duplicated.", fmt.Sprintf("/skills/%s/%s", home.Key(), copySlug.String()), map[string]any{"name": copySlug.String()})
+	s.uiOK(w, sessKey, "Skill duplicated.", fmt.Sprintf("/skills/%s/%s", home.Key(), res.Slug.String()), map[string]any{"name": res.Slug.String()})
 }
 
 func (s *Server) uiSkillUpdatesAuto(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
@@ -3311,34 +2512,7 @@ func (s *Server) uiSkillUpdatesAuto(w http.ResponseWriter, r *http.Request, sess
 	if b, okB := payloadBool(req.Payload, "enabled"); okB && mode == "" {
 		wantOn = b
 	}
-	msg := "Update skill auto-update setting"
-	if _, cErr := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), msg, func(pl *catalog.Placements) error {
-		if scope == "" || scope == "all" {
-			pl.Updates.AutoUpdateAll = wantOn
-			return nil
-		}
-		homePart, namePart, hasSlash := strings.Cut(scope, "/")
-		if !hasSlash {
-			return errors.New("invalid skill scope")
-		}
-		slug, sErr := kernel.NewSlug(namePart)
-		if sErr != nil {
-			return sErr
-		}
-		sc := kernel.GlobalScope()
-		if homePart != "private" && homePart != "public" && homePart != "global" {
-			if pSlug, pErr := kernel.NewSlug(strings.TrimPrefix(homePart, "project:")); pErr == nil {
-				sc = kernel.ProjectScope(pSlug)
-			}
-		}
-		if mode == "default" {
-			pl.SetAutoUpdate(sc, slug, nil)
-		} else {
-			v := wantOn
-			pl.SetAutoUpdate(sc, slug, &v)
-		}
-		return nil
-	}); cErr != nil {
+	if _, cErr := hubapi.SetSkillAutoUpdate(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), scope, mode, wantOn); cErr != nil {
 		s.writeUIChangeError(w, cErr)
 		return
 	}
@@ -3351,104 +2525,13 @@ func (s *Server) uiSkillUpdatesAuto(w http.ResponseWriter, r *http.Request, sess
 }
 
 func (s *Server) uiSkillUpdatesCheck(w http.ResponseWriter, r *http.Request, sessKey string) {
-	snap, err := s.state.Snapshot()
+	checked, updatable, err := s.checkSkillUpdates(r.Context())
 	if err != nil {
-		s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": "Could not load catalog."})
+		s.writeUIChangeError(w, err)
 		return
 	}
-	globalLock, _ := s.loadGlobalLock()
-	results := make(map[string]skillUpdateEntry)
-	var order []string
-	treeCache := make(map[string]*ghTreeResp)
-	updatable := 0
-
-	for _, sk := range snap.Catalog.Skills {
-		rec, hasRec := s.skillLockRecord(sk, globalLock)
-		src := rec.Source
-		if src == "" && sk.Source != nil {
-			src = *sk.Source
-		}
-		if src == "" {
-			continue
-		}
-		owner, repo, ref, sub, pErr := parseGitHubInput(src)
-		if pErr != nil {
-			continue
-		}
-		homeStr := skillHomeKey(sk.Home)
-		key := homeStr + "/" + sk.Name.String()
-		order = append(order, key)
-		treeKey := owner + "/" + repo + "@" + ref
-		tree, okT := treeCache[treeKey]
-		if !okT {
-			t, fErr := s.fetchGitHubTree(r.Context(), owner, repo, ref)
-			if fErr != nil {
-				results[key] = skillUpdateEntry{
-					Key: key, Home: sk.Home, HomeKey: homeStr, Name: sk.Name, Source: owner + "/" + repo,
-					GitRef: ref, Status: "error", Short: "Couldn't check", Detail: fErr.Error(),
-				}
-				continue
-			}
-			treeCache[treeKey] = t
-			tree = t
-		}
-		folder := skillFolderFromLockRecord(rec, sk.Name.String())
-		if !hasRec && sub != "" {
-			folder = sub
-		}
-		upSHA, blobs := folderTreeEntries(tree, folder)
-		if len(blobs) == 0 {
-			results[key] = skillUpdateEntry{
-				Key: key, Home: sk.Home, HomeKey: homeStr, Name: sk.Name, Source: owner + "/" + repo,
-				GitRef: ref, Folder: folder, Status: "error", Short: "Not found upstream",
-			}
-			continue
-		}
-		localSHA := s.currentSkillLocalPin(sk.Home, sk.Name)
-		baseline := rec.SkillFolderHash
-		if !hasRec {
-			baseline = localSHA
-		}
-		if upSHA == localSHA || (baseline != "" && upSHA == baseline && localSHA == baseline) {
-			results[key] = skillUpdateEntry{
-				Key: key, Home: sk.Home, HomeKey: homeStr, Name: sk.Name, Source: owner + "/" + repo,
-				GitRef: ref, Folder: folder, Status: "up_to_date", Short: "Up to date",
-				LocalPin: localSHA, BaselinePin: baseline, UpstreamPin: upSHA, Blobs: blobs,
-			}
-			continue
-		}
-		status := "clean"
-		shortLbl := "Clean"
-		detail := fmt.Sprintf("%d file(s)", len(blobs))
-		var flags []string
-		for _, b := range blobs {
-			if b.Mode == "100755" {
-				flags = append(flags, "Executable script (0755): "+strings.TrimPrefix(b.Path, folder+"/"))
-			}
-		}
-		if len(flags) > 0 {
-			status = "flagged"
-			shortLbl = "Flagged"
-			detail = "adds or changes an executable script"
-		} else {
-			updatable++
-		}
-		results[key] = skillUpdateEntry{
-			Key: key, Home: sk.Home, HomeKey: homeStr, Name: sk.Name, Source: owner + "/" + repo,
-			GitRef: ref, Folder: folder, Status: status, Short: shortLbl, Detail: detail,
-			LocalPin: localSHA, BaselinePin: baseline, UpstreamPin: upSHA, Flags: flags, Blobs: blobs,
-		}
-	}
-	sort.Strings(order)
-	if s.skillUpdates != nil {
-		s.skillUpdates.mu.Lock()
-		s.skillUpdates.checked = time.Unix(int64(nowUnix()), 0).UTC() // #nosec G115 -- unix timestamp in range
-		s.skillUpdates.rows = results
-		s.skillUpdates.order = order
-		s.skillUpdates.mu.Unlock()
-	}
 	s.uiOK(w, sessKey, "Checked for skill updates.", "/skills/updates", map[string]any{
-		"checked":   len(results),
+		"checked":   checked,
 		"updatable": updatable,
 	})
 }
@@ -3463,296 +2546,117 @@ func (s *Server) uiSkillUpdatesApply(w http.ResponseWriter, r *http.Request, ses
 		applyAll = true
 	}
 
-	var targets []skillUpdateEntry
-	if s.skillUpdates != nil {
-		s.skillUpdates.mu.Lock()
-		if applyAll {
+	if applyAll {
+		var picks []skillUpdateBatchPick
+		if s.skillUpdates != nil {
+			s.skillUpdates.mu.Lock()
 			for _, k := range s.skillUpdates.order {
 				if e, ok := s.skillUpdates.rows[k]; ok && (e.Status == "clean" || e.Status == "merged") {
-					targets = append(targets, e)
+					picks = append(picks, skillUpdateBatchPick{
+						Key:         k,
+						LocalPin:    e.LocalPin,
+						UpstreamPin: e.UpstreamPin,
+					})
 				}
 			}
-		} else if key != "" {
-			if e, ok := s.skillUpdates.rows[key]; ok {
-				targets = append(targets, e)
-			}
+			s.skillUpdates.mu.Unlock()
 		}
-		s.skillUpdates.mu.Unlock()
-	}
-
-	if len(targets) == 0 {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": "Run Check for updates first, or no clean updates available."})
+		if len(picks) == 0 {
+			s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": "Run Check for updates first, or no clean updates available."})
+			return
+		}
+		updatedCount, err := s.applySkillUpdatesBatch(r.Context(), r.Header, csrfHeader(r.Header), picks)
+		if err != nil {
+			s.writeUIChangeError(w, err)
+			return
+		}
+		if updatedCount > 0 {
+			hubapi.NudgeSync(s.state)
+		}
+		s.uiOK(w, sessKey, fmt.Sprintf("Updated %d skill(s).", updatedCount), "/skills/updates", map[string]any{"updated": updatedCount})
 		return
 	}
 
-	var totalBytes int64
-	updatedCount := 0
-	nowRFC := time.Unix(int64(nowUnix()), 0).UTC().Format(time.RFC3339) // #nosec G115 -- unix timestamp in range
-	for _, entry := range targets {
-		if entry.Status == "flagged" {
-			s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("Skill '%s' is flagged and cannot be auto-applied.", entry.Name)})
-			return
-		}
-		if livePin := s.currentSkillLocalPin(entry.Home, entry.Name); livePin != "" && entry.LocalPin != "" && livePin != entry.LocalPin {
-			s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("Skill '%s' changed since check. Check for updates again.", entry.Name)})
-			return
-		}
-		root, repoKind, hasRoot := s.skillRepoRoot(entry.Home)
-		if !hasRoot {
-			continue
-		}
-		prep, pErr := s.prepareSkillUpdateFiles(r.Context(), entry.Home, entry.Name, entry, &totalBytes)
-		if pErr != nil {
-			s.writeUINoStoreJSON(w, http.StatusBadGateway, map[string]string{"error": pErr.Error()})
-			return
-		}
-		folderRel := skillFolderRel(entry.Home, entry.Name)
-		type stagedFile struct {
-			rel  string
-			data []byte
-		}
-		var files []stagedFile
-		var paths []string
-		for _, pf := range prep {
-			if pf.mode&0o111 != 0 {
-				s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("Skill '%s' includes executable script %s.", entry.Name, pf.rel)})
-				return
-			}
-			if pf.clash {
-				s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("Skill '%s' has local conflicts in %s.", entry.Name, pf.rel)})
-				return
-			}
-			if secErr := hubapi.NoSecret(pf.rel, string(pf.result)); secErr != nil {
-				s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
-				return
-			}
-			if flags := scan.Scan(string(pf.result), scan.FormatOf(pf.rel)); len(flags) > 0 {
-				s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf("Skill '%s' flagged: %s", entry.Name, flags[0].Label)})
-				return
-			}
-			if pf.change != "" {
-				dstRel := folderRel + "/" + pf.rel
-				files = append(files, stagedFile{rel: dstRel, data: pf.result})
-				paths = append(paths, dstRel)
-			}
-		}
-		if len(files) == 0 {
-			continue
-		}
-		if _, cErr := hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-			Kind:    repoKind,
-			Root:    root,
-			Paths:   paths,
-			Message: fmt.Sprintf("Update %s from %s", entry.Name.String(), entry.Source),
-		}}, func() error {
-			for _, f := range files {
-				if wErr := store.WriteFile(root, f.rel, f.data); wErr != nil {
-					return wErr
-				}
-			}
-			return nil
-		}); cErr != nil {
-			s.writeUIChangeError(w, cErr)
-			return
-		}
-		if entry.Home.Kind == catalog.SkillHomePrivate {
-			globalLock, globalLockPath := s.loadGlobalLock()
-			if globalLock != nil && globalLockPath != "" {
-				if txt, okW := globalLock.WithBaseline(entry.Name.String(), entry.Source, store.LockBaseline{
-					Kind:  store.BaselineTree,
-					Value: entry.UpstreamPin,
-				}, nowRFC); okW {
-					ignoreErr(store.WriteGlobalLock(globalLockPath, txt))
-				}
-			}
-		}
-		if s.skillUpdates != nil {
-			s.skillUpdates.mu.Lock()
-			entry.Status = "up_to_date"
-			entry.Short = "Up to date"
-			entry.LocalPin = entry.UpstreamPin
-			s.skillUpdates.rows[entry.Key] = entry
-			s.skillUpdates.mu.Unlock()
-		}
-		updatedCount++
+	homePart, namePart, hasSlash := strings.Cut(key, "/")
+	home, okHome := parseSkillHome(homePart)
+	name, nameErr := kernel.NewSlug(namePart)
+	if !hasSlash || !okHome || nameErr != nil {
+		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": "Run Check for updates first, or specify a valid skill key."})
+		return
 	}
-	hubapi.NudgeSync(s.state)
+	localPin := strings.TrimSpace(payloadString(req.Payload, "local_pin"))
+	if localPin == "" {
+		localPin = strings.TrimSpace(payloadString(req.Payload, "local"))
+	}
+	upstreamPin := strings.TrimSpace(payloadString(req.Payload, "upstream_pin"))
+	if upstreamPin == "" {
+		upstreamPin = strings.TrimSpace(payloadString(req.Payload, "upstream"))
+	}
+	var choices map[string]string
+	if rawChoices, okC := req.Payload["choices"]; okC && len(rawChoices) > 0 {
+		ignoreErr(json.Unmarshal(rawChoices, &choices))
+	}
+	changed, err := s.applySingleSkillUpdate(r.Context(), r.Header, csrfHeader(r.Header), sessKey, singleSkillUpdateReq{
+		Home:        home,
+		Name:        name,
+		LocalPin:    localPin,
+		UpstreamPin: upstreamPin,
+		Choices:     choices,
+	})
+	if err != nil {
+		s.writeUIChangeError(w, err)
+		return
+	}
+	updatedCount := 0
+	if changed {
+		updatedCount = 1
+		hubapi.NudgeSync(s.state)
+	}
 	s.uiOK(w, sessKey, fmt.Sprintf("Updated %d skill(s).", updatedCount), "/skills/updates", map[string]any{"updated": updatedCount})
 }
 
+func parseUIGitHubPins(payload map[string]json.RawMessage) map[string]string {
+	raw, ok := payload["pins"]
+	if !ok || len(raw) == 0 {
+		return nil
+	}
+	var obj map[string]string
+	if err := json.Unmarshal(raw, &obj); err == nil && len(obj) > 0 {
+		return obj
+	}
+	var list []string
+	if err := json.Unmarshal(raw, &list); err == nil && len(list) > 0 {
+		pins := make(map[string]string, len(list))
+		for _, item := range list {
+			if sha, fld, has := strings.Cut(item, ":"); has {
+				pins[fld] = sha
+			}
+		}
+		return pins
+	}
+	return nil
+}
+
 func (s *Server) uiSkillAddGitHub(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
-	repoInput := strings.TrimSpace(payloadString(req.Payload, "repo"))
-	gitRef := strings.TrimSpace(payloadString(req.Payload, "git_ref"))
 	targetStr := strings.TrimSpace(payloadString(req.Payload, "target"))
 	if targetStr == "" {
 		targetStr = "global"
 	}
-	home, okTarget := parseAddGitHubTarget(targetStr)
-	if !okTarget {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid target repository."})
+	pins := parseUIGitHubPins(req.Payload)
+	res, err := s.installGitHubSkills(r.Context(), r.Header, csrfHeader(r.Header), githubInstallReq{
+		RepoInput:    strings.TrimSpace(payloadString(req.Payload, "repo")),
+		GitRef:       strings.TrimSpace(payloadString(req.Payload, "git_ref")),
+		Target:       targetStr,
+		FilterSkills: payloadStringSlice(req.Payload, "skills"),
+		Pins:         pins,
+		RequirePins:  payloadHas(req.Payload, "pins"),
+	})
+	if err != nil {
+		s.writeUIChangeError(w, err)
 		return
-	}
-	root, repoKind, hasRoot := s.skillRepoRoot(home)
-	if !hasRoot {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Target repository is not configured."})
-		return
-	}
-	owner, repo, parsedRef, subpath, pErr := parseGitHubInput(repoInput)
-	if pErr != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": pErr.Error()})
-		return
-	}
-	if gitRef == "" {
-		gitRef = parsedRef
-	}
-	tree, fErr := s.fetchGitHubTree(r.Context(), owner, repo, gitRef)
-	if fErr != nil {
-		s.writeUINoStoreJSON(w, http.StatusBadGateway, map[string]string{"error": fErr.Error()})
-		return
-	}
-	// Discover skill folders containing SKILL.md.
-	subPrefix := ""
-	if subpath != "" {
-		subPrefix = strings.Trim(subpath, "/") + "/"
-	}
-	folderSet := map[string]struct{}{}
-	var folders []string
-	for _, e := range tree.Tree {
-		if e.Type != "blob" {
-			continue
-		}
-		if e.Path == "SKILL.md" || strings.HasSuffix(e.Path, "/SKILL.md") {
-			folder := strings.TrimSuffix(strings.TrimSuffix(e.Path, "SKILL.md"), "/")
-			if subpath != "" && folder != strings.Trim(subpath, "/") && !strings.HasPrefix(e.Path, subPrefix) {
-				continue
-			}
-			if _, dup := folderSet[folder]; !dup {
-				folderSet[folder] = struct{}{}
-				folders = append(folders, folder)
-			}
-		}
-	}
-	sort.Strings(folders)
-	if len(folders) == 0 {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "No SKILL.md folders found in that repository."})
-		return
-	}
-	wanted := payloadStringSlice(req.Payload, "skills")
-	wantSet := map[string]bool{}
-	for _, wn := range wanted {
-		wantSet[strings.Trim(wn, "/")] = true
-	}
-
-	var totalBytes int64
-	added := []string{}
-	addedSlugs := map[string]struct{}{}
-	addedPins := make(map[string]string)
-	addedFolders := make(map[string]string)
-	type fileToWrite struct {
-		rel  string
-		data []byte
-	}
-	var allFiles []fileToWrite
-	var allPaths []string
-
-	for _, folder := range folders {
-		if len(wantSet) > 0 && !wantSet[folder] && !wantSet[path.Base(folder)] {
-			continue
-		}
-		rawName := path.Base(folder)
-		if folder == "" {
-			rawName = repo
-		}
-		slug, sErr := kernel.NewSlug(strings.ToLower(rawName))
-		if sErr != nil {
-			continue
-		}
-		if _, dup := addedSlugs[slug.String()]; dup {
-			continue
-		}
-		dstFolderRel := skillFolderRel(home, slug)
-		if _, statErr := os.Lstat(filepath.Join(root, filepath.FromSlash(dstFolderRel))); statErr == nil { // #nosec G703 -- validated slug
-			continue
-		}
-		upSHA, blobs := folderTreeEntries(tree, folder)
-		if len(blobs) == 0 || validateSkillBlobsCapWithUsed(blobs, totalBytes) != nil {
-			continue
-		}
-		prefix := ""
-		if folder != "" {
-			prefix = folder + "/"
-		}
-		var skillFiles []fileToWrite
-		flagged := false
-		for _, b := range blobs {
-			if b.Mode != "100644" {
-				flagged = true
-				break
-			}
-			rel := strings.TrimPrefix(b.Path, prefix)
-			if rel == "" || strings.Contains(rel, "..") || strings.HasPrefix(rel, "/") || strings.Contains(rel, "\\") {
-				flagged = true
-				break
-			}
-			raw, bErr := s.fetchGitHubBlobCapped(r.Context(), owner, repo, b.SHA, &totalBytes)
-			if bErr != nil {
-				s.writeUINoStoreJSON(w, http.StatusBadGateway, map[string]string{"error": bErr.Error()})
-				return
-			}
-			if secErr := hubapi.NoSecret(rel, string(raw)); secErr != nil {
-				s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
-				return
-			}
-			if len(scan.Scan(string(raw), scan.FormatOf(rel))) > 0 {
-				flagged = true
-				break
-			}
-			skillFiles = append(skillFiles, fileToWrite{rel: dstFolderRel + "/" + rel, data: raw})
-		}
-		if flagged || len(skillFiles) == 0 {
-			continue
-		}
-		addedSlugs[slug.String()] = struct{}{}
-		for _, sf := range skillFiles {
-			allFiles = append(allFiles, sf)
-			allPaths = append(allPaths, sf.rel)
-		}
-		added = append(added, slug.String())
-		addedPins[slug.String()] = upSHA
-		addedFolders[slug.String()] = folder
-	}
-	if len(added) == 0 {
-		s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": "No clean new skills to add from that repository."})
-		return
-	}
-	if _, cErr := hubapi.CommitChange(s.state, r.Header, csrfHeader(r.Header), []store.RepoChange{{
-		Kind:    repoKind,
-		Root:    root,
-		Paths:   allPaths,
-		Message: fmt.Sprintf("Add %d skill(s) from %s/%s", len(added), owner, repo),
-	}}, func() error {
-		for _, f := range allFiles {
-			if wErr := store.WriteFile(root, f.rel, f.data); wErr != nil {
-				return wErr
-			}
-		}
-		return nil
-	}); cErr != nil {
-		s.writeUIChangeError(w, cErr)
-		return
-	}
-	if home.Kind == catalog.SkillHomePrivate {
-		_, lfPath := s.loadGlobalLock()
-		if lfPath == "" {
-			lfPath = store.GlobalLockPath(s.state.Sources.Home)
-		}
-		if lfPath != "" {
-			nowRFC := time.Unix(int64(nowUnix()), 0).UTC().Format(time.RFC3339) // #nosec G115 -- unix timestamp
-			upsertGlobalLockRecords(lfPath, owner+"/"+repo, gitRef, added, addedPins, addedFolders, nowRFC)
-		}
 	}
 	hubapi.NudgeSync(s.state)
-	s.uiOK(w, sessKey, fmt.Sprintf("Added %d skill(s) from %s/%s.", len(added), owner, repo), "/skills", map[string]any{"added": added})
+	s.uiOK(w, sessKey, fmt.Sprintf("Added %d skill(s) from %s/%s.", len(res.Added), res.Owner, res.Repo), "/skills", map[string]any{"added": res.Added})
 }
 
 func (s *Server) uiRiskAck(w http.ResponseWriter, sessKey string, req uiActionRequest) {
@@ -3798,40 +2702,12 @@ func (s *Server) uiRiskAck(w http.ResponseWriter, sessKey string, req uiActionRe
 	s.uiOK(w, sessKey, "Flag dismissed.", back, nil)
 }
 
-func hasControlRune(s string) bool {
-	for _, r := range s {
-		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
-			return true
-		}
-	}
-	return false
-}
-
 func (s *Server) uiImportKeep(w http.ResponseWriter, r *http.Request, sessKey string, req uiActionRequest) {
 	rawKey := payloadString(req.Payload, "key")
 	if rawKey == "" {
 		rawKey = req.Target
 	}
-	if hasControlRune(rawKey) {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Keep key cannot contain control characters."})
-		return
-	}
-	key := strings.TrimSpace(rawKey)
-	if key == "" {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Keep key is required."})
-		return
-	}
-	if len(key) > 256 {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Keep key exceeds 256 bytes."})
-		return
-	}
-	if _, cErr := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), "Leave item outside Mixtape", func(pl *catalog.Placements) error {
-		if !slices.Contains(pl.Keep.Items, key) {
-			pl.Keep.Items = append(pl.Keep.Items, key)
-			sort.Strings(pl.Keep.Items)
-		}
-		return nil
-	}); cErr != nil {
+	if _, _, cErr := hubapi.KeepOutsideItem(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), rawKey); cErr != nil {
 		s.writeUIChangeError(w, cErr)
 		return
 	}
@@ -3873,29 +2749,14 @@ func (s *Server) uiInstructionAgents(w http.ResponseWriter, r *http.Request, ses
 	if b, okB := payloadBool(req.Payload, "on"); okB && mode == "" {
 		wantOn = b
 	}
-	csrf := csrfHeader(r.Header)
-	if scopeStr == "global" {
-		if _, cErr := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, csrf), "Update Global AGENTS.md for "+webviews.ShortHarnessName(target), func(pl *catalog.Placements) error {
-			pl.Instructions.SetInstructionGlobalOff(target, !wantOn)
-			return nil
-		}); cErr != nil {
-			s.writeUIChangeError(w, cErr)
-			return
-		}
-		hubapi.NudgeSync(s.state)
-		s.uiOK(w, sessKey, "Instruction agents updated.", "/instructions", nil)
-		return
-	}
-	projSlug, sErr := kernel.NewSlug(scopeStr)
-	if sErr != nil || !isKnownProjectInstructionFile(file) {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid project scope or instruction file."})
-		return
-	}
-	if _, cErr := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, csrf), fmt.Sprintf("Update %s/%s for %s", projSlug.String(), file, webviews.ShortHarnessName(target)), func(pl *catalog.Placements) error {
-		pl.Instructions.SetProjectInstructionOff(projSlug.String(), file, target, !wantOn)
-		return nil
-	}); cErr != nil {
-		s.writeUIChangeError(w, cErr)
+	if _, err := hubapi.SetInstructionAgent(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), hubapi.InstructionAgentRequest{
+		Scope:      scopeStr,
+		File:       file,
+		Agent:      target,
+		AgentLabel: webviews.ShortHarnessName(target),
+		WantOn:     wantOn,
+	}); err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
 	hubapi.NudgeSync(s.state)
@@ -3911,22 +2772,7 @@ func (s *Server) uiClaudeAgentsMD(w http.ResponseWriter, r *http.Request, sessKe
 	if raw == "" {
 		raw = strings.TrimSpace(payloadString(req.Payload, "mode"))
 	}
-	val, valid := catalog.ParseClaudeAgentsMd(raw)
-	if !valid {
-		switch raw {
-		case "always", "on":
-			val = catalog.ClaudeAgentsMdAlongside
-		case "off":
-			val = catalog.ClaudeAgentsMdNever
-		default:
-			val = catalog.ClaudeAgentsMdWhenNoClaudeMd
-		}
-	}
-	if _, err := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), "Claude Code reads AGENTS.md: "+val.ID(), func(pl *catalog.Placements) error {
-		v := val
-		pl.Instructions.ClaudeReadsAgentsMd = &v
-		return nil
-	}); err != nil {
+	if _, _, err := hubapi.SetClaudeAgentsMD(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), raw); err != nil {
 		s.writeUIChangeError(w, err)
 		return
 	}
@@ -3955,205 +2801,26 @@ func (s *Server) uiInstructionAction(w http.ResponseWriter, r *http.Request, ses
 		s.writeUINoStoreJSON(w, http.StatusForbidden, map[string]string{"error": "Agent workspace instructions are read-only."})
 		return
 	}
-	if file == "" || strings.Contains(file, "/") || strings.Contains(file, "\\") || strings.Contains(file, "..") {
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Invalid instruction file."})
+	enableClaude, _ := payloadBool(req.Payload, "claude")
+	if !enableClaude {
+		enableClaude = isTruthyFormValue(payloadString(req.Payload, "claude"))
+	}
+	res, err := hubapi.RunInstructionAction(s.state, hubapi.OwnerActor(r.Header, csrfHeader(r.Header)), hubapi.InstructionActionRequest{
+		Scope:                 scopeStr,
+		File:                  file,
+		Action:                action,
+		Text:                  payloadString(req.Payload, "text"),
+		EnableClaudeAlongside: enableClaude,
+		ShortenPath:           s.shortenHome,
+	})
+	if err != nil {
+		s.writeUIChangeError(w, err)
 		return
 	}
-	csrf := csrfHeader(r.Header)
-	if scopeStr == "global" {
-		if action != "use-global" {
-			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Unsupported global instruction action."})
-			return
-		}
-		snap, err := s.state.Snapshot()
-		if err != nil {
-			s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": "Could not load catalog."})
-			return
-		}
-		var found *store.OutsideInstruction
-		for i := range snap.Outside.Instructions {
-			if snap.Outside.Instructions[i].Kind.ID() == file {
-				found = &snap.Outside.Instructions[i]
-				break
-			}
-		}
-		if found == nil {
-			s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Agent instruction file not found."})
-			return
-		}
-		ownRaw, rErr := safefs.ReadBoundedRegular(found.Path, 512*1024)
-		if rErr != nil {
-			s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Could not read agent instruction file."})
-			return
-		}
-		ownText := strings.TrimSpace(string(ownRaw))
-		if secErr := hubapi.NoSecret(s.shortenHome(found.Path), ownText); secErr != nil {
-			s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
-			return
-		}
-		globalPath := filepath.Join(s.state.Sources.Knowledge, "AGENTS.md")
-		curRaw, gErr := safefs.ReadBoundedRegularUnder(s.state.Sources.Knowledge, globalPath, 1024*1024)
-		if gErr != nil && !os.IsNotExist(gErr) {
-			s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": gErr.Error()})
-			return
-		}
-		curText := string(curRaw)
-		joined := curText
-		if ownText != "" && !strings.Contains(curText, ownText) {
-			joined = appendInstructionSection(curText, s.shortenHome(found.Path), ownText)
-		}
-		if joined != curText {
-			if _, cErr := hubapi.CommitChange(s.state, r.Header, csrf, []store.RepoChange{{
-				Kind:    catalog.RepoKnowledge{},
-				Root:    s.state.Sources.Knowledge,
-				Paths:   []string{"AGENTS.md"},
-				Message: fmt.Sprintf("Add %s's instructions to Global", s.shortenHome(found.Path)),
-			}}, func() error {
-				return store.WriteFile(s.state.Sources.Knowledge, "AGENTS.md", []byte(joined))
-			}); cErr != nil {
-				s.writeUIChangeError(w, cErr)
-				return
-			}
-		}
+	if !res.LocalOnly {
 		hubapi.NudgeSync(s.state)
-		s.uiOK(w, sessKey, "Merged into Global AGENTS.md.", "/instructions/global/AGENTS.md", nil)
-		return
 	}
-
-	projRoot := s.projectRootBySlug(scopeStr)
-	projSlug, sErr := kernel.NewSlug(scopeStr)
-	if projRoot == "" || sErr != nil || !isKnownProjectInstructionFile(file) {
-		s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Instruction file not found."})
-		return
-	}
-	repoKind := catalog.RepoProject{Slug: projSlug}
-	switch action {
-	case "to-agents":
-		if file != "CLAUDE.md" {
-			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Only CLAUDE.md can be renamed to AGENTS.md."})
-			return
-		}
-		claudeRaw, rErr := safefs.ReadBoundedRegularUnder(projRoot, filepath.Join(projRoot, "CLAUDE.md"), 1024*1024)
-		if rErr != nil {
-			s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "CLAUDE.md not found."})
-			return
-		}
-		if secErr := hubapi.NoSecret("CLAUDE.md", string(claudeRaw)); secErr != nil {
-			s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
-			return
-		}
-		agentsIsBridge := isLocalBridgeAgentsMD(projRoot, "AGENTS.md")
-		finalAgents := string(claudeRaw)
-		if !agentsIsBridge {
-			if curAgents, aErr := safefs.ReadBoundedRegularUnder(projRoot, filepath.Join(projRoot, "AGENTS.md"), 1024*1024); aErr == nil {
-				finalAgents = appendInstructionSection(string(curAgents), "CLAUDE.md", string(claudeRaw))
-			}
-		}
-		if secErr := hubapi.NoSecret("AGENTS.md", finalAgents); secErr != nil {
-			s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
-			return
-		}
-		if _, cErr := hubapi.CommitChange(s.state, r.Header, csrf, []store.RepoChange{{
-			Kind:    repoKind,
-			Root:    projRoot,
-			Paths:   []string{"AGENTS.md", "CLAUDE.md"},
-			Message: "Move CLAUDE.md to AGENTS.md",
-		}}, func() error {
-			if agentsIsBridge {
-				ignoreErr(os.Remove(filepath.Join(projRoot, "AGENTS.md")))
-			}
-			if wErr := store.WriteFile(projRoot, "AGENTS.md", []byte(finalAgents)); wErr != nil {
-				return wErr
-			}
-			return store.RemoveFile(projRoot, "CLAUDE.md")
-		}); cErr != nil {
-			s.writeUIChangeError(w, cErr)
-			return
-		}
-		hubapi.NudgeSync(s.state)
-		s.uiOK(w, sessKey, "Moved CLAUDE.md to AGENTS.md.", fmt.Sprintf("/instructions/%s/AGENTS.md", scopeStr), nil)
-	case "to-global":
-		srcRaw, rErr := safefs.ReadBoundedRegularUnder(projRoot, filepath.Join(projRoot, file), 1024*1024)
-		if rErr != nil {
-			s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": file + " not found."})
-			return
-		}
-		if secErr := hubapi.NoSecret(file, string(srcRaw)); secErr != nil {
-			s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
-			return
-		}
-		curGlobal, gErr := safefs.ReadBoundedRegularUnder(s.state.Sources.Knowledge, filepath.Join(s.state.Sources.Knowledge, "AGENTS.md"), 1024*1024)
-		if gErr != nil && !os.IsNotExist(gErr) {
-			s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": gErr.Error()})
-			return
-		}
-		joined := appendInstructionSection(string(curGlobal), scopeStr+"/"+file, string(srcRaw))
-		if secErr := hubapi.NoSecret("AGENTS.md", joined); secErr != nil {
-			s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
-			return
-		}
-		if _, cErr := hubapi.CommitChange(s.state, r.Header, csrf, []store.RepoChange{{
-			Kind:    catalog.RepoKnowledge{},
-			Root:    s.state.Sources.Knowledge,
-			Paths:   []string{"AGENTS.md"},
-			Message: fmt.Sprintf("Add %s/%s to Global", scopeStr, file),
-		}}, func() error {
-			return store.WriteFile(s.state.Sources.Knowledge, "AGENTS.md", []byte(joined))
-		}); cErr != nil {
-			s.writeUIChangeError(w, cErr)
-			return
-		}
-		if file == "CLAUDE.local.md" {
-			ignoreErr(store.RemoveFile(projRoot, file))
-		} else if _, cErr := hubapi.CommitChange(s.state, r.Header, csrf, []store.RepoChange{{
-			Kind:    repoKind,
-			Root:    projRoot,
-			Paths:   []string{file},
-			Message: fmt.Sprintf("Move %s to Global", file),
-		}}, func() error {
-			return store.RemoveFile(projRoot, file)
-		}); cErr != nil {
-			s.writeUIChangeError(w, cErr)
-			return
-		}
-		hubapi.NudgeSync(s.state)
-		s.uiOK(w, sessKey, "Moved to Global AGENTS.md.", "/instructions/global/AGENTS.md", nil)
-	case "from-global":
-		if file != "AGENTS.md" {
-			s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "from-global only applies to AGENTS.md."})
-			return
-		}
-		globalRaw, rErr := safefs.ReadBoundedRegularUnder(s.state.Sources.Knowledge, filepath.Join(s.state.Sources.Knowledge, "AGENTS.md"), 1024*1024)
-		if rErr != nil {
-			s.writeUINoStoreJSON(w, http.StatusNotFound, map[string]string{"error": "Global AGENTS.md not found."})
-			return
-		}
-		if secErr := hubapi.NoSecret("AGENTS.md", string(globalRaw)); secErr != nil {
-			s.writeUINoStoreJSON(w, http.StatusConflict, map[string]string{"error": secErr.Error()})
-			return
-		}
-		curAgents, aErr := safefs.ReadBoundedRegularUnder(projRoot, filepath.Join(projRoot, "AGENTS.md"), 1024*1024)
-		if aErr != nil && !os.IsNotExist(aErr) {
-			s.writeUINoStoreJSON(w, http.StatusInternalServerError, map[string]string{"error": aErr.Error()})
-			return
-		}
-		joined := appendInstructionSection(string(curAgents), "Global AGENTS.md", string(globalRaw))
-		if _, cErr := hubapi.CommitChange(s.state, r.Header, csrf, []store.RepoChange{{
-			Kind:    repoKind,
-			Root:    projRoot,
-			Paths:   []string{"AGENTS.md"},
-			Message: "Copy Global instructions into AGENTS.md",
-		}}, func() error {
-			return store.WriteFile(projRoot, "AGENTS.md", []byte(joined))
-		}); cErr != nil {
-			s.writeUIChangeError(w, cErr)
-			return
-		}
-		hubapi.NudgeSync(s.state)
-		s.uiOK(w, sessKey, "Copied Global instructions.", fmt.Sprintf("/instructions/%s/AGENTS.md", scopeStr), nil)
-	default:
-		s.writeUINoStoreJSON(w, http.StatusBadRequest, map[string]string{"error": "Unsupported instruction action."})
-	}
+	s.uiOK(w, sessKey, res.Message, res.Redirect, nil)
 }
 
 func (s *Server) uiMachinesUnpair(w http.ResponseWriter, sessKey string, req uiActionRequest) {

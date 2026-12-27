@@ -758,7 +758,8 @@ func TestUIActionCreateInstructionMemoryAndArtifactsEnable(t *testing.T) {
 	}
 	env.state.Writer.Auth.MarkVerified(sessKey)
 
-	// create_instruction: secret rejected (409), invalid file rejected (400), valid AGENTS.md succeeds (200).
+	// create_instruction: secret rejected (409), invalid file rejected (400),
+	// existing AGENTS.md refused without clobber (409), new file succeeds (200).
 	secCode, _, _ := env.doUIRequest(http.MethodPost, "/api/ui/action",
 		`{"action":"create_instruction","payload":{"scope":"global","file":"AGENTS.md","body":"token: ghp_1234567890abcdef1234567890abcdef1234\n"}}`,
 		true, true)
@@ -771,6 +772,26 @@ func TestUIActionCreateInstructionMemoryAndArtifactsEnable(t *testing.T) {
 	if badFileCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 on invalid instruction file, got %d", badFileCode)
 	}
+	dupInstCode, _, dupInstRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
+		`{"action":"create_instruction","payload":{"scope":"global","file":"AGENTS.md","body":"# Clobber Attempt\n"}}`,
+		true, true)
+	if dupInstCode != http.StatusConflict {
+		t.Fatalf("expected 409 refusing clobber of existing AGENTS.md, got %d: %s", dupInstCode, dupInstRaw)
+	}
+	if err := os.Remove(filepath.Join(env.state.Sources.Knowledge, "AGENTS.md")); err != nil {
+		t.Fatalf("remove seeded AGENTS.md: %v", err)
+	}
+	kRepo, kErr := git.Open(env.state.Sources.Knowledge)
+	if kErr != nil {
+		t.Fatalf("git.Open knowledge: %v", kErr)
+	}
+	if _, cmErr := kRepo.CommitPaths([]string{"AGENTS.md"}, "Remove seeded AGENTS.md", ""); cmErr != nil {
+		t.Fatalf("commit AGENTS.md removal: %v", cmErr)
+	}
+	if cErr := kRepo.Close(); cErr != nil {
+		t.Fatalf("close knowledge repo: %v", cErr)
+	}
+	env.state.Invalidate()
 	okInstCode, _, okInstRaw := env.doUIRequest(http.MethodPost, "/api/ui/action",
 		`{"action":"create_instruction","payload":{"scope":"global","file":"AGENTS.md","body":"# Global Rules\n"}}`,
 		true, true)

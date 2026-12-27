@@ -24,7 +24,6 @@ import (
 	"github.com/n0mahd/mixtape/internal/hubapi"
 	"github.com/n0mahd/mixtape/internal/safefs"
 	"github.com/n0mahd/mixtape/internal/store"
-	"github.com/n0mahd/mixtape/internal/webauth"
 	"github.com/n0mahd/mixtape/internal/webviews"
 )
 
@@ -524,182 +523,15 @@ func (s *Server) handleSkillUpdatesCheck(w http.ResponseWriter, r *http.Request)
 	if _, _, ok := s.requireOwnerForm(w, r); !ok {
 		return
 	}
-	snap, err := s.state.Snapshot()
-	if err != nil {
+	if _, _, err := s.checkSkillUpdates(r.Context()); err != nil {
+		var we *hubapi.WriteError
+		if errors.As(err, &we) {
+			s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
+			return
+		}
 		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Something went wrong.")
 		return
 	}
-	globalLock, _ := s.loadGlobalLock()
-
-	type repoKey struct {
-		owner string
-		repo  string
-		ref   string
-	}
-	trees := make(map[repoKey]*ghTreeResp)
-	treeErrs := make(map[repoKey]error)
-	results := make(map[string]skillUpdateEntry)
-	var order []string
-
-	for _, sk := range snap.Catalog.Skills {
-		rec, hasRec := s.skillLockRecord(sk, globalLock)
-		src := rec.Source
-		if src == "" && sk.Source != nil {
-			src = *sk.Source
-		}
-		if src == "" {
-			continue
-		}
-		owner, repo, ref, _, pErr := parseGitHubInput(src)
-		if pErr != nil {
-			continue
-		}
-		if rec.GitRef != "" {
-			ref = rec.GitRef
-		}
-		homeStr := skillHomeKey(sk.Home)
-		key := homeStr + "/" + sk.Name.String()
-		order = append(order, key)
-
-		rk := repoKey{owner: owner, repo: repo, ref: ref}
-		tree, seen := trees[rk]
-		tErr := treeErrs[rk]
-		if !seen && tErr == nil {
-			tree, tErr = s.fetchGitHubTree(r.Context(), owner, repo, ref)
-			trees[rk] = tree
-			treeErrs[rk] = tErr
-		}
-		if tErr != nil || tree == nil {
-			detail := "Check failed."
-			if tErr != nil {
-				detail = tErr.Error()
-			}
-			results[key] = skillUpdateEntry{
-				Key: key, Home: sk.Home, HomeKey: homeStr, Name: sk.Name, Source: owner + "/" + repo,
-				Status: "error", Short: "Error", ClassLabel: "Error", Detail: detail,
-			}
-			continue
-		}
-		folder := skillFolderFromLockRecord(rec, sk.Name.String())
-		upSHA, blobs := folderTreeEntries(tree, folder)
-		if upSHA == "" || len(blobs) == 0 {
-			results[key] = skillUpdateEntry{
-				Key: key, Home: sk.Home, HomeKey: homeStr, Name: sk.Name, Source: owner + "/" + repo,
-				Status: "error", Short: "Error", ClassLabel: "Error", Detail: "Skill folder not found upstream.",
-			}
-			continue
-		}
-		root, _, hasRoot := s.skillRepoRoot(sk.Home)
-		localSHA := ""
-		if hasRoot {
-			if fh, okH := store.HashSkillFolder(filepath.Join(root, filepath.FromSlash(skillFolderRel(sk.Home, sk.Name)))); okH {
-				localSHA = fh.TreeSHA
-			}
-		}
-		baseline := rec.SkillFolderHash
-		if !hasRec {
-			baseline = localSHA
-		}
-		if upSHA == localSHA || (baseline != "" && upSHA == baseline && localSHA == baseline) {
-			results[key] = skillUpdateEntry{
-				Key: key, Home: sk.Home, HomeKey: homeStr, Name: sk.Name, Source: owner + "/" + repo,
-				GitRef: ref, Folder: folder, Status: "up_to_date", Short: "Up to date",
-				LocalPin: localSHA, BaselinePin: baseline, UpstreamPin: upSHA, Blobs: blobs,
-			}
-			continue
-		}
-		if baseline != "" && upSHA == baseline && localSHA != baseline {
-			results[key] = skillUpdateEntry{
-				Key: key, Home: sk.Home, HomeKey: homeStr, Name: sk.Name, Source: owner + "/" + repo,
-				GitRef: ref, Folder: folder, Status: "up_to_date_edited", Short: "Current, with your edits",
-				LocalPin: localSHA, BaselinePin: baseline, UpstreamPin: upSHA, Blobs: blobs,
-			}
-			continue
-		}
-		// Check for executable scripts or content-scanner flags upstream.
-		var flags []string
-		for _, b := range blobs {
-			if b.Mode == "100755" {
-				flags = append(flags, "Executable script (0755): "+strings.TrimPrefix(b.Path, folder+"/"))
-			}
-		}
-		candidate := skillUpdateEntry{
-			Key: key, Home: sk.Home, HomeKey: homeStr, Name: sk.Name, Source: owner + "/" + repo,
-			GitRef: ref, Folder: folder, LocalPin: localSHA, BaselinePin: baseline, UpstreamPin: upSHA, Blobs: blobs,
-		}
-		status := "clean"
-		shortLbl := "Clean"
-		classLbl := "Clean update"
-		detail := fmt.Sprintf("%d file(s)", len(blobs))
-		if len(flags) > 0 {
-			status = "flagged"
-			shortLbl = "Flagged"
-			classLbl = "Flagged"
-			detail = "adds or changes an executable script"
-		} else if prep, pErr := s.prepareSkillUpdateFiles(r.Context(), sk.Home, sk.Name, candidate, nil); pErr == nil {
-			var scanFlags []string
-			clashCount := 0
-			mergedCount := 0
-			for _, pf := range prep {
-				if pf.change == "" {
-					continue
-				}
-				if pf.mode&0o111 != 0 {
-					scanFlags = append(scanFlags, "Executable script (0755): "+pf.rel)
-				}
-				for _, fl := range scan.Scan(string(pf.result), scan.FormatOf(pf.rel)) {
-					scanFlags = append(scanFlags, pf.rel+": "+fl.Label)
-				}
-				if pf.clash {
-					clashCount++
-				} else if pf.fate == "Merged with your edits" {
-					mergedCount++
-				}
-			}
-			switch {
-			case len(scanFlags) > 0:
-				flags = append(flags, scanFlags...)
-				status = "flagged"
-				shortLbl = "Flagged"
-				classLbl = "Flagged"
-				detail = scanFlags[0]
-			case clashCount > 0:
-				status = "conflict"
-				shortLbl = "Conflict"
-				classLbl = "Conflict"
-				detail = fmt.Sprintf("Overwrites %d clashing file(s) with upstream", clashCount)
-			case mergedCount > 0:
-				status = "merged"
-				shortLbl = "Merged"
-				classLbl = "Merged"
-				detail = fmt.Sprintf("%d file(s)", len(blobs))
-			case baseline != "" && localSHA != "" && localSHA != baseline:
-				status = "conflict"
-				shortLbl = "Conflict"
-				classLbl = "Conflict"
-				detail = "Overwrites 1 clashing file(s) with upstream"
-			}
-		} else if baseline != "" && localSHA != "" && localSHA != baseline {
-			status = "conflict"
-			shortLbl = "Conflict"
-			classLbl = "Conflict"
-			detail = "Overwrites 1 clashing file(s) with upstream"
-		}
-		candidate.Status = status
-		candidate.Short = shortLbl
-		candidate.ClassLabel = classLbl
-		candidate.Detail = detail
-		candidate.Flags = flags
-		results[key] = candidate
-	}
-	sort.Strings(order)
-
-	s.skillUpdates.mu.Lock()
-	s.skillUpdates.checked = time.Unix(int64(nowUnix()), 0).UTC() // #nosec G115 -- unix timestamp in range
-	s.skillUpdates.rows = results
-	s.skillUpdates.order = order
-	s.skillUpdates.mu.Unlock()
-
 	target := "/skills/updates?checked=1"
 	if wantsJSON(r.Header) {
 		writeJSON(w, http.StatusOK, hubapi.NewDone(target, false, nil))
@@ -843,245 +675,53 @@ func (s *Server) handleSkillUpdatesAllApply(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
-	type batchPick struct {
-		idx               int
-		key               string
-		localPin          string
-		upstreamPin       string
-		overwriteConflict bool
+	type indexedPick struct {
+		idx  int
+		pick skillUpdateBatchPick
 	}
 	overwriteAllConflicts := strings.TrimSpace(form.Get("action")) == "overwrite_conflicts"
-	var picks []batchPick
+	var indexed []indexedPick
 	for k, vals := range form {
-		var prefix string
+		prefix := "s"
 		if overwriteAllConflicts {
 			prefix = "o"
-		} else {
-			prefix = "s"
 		}
 		if strings.HasPrefix(k, prefix) && len(k) > 1 {
 			if idx, nErr := strconv.Atoi(k[1:]); nErr == nil && len(vals) > 0 && vals[0] != "" {
 				optIn := strings.TrimSpace(form.Get(fmt.Sprintf("o%d", idx)))
-				picks = append(picks, batchPick{
-					idx:               idx,
-					key:               vals[0],
-					localPin:          strings.TrimSpace(form.Get(fmt.Sprintf("l%d", idx))),
-					upstreamPin:       strings.TrimSpace(form.Get(fmt.Sprintf("u%d", idx))),
-					overwriteConflict: overwriteAllConflicts || (optIn != "" && optIn == vals[0]),
+				indexed = append(indexed, indexedPick{
+					idx: idx,
+					pick: skillUpdateBatchPick{
+						Key:               vals[0],
+						LocalPin:          strings.TrimSpace(form.Get(fmt.Sprintf("l%d", idx))),
+						UpstreamPin:       strings.TrimSpace(form.Get(fmt.Sprintf("u%d", idx))),
+						OverwriteConflict: overwriteAllConflicts || (optIn != "" && optIn == vals[0]),
+						RequirePins:       true,
+					},
 				})
 			}
 		}
 	}
-	sort.Slice(picks, func(i, j int) bool {
-		if picks[i].idx != picks[j].idx {
-			return picks[i].idx < picks[j].idx
+	sort.Slice(indexed, func(i, j int) bool {
+		if indexed[i].idx != indexed[j].idx {
+			return indexed[i].idx < indexed[j].idx
 		}
-		return picks[i].key < picks[j].key
+		return indexed[i].pick.Key < indexed[j].pick.Key
 	})
-	if len(picks) == 0 {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Select at least one skill to update.")
+	picks := make([]skillUpdateBatchPick, len(indexed))
+	for i, ip := range indexed {
+		picks[i] = ip.pick
+	}
+	updatedCount, err := s.applySkillUpdatesBatch(r.Context(), r.Header, form.Get("csrf"), picks)
+	if err != nil {
+		var we *hubapi.WriteError
+		if errors.As(err, &we) {
+			s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
+			return
+		}
+		hubapi.WriteChangeError(w, r, err)
 		return
 	}
-
-	type selectedSkill struct {
-		entry             skillUpdateEntry
-		overwriteConflict bool
-	}
-	s.skillUpdates.mu.Lock()
-	selected := make([]selectedSkill, 0, len(picks))
-	for _, p := range picks {
-		e, exists := s.skillUpdates.rows[p.key]
-		if !exists {
-			s.skillUpdates.mu.Unlock()
-			s.writeForbiddenOrJSON(w, r, http.StatusConflict, "Run Check for updates first.")
-			return
-		}
-		if p.localPin == "" || p.upstreamPin == "" || p.localPin != e.LocalPin || p.upstreamPin != e.UpstreamPin {
-			s.skillUpdates.mu.Unlock()
-			s.writeForbiddenOrJSON(w, r, http.StatusConflict, fmt.Sprintf("Skill '%s' or its source changed since the preview. Open Update all again; nothing was updated.", e.Name.String()))
-			return
-		}
-		if e.Status == "flagged" {
-			s.skillUpdates.mu.Unlock()
-			s.writeForbiddenOrJSON(w, r, http.StatusConflict, fmt.Sprintf("Skill '%s' is flagged and cannot be updated in batch; review it on its own.", e.Name.String()))
-			return
-		}
-		if e.Status == "conflict" && !p.overwriteConflict {
-			continue
-		}
-		if e.Status != "clean" && e.Status != "merged" && e.Status != "conflict" {
-			continue
-		}
-		selected = append(selected, selectedSkill{entry: e, overwriteConflict: p.overwriteConflict})
-	}
-	s.skillUpdates.mu.Unlock()
-
-	if len(selected) == 0 {
-		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "No skills selected; review flagged skills on their own.")
-		return
-	}
-
-	// Verify live on-disk pins and fetch + merge + scan every selected skill before committing anything.
-	type fetchedFile struct {
-		rel  string
-		data []byte
-		mode os.FileMode
-	}
-	type stagedSkill struct {
-		entry    skillUpdateEntry
-		root     string
-		repoKind catalog.RepoKind
-		files    []fetchedFile
-	}
-	var staged []stagedSkill
-	var batchTotalBytes int64
-	for _, sel := range selected {
-		entry := sel.entry
-		if livePin := s.currentSkillLocalPin(entry.Home, entry.Name); livePin != "" && livePin != entry.LocalPin {
-			s.writeForbiddenOrJSON(w, r, http.StatusConflict, fmt.Sprintf("Skill '%s' changed since the preview. Open Update all again; nothing was updated.", entry.Name.String()))
-			return
-		}
-		root, repoKind, hasRoot := s.skillRepoRoot(entry.Home)
-		if !hasRoot {
-			continue
-		}
-		prep, pErr := s.prepareSkillUpdateFiles(r.Context(), entry.Home, entry.Name, entry, &batchTotalBytes)
-		if pErr != nil {
-			status := http.StatusBadGateway
-			if strings.Contains(pErr.Error(), "aggregate cap") || strings.Contains(pErr.Error(), "maximum") {
-				status = http.StatusRequestEntityTooLarge
-			}
-			s.writeForbiddenOrJSON(w, r, status, pErr.Error())
-			return
-		}
-		var files []fetchedFile
-		skipSkill := false
-		for _, pf := range prep {
-			if pf.mode&0o111 != 0 {
-				s.writeForbiddenOrJSON(w, r, http.StatusConflict, fmt.Sprintf("Skill '%s' adds or changes an executable script and cannot be updated in batch; review it on its own.", entry.Name.String()))
-				return
-			}
-			data := pf.result
-			if pf.clash {
-				if !sel.overwriteConflict {
-					skipSkill = true
-					break
-				}
-				// Opted-in conflict overwrite replaces local edits with upstream bytes.
-				data = pf.upstream
-			}
-			if sErr := hubapi.NoSecret(pf.rel, string(data)); sErr != nil {
-				s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
-				return
-			}
-			if flags := scan.Scan(string(data), scan.FormatOf(pf.rel)); len(flags) > 0 {
-				s.writeForbiddenOrJSON(w, r, http.StatusConflict, fmt.Sprintf("Skill '%s' is flagged (%s) and cannot be updated in batch; review it on its own.", entry.Name.String(), flags[0].Label))
-				return
-			}
-			if pf.change != "" {
-				files = append(files, fetchedFile{rel: pf.rel, data: data, mode: 0o644})
-			}
-		}
-		if skipSkill || len(files) == 0 {
-			continue
-		}
-		staged = append(staged, stagedSkill{
-			entry:    entry,
-			root:     root,
-			repoKind: repoKind,
-			files:    files,
-		})
-	}
-
-	if len(staged) == 0 {
-		s.finishSave(w, r, "/skills/updates?updated=0")
-		return
-	}
-
-	// Group staged skills by repository root so all skills in one repo land in a single atomic commit.
-	type repoBatch struct {
-		kind  catalog.RepoKind
-		root  string
-		paths []string
-		names []string
-		items []stagedSkill
-	}
-	batchesByRoot := make(map[string]*repoBatch)
-	var batchOrder []string
-	for _, item := range staged {
-		rb, okB := batchesByRoot[item.root]
-		if !okB {
-			rb = &repoBatch{kind: item.repoKind, root: item.root}
-			batchesByRoot[item.root] = rb
-			batchOrder = append(batchOrder, item.root)
-		}
-		folderRel := skillFolderRel(item.entry.Home, item.entry.Name)
-		for _, f := range item.files {
-			rb.paths = append(rb.paths, folderRel+"/"+f.rel)
-		}
-		rb.names = append(rb.names, item.entry.Name.String())
-		rb.items = append(rb.items, item)
-	}
-	repoChanges := make([]store.RepoChange, 0, len(batchOrder))
-	for _, rootKey := range batchOrder {
-		rb, okB := batchesByRoot[rootKey]
-		if !okB || rb == nil {
-			continue
-		}
-		msg := fmt.Sprintf("Update %d skills from GitHub", len(rb.names))
-		if len(rb.names) == 1 {
-			msg = fmt.Sprintf("Update %s from %s", rb.names[0], rb.items[0].entry.Source)
-		}
-		repoChanges = append(repoChanges, store.RepoChange{
-			Kind:    rb.kind,
-			Root:    rb.root,
-			Paths:   rb.paths,
-			Message: msg,
-		})
-	}
-	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), repoChanges, func() error {
-		for _, item := range staged {
-			folderRel := skillFolderRel(item.entry.Home, item.entry.Name)
-			for _, f := range item.files {
-				dst := filepath.Join(item.root, filepath.FromSlash(folderRel), filepath.FromSlash(f.rel))
-				if mkErr := os.MkdirAll(filepath.Dir(dst), 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree skill folder
-					return mkErr
-				}
-				if wErr := safefs.WriteAtomicPath(dst, f.data, f.mode); wErr != nil {
-					return wErr
-				}
-			}
-		}
-		return nil
-	}); cErr != nil {
-		hubapi.WriteChangeError(w, r, cErr)
-		return
-	}
-
-	nowRFC := time.Unix(int64(nowUnix()), 0).UTC().Format(time.RFC3339) // #nosec G115 -- unix timestamp in range
-	updatedCount := 0
-	for _, item := range staged {
-		entry := item.entry
-		if entry.Home.Kind == catalog.SkillHomePrivate {
-			globalLock, globalLockPath := s.loadGlobalLock()
-			if globalLock != nil && globalLockPath != "" {
-				if txt, okW := globalLock.WithBaseline(entry.Name.String(), entry.Source, store.LockBaseline{
-					Kind:  store.BaselineTree,
-					Value: entry.UpstreamPin,
-				}, nowRFC); okW {
-					ignoreErr(store.WriteGlobalLock(globalLockPath, txt))
-				}
-			}
-		}
-		updatedCount++
-		s.skillUpdates.mu.Lock()
-		entry.Status = "up_to_date"
-		entry.Short = "Up to date"
-		entry.LocalPin = entry.UpstreamPin
-		s.skillUpdates.rows[entry.Key] = entry
-		s.skillUpdates.mu.Unlock()
-	}
-
 	s.finishSave(w, r, fmt.Sprintf("/skills/updates?updated=%d", updatedCount))
 }
 
@@ -1327,160 +967,34 @@ func (s *Server) handleAddGitHubInstall(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	repoSlug := strings.TrimSpace(form.Get("repo"))
-	gitRef := strings.TrimSpace(form.Get("git_ref"))
-	target := strings.TrimSpace(form.Get("target"))
-	chosenFolders := form["skill"]
-	if len(chosenFolders) == 0 {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Select at least one skill to add.")
-		return
-	}
-	owner, repo, _, _, pErr := parseGitHubInput(repoSlug)
-	if pErr != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, pErr.Error())
-		return
-	}
-	targetHome, okH := parseAddGitHubTarget(target)
-	if !okH {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Unknown target scope.")
-		return
-	}
-	root, repoKind, hasRoot := s.skillRepoRoot(targetHome)
-	if !hasRoot {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Target repository not configured.")
-		return
-	}
-	tree, tErr := s.fetchGitHubTree(r.Context(), owner, repo, gitRef)
-	if tErr != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadGateway, tErr.Error())
-		return
-	}
-
 	pins := make(map[string]string)
 	for _, p := range form["pin"] {
 		if sha, fld, has := strings.Cut(p, ":"); has {
 			pins[fld] = sha
 		}
 	}
-	for _, folder := range chosenFolders {
-		wantPin, hasPin := pins[folder]
-		if !hasPin || !kernel.IsHex(wantPin, 40) {
-			s.writeForbiddenOrJSON(w, r, http.StatusConflict, "Missing discovery pin for one or more selected skills; discover again.")
+	res, err := s.installGitHubSkills(r.Context(), r.Header, form.Get("csrf"), githubInstallReq{
+		RepoInput:       strings.TrimSpace(form.Get("repo")),
+		GitRef:          strings.TrimSpace(form.Get("git_ref")),
+		Target:          strings.TrimSpace(form.Get("target")),
+		ExplicitFolders: form["skill"],
+		Pins:            pins,
+		RequirePins:     true,
+	})
+	if err != nil {
+		var we *hubapi.WriteError
+		if errors.As(err, &we) {
+			s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
 			return
 		}
-	}
-
-	type pendingWrite struct {
-		rel  string
-		data []byte
-		mode os.FileMode
-	}
-	var allWrites []pendingWrite
-	var allPaths []string
-	var addedNames []string
-	addedPins := make(map[string]string)
-	addedFolders := make(map[string]string)
-	var totalBytes int64
-
-	for _, folder := range chosenFolders {
-		slugRaw := filepath.Base(folder)
-		if folder == "" {
-			slugRaw = repo
-		}
-		slug, sErr := kernel.NewSlug(strings.ToLower(slugRaw))
-		if sErr != nil {
-			continue
-		}
-		treeSHA, blobs := folderTreeEntries(tree, folder)
-		wantPin := pins[folder]
-		if treeSHA == "" || treeSHA != wantPin {
-			s.writeForbiddenOrJSON(w, r, http.StatusConflict, fmt.Sprintf("'%s' changed on GitHub since you looked; discover again to review the new version.", slug.String()))
-			return
-		}
-		if capErr := validateSkillBlobsCap(blobs); capErr != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusRequestEntityTooLarge, capErr.Error())
-			return
-		}
-		prefix := ""
-		if folder != "" {
-			prefix = strings.TrimSuffix(folder, "/") + "/"
-		}
-		dstFolder := skillFolderRel(targetHome, slug)
-		for _, b := range blobs {
-			rel := strings.TrimPrefix(b.Path, prefix)
-			if rel == "" || strings.Contains(rel, "..") || strings.HasPrefix(rel, "/") || strings.Contains(rel, "\\") {
-				continue
-			}
-			raw, fErr := s.fetchGitHubBlobCapped(r.Context(), owner, repo, b.SHA, &totalBytes)
-			if fErr != nil {
-				status := http.StatusBadGateway
-				if strings.Contains(fErr.Error(), "aggregate cap") {
-					status = http.StatusRequestEntityTooLarge
-				}
-				s.writeForbiddenOrJSON(w, r, status, fErr.Error())
-				return
-			}
-			if sErr := hubapi.NoSecret(rel, string(raw)); sErr != nil {
-				s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
-				return
-			}
-			mode := os.FileMode(0o644)
-			if b.Mode == "100755" {
-				mode = 0o755
-			}
-			fullRel := dstFolder + "/" + rel
-			allWrites = append(allWrites, pendingWrite{rel: fullRel, data: raw, mode: mode})
-			allPaths = append(allPaths, fullRel)
-		}
-		addedNames = append(addedNames, slug.String())
-		addedPins[slug.String()] = treeSHA
-		addedFolders[slug.String()] = folder
-	}
-	if len(allWrites) == 0 {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "No skill files found to install.")
+		hubapi.WriteChangeError(w, r, err)
 		return
 	}
-	msg := fmt.Sprintf("Add %d skills from %s/%s", len(addedNames), owner, repo)
-	if len(addedNames) == 1 {
-		msg = fmt.Sprintf("Add skill %s from %s/%s", addedNames[0], owner, repo)
-	}
-	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-		Kind:    repoKind,
-		Root:    root,
-		Paths:   allPaths,
-		Message: msg,
-	}}, func() error {
-		for _, pw := range allWrites {
-			dst := filepath.Join(root, filepath.FromSlash(pw.rel))
-			if mkErr := os.MkdirAll(filepath.Dir(dst), 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree skill folder
-				return mkErr
-			}
-			if wErr := safefs.WriteAtomicPath(dst, pw.data, pw.mode); wErr != nil {
-				return wErr
-			}
-		}
-		return nil
-	}); cErr != nil {
-		hubapi.WriteChangeError(w, r, cErr)
-		return
-	}
-
-	if targetHome.Kind == catalog.SkillHomePrivate {
-		_, lfPath := s.loadGlobalLock()
-		if lfPath == "" {
-			lfPath = store.GlobalLockPath(s.state.Sources.Home)
-		}
-		if lfPath != "" {
-			nowRFC := time.Unix(int64(nowUnix()), 0).UTC().Format(time.RFC3339) // #nosec G115 -- unix timestamp in range
-			upsertGlobalLockRecords(lfPath, owner+"/"+repo, gitRef, addedNames, addedPins, addedFolders, nowRFC)
-		}
-	}
-
 	next := "/skills"
-	if targetHome.Kind == catalog.SkillHomeProject {
-		next = "/skills?scope=" + url.QueryEscape(targetHome.Project.String())
-	} else if len(addedNames) == 1 {
-		next = fmt.Sprintf("/skills/%s/%s", skillHomeKey(targetHome), addedNames[0])
+	if res.TargetHome.Kind == catalog.SkillHomeProject {
+		next = "/skills?scope=" + url.QueryEscape(res.TargetHome.Project.String())
+	} else if len(res.Added) == 1 {
+		next = fmt.Sprintf("/skills/%s/%s", skillHomeKey(res.TargetHome), res.Added[0])
 	}
 	s.finishSave(w, r, next)
 }
@@ -1839,14 +1353,6 @@ func (s *Server) handleSkillUpdateApply(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	homeStr := skillHomeKey(home)
-	key := homeStr + "/" + name.String()
-	s.skillUpdates.mu.Lock()
-	entry, hasEntry := s.skillUpdates.rows[key]
-	s.skillUpdates.mu.Unlock()
-	if !hasEntry {
-		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "Run Check for updates first.")
-		return
-	}
 	wantLocal := strings.TrimSpace(form.Get("local"))
 	if wantLocal == "" {
 		wantLocal = strings.TrimSpace(form.Get("local_pin"))
@@ -1855,29 +1361,6 @@ func (s *Server) handleSkillUpdateApply(w http.ResponseWriter, r *http.Request) 
 	if wantUpstream == "" {
 		wantUpstream = strings.TrimSpace(form.Get("upstream_pin"))
 	}
-	if wantLocal == "" || wantUpstream == "" || wantLocal != entry.LocalPin || wantUpstream != entry.UpstreamPin {
-		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "The skill or its source changed since the preview. Open it again; nothing was updated.")
-		return
-	}
-	if livePin := s.currentSkillLocalPin(home, name); livePin != "" && livePin != entry.LocalPin {
-		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "The skill or its source changed since the preview. Open it again; nothing was updated.")
-		return
-	}
-	root, repoKind, hasRoot := s.skillRepoRoot(home)
-	if !hasRoot {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Repository not found.")
-		return
-	}
-	prepared, pErr := s.prepareSkillUpdateFiles(r.Context(), home, name, entry, nil)
-	if pErr != nil {
-		status := http.StatusBadGateway
-		if strings.Contains(pErr.Error(), "maximum file count") || strings.Contains(pErr.Error(), "maximum size") || strings.Contains(pErr.Error(), "aggregate cap") {
-			status = http.StatusRequestEntityTooLarge
-		}
-		s.writeForbiddenOrJSON(w, r, status, pErr.Error())
-		return
-	}
-	// Collect explicit per-file clash choices (p<N>=path, c<N>=mine|theirs).
 	choices := make(map[string]string)
 	for k, vals := range form {
 		if strings.HasPrefix(k, "p") && len(k) > 1 && len(vals) > 0 {
@@ -1887,111 +1370,24 @@ func (s *Server) handleSkillUpdateApply(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 	}
-
-	folderRel := skillFolderRel(home, name)
-	var touched []string
-	var filesToWrite []preparedUpdateFile
-	var hashInputs []store.LockFileInput
-	needsReviewGate := entry.Status == "flagged"
-	for _, pf := range prepared {
-		if pf.clash {
-			choice := choices[pf.rel]
-			if choice != "mine" && choice != "theirs" {
-				s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, fmt.Sprintf("Choose whether to keep your edits or use the new version for %s.", pf.rel))
-				return
-			}
-			if choice == "mine" {
-				pf.result = pf.local
-				pf.change = ""
-			} else {
-				pf.result = pf.upstream
-			}
-		}
-		if sErr := hubapi.NoSecret(pf.rel, string(pf.result)); sErr != nil {
-			s.writeForbiddenOrJSON(w, r, http.StatusConflict, sErr.Error())
+	changed, applyErr := s.applySingleSkillUpdate(r.Context(), r.Header, form.Get("csrf"), sessKey, singleSkillUpdateReq{
+		Home:        home,
+		Name:        name,
+		LocalPin:    wantLocal,
+		UpstreamPin: wantUpstream,
+		RequirePins: true,
+		Choices:     choices,
+	})
+	if applyErr != nil {
+		var we *hubapi.WriteError
+		if errors.As(applyErr, &we) {
+			s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
 			return
 		}
-		hashInputs = append(hashInputs, store.LockFileInput{Path: pf.rel, Bytes: pf.result})
-		if pf.change != "" {
-			if pf.mode&0o111 != 0 {
-				needsReviewGate = true
-			}
-			if flags := scan.Scan(string(pf.result), scan.FormatOf(pf.rel)); len(flags) > 0 {
-				needsReviewGate = true
-			}
-			touched = append(touched, folderRel+"/"+pf.rel)
-			filesToWrite = append(filesToWrite, pf)
-		}
+		hubapi.WriteChangeError(w, r, applyErr)
+		return
 	}
-	if needsReviewGate {
-		previewed := entry.PreviewedSession != "" &&
-			webauth.SameSecret(entry.PreviewedSession, sessKey) &&
-			entry.PreviewedLocal == entry.LocalPin &&
-			entry.PreviewedUpstream == entry.UpstreamPin
-		if !previewed {
-			s.writeForbiddenOrJSON(w, r, http.StatusConflict, "Review the flagged or executable update on its preview page before applying.")
-			return
-		}
-	}
-	nowRFC := time.Unix(int64(nowUnix()), 0).UTC().Format(time.RFC3339) // #nosec G115 -- unix timestamp in range
-	var projLockText string
-	if home.Kind == catalog.SkillHomeProject {
-		projLockPath := store.ProjectLockPath(root)
-		lf, lfErr := store.ReadLockFile(projLockPath, store.LockKindProject)
-		ignoreErr(lfErr)
-		if lf == nil {
-			lf = store.FreshLockFile(projLockPath, store.LockKindProject)
-		}
-		ch := store.ComputedHash(hashInputs)
-		if txt, okW := lf.WithBaseline(name.String(), entry.Source, store.LockBaseline{
-			Kind:  store.BaselineContent,
-			Value: ch,
-		}, nowRFC); okW {
-			projLockText = txt
-			touched = append(touched, "skills-lock.json")
-		}
-	}
-	if len(touched) > 0 {
-		if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-			Kind:    repoKind,
-			Root:    root,
-			Paths:   touched,
-			Message: fmt.Sprintf("Update %s from %s", name.String(), entry.Source),
-		}}, func() error {
-			for _, pf := range filesToWrite {
-				dst := filepath.Join(root, filepath.FromSlash(folderRel), filepath.FromSlash(pf.rel))
-				if mkErr := os.MkdirAll(filepath.Dir(dst), 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree skill folder
-					return mkErr
-				}
-				if wErr := safefs.WriteAtomicPath(dst, pf.result, pf.mode); wErr != nil {
-					return wErr
-				}
-			}
-			if projLockText != "" {
-				return safefs.WriteAtomicPath(store.ProjectLockPath(root), []byte(projLockText), 0o644)
-			}
-			return nil
-		}); cErr != nil {
-			hubapi.WriteChangeError(w, r, cErr)
-			return
-		}
-	}
-	if home.Kind == catalog.SkillHomePrivate {
-		if globalLock, globalLockPath := s.loadGlobalLock(); globalLock != nil && globalLockPath != "" {
-			if txt, okW := globalLock.WithBaseline(name.String(), entry.Source, store.LockBaseline{
-				Kind:  store.BaselineTree,
-				Value: entry.UpstreamPin,
-			}, nowRFC); okW {
-				ignoreErr(store.WriteGlobalLock(globalLockPath, txt))
-			}
-		}
-	}
-	s.skillUpdates.mu.Lock()
-	entry.Status = "up_to_date"
-	entry.LocalPin = entry.UpstreamPin
-	s.skillUpdates.rows[key] = entry
-	s.skillUpdates.mu.Unlock()
-	if len(touched) == 0 {
+	if !changed {
 		target := fmt.Sprintf("/skills/%s/%s/update?kept=1", homeStr, name.String())
 		if wantsJSON(r.Header) {
 			writeJSON(w, http.StatusOK, hubapi.NewDone(target, false, nil))

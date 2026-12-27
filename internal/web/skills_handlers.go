@@ -1,6 +1,7 @@
 package web
 
 import (
+	"errors"
 	"fmt"
 	"html/template"
 	"net/http"
@@ -1482,11 +1483,6 @@ func (s *Server) handleSkillNewSave(w http.ResponseWriter, r *http.Request) {
 			Project:     proj,
 		})
 	}
-	slug, err := kernel.NewSlug(rawName)
-	if err != nil {
-		renderFormErr(http.StatusBadRequest, "Skill name must be a lowercase slug (letters, numbers, hyphens).")
-		return
-	}
 	homeKey := place
 	if homeKey == "global" {
 		homeKey = "private"
@@ -1495,37 +1491,21 @@ func (s *Server) handleSkillNewSave(w http.ResponseWriter, r *http.Request) {
 	if !validHome {
 		home = catalog.PrivateHome()
 	}
-	root, repoKind, hasRoot := s.skillRepoRoot(home)
-	if !hasRoot {
-		renderFormErr(http.StatusBadRequest, "Target repository is not configured.")
-		return
-	}
-	rel := skillFolderRel(home, slug) + "/SKILL.md"
-	full := filepath.Join(root, filepath.FromSlash(rel))
-	if _, statErr := os.Stat(full); statErr == nil { // #nosec G703 -- rel constrained by validated kernel.Slug under repo root
-		renderFormErr(http.StatusConflict, fmt.Sprintf("A skill named %s already exists here.", slug.String()))
-		return
-	}
-	content := fmt.Sprintf("---\nname: %s\ndescription: %s\n---\n\n# %s\n", slug.String(), desc, slug.String())
-	if err := hubapi.NoSecret("SKILL.md", content); err != nil {
-		renderFormErr(http.StatusBadRequest, err.Error())
-		return
-	}
-	if _, err := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-		Kind:    repoKind,
-		Root:    root,
-		Paths:   []string{rel},
-		Message: "Create skill " + slug.String() + " in Mixtape",
-	}}, func() error {
-		if mkErr := os.MkdirAll(filepath.Dir(full), 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree skill folder constrained by validated kernel.Slug
-			return mkErr
+	res, err := hubapi.CreateSkill(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), hubapi.CreateSkillRequest{
+		Home:        home,
+		Name:        rawName,
+		Description: desc,
+	})
+	if err != nil {
+		var we *hubapi.WriteError
+		if errors.As(err, &we) {
+			renderFormErr(we.HTTPStatus(), we.Error())
+			return
 		}
-		return safefs.WriteAtomicPath(full, []byte(content), 0o644)
-	}); err != nil {
 		hubapi.WriteChangeError(w, r, err)
 		return
 	}
-	s.finishSave(w, r, fmt.Sprintf("/skills/%s/%s", skillHomeKey(home), slug.String()))
+	s.finishSave(w, r, fmt.Sprintf("/skills/%s/%s", skillHomeKey(home), res.Slug.String()))
 }
 
 func (s *Server) handleEditSkillPage(w http.ResponseWriter, r *http.Request) {
@@ -1581,58 +1561,48 @@ func (s *Server) handleSaveSkillPage(w http.ResponseWriter, r *http.Request) {
 		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Skill not found.")
 		return
 	}
-	root, repoKind, hasRoot := s.skillRepoRoot(home)
-	if !hasRoot {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Skill repository not found.")
-		return
-	}
 	text := form.Get("text")
 	base := form.Get("base")
 	href := fmt.Sprintf("/skills/%s/%s", skillHomeKey(home), name.String())
-	folder := skillFolderRel(home, name)
-	opened, oErr := store.ReadSkillFileText(root, folder, "SKILL.md")
-	if oErr == nil {
-		if base != "" && base != opened.Hash {
-			frame := s.frameOrEmpty()
-			page := s.buildFramePage(r.Header, "/skills", "Edit "+name.String(), frame)
-			page.BackHref = href
-			syncOn := page.Sync != nil && page.Sync.On()
-			shown := s.shortenHome(filepath.Join(root, filepath.FromSlash(folder+"/SKILL.md")))
-			s.renderPageStatus(w, http.StatusConflict, "edit.html", webviews.EditPage{
-				Page:       page,
-				Shown:      shown,
-				Base:       opened.Hash,
-				Back:       href,
-				Text:       text,
-				Error:      "The file changed since you opened it. Your text is below; copy what you need and reload. Nothing changed.",
-				Note:       s.editorNoteForRepo(repoKind, syncOn),
-				SendOnSave: syncOn,
-				Preview:    true,
-			})
-			return
-		}
-		if text == opened.Text {
-			s.finishEditSave(w, r, href, "", repoKind)
-			return
-		}
-	}
-	if sErr := hubapi.NoSecret("SKILL.md", text); sErr != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, sErr.Error())
-		return
-	}
-	outcome, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-		Kind:    repoKind,
-		Root:    root,
-		Paths:   []string{folder + "/SKILL.md"},
-		Message: "Edit skill " + name.String() + " in Mixtape",
-	}}, func() error {
-		return store.SaveSkillFile(root, folder, "SKILL.md", text, base)
+	res, saveErr := hubapi.SaveSkill(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), hubapi.SaveSkillRequest{
+		Home:     home,
+		Name:     name.String(),
+		Text:     text,
+		BaseHash: base,
 	})
-	if cErr != nil {
-		hubapi.WriteChangeError(w, r, cErr)
+	if saveErr != nil {
+		var we *hubapi.WriteError
+		if errors.As(saveErr, &we) {
+			if we.Conflict && !wantsJSON(r.Header) {
+				frame := s.frameOrEmpty()
+				page := s.buildFramePage(r.Header, "/skills", "Edit "+name.String(), frame)
+				page.BackHref = href
+				syncOn := page.Sync != nil && page.Sync.On()
+				shown := s.shortenHome(filepath.Join(res.Root, filepath.FromSlash(res.FolderRel+"/SKILL.md")))
+				s.renderPageStatus(w, http.StatusConflict, "edit.html", webviews.EditPage{
+					Page:       page,
+					Shown:      shown,
+					Base:       we.CurrentHash,
+					Back:       href,
+					Text:       text,
+					Error:      we.Message,
+					Note:       s.editorNoteForRepo(res.RepoKind, syncOn),
+					SendOnSave: syncOn,
+					Preview:    true,
+				})
+				return
+			}
+			s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
+			return
+		}
+		hubapi.WriteChangeError(w, r, saveErr)
 		return
 	}
-	s.finishEditSave(w, r, href, outcome.SHA, repoKind)
+	if res.Unchanged {
+		s.finishEditSave(w, r, href, "", res.RepoKind)
+		return
+	}
+	s.finishEditSave(w, r, href, res.SHA, res.RepoKind)
 }
 
 func (s *Server) handleSkillDuplicate(w http.ResponseWriter, r *http.Request) {
@@ -1641,115 +1611,25 @@ func (s *Server) handleSkillDuplicate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	home, okHome := parseSkillHome(r.PathValue("home"))
-	name, err := kernel.NewSlug(r.PathValue("name"))
-	if !okHome || err != nil {
+	if !okHome {
 		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Skill not found.")
 		return
 	}
-	root, repoKind, hasRoot := s.skillRepoRoot(home)
-	if !hasRoot {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Repository not found.")
-		return
-	}
-	srcFolderRel := skillFolderRel(home, name)
-	srcDir := filepath.Join(root, filepath.FromSlash(srcFolderRel))
-	if _, oErr := store.ReadSkillFileText(root, srcFolderRel, "SKILL.md"); oErr != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Skill not found.")
-		return
-	}
-	rawDst := strings.TrimSpace(form.Get("name"))
-	if rawDst == "" {
-		rawDst = name.String() + "-copy"
-	}
-	copySlug, sErr := kernel.NewSlug(rawDst)
-	if sErr != nil {
-		s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Skill name must be lowercase letters, digits, and hyphens.")
-		return
-	}
-	dstFolderRel := skillFolderRel(home, copySlug)
-	dstDir := filepath.Join(root, filepath.FromSlash(dstFolderRel))
-	if _, statErr := os.Stat(dstDir); statErr == nil { // #nosec G703 -- copySlug validated as kernel.Slug under repo root
-		s.writeForbiddenOrJSON(w, r, http.StatusConflict, "A skill with that name already exists.")
-		return
-	}
-	type copiedFile struct {
-		rel  string
-		data []byte
-		mode os.FileMode
-	}
-	var toWrite []copiedFile
-	var touched []string
-	walkErr := filepath.WalkDir(srcDir, func(p string, d os.DirEntry, wErr error) error { // #nosec G703 -- srcDir constrained by validated kernel.Slug under repo root
-		if wErr != nil || d.IsDir() {
-			return wErr
-		}
-		info, iErr := d.Info()
-		if iErr != nil {
-			return iErr
-		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		relFromSrc, rErr := filepath.Rel(srcDir, p)
-		if rErr != nil {
-			return rErr
-		}
-		relSlash := filepath.ToSlash(relFromSrc)
-		raw, rdErr := safefs.ReadBoundedRegular(p, 4*1024*1024)
-		if rdErr != nil {
-			return rdErr
-		}
-		if relSlash == "SKILL.md" {
-			body := string(raw)
-			if strings.HasPrefix(body, "---\n") {
-				if endIdx := strings.Index(body[4:], "\n---"); endIdx >= 0 {
-					fm := body[4 : 4+endIdx]
-					rest := body[4+endIdx:]
-					lines := strings.Split(fm, "\n")
-					for i, l := range lines {
-						if strings.HasPrefix(strings.TrimSpace(l), "name:") {
-							lines[i] = "name: " + copySlug.String()
-							break
-						}
-					}
-					raw = []byte("---\n" + strings.Join(lines, "\n") + rest)
-				}
-			}
-		}
-		mode := os.FileMode(0o644)
-		if info.Mode()&0o111 != 0 {
-			mode = 0o755
-		}
-		dstRel := dstFolderRel + "/" + relSlash
-		toWrite = append(toWrite, copiedFile{rel: dstRel, data: raw, mode: mode})
-		touched = append(touched, dstRel)
-		return nil
+	res, err := hubapi.DuplicateSkill(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), hubapi.DuplicateSkillRequest{
+		Home:    home,
+		Name:    r.PathValue("name"),
+		NewName: form.Get("name"),
 	})
-	if walkErr != nil || len(toWrite) == 0 {
-		s.writeForbiddenOrJSON(w, r, http.StatusInternalServerError, "Could not copy skill files.")
-		return
-	}
-	if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-		Kind:    repoKind,
-		Root:    root,
-		Paths:   touched,
-		Message: fmt.Sprintf("Duplicate skill %s as %s in Mixtape", name.String(), copySlug.String()),
-	}}, func() error {
-		for _, cf := range toWrite {
-			full := filepath.Join(root, filepath.FromSlash(cf.rel))
-			if mkErr := os.MkdirAll(filepath.Dir(full), 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree skill folder constrained by validated kernel.Slug
-				return mkErr
-			}
-			if wErr := safefs.WriteAtomicPath(full, cf.data, cf.mode); wErr != nil {
-				return wErr
-			}
+	if err != nil {
+		var we *hubapi.WriteError
+		if errors.As(err, &we) {
+			s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
+			return
 		}
-		return nil
-	}); cErr != nil {
-		hubapi.WriteChangeError(w, r, cErr)
+		hubapi.WriteChangeError(w, r, err)
 		return
 	}
-	s.finishSave(w, r, fmt.Sprintf("/skills/%s/%s", skillHomeKey(home), copySlug.String()))
+	s.finishSave(w, r, fmt.Sprintf("/skills/%s/%s", skillHomeKey(home), res.Slug.String()))
 }
 
 func (s *Server) handleSkillAgents(w http.ResponseWriter, r *http.Request) {
@@ -1952,6 +1832,11 @@ func (s *Server) handleSkillUse(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if mvErr := s.moveSkillFolder(r, form.Get("csrf"), name, home, srcRoot, srcRepoKind, dstHome, dstRoot, dstRepoKind, "Global"); mvErr != nil {
+				var we *hubapi.WriteError
+				if errors.As(mvErr, &we) {
+					s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
+					return
+				}
 				hubapi.WriteChangeError(w, r, mvErr)
 				return
 			}
@@ -2019,6 +1904,11 @@ func (s *Server) handleSkillUse(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if mvErr := s.moveSkillFolder(r, form.Get("csrf"), name, home, srcRoot, srcRepoKind, dstHome, dstRoot, dstRepoKind, projSlug.String()); mvErr != nil {
+			var we *hubapi.WriteError
+			if errors.As(mvErr, &we) {
+				s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
+				return
+			}
 			hubapi.WriteChangeError(w, r, mvErr)
 			return
 		}
@@ -2028,77 +1918,13 @@ func (s *Server) handleSkillUse(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (s *Server) moveSkillFolder(r *http.Request, csrf string, name kernel.Slug, srcHome catalog.SkillHome, srcRoot string, srcRepoKind catalog.RepoKind, dstHome catalog.SkillHome, dstRoot string, dstRepoKind catalog.RepoKind, destLabel string) error {
-	srcFolderRel := skillFolderRel(srcHome, name)
-	dstFolderRel := skillFolderRel(dstHome, name)
-	srcDir := filepath.Join(srcRoot, filepath.FromSlash(srcFolderRel))
-	type copiedFile struct {
-		rel  string
-		data []byte
-		mode os.FileMode
-	}
-	var toWrite []copiedFile
-	var dstPaths []string
-	walkErr := filepath.WalkDir(srcDir, func(p string, d os.DirEntry, wErr error) error { // #nosec G703 -- srcDir constrained by validated kernel.Slug under repo root
-		if wErr != nil || d.IsDir() {
-			return wErr
-		}
-		info, iErr := d.Info()
-		if iErr != nil {
-			return iErr
-		}
-		if !info.Mode().IsRegular() {
-			return nil
-		}
-		relFromSrc, rErr := filepath.Rel(srcDir, p)
-		if rErr != nil {
-			return rErr
-		}
-		raw, rdErr := safefs.ReadBoundedRegular(p, 4*1024*1024)
-		if rdErr != nil {
-			return rdErr
-		}
-		mode := os.FileMode(0o644)
-		if info.Mode()&0o111 != 0 {
-			mode = 0o755
-		}
-		dstRel := dstFolderRel + "/" + filepath.ToSlash(relFromSrc)
-		toWrite = append(toWrite, copiedFile{rel: dstRel, data: raw, mode: mode})
-		dstPaths = append(dstPaths, dstRel)
-		return nil
+func (s *Server) moveSkillFolder(r *http.Request, csrf string, name kernel.Slug, srcHome catalog.SkillHome, _ string, _ catalog.RepoKind, dstHome catalog.SkillHome, _ string, _ catalog.RepoKind, destLabel string) error {
+	return hubapi.MoveSkillFolder(s.state, hubapi.OwnerActor(r.Header, csrf), hubapi.MoveSkillRequest{
+		Name:      name,
+		SrcHome:   srcHome,
+		DstHome:   dstHome,
+		DestLabel: destLabel,
 	})
-	if walkErr != nil {
-		return walkErr
-	}
-	msg := fmt.Sprintf("Move %s to %s in Mixtape", name.String(), destLabel)
-	if _, cErr := hubapi.CommitChange(s.state, r.Header, csrf, []store.RepoChange{{
-		Kind:    dstRepoKind,
-		Root:    dstRoot,
-		Paths:   dstPaths,
-		Message: msg,
-	}}, func() error {
-		for _, cf := range toWrite {
-			full := filepath.Join(dstRoot, filepath.FromSlash(cf.rel))
-			if mkErr := os.MkdirAll(filepath.Dir(full), 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree skill folder
-				return mkErr
-			}
-			if wErr := safefs.WriteAtomicPath(full, cf.data, cf.mode); wErr != nil {
-				return wErr
-			}
-		}
-		return nil
-	}); cErr != nil {
-		return cErr
-	}
-	_, cErr := hubapi.CommitChange(s.state, r.Header, csrf, []store.RepoChange{{
-		Kind:    srcRepoKind,
-		Root:    srcRoot,
-		Paths:   []string{srcFolderRel},
-		Message: msg,
-	}}, func() error {
-		return os.RemoveAll(srcDir) // #nosec G703 -- path constrained by validated kernel.Slug under repo root
-	})
-	return cErr
 }
 
 func (s *Server) handleSkillFileView(w http.ResponseWriter, r *http.Request) {
@@ -2624,54 +2450,18 @@ func (s *Server) handleSkillsBulk(w http.ResponseWriter, r *http.Request) {
 
 	switch action {
 	case "delete":
-		type repoGroup struct {
-			kind  catalog.RepoKind
-			root  string
-			paths []string
-			fulls []string
-			names []string
-		}
-		groups := map[string]*repoGroup{}
-		var order []string
+		targets := make([]hubapi.SkillTarget, 0, len(chosen))
 		for _, item := range chosen {
-			root, repoKind, hasRoot := s.skillRepoRoot(item.home)
-			if !hasRoot {
-				continue
-			}
-			folder := skillFolderRel(item.home, item.slug)
-			full := filepath.Join(root, filepath.FromSlash(folder))
-			g, exists := groups[root]
-			if !exists {
-				g = &repoGroup{kind: repoKind, root: root}
-				groups[root] = g
-				order = append(order, root)
-			}
-			g.paths = append(g.paths, folder)
-			g.fulls = append(g.fulls, full)
-			g.names = append(g.names, item.slug.String())
+			targets = append(targets, hubapi.SkillTarget{Home: item.home, Name: item.slug})
 		}
-		for _, root := range order {
-			g, okG := groups[root]
-			if !okG || g == nil {
-				continue
-			}
-			msg := fmt.Sprintf("Delete %s in Mixtape", formatSkillNameList(g.names))
-			if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-				Kind:    g.kind,
-				Root:    g.root,
-				Paths:   g.paths,
-				Message: msg,
-			}}, func() error {
-				for _, full := range g.fulls {
-					if err := os.RemoveAll(full); err != nil { // #nosec G703 -- path constrained by validated kernel.Slug under repo root
-						return err
-					}
-				}
-				return nil
-			}); cErr != nil {
-				hubapi.WriteChangeError(w, r, cErr)
+		if _, cErr := hubapi.DeleteSkills(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), targets); cErr != nil {
+			var we *hubapi.WriteError
+			if errors.As(cErr, &we) {
+				s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
 				return
 			}
+			hubapi.WriteChangeError(w, r, cErr)
+			return
 		}
 	case "off", "on":
 		target, kErr := kernel.ParseHarnessKind(agentID)
@@ -2729,11 +2519,6 @@ func (s *Server) handleSkillsBulk(w http.ResponseWriter, r *http.Request) {
 			s.writeForbiddenOrJSON(w, r, http.StatusBadRequest, "Choose a destination first.")
 			return
 		}
-		dstRoot, dstRepoKind, hasDst := s.skillRepoRoot(dstHome)
-		if !hasDst {
-			s.writeForbiddenOrJSON(w, r, http.StatusNotFound, "Destination repository not found.")
-			return
-		}
 		destLabel := to
 		switch dstHome.Kind {
 		case catalog.SkillHomePrivate:
@@ -2746,85 +2531,18 @@ func (s *Server) handleSkillsBulk(w http.ResponseWriter, r *http.Request) {
 			if item.home == dstHome {
 				continue
 			}
-			srcRoot, srcRepoKind, hasSrc := s.skillRepoRoot(item.home)
-			if !hasSrc {
-				continue
-			}
-			srcFolderRel := skillFolderRel(item.home, item.slug)
-			dstFolderRel := skillFolderRel(dstHome, item.slug)
-			srcDir := filepath.Join(srcRoot, filepath.FromSlash(srcFolderRel))
-			dstDir := filepath.Join(dstRoot, filepath.FromSlash(dstFolderRel))
-
-			type copiedFile struct {
-				rel  string
-				data []byte
-				mode os.FileMode
-			}
-			var toWrite []copiedFile
-			var dstPaths []string
-			wErr := filepath.WalkDir(srcDir, func(p string, d os.DirEntry, wErr error) error { // #nosec G703 -- srcDir constrained by validated kernel.Slug under repo root
-				if wErr != nil || d.IsDir() {
-					return wErr
+			if mvErr := hubapi.MoveSkillFolder(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), hubapi.MoveSkillRequest{
+				Name:      item.slug,
+				SrcHome:   item.home,
+				DstHome:   dstHome,
+				DestLabel: destLabel,
+			}); mvErr != nil {
+				var we *hubapi.WriteError
+				if errors.As(mvErr, &we) {
+					s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
+					return
 				}
-				info, iErr := d.Info()
-				if iErr != nil {
-					return iErr
-				}
-				if !info.Mode().IsRegular() {
-					return nil
-				}
-				relFromSrc, rErr := filepath.Rel(srcDir, p)
-				if rErr != nil {
-					return rErr
-				}
-				raw, rdErr := safefs.ReadBoundedRegular(p, 4*1024*1024)
-				if rdErr != nil {
-					return rdErr
-				}
-				mode := os.FileMode(0o644)
-				if info.Mode()&0o111 != 0 {
-					mode = 0o755
-				}
-				dstRel := dstFolderRel + "/" + filepath.ToSlash(relFromSrc)
-				toWrite = append(toWrite, copiedFile{rel: dstRel, data: raw, mode: mode})
-				dstPaths = append(dstPaths, dstRel)
-				return nil
-			})
-			if wErr != nil || len(toWrite) == 0 {
-				continue
-			}
-			msg := fmt.Sprintf("Move %s to %s in Mixtape", item.slug.String(), destLabel)
-			// Commit destination FIRST, then remove from source so nothing is lost on failure.
-			if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-				Kind:    dstRepoKind,
-				Root:    dstRoot,
-				Paths:   dstPaths,
-				Message: msg,
-			}}, func() error {
-				for _, cf := range toWrite {
-					full := filepath.Join(dstRoot, filepath.FromSlash(cf.rel))
-					if mkErr := os.MkdirAll(filepath.Dir(full), 0o755); mkErr != nil { // #nosec G301,G703 -- git working tree skill folder
-						return mkErr
-					}
-					if wErr := safefs.WriteAtomicPath(full, cf.data, cf.mode); wErr != nil {
-						return wErr
-					}
-				}
-				return nil
-			}); cErr != nil {
-				hubapi.WriteChangeError(w, r, cErr)
-				return
-			}
-			if _, cErr := hubapi.CommitChange(s.state, r.Header, form.Get("csrf"), []store.RepoChange{{
-				Kind:    srcRepoKind,
-				Root:    srcRoot,
-				Paths:   []string{srcFolderRel},
-				Message: msg,
-			}}, func() error {
-				_ = dstDir
-				return os.RemoveAll(srcDir) // #nosec G703 -- path constrained by validated kernel.Slug under repo root
-			}); cErr != nil {
-				hubapi.WriteChangeError(w, r, cErr)
+				hubapi.WriteChangeError(w, r, mvErr)
 				return
 			}
 		}
@@ -3394,37 +3112,7 @@ func (s *Server) handleSkillUpdatesAuto(w http.ResponseWriter, r *http.Request) 
 	scope := strings.TrimSpace(form.Get("scope"))
 	mode := strings.TrimSpace(form.Get("mode"))
 	wantOn := mode == "on" || mode == "1" || mode == "true"
-	msg := "Turn auto-update off in Mixtape"
-	if wantOn {
-		msg = "Turn auto-update on in Mixtape"
-	}
-	if _, cErr := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), msg, func(pl *catalog.Placements) error {
-		if scope == "" || scope == "all" {
-			pl.Updates.AutoUpdateAll = wantOn
-			return nil
-		}
-		homePart, namePart, hasSlash := strings.Cut(scope, "/")
-		if !hasSlash {
-			return nil
-		}
-		slug, sErr := kernel.NewSlug(namePart)
-		if sErr != nil {
-			return sErr
-		}
-		sc := kernel.GlobalScope()
-		if homePart != "private" && homePart != "public" && homePart != "global" {
-			if pSlug, pErr := kernel.NewSlug(strings.TrimPrefix(homePart, "project:")); pErr == nil {
-				sc = kernel.ProjectScope(pSlug)
-			}
-		}
-		if mode == "default" {
-			pl.SetAutoUpdate(sc, slug, nil)
-		} else {
-			v := wantOn
-			pl.SetAutoUpdate(sc, slug, &v)
-		}
-		return nil
-	}); cErr != nil {
+	if _, cErr := hubapi.SetSkillAutoUpdate(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), scope, mode, wantOn); cErr != nil {
 		hubapi.WriteChangeError(w, r, cErr)
 		return
 	}
@@ -3829,20 +3517,15 @@ func (s *Server) handleImportKeep(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	key := strings.TrimSpace(form.Get("key"))
-	if key != "" {
-		if _, err := hubapi.EditPlacements(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), "Leave "+key+" outside Mixtape", func(pl *catalog.Placements) error {
-			for _, existing := range pl.Keep.Items {
-				if existing == key {
-					return nil
-				}
-			}
-			pl.Keep.Items = append(pl.Keep.Items, key)
-			return nil
-		}); err != nil {
-			hubapi.WriteChangeError(w, r, err)
+	key, _, err := hubapi.KeepOutsideItem(s.state, hubapi.OwnerActor(r.Header, form.Get("csrf")), form.Get("key"))
+	if err != nil {
+		var we *hubapi.WriteError
+		if errors.As(err, &we) {
+			s.writeForbiddenOrJSON(w, r, we.HTTPStatus(), we.Error())
 			return
 		}
+		hubapi.WriteChangeError(w, r, err)
+		return
 	}
 	back := form.Get("back")
 	if back == "" {
