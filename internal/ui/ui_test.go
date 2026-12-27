@@ -2215,6 +2215,93 @@ func TestBuildAuthStateSyncAttentionAndHomeUnsentCount(t *testing.T) {
 	}
 }
 
+func TestDedupePendingProposalsSupersedesInterimDrafts(t *testing.T) {
+	b64 := func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) }
+	kn := hubapi.KnowledgeEditTarget()
+	pub := hubapi.PublicSkillsEditTarget()
+
+	// 1. Legacy stacked hook drafts v1 -> v2 -> v3 from machine-a collapse to newest v3;
+	//    machine-b's draft for the same hook stays separate.
+	mkHook := func(id, machine string, at uint64, body string) hubapi.StoredProposal {
+		return hubapi.StoredProposal{
+			ID:            id,
+			ClientID:      hubapi.AgentClientPrefix + machine,
+			Machine:       machine,
+			ReceivedAt:    at,
+			State:         catalog.ProposalWaiting,
+			AgentProposed: true,
+			Proposal: catalog.NewProposal{
+				Key:  "k-" + id,
+				Kind: catalog.ProposalHook,
+				Name: "coord-guard",
+				Files: []catalog.ProposalFile{
+					{Path: "hook.toml", Content: b64("description = \"guard\"\nevent = \"pre-tool-use\"\nrun = \"run.sh\"\n")},
+					{Path: "run.sh", Content: b64(body), Executable: true},
+				},
+			},
+		}
+	}
+	v1 := mkHook("p-v1", "machine-a", 100, "echo v1\n")
+	v2 := mkHook("p-v2", "machine-a", 200, "echo v2\n")
+	v3 := mkHook("p-v3", "machine-a", 300, "echo v3\n")
+	otherMachine := mkHook("p-b1", "machine-b", 250, "echo b1\n")
+
+	deduped := ui.DedupePendingProposals([]hubapi.StoredProposal{v1, otherMachine, v3, v2})
+	if len(deduped) != 2 {
+		t.Fatalf("DedupePendingProposals hooks = %d, want 2 (v3 + otherMachine): %+v", len(deduped), deduped)
+	}
+	if deduped[0].ID != "p-v3" || deduped[1].ID != "p-b1" {
+		t.Fatalf("unexpected dedupe order/ids: %q, %q", deduped[0].ID, deduped[1].ID)
+	}
+
+	// Deterministic tiebreak by ID descending when ReceivedAt is identical.
+	tieA := mkHook("p-tie-a", "machine-a", 500, "echo a\n")
+	tieB := mkHook("p-tie-z", "machine-a", 500, "echo z\n")
+	tied := ui.DedupePendingProposals([]hubapi.StoredProposal{tieA, tieB})
+	if len(tied) != 1 || tied[0].ID != "p-tie-z" {
+		t.Fatalf("tiebreak = %+v, want single p-tie-z", tied)
+	}
+
+	// Home notice reports strictly 1 hook proposal for stacked machine-a drafts.
+	notices := ui.ProjectProposalHomeNotices([]hubapi.StoredProposal{v1, v2, v3})
+	if len(notices) != 1 || !strings.Contains(notices[0].Text, "Hook proposal coord-guard from machine-a waits for approval") {
+		t.Fatalf("ProjectProposalHomeNotices = %+v, want single hook proposal notice", notices)
+	}
+
+	// 2. Non-hook edit proposals: same machine + same target path collapses to newest;
+	//    different EditTarget or different file stays separate.
+	mkEdit := func(id, machine string, at uint64, target *hubapi.EditTargetRepo, filePath, content string) hubapi.StoredProposal {
+		return hubapi.StoredProposal{
+			ID:            id,
+			ClientID:      hubapi.AgentClientPrefix + machine,
+			Machine:       machine,
+			ReceivedAt:    at,
+			State:         catalog.ProposalWaiting,
+			AgentProposed: true,
+			EditTarget:    target,
+			Proposal: catalog.NewProposal{
+				Key:   "k-" + id,
+				Kind:  catalog.ProposalEdit,
+				Name:  "Edit " + id,
+				Files: []catalog.ProposalFile{{Path: filePath, Content: b64(content)}},
+			},
+		}
+	}
+	e1 := mkEdit("e1", "machine-a", 100, &kn, "memory/prefs.md", "# v1\n")
+	e2 := mkEdit("e2", "machine-a", 200, nil, "memory/prefs.md", "# v2\n")
+	eOtherFile := mkEdit("e3", "machine-a", 150, &kn, "memory/other.md", "# other\n")
+	eSkillKn := mkEdit("e4", "machine-a", 160, &kn, "skills/deploy/SKILL.md", "# kn\n")
+	eSkillPub := mkEdit("e5", "machine-a", 170, &pub, "skills/deploy/SKILL.md", "# pub\n")
+
+	dedupedEdits := ui.DedupePendingProposals([]hubapi.StoredProposal{e1, e2, eOtherFile, eSkillKn, eSkillPub})
+	if len(dedupedEdits) != 4 {
+		t.Fatalf("DedupePendingProposals edits = %d, want 4 (e2, eOtherFile, eSkillKn, eSkillPub)", len(dedupedEdits))
+	}
+	if dedupedEdits[0].ID != "e2" {
+		t.Fatalf("expected newest memory/prefs.md edit e2 first, got %q", dedupedEdits[0].ID)
+	}
+}
+
 func TestSettingsDreamingControlsFirstAndCollapsiblePastDreams(t *testing.T) {
 	root := t.TempDir()
 	knowledge := filepath.Join(root, "Knowledge")

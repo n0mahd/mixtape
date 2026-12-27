@@ -1,9 +1,6 @@
 package ui
 
 import (
-	"crypto/sha256"
-	"encoding/binary"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1319,60 +1316,9 @@ func ProjectSettingsUpdates(in SettingsUpdatesInput) SettingsUpdatesProjection {
 
 // ---------------------------------------------------------------- Proposal Deduplication & Hook Proposals Projection
 
-func proposalDedupeKey(p hubapi.StoredProposal, files []hubapi.DecodedProposalFile) string {
-	h := sha256.New()
-	var lenBuf [8]byte
-	writeBytes := func(b []byte) {
-		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(b)))
-		h.Write(lenBuf[:])
-		h.Write(b)
-	}
-	writeStr := func(s string) {
-		writeBytes([]byte(s))
-	}
-	writeBool := func(v bool) {
-		if v {
-			h.Write([]byte{1})
-		} else {
-			h.Write([]byte{0})
-		}
-	}
-	writeStr(string(p.Proposal.Kind))
-	writeStr(p.Machine)
-	writeStr(p.Proposal.Name)
-	writeStr(p.Proposal.Found)
-	if p.Proposal.Project != nil {
-		writeBool(true)
-		writeStr(string(*p.Proposal.Project))
-	} else {
-		writeBool(false)
-	}
-	if p.EditTarget != nil {
-		writeBool(true)
-		writeStr(p.EditTarget.Repo)
-		writeStr(string(p.EditTarget.Project))
-	} else {
-		writeBool(false)
-	}
-	if p.HookBase != nil {
-		writeBool(true)
-		writeStr(*p.HookBase)
-	} else {
-		writeBool(false)
-	}
-	writeBool(p.IsAgent())
-	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(files)))
-	h.Write(lenBuf[:])
-	for _, f := range files {
-		writeStr(f.Path)
-		writeBytes(f.Data)
-		writeBool(f.Executable)
-	}
-	return hex.EncodeToString(h.Sum(nil))
-}
-
-// DedupePendingProposals sorts waiting proposals newest-first and collapses
-// identical retries/duplicates into a single entry.
+// DedupePendingProposals sorts waiting proposals newest-first (tiebreaking
+// deterministically by ID descending) and collapses same-machine, same-target
+// interim drafts into a single latest entry.
 func DedupePendingProposals(waiting []hubapi.StoredProposal) []hubapi.StoredProposal {
 	if len(waiting) == 0 {
 		return nil
@@ -1380,18 +1326,19 @@ func DedupePendingProposals(waiting []hubapi.StoredProposal) []hubapi.StoredProp
 	sorted := make([]hubapi.StoredProposal, len(waiting))
 	copy(sorted, waiting)
 	sort.SliceStable(sorted, func(i, j int) bool {
-		return sorted[i].ReceivedAt > sorted[j].ReceivedAt
+		if sorted[i].ReceivedAt != sorted[j].ReceivedAt {
+			return sorted[i].ReceivedAt > sorted[j].ReceivedAt
+		}
+		return sorted[i].ID > sorted[j].ID
 	})
 	out := make([]hubapi.StoredProposal, 0, len(sorted))
 	seen := make(map[string]struct{}, len(sorted))
 	for _, p := range sorted {
-		if files, dErr := p.DecodeFiles(); dErr == nil {
-			dKey := proposalDedupeKey(p, files)
-			if _, dup := seen[dKey]; dup {
-				continue
-			}
-			seen[dKey] = struct{}{}
+		tKey := hubapi.ProposalTargetKey(p)
+		if _, dup := seen[tKey]; dup {
+			continue
 		}
+		seen[tKey] = struct{}{}
 		out = append(out, p)
 	}
 	return out
