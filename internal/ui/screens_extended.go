@@ -3517,9 +3517,6 @@ func (c *buildContext) buildSettings(normPath string) coreui.Screen {
 			Tone:               coreui.ActionTonePrimary,
 			RequiresEditUnlock: true,
 		})
-	} else {
-		s.Shell.Auth.UpdateAvailable = false
-		s.Shell.Auth.UpdateVersion = ""
 	}
 	var updRows []coreui.ListRow
 	if wr.Releases != nil {

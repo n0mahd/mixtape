@@ -785,7 +785,19 @@ func (c *HubClient) validateSameOriginApproveURL(raw, requiredPrefix string) (st
 	return safe, nil
 }
 
+func hasASCIIControl(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *HubClient) validateSameOriginSendReviewURL(raw string) (string, error) {
+	if hasASCIIControl(raw) {
+		return "", fmt.Errorf("hub send review URL contains disallowed control characters")
+	}
 	rawTrimmed := strings.TrimSpace(raw)
 	safe, ok := ValidateExternalURL(rawTrimmed)
 	if !ok {

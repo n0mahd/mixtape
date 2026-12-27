@@ -1861,3 +1861,191 @@ func TestSendUpdateOpensPersistentSendReviewModal(t *testing.T) {
 		t.Fatalf("cross-origin send_review_url must not open modal, got mode=%v", badMode)
 	}
 }
+
+func TestVerificationCodeRowSpacerSeparatesDigits(t *testing.T) {
+	shaper, err := NewShaper()
+	if err != nil {
+		t.Fatalf("NewShaper: %v", err)
+	}
+	th := NewTheme(shaper, true)
+	const code = "193 082"
+	formatted := "193 · 082"
+
+	var ops op.Ops
+	measure := func(maxX int, fn func(layout.Context) layout.Dimensions) layout.Dimensions {
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Now:         time.Now(),
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			Constraints: layout.Constraints{Max: image.Pt(maxX, 200)},
+		}
+		return fn(gtx)
+	}
+
+	ledDims := measure(400, func(gtx layout.Context) layout.Dimensions {
+		return th.StatusLED(gtx, LEDAccent, "Verification code")
+	})
+	codeDims := measure(400, func(gtx layout.Context) layout.Dimensions {
+		return th.Text(gtx, FontMonoMedium(), unit.Sp(16), th.Palette.Ink, formatted)
+	})
+
+	const modalWidth = 390
+	rowDims := measure(modalWidth, func(gtx layout.Context) layout.Dimensions {
+		return layoutVerificationCodeRow(gtx, th, code)
+	})
+	// Padding is 12dp left + 12dp right; Flexed(1) spacer must expand row to modalWidth
+	// and always leave strictly positive horizontal separation >= 12dp between label and digits.
+	minUnspacedWidth := ledDims.Size.X + codeDims.Size.X + 24
+	if rowDims.Size.X < modalWidth-2 {
+		t.Fatalf("verification code row width = %d, want full card width (~%d) via Flexed(1) spacer (unspaced=%d)", rowDims.Size.X, modalWidth, minUnspacedWidth)
+	}
+	if gap := rowDims.Size.X - minUnspacedWidth; gap < 12 {
+		t.Fatalf("verification code row horizontal gap = %dpx, want >= 12px (row=%d, led=%d, code=%d)", gap, rowDims.Size.X, ledDims.Size.X, codeDims.Size.X)
+	}
+}
+
+func TestUnlockFlowModalCopyActionConfirmVsEditUnlock(t *testing.T) {
+	shaper, err := NewShaper()
+	if err != nil {
+		t.Fatalf("NewShaper: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/auth/app/confirm/start" {
+			w.Header().Set("Content-Type", "application/json")
+			if encErr := json.NewEncoder(w).Encode(map[string]string{
+				"code":        "193 082",
+				"approve_url": "http://" + r.Host + "/auth/app/confirm/tok1234567890",
+				"poll":        "poll1234567890",
+			}); encErr != nil {
+				t.Errorf("encode confirm start: %v", encErr)
+			}
+			return
+		}
+		if r.URL.Path == "/auth/app/confirm/poll" {
+			w.Header().Set("Content-Type", "application/json")
+			if encErr := json.NewEncoder(w).Encode(map[string]any{"approved": false}); encErr != nil {
+				t.Errorf("encode confirm poll: %v", encErr)
+			}
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	hc, err := NewHubClient(srv.URL, "c1", nil)
+	if err != nil {
+		t.Fatalf("NewHubClient: %v", err)
+	}
+	defer hc.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	newApp := func() *DesktopApp {
+		return &DesktopApp{
+			cfg:            RunConfig{WindowMode: policy.ModeHub, HubOrigin: srv.URL},
+			lightTh:        NewTheme(shaper, false),
+			darkTh:         NewTheme(shaper, true),
+			hub:            hc,
+			renderer:       &ScreenRenderer{},
+			machine:        NewThisMachineView(nil, "", "", false, nil),
+			route:          "/settings",
+			screen:         buildTestNavScreen("/settings"),
+			hasScreen:      true,
+			themeMode:      ThemeDark,
+			openExternalFn: func(string) error { return nil },
+			ctx:            ctx,
+			cancel:         cancel,
+		}
+	}
+
+	// 1. Sensitive-action confirmation (confirmAction != "unlock_edit" or pending != nil)
+	//    must use "CONFIRM ACTION", dismiss "Cancel", and retry "Try again".
+	dAction := newApp()
+	dAction.startUnlockFlow("apply_updates", "Confirm installing the Hub update.", &pendingMutation{
+		act: coreui.Action{ID: "apply_updates"},
+	})
+	dAction.mu.RLock()
+	actTitle := dAction.modalTitle
+	actFlag := dAction.modalIsActionConfirm
+	dAction.mu.RUnlock()
+	dAction.closeAuthModal()
+
+	if actTitle != "CONFIRM ACTION" || !actFlag {
+		t.Fatalf("sensitive-action confirm: title=%q isActionConfirm=%v, want CONFIRM ACTION / true", actTitle, actFlag)
+	}
+	primWithURL, cancelAct, _ := authModalButtonLabels(authModalUnlock, true, srv.URL+"/auth/app/confirm/tok1234567890")
+	if primWithURL != "Open in browser" || cancelAct != "Cancel" {
+		t.Fatalf("action confirm with URL labels = (%q, %q), want (Open in browser, Cancel)", primWithURL, cancelAct)
+	}
+	primRetry, cancelRetry, _ := authModalButtonLabels(authModalUnlock, true, "")
+	if primRetry != "Try again" || cancelRetry != "Cancel" {
+		t.Fatalf("action confirm retry labels = (%q, %q), want (Try again, Cancel)", primRetry, cancelRetry)
+	}
+
+	// 2. Genuine read-only edit unlock (confirmAction == "unlock_edit" && pending == nil)
+	//    keeps "UNLOCK MIXTAPE", "Stay read-only", and "Unlock with passkey".
+	dUnlock := newApp()
+	dUnlock.startUnlockFlow("unlock_edit", "", nil)
+	dUnlock.mu.RLock()
+	unlockTitle := dUnlock.modalTitle
+	unlockFlag := dUnlock.modalIsActionConfirm
+	dUnlock.mu.RUnlock()
+	dUnlock.closeAuthModal()
+
+	if unlockTitle != "UNLOCK MIXTAPE" || unlockFlag {
+		t.Fatalf("edit unlock: title=%q isActionConfirm=%v, want UNLOCK MIXTAPE / false", unlockTitle, unlockFlag)
+	}
+	primUnlock, cancelUnlock, _ := authModalButtonLabels(authModalUnlock, false, "")
+	if primUnlock != "Unlock with passkey" || cancelUnlock != "Stay read-only" {
+		t.Fatalf("edit unlock labels = (%q, %q), want (Unlock with passkey, Stay read-only)", primUnlock, cancelUnlock)
+	}
+}
+
+func TestValidateSendReviewURLRejectsControlCharsAndOpenModalValidatesDefensively(t *testing.T) {
+	hc, err := NewHubClient("https://hub.example", "c1", nil)
+	if err != nil {
+		t.Fatalf("NewHubClient: %v", err)
+	}
+	defer hc.Close()
+
+	for _, bad := range []string{
+		"\nhttps://hub.example/settings#updates",
+		"https://hub.example/settings#updates\r",
+		"\thttps://hub.example/settings#updates",
+		"https://hub.example/settings\x00#updates",
+		"https://hub.example/settings#updates\x7f",
+		"https://evil.example/settings#updates",
+	} {
+		if got, vErr := hc.validateSameOriginSendReviewURL(bad); vErr == nil {
+			t.Fatalf("validateSameOriginSendReviewURL(%q) = %q, want error", bad, got)
+		}
+	}
+
+	if got, vErr := hc.validateSameOriginSendReviewURL("https://hub.example/settings#updates"); vErr != nil || got != "https://hub.example/settings#updates" {
+		t.Fatalf("validateSameOriginSendReviewURL(valid) = (%q, %v), want valid URL", got, vErr)
+	}
+
+	// Calling openSendReviewModal directly with an off-origin URL must fail closed.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	d := &DesktopApp{
+		hub:    hc,
+		ctx:    ctx,
+		cancel: cancel,
+	}
+	d.openSendReviewModal("Sign update", "https://evil.example/settings#updates")
+	d.mu.RLock()
+	mode := d.modalMode
+	toast := d.toastText
+	isErr := d.toastIsErr
+	d.mu.RUnlock()
+	if mode != authModalNone {
+		t.Fatalf("openSendReviewModal opened modal for off-origin URL: mode=%v", mode)
+	}
+	if !isErr || !strings.Contains(toast, "paired hub origin") {
+		t.Fatalf("openSendReviewModal off-origin toast = (%q, isErr=%v), want paired hub origin error", toast, isErr)
+	}
+}

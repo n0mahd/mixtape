@@ -1871,4 +1871,74 @@ func TestSettingsUpdatesVersionComparisonAndSendUpdateParity(t *testing.T) {
 			t.Fatalf("Updates description = %q, want v0.2.2 available", updSec.Description)
 		}
 	})
+
+	// 4. Non-Settings screens (e.g. Home "/") must also clear stale Shell.Auth.UpdateAvailable
+	//    when Hub is already on the latest version or HubUpdater reports up_to_date.
+	t.Run("non-settings-clears-stale-shell-update-badge", func(t *testing.T) {
+		st := hubapi.NewState(store.Sources{Home: root, Knowledge: knowledge}, "test-hub", []string{"workstation"}, wr)
+		st.HubUpdater = nil
+		t.Cleanup(st.Close)
+
+		staleAuth := coreui.AuthState{
+			SignedIn:        true,
+			SyncState:       coreui.SyncSynced,
+			SyncLabel:       "Synced",
+			UpdateAvailable: true,
+			UpdateVersion:   "0.2.1",
+		}
+		for _, route := range []string{"/", "/skills"} {
+			sc, bErr := ui.BuildHubScreen(ui.HubSource{
+				State:      st,
+				Snapshot:   &hubapi.Snapshot{Catalog: sampleCatalog()},
+				Auth:       &staleAuth,
+				HubVersion: "v0.2.1",
+				NowUnix:    1776254400,
+			}, route, "")
+			if bErr != nil {
+				t.Fatalf("BuildHubScreen(%s): %v", route, bErr)
+			}
+			if sc.Shell.Auth.UpdateAvailable || sc.Shell.Auth.UpdateVersion != "" {
+				t.Fatalf("%s kept stale update badge: UpdateAvailable=%v UpdateVersion=%q", route, sc.Shell.Auth.UpdateAvailable, sc.Shell.Auth.UpdateVersion)
+			}
+		}
+
+		// Also verify BuildAuthState + BuildHubScreen("/") with live HubUpdater in up_to_date.
+		relSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/releases/latest" {
+				http.Redirect(w, r, "/releases/tag/v0.2.1", http.StatusFound)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer relSrv.Close()
+		src, pErr := webauth.ParseReleaseOverride(relSrv.URL+"/releases/latest", true)
+		if pErr != nil {
+			t.Fatalf("ParseReleaseOverride: %v", pErr)
+		}
+		upd := webauth.NewHubUpdater(webauth.HubUpdaterConfig{
+			CurrentVersion: "v0.2.1",
+			HostTarget:     "linux-amd64",
+			StateDir:       stateDir,
+			Source:         src,
+		})
+		upd.CheckLatest(context.Background(), false)
+		st.HubUpdater = upd
+
+		authState := ui.BuildAuthState(st, "", 1776254400)
+		if authState.UpdateAvailable || authState.UpdateVersion != "" {
+			t.Fatalf("BuildAuthState reported bogus update: %+v", authState)
+		}
+		home, bErr := ui.BuildHubScreen(ui.HubSource{
+			State:      st,
+			Snapshot:   &hubapi.Snapshot{Catalog: sampleCatalog()},
+			HubVersion: "v0.2.1",
+			NowUnix:    1776254400,
+		}, "/", "")
+		if bErr != nil {
+			t.Fatalf("BuildHubScreen(/): %v", bErr)
+		}
+		if home.Shell.Auth.UpdateAvailable || home.Shell.Auth.UpdateVersion != "" {
+			t.Fatalf("Home screen reported bogus update: %+v", home.Shell.Auth)
+		}
+	})
 }

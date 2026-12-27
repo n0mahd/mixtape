@@ -139,9 +139,14 @@ func BuildAuthState(state *hubapi.State, sessionKey string, nowUnix int64) coreu
 	}
 	if state.HubUpdater != nil {
 		st := state.HubUpdater.Status()
-		if st.LatestVersion != nil && *st.LatestVersion != "" && *st.LatestVersion != st.CurrentVersion {
-			auth.UpdateAvailable = true
-			auth.UpdateVersion = *st.LatestVersion
+		if st.State == webauth.HubUpdateAvailable && st.LatestVersion != nil {
+			cand := strings.TrimSpace(*st.LatestVersion)
+			if cand != "" && (strings.TrimSpace(st.CurrentVersion) == "" || kernel.IsNewer(st.CurrentVersion, cand)) {
+				if norm := kernel.NormalizeVersionDisplay(cand); norm != "" {
+					auth.UpdateAvailable = true
+					auth.UpdateVersion = "v" + norm
+				}
+			}
 		}
 	}
 	return auth
@@ -462,9 +467,17 @@ func (c *buildContext) buildShell(activeRoute string) coreui.Shell {
 		}
 		nav = append(nav, item)
 	}
+	auth := c.auth
+	if availVer, ok := c.settingsHubUpdateAvailable(); ok {
+		auth.UpdateAvailable = true
+		auth.UpdateVersion = availVer
+	} else {
+		auth.UpdateAvailable = false
+		auth.UpdateVersion = ""
+	}
 	return coreui.Shell{
 		Nav:         nav,
-		Auth:        c.auth,
+		Auth:        auth,
 		ActiveRoute: activeRoute,
 		Theme:       c.theme,
 	}
