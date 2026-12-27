@@ -3110,3 +3110,147 @@ func TestFormatInlineMarkdownText(t *testing.T) {
 		})
 	}
 }
+
+func TestToggleChipsPointerClickAndWrap(t *testing.T) {
+	shaper, err := NewShaper()
+	if err != nil {
+		t.Fatalf("NewShaper: %v", err)
+	}
+	th := NewTheme(shaper, true)
+	chips := []coreui.ToggleChip{
+		{
+			ID:     "agent-all",
+			Icon:   "all-agents",
+			Label:  "All Agents",
+			Active: false,
+			Accent: true,
+			Action: &coreui.Action{
+				ID:      "skill_agents",
+				Label:   "All Agents",
+				Kind:    coreui.ActionMutate,
+				Target:  "private/code-review",
+				Payload: map[string]string{"home": "private", "name": "code-review", "agent": "all", "on": "1"},
+			},
+		},
+		{
+			ID:     "agent-claude",
+			Icon:   "claude",
+			Label:  "Claude Code",
+			Active: true,
+			Action: &coreui.Action{
+				ID:      "skill_agents",
+				Label:   "Claude Code",
+				Kind:    coreui.ActionMutate,
+				Target:  "private/code-review",
+				Payload: map[string]string{"home": "private", "name": "code-review", "agent": "claude-code", "on": "0"},
+			},
+		},
+		{
+			ID:     "agent-codex",
+			Icon:   "codex",
+			Label:  "Codex",
+			Active: false,
+			Action: &coreui.Action{
+				ID:      "skill_agents",
+				Label:   "Codex",
+				Kind:    coreui.ActionMutate,
+				Target:  "private/code-review",
+				Payload: map[string]string{"home": "private", "name": "code-review", "agent": "codex", "on": "1"},
+			},
+		},
+		{ID: "agent-opencode", Icon: "opencode", Label: "OpenCode", Active: true},
+		{ID: "agent-pi", Icon: "pi", Label: "Pi", Active: true},
+		{ID: "agent-antigravity", Icon: "antigravity", Label: "Antigravity", Active: true},
+		{ID: "agent-amp", Icon: "amp", Label: "Amp", Active: true},
+		{ID: "agent-muse", Icon: "muse", Label: "Muse", Active: true},
+		{ID: "agent-grok", Icon: "grok", Label: "Grok Build", Active: true},
+		{ID: "agent-cursor", Icon: "cursor", Label: "Cursor", Active: true},
+		{ID: "agent-copilot", Icon: "copilot", Label: "Copilot CLI", Active: true},
+		{ID: "agent-kiro", Icon: "kiro", Label: "Kiro", Active: true},
+	}
+
+	sec := coreui.Section{
+		ID:          "who-private-code-review",
+		Title:       "Who gets it",
+		ToggleChips: chips,
+	}
+
+	// Verify responsive wrapping and compact height at 1280x760 and 720x760.
+	for _, tc := range []struct {
+		name string
+		w    int
+		maxH int
+	}{
+		{name: "laptop_1280", w: 960, maxH: 180},
+		{name: "narrow_720", w: 460, maxH: 260},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sr ScreenRenderer
+			var ops op.Ops
+			gtx := layout.Context{
+				Ops:         &ops,
+				Constraints: layout.Constraints{Max: image.Pt(tc.w, 760)},
+				Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+			}
+			dims := sr.layoutSection(gtx, th, "sec:who", sec, nil, ScreenCallbacks{})
+			if dims.Size.X > tc.w {
+				t.Fatalf("width overflow: got %d > max %d", dims.Size.X, tc.w)
+			}
+			if dims.Size.Y <= 0 || dims.Size.Y > tc.maxH {
+				t.Fatalf("unexpected section height %d (want 1..%d)", dims.Size.Y, tc.maxH)
+			}
+		})
+	}
+
+	// Verify real pointer clicks dispatch "All Agents" and "Codex" without swallowing.
+	var sr ScreenRenderer
+	var dispatched []coreui.Action
+	cb := ScreenCallbacks{
+		OnAction: func(a coreui.Action, _ string, _ []byte) {
+			dispatched = append(dispatched, a)
+		},
+	}
+	var router input.Router
+	var ops op.Ops
+	render := func() {
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Now:         time.Now(),
+			Source:      router.Source(),
+			Constraints: layout.Constraints{Max: image.Pt(960, 760)},
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+		}
+		sr.layoutSection(gtx, th, "sec:who", sec, nil, cb)
+		router.Frame(&ops)
+	}
+	clickAt := func(x, y float32) {
+		router.Queue(
+			pointer.Event{Kind: pointer.Press, Source: pointer.Mouse, Buttons: pointer.ButtonPrimary, Position: f32.Pt(x, y)},
+			pointer.Event{Kind: pointer.Release, Source: pointer.Mouse, Position: f32.Pt(x, y)},
+		)
+		render()
+	}
+
+	// Prime layout so hit targets are registered.
+	render()
+
+	// Click first chip ("All Agents") near top-left of card body (below card header ~44dp + 14dp padding).
+	clickAt(55, 62)
+	if len(dispatched) != 1 || dispatched[0].ID != "skill_agents" || dispatched[0].Payload["agent"] != "all" {
+		t.Fatalf("clicking All Agents chip dispatched %+v, want skill_agents agent=all", dispatched)
+	}
+
+	// Scan across the first row to click the third chip ("Codex").
+	dispatched = nil
+	for x := float32(180); x < 420; x += 20 {
+		clickAt(x, 62)
+		if len(dispatched) > 0 && dispatched[0].Payload["agent"] == "codex" {
+			break
+		}
+		dispatched = nil
+	}
+	if len(dispatched) != 1 || dispatched[0].ID != "skill_agents" || dispatched[0].Payload["agent"] != "codex" {
+		t.Fatalf("clicking Codex chip dispatched %+v, want skill_agents agent=codex", dispatched)
+	}
+}

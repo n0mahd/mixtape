@@ -1107,6 +1107,46 @@ fieldset.choice-row > legend { float: left; padding: 0; margin-right: 12px; }
 .toggle-item { display: flex; flex-direction: column; gap: 3px; max-width: 100%; }
 .toggle-item.locked { flex-direction: row; align-items: center; }
 
+/* Compact clickable agent logo chips ("Who gets it"). */
+.agent-chips { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.agent-chip-item { flex: 0 0 auto; }
+.agent-chip {
+  min-height: 28px;
+  padding: 4px 9px;
+  gap: 6px;
+  border-radius: var(--rad-sm);
+  background: var(--well);
+  border: 1px solid var(--hair);
+  color: var(--muted);
+  transition: border-color 0.12s, background-color 0.12s, color 0.12s;
+}
+.agent-chip .agent-icon { width: 14px; height: 14px; flex: none; opacity: 0.58; transition: opacity 0.12s, color 0.12s; }
+.agent-chip .agent-chip-label { font-size: 12px; font-weight: 500; color: var(--muted); line-height: 1.2; white-space: nowrap; }
+.agent-chip-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  flex: none;
+  background: transparent;
+  border: 1px solid var(--hair-strong);
+  transition: background-color 0.12s, border-color 0.12s;
+}
+.agent-chip[aria-checked="true"] {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 48%, var(--hair-strong));
+  color: var(--ink);
+}
+.agent-chip[aria-checked="true"] .agent-icon { color: var(--accent); opacity: 1; }
+.agent-chip[aria-checked="true"] .agent-chip-label { color: var(--ink); }
+.agent-chip[aria-checked="true"] .agent-chip-dot { background: var(--accent); border-color: var(--accent); }
+.agent-chip:hover:not(:disabled) { border-color: var(--hair-strong); background: var(--surface-head); }
+.agent-chip[aria-checked="true"]:hover:not(:disabled) {
+  border-color: color-mix(in srgb, var(--accent) 68%, var(--hair-strong));
+  background: color-mix(in srgb, var(--accent-soft) 80%, var(--surface-head));
+}
+.agent-chip-all { border-color: var(--hair-strong); }
+.agent-chip-all .agent-chip-label { font-weight: 600; }
+
 .rows > li.has-switch { position: relative; }
 .rows > li.is-paused .row > summary .row-name { color: var(--muted); }
 .hook-enabled-toggle { align-self: flex-start; }
@@ -1612,8 +1652,8 @@ form.row.static { margin: 0; }
   .choices { margin-left: 0; flex-basis: 100%; }
   fieldset.choice-row > legend { float: none; }
   .input-small { width: 100%; }
-  .toggle-all { width: 100%; flex-wrap: wrap; }
-  .toggle-item { flex: 1 1 calc(50% - 6px); }
+  .toggle-all:not(.agent-chip) { width: 100%; flex-wrap: wrap; }
+  .toggle-item:not(.agent-chip-item) { flex: 1 1 calc(50% - 6px); }
   .rows > li.has-switch .row > summary { align-items: flex-start; padding-top: 10px; padding-bottom: 10px; }
   .rows > li.has-switch .row > summary .row-main { flex-basis: calc(100% - 84px); }
   .rows > li.has-switch .row > summary:has(> .marks.all) .row-main { flex: 1 1 calc(100% - 110px); min-width: 0; }
@@ -1622,8 +1662,8 @@ form.row.static { margin: 0; }
   .rows > li.has-switch .row > summary > .chev { margin-top: 4px; }
   .row > summary .row-switch-slot { order: 2; }
   .row-switch { top: 5px; height: 32px; }
-  .toggle-item .toggle { width: 100%; }
-  .toggle-item .switch-track { margin-left: auto; }
+  .toggle-item:not(.agent-chip-item) .toggle { width: 100%; }
+  .toggle-item:not(.agent-chip-item) .switch-track { margin-left: auto; }
   .place-actions { align-self: stretch; }
   .use-in[open] { flex: 1 1 100%; }
   .group-head .switches { margin-left: 0; }

@@ -3,31 +3,29 @@
   {{if not .P.Switches}}
   <p class="place-none">No agent set up on this machine reads skill folders.</p>
   {{else}}
-  {{if ne .P.Back "list"}}
-  <form method="post" action="{{.P.Action}}/agents" class="place-form place-all"{{if .P.Send}} data-send-on-save{{end}} data-optimistic data-optimistic-group="{{.P.DOM}}" data-optimistic-all data-refresh="place-{{.P.DOM}} row-switch-{{.P.DOM}} marks-{{.P.DOM}} flag-{{.P.DOM}} drawer-{{.P.DOM}}">
-    <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
-    <input type="hidden" name="agent" value="all">
-    <input type="hidden" name="on" value="{{if .P.AllOn}}0{{else}}1{{end}}" data-flip>
-    <input type="hidden" name="back" value="{{.P.Back}}">
-    <input type="hidden" name="scope" value="{{.P.Scope}}">
-    <button type="submit" class="toggle toggle-all" role="switch" aria-checked="{{.P.AllOn}}" aria-label="Every agent uses {{.P.Name}}"{{if not .P.CanChange}} disabled{{end}}{{if .P.Focus}} autofocus{{end}}>
-      <span class="switch-track" aria-hidden="true"></span>
-      <span class="toggle-label">All agents</span>
-      <span class="toggle-state">{{.P.Summary}}</span>
-    </button>
-  </form>
-  {{end}}
-  <ul class="toggles">
+  <ul class="toggles agent-chips">
+    <li class="toggle-item agent-chip-item agent-chip-all-item">
+      <form method="post" action="{{.P.Action}}/agents" class="place-form place-all"{{if .P.Send}} data-send-on-save{{end}} data-optimistic data-optimistic-group="{{.P.DOM}}" data-optimistic-all data-refresh="place-{{.P.DOM}} row-switch-{{.P.DOM}} marks-{{.P.DOM}} flag-{{.P.DOM}} drawer-{{.P.DOM}}">
+        <input type="hidden" name="csrf" value="{{.Page.CSRF}}">
+        <input type="hidden" name="agent" value="all">
+        <input type="hidden" name="on" value="{{if .P.AllOn}}0{{else}}1{{end}}" data-flip>
+        <input type="hidden" name="back" value="{{.P.Back}}">
+        <input type="hidden" name="scope" value="{{.P.Scope}}">
+        <button type="submit" class="toggle toggle-all agent-chip agent-chip-all" role="switch" aria-checked="{{.P.AllOn}}" aria-label="{{if eq .P.Back "list"}}All agents for {{.P.Name}}{{else}}Every agent uses {{.P.Name}}{{end}}" title="{{.P.Summary}}"{{if not .P.CanChange}} disabled{{end}}{{if and (ne .P.Back "list") .P.Focus}} autofocus{{end}}>
+          {{iconAllAgents}}<span class="toggle-label agent-chip-label">All Agents</span><span class="agent-chip-dot" aria-hidden="true"></span>
+        </button>
+      </form>
+    </li>
     {{range .P.Switches}}
-    <li class="toggle-item{{if .Locked}} locked{{end}}">
+    <li class="toggle-item agent-chip-item{{if .Locked}} locked{{end}}">
       <form method="post" action="{{$.P.Action}}/agents" class="place-form"{{if $.P.Send}} data-send-on-save{{end}} data-optimistic data-optimistic-group="{{$.P.DOM}}" data-refresh="place-{{$.P.DOM}} row-switch-{{$.P.DOM}} marks-{{$.P.DOM}} flag-{{$.P.DOM}} drawer-{{$.P.DOM}}">
         <input type="hidden" name="csrf" value="{{$.Page.CSRF}}">
         <input type="hidden" name="agent" value="{{.ID}}">
         <input type="hidden" name="on" value="{{if .On}}0{{else}}1{{end}}" data-flip>
         <input type="hidden" name="back" value="{{$.P.Back}}">
         <input type="hidden" name="scope" value="{{$.P.Scope}}">
-        <button type="submit" class="toggle" role="switch" aria-checked="{{.On}}" aria-label="{{.Name}} uses {{$.P.Name}}"{{if .Locked}} disabled title="{{.Locked}}" aria-describedby="why-{{$.P.DOM}}-{{.ID}}"{{else if not $.P.CanChange}} disabled{{end}}>
-          {{.Icon}}<span class="toggle-label">{{.Name}}</span><span class="switch-track" aria-hidden="true"></span>
+        <button type="submit" class="toggle agent-chip" role="switch" aria-checked="{{.On}}" aria-label="{{.Name}} uses {{$.P.Name}}"{{if .Locked}} disabled title="{{.Locked}}" aria-describedby="why-{{$.P.DOM}}-{{.ID}}"{{else if not $.P.CanChange}} disabled{{end}}>
+          {{.Icon}}<span class="toggle-label agent-chip-label">{{.Name}}</span><span class="agent-chip-dot" aria-hidden="true"></span>
         </button>
       </form>
       {{if .Locked}}<span class="sr" id="why-{{$.P.DOM}}-{{.ID}}">{{.Locked}}</span><details class="info end"><summary aria-label="Why {{.Name}} can't be turned off">i</summary><p>{{.Locked}}</p></details>{{end}}

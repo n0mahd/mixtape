@@ -2182,3 +2182,109 @@ func (ti *TextInput) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 	call.Add(gtx.Ops)
 	return layout.Dimensions{Size: rect.Max}
 }
+
+// ToggleChipWidget renders a compact clickable agent logo chip ("All Agents"
+// or an individual harness toggle) with crisp active/inactive visual states.
+// Callers MUST drain Click.Clicked(gtx) before calling Layout.
+type ToggleChipWidget struct {
+	Icon        string
+	Label       string
+	Active      bool
+	Accent      bool
+	Interactive bool
+}
+
+// Layout draws the toggle chip inside a rounded pill and returns its dimensions.
+func (c ToggleChipWidget) Layout(gtx layout.Context, th *Theme, click *widget.Clickable) layout.Dimensions {
+	hovered := click != nil && c.Interactive && click.Hovered()
+	pressed := click != nil && c.Interactive && click.Pressed()
+
+	bg := th.Palette.Well
+	border := th.Palette.Hair
+	iconCol := withAlpha(th.Palette.Muted, 0xB8)
+	labelCol := th.Palette.Muted
+	dotFill := color.NRGBA{}
+	dotBorder := th.Palette.HairStrong
+
+	if c.Accent && !c.Active {
+		border = th.Palette.HairStrong
+	}
+	if c.Active {
+		bg = th.Palette.AccentSoft
+		border = withAlpha(th.Palette.Accent, 0x90)
+		iconCol = th.Palette.Accent
+		labelCol = th.Palette.Ink
+		dotFill = th.Palette.Accent
+		dotBorder = th.Palette.Accent
+	}
+	if hovered {
+		if c.Active {
+			border = th.Palette.Accent
+		} else {
+			bg = th.Palette.SurfaceHead
+			border = th.Palette.HairStrong
+		}
+	}
+	if pressed {
+		bg = th.Palette.SurfaceHead
+	}
+
+	labelFont := FontUIMedium()
+	if c.Accent {
+		labelFont = FontUISemiBold()
+	}
+
+	content := func(gtx layout.Context) layout.Dimensions {
+		m := op.Record(gtx.Ops)
+		dims := layout.Inset{
+			Top:    unit.Dp(5),
+			Bottom: unit.Dp(5),
+			Left:   unit.Dp(9),
+			Right:  unit.Dp(9),
+		}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+			var parts []layout.FlexChild
+			if c.Icon != "" {
+				parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+					return DrawAgentIcon(gtx, c.Icon, unit.Dp(14), iconCol)
+				}))
+				parts = append(parts, layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout))
+			}
+			parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return th.Text(gtx, labelFont, unit.Sp(12), labelCol, c.Label)
+			}))
+			parts = append(parts, layout.Rigid(layout.Spacer{Width: unit.Dp(6)}.Layout))
+			parts = append(parts, layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				dotPx := max(gtx.Dp(unit.Dp(5)), 4)
+				dotRect := image.Rect(0, 0, dotPx, dotPx)
+				rad := max(dotPx/2, 2)
+				if dotFill.A > 0 {
+					FillRoundedRect(gtx.Ops, dotRect, rad, dotFill)
+				} else {
+					StrokeRoundedRect(gtx.Ops, dotRect, rad, 1, dotBorder)
+				}
+				return layout.Dimensions{Size: image.Pt(dotPx, dotPx)}
+			}))
+			return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, parts...)
+		})
+		call := m.Stop()
+
+		minH := gtx.Dp(unit.Dp(28))
+		h := max(dims.Size.Y, minH)
+		w := dims.Size.X
+		rect := image.Rect(0, 0, w, h)
+		rad := gtx.Dp(unit.Dp(6))
+		FillRoundedRect(gtx.Ops, rect, rad, bg)
+		StrokeRoundedRect(gtx.Ops, rect, rad, 1, border)
+
+		yOff := (h - dims.Size.Y) / 2
+		off := op.Offset(image.Pt(0, yOff)).Push(gtx.Ops)
+		call.Add(gtx.Ops)
+		off.Pop()
+		return layout.Dimensions{Size: image.Pt(w, h)}
+	}
+
+	if click == nil || !c.Interactive {
+		return content(gtx)
+	}
+	return click.Layout(gtx, content)
+}
