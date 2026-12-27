@@ -3104,6 +3104,9 @@ func splitDiffLines(s string) []string {
 // or the inputs exceed maxMyersInputLines.
 func myersDiff(a, b []string) ([]coreui.DiffLine, bool) {
 	n, m := len(a), len(b)
+	if n == 0 && m == 0 {
+		return nil, true
+	}
 	if n+m > maxMyersInputLines {
 		return nil, false
 	}
