@@ -119,6 +119,20 @@ SECRET_KEY_RE = re.compile(
     r"(token|secret|password|passkey|cookie|credential|api_key|apikey|private_key|grant_key|auth_key)",
     re.I,
 )
+SAFE_COOKIE_META_KEYS = frozenset({"cookies", "cookie_domains_discovered"})
+COOKIE_INDEX_META_KEYS = frozenset({"cookies", "cookie"})
+COOKIE_VALUE_KEYS = frozenset({"value", "raw_value", "cookie_value", "set_cookie"})
+SNAPSHOT_FORBIDDEN_TOP_FILES = frozenset(
+    {
+        "passkeys.json",
+        "sessions.json",
+        "cli-tokens.json",
+        "gateway-tokens.json",
+        "delegation.json",
+        "delegation-revoked.json",
+        "pairing-codes.json",
+    }
+)
 
 PW_DRIVER_JS = r"""
 import fs from "node:fs";
@@ -229,6 +243,8 @@ async function handle(cmd) {
       scrollWidth: document.documentElement.scrollWidth,
       clientWidth: document.documentElement.clientWidth,
       title: document.title,
+      hasCookiesOffBanner: Boolean(document.querySelector("section.signins-off")),
+      hasCookiesNav: Boolean(document.querySelector('a[href="/cookies"]')),
     }));
     return {
       ok: true,
@@ -237,6 +253,8 @@ async function handle(cmd) {
       horizontalOverflow: metrics.horizontalOverflow,
       scrollWidth: metrics.scrollWidth,
       clientWidth: metrics.clientWidth,
+      hasCookiesOffBanner: metrics.hasCookiesOffBanner,
+      hasCookiesNav: metrics.hasCookiesNav,
       errors: [...routeErrors],
     };
   }
@@ -410,38 +428,113 @@ def resolve_source(requested: str) -> str:
     return requested
 
 
-def _scrub_secret_fields(obj: Any, prefix: str) -> Any:
+def _scrub_secret_fields(
+    obj: Any,
+    prefix: str,
+    *,
+    allow_cookie_meta: bool = False,
+    strip_cookie_values: bool = False,
+) -> Any:
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
         for k, v in obj.items():
+            kl = k.lower() if isinstance(k, str) else ""
+            if strip_cookie_values and kl in COOKIE_VALUE_KEYS:
+                continue
             if isinstance(k, str) and SECRET_KEY_RE.search(k):
-                digest = hashlib.sha256(f"{prefix}:{k}".encode("utf-8")).hexdigest()
-                out[k] = digest if isinstance(v, str) else None
+                is_safe_meta = (
+                    (allow_cookie_meta and kl in SAFE_COOKIE_META_KEYS and not isinstance(v, str))
+                    or (strip_cookie_values and kl in COOKIE_INDEX_META_KEYS and not isinstance(v, str))
+                )
+                if is_safe_meta:
+                    out[k] = _scrub_secret_fields(
+                        v,
+                        f"{prefix}.{k}",
+                        allow_cookie_meta=allow_cookie_meta,
+                        strip_cookie_values=strip_cookie_values,
+                    )
+                else:
+                    digest = hashlib.sha256(f"{prefix}:{k}".encode("utf-8")).hexdigest()
+                    out[k] = digest if isinstance(v, str) else None
             else:
-                out[k] = _scrub_secret_fields(v, f"{prefix}.{k}")
+                out[k] = _scrub_secret_fields(
+                    v,
+                    f"{prefix}.{k}",
+                    allow_cookie_meta=allow_cookie_meta,
+                    strip_cookie_values=strip_cookie_values,
+                )
         return out
     if isinstance(obj, list):
-        return [_scrub_secret_fields(item, f"{prefix}[{idx}]") for idx, item in enumerate(obj)]
+        return [
+            _scrub_secret_fields(
+                item,
+                f"{prefix}[{idx}]",
+                allow_cookie_meta=allow_cookie_meta,
+                strip_cookie_values=strip_cookie_values,
+            )
+            for idx, item in enumerate(obj)
+        ]
     return obj
 
 
-def _copy_scrubbed_json(src_f: Path, dst_f: Path, prefix: str) -> Any:
-    """Copy a JSON file through _scrub_secret_fields, falling back safely for non-JSON files."""
+def _copy_scrubbed_json(
+    src_f: Path,
+    dst_f: Path,
+    prefix: str,
+    *,
+    allow_cookie_meta: bool = False,
+    strip_cookie_values: bool = False,
+) -> Any:
+    """Copy a JSON file through _scrub_secret_fields, failing closed on malformed JSON."""
     dst_f.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if src_f.suffix.lower() == ".json":
         try:
             data = json.loads(src_f.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            shutil.copy2(src_f, dst_f)
-            os.chmod(dst_f, 0o600)
-            return None
-        scrubbed = _scrub_secret_fields(data, prefix)
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            if dst_f.exists():
+                dst_f.unlink()
+            raise RuntimeError(
+                f"fail-closed: refusing to copy malformed JSON without scrubbing ({src_f}): {exc}"
+            ) from exc
+        scrubbed = _scrub_secret_fields(
+            data,
+            prefix,
+            allow_cookie_meta=allow_cookie_meta,
+            strip_cookie_values=strip_cookie_values,
+        )
         dst_f.write_text(json.dumps(scrubbed, indent=2) + "\n", encoding="utf-8")
         os.chmod(dst_f, 0o600)
         return scrubbed
     shutil.copy2(src_f, dst_f)
     os.chmod(dst_f, 0o600)
     return None
+
+
+def assert_snapshot_safe(hub_home: Path) -> None:
+    """Assert that zero .age, keystore*, *.key, cookies/vault, or forbidden state files exist."""
+    violations: list[str] = []
+    state_root = hub_home / ".local" / "state" / "mixtape-hub"
+    for root_str, dirs, files in os.walk(hub_home, followlinks=False):
+        root_p = Path(root_str)
+        for d in dirs:
+            dp = root_p / d
+            dl = d.lower()
+            if dl == "keystore" or dl.startswith("keystore") or dl.endswith(".age") or dl.endswith(".key"):
+                violations.append(str(dp.relative_to(hub_home)))
+            if root_p == state_root / "cookies" and dl == "vault":
+                violations.append(str(dp.relative_to(hub_home)))
+        for f in files:
+            fp = root_p / f
+            fl = f.lower()
+            if fl.endswith(".age") or fl.endswith(".key") or fl.startswith("keystore"):
+                violations.append(str(fp.relative_to(hub_home)))
+            if root_p == state_root and fl in SNAPSHOT_FORBIDDEN_TOP_FILES:
+                violations.append(str(fp.relative_to(hub_home)))
+    if violations:
+        raise RuntimeError(
+            "snapshot safety assertion failed (forbidden secret/vault files present): "
+            + ", ".join(sorted(violations))
+        )
 
 
 def _copy_safe_tree(src: Path, dst: Path) -> tuple[int, int]:
@@ -566,6 +659,7 @@ def create_real_instance_snapshot(
     skipped_entries = 0
     clients_scrubbed = 0
     machines_list: list[str] = []
+    cookies_enabled = False
 
     # 1. Explicit allowlisted top-level JSON files
     for fname in REAL_STATE_ALLOWLIST_FILES:
@@ -573,38 +667,35 @@ def create_real_instance_snapshot(
         if not src_f.exists() or src_f.is_symlink() or not src_f.is_file():
             continue
         if fname == "settings.json":
-            data = json.loads(src_f.read_text(encoding="utf-8"))
-            data = _scrub_secret_fields(data, "settings")
+            data = _copy_scrubbed_json(
+                src_f, dst_state / fname, "settings", allow_cookie_meta=True
+            )
             if isinstance(data, dict):
                 data["push_after_save"] = False
-            (dst_state / fname).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-            os.chmod(dst_state / fname, 0o600)
+                cookies_enabled = bool(data.get("cookies", False))
+                (dst_state / fname).write_text(
+                    json.dumps(data, indent=2) + "\n", encoding="utf-8"
+                )
+                os.chmod(dst_state / fname, 0o600)
             copied_files += 1
         elif fname == "machines.json":
-            data = json.loads(src_f.read_text(encoding="utf-8"))
-            data = _scrub_secret_fields(data, "machines")
+            data = _copy_scrubbed_json(src_f, dst_state / fname, "machines")
             if isinstance(data, list):
                 machines_list = [str(x) for x in data if isinstance(x, str)]
-            (dst_state / fname).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-            os.chmod(dst_state / fname, 0o600)
             copied_files += 1
         else:
             _copy_scrubbed_json(src_f, dst_state / fname, Path(fname).stem)
             copied_files += 1
 
     # 2. clients.json with every token_hash / secret field deterministically scrubbed
+    #    while preserving non-secret cookie consent & discovered-domain metadata
     src_clients = src_state / "clients.json"
     if src_clients.exists() and not src_clients.is_symlink() and src_clients.is_file():
-        raw_clients = json.loads(src_clients.read_text(encoding="utf-8"))
-        scrubbed_clients = _scrub_secret_fields(raw_clients, "clients")
-        if isinstance(scrubbed_clients, list):
-            clients_scrubbed = len(scrubbed_clients)
-        elif isinstance(scrubbed_clients, dict):
-            clients_scrubbed = len(scrubbed_clients)
-        (dst_state / "clients.json").write_text(
-            json.dumps(scrubbed_clients, indent=2) + "\n", encoding="utf-8"
+        scrubbed_clients = _copy_scrubbed_json(
+            src_clients, dst_state / "clients.json", "clients", allow_cookie_meta=True
         )
-        os.chmod(dst_state / "clients.json", 0o600)
+        if isinstance(scrubbed_clients, (list, dict)):
+            clients_scrubbed = len(scrubbed_clients)
         copied_files += 1
 
     # 3. Explicit allowlisted directories
@@ -631,12 +722,17 @@ def create_real_instance_snapshot(
             _copy_scrubbed_json(bstate, dst_board / "state.json", "board.state")
             copied_files += 1
 
-    # 5. cookies/: ONLY index.json (NEVER cookies/vault/)
+    # 5. cookies/: ONLY scrubbed metadata index.json (NEVER cookies/vault/ or cookie values)
     src_cookies_idx = src_state / "cookies" / "index.json"
     if src_cookies_idx.is_file() and not src_cookies_idx.is_symlink():
         dst_cookies = dst_state / "cookies"
         dst_cookies.mkdir(mode=0o700, parents=True, exist_ok=True)
-        shutil.copy2(src_cookies_idx, dst_cookies / "index.json")
+        _copy_scrubbed_json(
+            src_cookies_idx,
+            dst_cookies / "index.json",
+            "cookies.index",
+            strip_cookie_values=True,
+        )
         copied_files += 1
 
     # 6. artifacts/: ONLY generation and sites/ metadata (NEVER grant.key, blobs/, trash/, tmp/)
@@ -665,6 +761,8 @@ def create_real_instance_snapshot(
     return {
         "allowlist_only": True,
         "secrets_excluded": True,
+        "cookies_enabled": cookies_enabled,
+        "cookies_metadata_only": True,
         "remotes_stripped": True,
         "push_after_save_forced_false": True,
         "empty_projects_dir": True,
@@ -1075,6 +1173,7 @@ class HubTelemetryProxy:
         self.origin = f"http://127.0.0.1:{self.port}"
         self.lock = threading.Lock()
         self.screen_hits: dict[str, list[int]] = {}
+        self.screen_checks: dict[str, dict[str, Any]] = {}
         self.cookie_mismatch_detected = False
         self._server: socketserver.ThreadingTCPServer | None = None
         self._thread: threading.Thread | None = None
@@ -1155,6 +1254,38 @@ class HubTelemetryProxy:
                             pass
                     else:
                         data = resp.read()
+                        if parsed.path == "/api/ui/screen" and resp.status == 200:
+                            qs = urllib.parse.parse_qs(parsed.query)
+                            scr_path = qs.get("path", ["/"])[0]
+                            if scr_path in ("/", "/cookies"):
+                                try:
+                                    scr_json = json.loads(data.decode("utf-8"))
+                                    if isinstance(scr_json, dict):
+                                        sections = scr_json.get("sections") or []
+                                        sec_ids = [
+                                            s.get("id")
+                                            for s in sections
+                                            if isinstance(s, dict)
+                                        ]
+                                        shell = scr_json.get("shell")
+                                        nav = (
+                                            shell.get("nav")
+                                            if isinstance(shell, dict)
+                                            else scr_json.get("nav")
+                                        ) or []
+                                        nav_routes = [
+                                            n.get("route")
+                                            for n in nav
+                                            if isinstance(n, dict)
+                                        ]
+                                        with proxy.lock:
+                                            proxy.screen_checks[scr_path] = {
+                                                "section_ids": sec_ids,
+                                                "has_off_section": "cookies-off" in sec_ids,
+                                                "has_cookies_nav": "/cookies" in nav_routes,
+                                            }
+                                except Exception:
+                                    pass
                         for hk, hv in resp_headers:
                             hkl = hk.lower()
                             if hkl in ("transfer-encoding", "connection", "content-length"):
@@ -1880,6 +2011,8 @@ def start_real_instance_hub(
         hub_home=hub_home,
         mxtp_bin=mxtp_bin,
     )
+    assert_snapshot_safe(hub_home)
+    snapshot_info["snapshot_safety_verified"] = True
     hub_run = tmp_root / "hub-run"
     hub_run.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(hub_run, 0o700)
@@ -2424,6 +2557,8 @@ def main() -> int:
                     info["viewport"] = f"{vp_w}x{vp_h}"
                     info["http_status"] = wres.get("status")
                     info["horizontal_overflow"] = bool(wres.get("horizontalOverflow"))
+                    info["has_cookies_off_banner"] = bool(wres.get("hasCookiesOffBanner"))
+                    info["has_cookies_nav"] = bool(wres.get("hasCookiesNav"))
                     info["console_errors"] = wres.get("errors", [])
                     web_captures.append(info)
                     log(
@@ -2469,6 +2604,8 @@ def main() -> int:
                     info["narrow"] = True
                     info["http_status"] = wres.get("status")
                     info["horizontal_overflow"] = bool(wres.get("horizontalOverflow"))
+                    info["has_cookies_off_banner"] = bool(wres.get("hasCookiesOffBanner"))
+                    info["has_cookies_nav"] = bool(wres.get("hasCookiesNav"))
                     info["console_errors"] = wres.get("errors", [])
                     web_captures.append(info)
                     log(
@@ -2823,10 +2960,41 @@ def main() -> int:
                 and all(bool(c.get("navigation_delta_ok")) for c in hub_desktop_captures)
             )
         )
+        cookies_enabled = bool(
+            snapshot_info.get("cookies_enabled", False) if snapshot_info is not None else False
+        )
+        cookies_metadata_only = bool(
+            snapshot_info.get("cookies_metadata_only", True) if snapshot_info is not None else True
+        )
+        cookies_parity_ok = True
+        if cookies_enabled:
+            web_cookies_caps = [
+                c for c in web_captures if c.get("route") == "/cookies" and not c.get("narrow")
+            ]
+            web_home_caps = [
+                c for c in web_captures if c.get("route") == "/" and not c.get("narrow")
+            ]
+            if web_cookies_caps and any(c.get("has_cookies_off_banner") for c in web_cookies_caps):
+                cookies_parity_ok = False
+            if web_home_caps and not all(c.get("has_cookies_nav") for c in web_home_caps):
+                cookies_parity_ok = False
+            with proxy.lock:
+                desktop_cookies_chk = proxy.screen_checks.get("/cookies")
+                desktop_home_chk = proxy.screen_checks.get("/")
+            if "/cookies" in routes and (
+                not desktop_cookies_chk or desktop_cookies_chk.get("has_off_section")
+            ):
+                cookies_parity_ok = False
+            if "/" in routes and (
+                not desktop_home_chk or not desktop_home_chk.get("has_cookies_nav")
+            ):
+                cookies_parity_ok = False
+
         ok = (
             all_non_blank
             and all_live_api_200
             and all_navigation_delta_ok
+            and cookies_parity_ok
             and capture_errors == 0
         )
 
@@ -2836,6 +3004,9 @@ def main() -> int:
             "mode": mode,
             "source_requested": args.source,
             "source_resolved": source,
+            "cookies_enabled": cookies_enabled,
+            "cookies_metadata_only": cookies_metadata_only,
+            "cookies_parity_ok": cookies_parity_ok,
             "viewport": f"{vp_w}x{vp_h}",
             "narrow_viewport": f"{NARROW_VIEWPORT[0]}x{NARROW_VIEWPORT[1]}",
             "themes": themes,
