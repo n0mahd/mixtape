@@ -306,10 +306,6 @@ func (s *Server) handleBoardAction(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/board?queued=1", http.StatusSeeOther)
 }
 
-func cookieDomainUniverse(idx cookies.CookieIndex) []string {
-	return cookies.DomainUniverse(idx)
-}
-
 // countSyncedCookieDomains computes the exact same synced/kept domain count shown
 // on /cookies ("Synced (N)" and "N domains") so Home and /cookies always agree.
 func countSyncedCookieDomains(idx cookies.CookieIndex, hubHost string) int {
@@ -360,413 +356,106 @@ func (s *Server) handleCookiesPageInner(w http.ResponseWriter, r *http.Request) 
 		}
 		desktopClientID = strings.TrimSpace(rest)
 	}
-	clients := s.state.Writer.Clients.List()
-	nameCount := make(map[string]int, len(clients))
-	for _, cl := range clients {
-		nameCount[cl.Machine]++
-	}
-	type sinkHintKey struct {
-		kind string // "not_listening" | "ready"
-		port uint16
-	}
-	type hintMeta struct {
-		sinkKey *sinkHintKey
-	}
-	machRows := make([]webviews.CookieMachineRow, 0, len(clients))
-	hintMetas := make([]hintMeta, 0, len(clients))
-	sourcesWaiting := false
-	for _, cl := range clients {
-		rCfg := idx.Machines[cl.ID]
-		role := string(rCfg.Role)
-		if role == "" {
-			role = string(cookies.RoleOff)
+	proj := ui.ProjectCookies(ui.CookiesProjectionInput{
+		Index:           idx,
+		HubHost:         s.state.Cookies.HubHost(),
+		Clients:         s.state.Writer.Clients.List(),
+		Query:           q,
+		Show:            rawShow,
+		DesktopV2:       desktopV2,
+		DesktopClientID: desktopClientID,
+		NowUnix:         int64(nowUnix()), // #nosec G115 -- unix timestamp in range
+	})
+
+	machRows := make([]webviews.CookieMachineRow, 0, len(proj.Machines))
+	for _, m := range proj.Machines {
+		browsers := make([]webviews.Choice, 0, len(m.Browsers))
+		for _, b := range m.Browsers {
+			browsers = append(browsers, webviews.Choice{
+				Value:   b.Value,
+				Label:   b.Label,
+				Checked: b.Selected,
+			})
 		}
-		consentSource := rCfg.Consent.Source
-		displayName := cl.Machine
-		if nameCount[cl.Machine] > 1 {
-			displayName = fmt.Sprintf("%s · %s", cl.Machine, cl.User)
-		}
-		isThisDesktop := desktopV2 && desktopClientID != "" && desktopClientID == cl.ID
 		var hint *webviews.CookieHint
-		var sk *sinkHintKey
-		isSource := role == string(cookies.RoleSource) || role == string(cookies.RoleBoth)
-		isSink := role == string(cookies.RoleSink) || role == string(cookies.RoleBoth)
-
-		if role != string(cookies.RoleOff) {
-			switch {
-			case isSource && !consentSource:
-				if isThisDesktop {
-					hint = &webviews.CookieHint{
-						Text:          "Approve sharing sign-ins on this machine to start syncing.",
-						DesktopAction: "Share sign-ins from this machine",
-						Command:       "mxtp cookies enable --source",
-					}
-				} else {
-					hint = &webviews.CookieHint{
-						Text:    fmt.Sprintf("Waiting for %s to approve sharing. Open Mixtape Desktop on %s → This machine → Share this browser's sign-ins.", displayName, displayName),
-						Command: "mxtp cookies enable --source",
-					}
-				}
-			case isSource && consentSource && rCfg.Source != nil:
-				hint = cookieSourceHint(*rCfg.Source)
+		if m.Hint != nil {
+			hint = &webviews.CookieHint{
+				Text:             m.Hint.Text,
+				DesktopAction:    m.Hint.DesktopAction,
+				Command:          m.Hint.Command,
+				SecondaryCommand: m.Hint.SecondaryCommand,
+				Warn:             m.Hint.Warn,
 			}
-			if hint == nil && isSink {
-				switch {
-				case rCfg.Sink != nil && !rCfg.Sink.Open:
-					port := uint16(9223)
-					if rCfg.Sink.CDPPort != nil {
-						port = *rCfg.Sink.CDPPort
-					}
-					sk = &sinkHintKey{kind: "not_listening", port: port}
-					if isThisDesktop {
-						hint = &webviews.CookieHint{
-							Text:             fmt.Sprintf("No synced browser listening on this machine (port %d).", port),
-							DesktopAction:    "Open synced browser",
-							Command:          "mxtp cookies launch",
-							SecondaryCommand: "mxtp cookies launch --headless",
-						}
-					} else {
-						hint = &webviews.CookieHint{
-							Text:             fmt.Sprintf("No synced browser listening on %s (port %d). Open it in Mixtape Desktop → This machine on desktop, or run it headless on servers.", displayName, port),
-							Command:          "mxtp cookies launch",
-							SecondaryCommand: "mxtp cookies launch --headless",
-						}
-					}
-				case rCfg.Sink == nil:
-					sk = &sinkHintKey{kind: "ready"}
-					if isThisDesktop {
-						hint = &webviews.CookieHint{
-							Text:             "Ready to receive once a synced browser is running on this machine.",
-							DesktopAction:    "Open synced browser",
-							Command:          "mxtp cookies launch",
-							SecondaryCommand: "mxtp cookies launch --headless",
-						}
-					} else {
-						hint = &webviews.CookieHint{
-							Text:             fmt.Sprintf("Ready to receive on %s. Open a synced browser in Mixtape Desktop → This machine on desktop, or run it headless on servers.", displayName),
-							Command:          "mxtp cookies launch",
-							SecondaryCommand: "mxtp cookies launch --headless",
-						}
-					}
-				}
-			}
-		}
-		if isSource && hint != nil {
-			sourcesWaiting = true
-		}
-
-		browsers := make([]webviews.Choice, 0, len(rCfg.Browsers)+2)
-		browsers = append(browsers, webviews.Choice{
-			Value:   "",
-			Label:   "Any browser",
-			Checked: rCfg.Browser == nil,
-		})
-		seenB := make(map[cookies.Browser]bool, len(rCfg.Browsers)+1)
-		for _, b := range rCfg.Browsers {
-			if seenB[b] {
-				continue
-			}
-			seenB[b] = true
-			browsers = append(browsers, webviews.Choice{
-				Value:   b.Slug(),
-				Label:   b.Name(),
-				Checked: rCfg.Browser != nil && *rCfg.Browser == b,
-			})
-		}
-		if rCfg.Browser != nil && !seenB[*rCfg.Browser] {
-			b := *rCfg.Browser
-			browsers = append(browsers, webviews.Choice{
-				Value:   b.Slug(),
-				Label:   b.Name(),
-				Checked: true,
-			})
-		}
-
-		sinkLine := ""
-		if isSink && (sk == nil || sk.kind != "not_listening") {
-			sinkLine = cookieSinkLine(rCfg.Sink)
 		}
 		machRows = append(machRows, webviews.CookieMachineRow{
-			ID:            cl.ID,
-			Name:          displayName,
-			Role:          role,
-			ConsentSource: consentSource,
-			SinkLine:      sinkLine,
+			ID:            m.ID,
+			Name:          m.Name,
+			Role:          m.Role,
+			ConsentSource: m.ConsentSource,
+			SinkLine:      m.SinkLine,
 			Browsers:      browsers,
 			Hint:          hint,
 		})
-		hintMetas = append(hintMetas, hintMeta{sinkKey: sk})
 	}
-
-	// Consolidate identical sink-browser hints shared across 2+ remote machines.
-	groups := make(map[sinkHintKey][]int)
-	var groupKeys []sinkHintKey
-	for i, row := range machRows {
-		if row.Hint != nil && row.Hint.DesktopAction == "" && hintMetas[i].sinkKey != nil {
-			k := *hintMetas[i].sinkKey
-			if _, exists := groups[k]; !exists {
-				groupKeys = append(groupKeys, k)
-			}
-			groups[k] = append(groups[k], i)
-		}
-	}
-	var sharedHints []webviews.CookieHint
-	for _, k := range groupKeys {
-		idxs := groups[k]
-		if len(idxs) < 2 {
-			continue
-		}
-		names := make([]string, 0, len(idxs))
-		for _, idxRow := range idxs {
-			names = append(names, machRows[idxRow].Name)
-			machRows[idxRow].Hint = nil
-			if k.kind == "not_listening" {
-				machRows[idxRow].SinkLine = "Browser not listening"
-			}
-		}
-		list := strings.Join(names, ", ")
-		var text string
-		if k.kind == "not_listening" {
-			text = fmt.Sprintf("No synced browser listening on %s (port %d). Open it in Mixtape Desktop → This machine on desktop, or run it headless on servers.", list, k.port)
-		} else {
-			text = fmt.Sprintf("Ready to receive on %s. Open a synced browser in Mixtape Desktop → This machine on desktop, or run it headless on servers.", list)
-		}
+	sharedHints := make([]webviews.CookieHint, 0, len(proj.SharedHints))
+	for _, sh := range proj.SharedHints {
 		sharedHints = append(sharedHints, webviews.CookieHint{
-			Text:             text,
-			Command:          "mxtp cookies launch",
-			SecondaryCommand: "mxtp cookies launch --headless",
+			Text:             sh.Text,
+			DesktopAction:    sh.DesktopAction,
+			Command:          sh.Command,
+			SecondaryCommand: sh.SecondaryCommand,
+			Warn:             sh.Warn,
+		})
+	}
+	shows := make([]webviews.Choice, 0, len(proj.Tabs))
+	for _, tb := range proj.Tabs {
+		shows = append(shows, webviews.Choice{
+			Value:   tb.Value,
+			Label:   tb.LabelWithCount,
+			Checked: tb.Active,
+		})
+	}
+	rows := make([]webviews.CookieDomainRow, 0, len(proj.Domains))
+	for _, d := range proj.Domains {
+		rows = append(rows, webviews.CookieDomainRow{
+			ID:      cookieDomID(d.Domain),
+			Domain:  d.Domain,
+			InVault: d.InVault,
+			Source:  d.Source,
+			Sinks:   d.Sinks,
+			Synced:  d.Synced,
+			New:     d.New,
+			Count:   d.Count,
+			Status:  cookieDomainStatusFromCore(d.Status),
+			HasRule: d.HasRule,
+		})
+	}
+	discovered := make([]webviews.DiscoveredDomainRow, 0, len(proj.Discovered))
+	for _, d := range proj.Discovered {
+		discovered = append(discovered, webviews.DiscoveredDomainRow{
+			Domain:   d.Domain,
+			Machines: d.Machines,
+			Browsers: d.Browsers,
 		})
 	}
 
-	blocklist := idx.Policy.EffectiveMode() == cookies.ModeBlocklist
-	hubHost := s.state.Cookies.HubHost()
-	var hardHosts []string
-	if hubHost != "" {
-		hardHosts = []string{hubHost}
-	}
-
-	sinkIDs := make([]string, 0, len(clients))
-	for _, cl := range clients {
-		m := idx.Machines[cl.ID]
-		if m.Role == cookies.RoleSink || m.Role == cookies.RoleBoth {
-			sinkIDs = append(sinkIDs, cl.ID)
-		}
-	}
-	sort.Strings(sinkIDs)
-	sinks := make([]string, 0, len(sinkIDs))
-	for _, id := range sinkIDs {
-		sinks = append(sinks, cookieMachineName(clients, id))
-	}
-	sinksStr := strings.Join(sinks, ", ")
-
-	domainNames := cookieDomainUniverse(idx)
-
-	keptCount, notSyncedCount, revokedCount, cookiesKept := 0, 0, 0, 0
-	allRows := make([]webviews.CookieDomainRow, 0, len(domainNames))
-	for _, domain := range domainNames {
-		status := cookieDomainStatusFromCore(idx.Policy.DomainStatus(domain, hardHosts))
-		entry, inVault := idx.Domains[domain]
-		seen, hasSeen := idx.Seen[domain]
-
-		switch status {
-		case webviews.CookieStatusKept:
-			keptCount++
-			if inVault {
-				cookiesKept += len(entry.Cookies)
-			}
-		case webviews.CookieStatusRevoked:
-			revokedCount++
-		case webviews.CookieStatusUnset:
-			notSyncedCount++
-		default:
-			notSyncedCount++
-		}
-
-		isNew := blocklist && status == webviews.CookieStatusUnset && hasSeen && !seen.Reviewed && len(seen.By) > 0
-		var count int
-		var source string
-		var synced string
-		if inVault {
-			count = len(entry.Cookies)
-			source = cookieMachineName(clients, entry.Source)
-			if entry.Updated > 0 {
-				synced = formatRelTime(uint64(entry.Updated))
-			}
-		} else if hasSeen {
-			var maxSeen uint32
-			ids := make([]string, 0, len(seen.By))
-			for id, n := range seen.By {
-				ids = append(ids, id)
-				if n > maxSeen {
-					maxSeen = n
-				}
-			}
-			sort.Strings(ids)
-			names := make([]string, 0, len(ids))
-			for _, id := range ids {
-				names = append(names, cookieMachineName(clients, id))
-			}
-			count = int(maxSeen)
-			source = strings.Join(names, ", ")
-		}
-
-		hasRule := false
-		for _, rule := range idx.Policy.Rules {
-			if strings.EqualFold(rule.Pattern, domain) {
-				hasRule = true
-				break
-			}
-		}
-		if !hasRule {
-			for _, k := range idx.Policy.Revoked {
-				if strings.EqualFold(k.Domain, domain) {
-					hasRule = true
-					break
-				}
-			}
-		}
-		rowSinks := ""
-		if status == webviews.CookieStatusKept {
-			rowSinks = sinksStr
-		}
-		allRows = append(allRows, webviews.CookieDomainRow{
-			ID:      cookieDomID(domain),
-			Domain:  domain,
-			InVault: inVault,
-			Source:  source,
-			Sinks:   rowSinks,
-			Synced:  synced,
-			New:     isNew,
-			Count:   count,
-			Status:  status,
-			HasRule: hasRule,
-		})
-	}
-	sort.Slice(allRows, func(i, j int) bool {
-		ri, rj := cookieStatusRank(allRows[i].Status), cookieStatusRank(allRows[j].Status)
-		if ri != rj {
-			return ri < rj
-		}
-		return allRows[i].Domain < allRows[j].Domain
-	})
-
-	show := rawShow
-	validShow := show == "all" || show == "kept" || show == "revoked" ||
-		(show == "not" && notSyncedCount > 0) ||
-		(show == "new" && blocklist)
-	if !validShow {
-		if q == "" && keptCount > 0 {
-			show = "kept"
-		} else {
-			show = "all"
-		}
-	}
-
-	page.Totals = fmt.Sprintf("%s · %s", webviews.Plural(keptCount, "domain", "domains"), webviews.Plural(cookiesKept, "cookie", "cookies"))
-	shows, effectiveShow := cookieShowChoices(show, blocklist, keptCount, notSyncedCount, revokedCount, len(allRows))
-
-	var rows []webviews.CookieDomainRow
-	qLow := strings.ToLower(q)
-	for _, row := range allRows {
-		if qLow != "" && !strings.Contains(strings.ToLower(row.Domain), qLow) {
-			matchedCookie := false
-			if entry, okE := idx.Domains[row.Domain]; okE {
-				for _, c := range entry.Cookies {
-					if strings.Contains(strings.ToLower(c.Name), qLow) {
-						matchedCookie = true
-						break
-					}
-				}
-			}
-			if !matchedCookie {
-				continue
-			}
-		}
-		switch effectiveShow {
-		case "kept":
-			if row.Status != webviews.CookieStatusKept {
-				continue
-			}
-		case "not":
-			if row.Status != webviews.CookieStatusUnset {
-				continue
-			}
-		case "revoked":
-			if row.Status != webviews.CookieStatusRevoked {
-				continue
-			}
-		case "new":
-			if !row.New {
-				continue
-			}
-		}
-		rows = append(rows, row)
-	}
-
-	discovered := buildDiscoveredCookieRows(idx, hubHost, s.state.Writer.Clients.List(), q)
+	page.Totals = proj.Totals
 
 	s.renderPageForRequest(w, r, "cookies.html", page, webviews.CookiesPage{
 		Page: page,
-		Show: effectiveShow,
+		Show: proj.EffectiveShow,
 		V: webviews.CookiesView{
 			Machines:       machRows,
 			SharedHints:    sharedHints,
-			Blocklist:      blocklist,
-			HubHost:        hubHost,
-			Q:              q,
+			Blocklist:      proj.Blocklist,
+			HubHost:        proj.HubHost,
+			Q:              proj.Query,
 			Shows:          shows,
-			SourcesWaiting: sourcesWaiting,
+			SourcesWaiting: proj.SourcesWaiting,
 			Rows:           rows,
 			Discovered:     discovered,
 		},
 	})
-}
-
-func cookieShowChoices(show string, blocklist bool, kept, notSynced, revoked, all int) ([]webviews.Choice, string) {
-	type tabCount struct {
-		val   string
-		label string
-		n     int
-	}
-	counts := []tabCount{{val: "kept", label: "Synced", n: kept}}
-	if notSynced > 0 {
-		counts = append(counts, tabCount{val: "not", label: "Not synced", n: notSynced})
-	}
-	counts = append(counts, tabCount{val: "revoked", label: "Blocked", n: revoked})
-	counts = append(counts, tabCount{val: "all", label: "All", n: all})
-
-	valid := blocklist && show == "new"
-	if !valid {
-		for _, c := range counts {
-			if c.val == show {
-				valid = true
-				break
-			}
-		}
-	}
-	if !valid {
-		show = "all"
-	}
-	shows := make([]webviews.Choice, 0, len(counts)+1)
-	for _, c := range counts {
-		lbl := c.label
-		if all > 0 {
-			lbl = fmt.Sprintf("%s (%d)", c.label, c.n)
-		}
-		shows = append(shows, webviews.Choice{
-			Value:   c.val,
-			Label:   lbl,
-			Checked: c.val == show,
-		})
-	}
-	if blocklist && show == "new" {
-		shows = append(shows, webviews.Choice{
-			Value:   "new",
-			Label:   "New",
-			Checked: true,
-		})
-	}
-	return shows, show
 }
 
 func cookieSinkBrowserLabel(b cookies.Browser) string {
@@ -795,148 +484,6 @@ func cookieSinkLine(sink *cookies.SinkStatus) string {
 		return "Waiting to inject · " + label
 	}
 	return "Waiting to inject"
-}
-
-func cookieSourceHint(src cookies.SourceStatus) *webviews.CookieHint {
-	if src.KeyringIssue != nil && src.Undecryptable > 0 {
-		var text, cmd string
-		switch *src.KeyringIssue {
-		case cookies.KeyringToolMissing:
-			text = fmt.Sprintf("Can't decrypt %d cookies: install libsecret (secret-tool) or kwallet-query on this machine.", src.Undecryptable)
-			cmd = "mxtp cookies doctor"
-		case cookies.KeyringUnavailable:
-			text = fmt.Sprintf("Can't decrypt %d cookies: unlock the login keyring and open the browser once.", src.Undecryptable)
-			cmd = "mxtp cookies sync"
-		case cookies.KeyringKeychainDenied:
-			text = fmt.Sprintf("macOS Keychain access is needed to decrypt %d cookies: unlock Keychain and choose Allow.", src.Undecryptable)
-			cmd = "mxtp cookies doctor"
-		default:
-			text = fmt.Sprintf("%d cookies couldn't be decrypted on this machine.", src.Undecryptable)
-			cmd = "mxtp cookies doctor"
-		}
-		return &webviews.CookieHint{Text: text, Command: cmd, Warn: true}
-	}
-	if src.NoBrowsers {
-		return &webviews.CookieHint{
-			Text:    "No supported browser cookie store was found on this machine.",
-			Command: "mxtp cookies doctor",
-			Warn:    true,
-		}
-	}
-	if src.Undecryptable > 0 {
-		return &webviews.CookieHint{
-			Text:    fmt.Sprintf("%d cookies couldn't be decrypted on this machine.", src.Undecryptable),
-			Command: "mxtp cookies doctor",
-			Warn:    true,
-		}
-	}
-	return nil
-}
-
-func buildDiscoveredCookieRows(idx cookies.CookieIndex, hubHost string, clients []hubapi.Client, q string) []webviews.DiscoveredDomainRow {
-	if idx.Policy.EffectiveMode() == cookies.ModeBlocklist {
-		return nil
-	}
-	var hard []string
-	if hubHost != "" {
-		hard = []string{hubHost}
-	}
-	qLow := strings.ToLower(strings.TrimSpace(q))
-	type agg struct {
-		machines map[string]struct{}
-		browsers map[cookies.Browser]struct{}
-	}
-	grouped := make(map[string]*agg)
-	for _, cl := range clients {
-		if cl.Report == nil {
-			continue
-		}
-		for _, item := range cl.Report.CookieDomainsDiscovered {
-			domain, ok := cookies.NormalizeDiscoveredCookieDomain(item.Domain)
-			if !ok {
-				continue
-			}
-			if hubHost != "" && cookies.RuleMatches(hubHost, domain) {
-				continue
-			}
-			if idx.Policy.DomainStatus(domain, hard) != cookies.StatusNotSynced {
-				continue
-			}
-			if _, inVault := idx.Domains[domain]; inVault {
-				continue
-			}
-			ruled := false
-			for _, r := range idx.Policy.Rules {
-				if cookies.RuleMatches(r.Pattern, domain) {
-					ruled = true
-					break
-				}
-			}
-			if ruled {
-				continue
-			}
-			entry := grouped[domain]
-			if entry == nil {
-				entry = &agg{
-					machines: make(map[string]struct{}),
-					browsers: make(map[cookies.Browser]struct{}),
-				}
-				grouped[domain] = entry
-			}
-			entry.machines[cl.Machine] = struct{}{}
-			for _, b := range item.Browsers {
-				entry.browsers[b] = struct{}{}
-			}
-		}
-	}
-	domains := make([]string, 0, len(grouped))
-	for d := range grouped {
-		domains = append(domains, d)
-	}
-	sort.Strings(domains)
-	out := make([]webviews.DiscoveredDomainRow, 0, len(domains))
-	for _, d := range domains {
-		entry, ok := grouped[d]
-		if !ok || entry == nil {
-			continue
-		}
-		machines := make([]string, 0, len(entry.machines))
-		for m := range entry.machines {
-			machines = append(machines, m)
-		}
-		sort.Strings(machines)
-		browsers := make([]string, 0, len(entry.browsers))
-		for b := range entry.browsers {
-			browsers = append(browsers, b.Name())
-		}
-		sort.Strings(browsers)
-		if qLow != "" {
-			matched := strings.Contains(d, qLow)
-			for _, m := range machines {
-				if strings.Contains(strings.ToLower(m), qLow) {
-					matched = true
-					break
-				}
-			}
-			if !matched {
-				for _, b := range browsers {
-					if strings.Contains(strings.ToLower(b), qLow) {
-						matched = true
-						break
-					}
-				}
-			}
-			if !matched {
-				continue
-			}
-		}
-		out = append(out, webviews.DiscoveredDomainRow{
-			Domain:   d,
-			Machines: machines,
-			Browsers: browsers,
-		})
-	}
-	return out
 }
 
 func cookieDomID(domain string) string {
@@ -1015,19 +562,6 @@ func cookieDomainStatusFromCore(st cookies.Status) webviews.CookieDomainStatus {
 		return webviews.CookieStatusUnset
 	default:
 		return webviews.CookieStatusUnset
-	}
-}
-
-func cookieStatusRank(s webviews.CookieDomainStatus) uint8 {
-	switch s {
-	case webviews.CookieStatusKept:
-		return 0
-	case webviews.CookieStatusUnset:
-		return 1
-	case webviews.CookieStatusRevoked:
-		return 2
-	default:
-		return 1
 	}
 }
 

@@ -50,6 +50,8 @@ func TestWebDesktopParityContract(t *testing.T) {
 
 	var homeDoc *html.Node
 	var homeScr coreui.Screen
+	var cookiesDoc *html.Node
+	var cookiesScr coreui.Screen
 	var hooksDoc *html.Node
 	var hooksScr coreui.Screen
 	var settingsDoc *html.Node
@@ -94,6 +96,9 @@ func TestWebDesktopParityContract(t *testing.T) {
 			case "/":
 				homeDoc = doc
 				homeScr = scr
+			case "/cookies":
+				cookiesDoc = doc
+				cookiesScr = scr
 			case "/hooks":
 				hooksDoc = doc
 				hooksScr = scr
@@ -106,6 +111,10 @@ func TestWebDesktopParityContract(t *testing.T) {
 
 	t.Run("home-parity", func(t *testing.T) {
 		assertHomeParity(t, homeDoc, homeScr)
+	})
+
+	t.Run("cookies-on-parity", func(t *testing.T) {
+		assertCookiesOnParity(t, cookiesDoc, cookiesScr)
 	})
 
 	t.Run("hooks-edit-proposal-parity", func(t *testing.T) {
@@ -559,6 +568,181 @@ func assertSettingsUpdatesParity(t *testing.T, doc *html.Node, scr coreui.Screen
 	}) != nil
 	if htmlHasSend != jsonHasSend {
 		t.Fatalf("Settings Send update gating mismatch: HTML=%v JSON=%v", htmlHasSend, jsonHasSend)
+	}
+}
+
+func assertCookiesOnParity(t *testing.T, doc *html.Node, scr coreui.Screen) {
+	t.Helper()
+
+	// 1. Filter tabs must live on the Domains section (NOT screen-level Screen.Tabs above Machines).
+	if len(scr.Tabs) != 0 {
+		t.Fatalf("JSON /cookies must not set top-level Screen.Tabs above Machines, got %+v", scr.Tabs)
+	}
+
+	// 2. Exact section order: Machines -> Policy -> Domains.
+	if len(scr.Sections) < 3 {
+		t.Fatalf("JSON /cookies expected >= 3 sections, got %d", len(scr.Sections))
+	}
+	if scr.Sections[0].ID != "cookies-machines" || scr.Sections[1].ID != "cookies-policy" || scr.Sections[2].ID != "cookies-domains" {
+		t.Fatalf("JSON /cookies section order = [%s, %s, %s], want [cookies-machines, cookies-policy, cookies-domains]",
+			scr.Sections[0].ID, scr.Sections[1].ID, scr.Sections[2].ID)
+	}
+	machSec := scr.Sections[0]
+	polSec := scr.Sections[1]
+	domSec := scr.Sections[2]
+
+	// 3. Policy card row order: Sites that sync -> Never synced -> Revoke all (matching Web HTML #policy).
+	policyNode := findFirst(doc, func(n *html.Node) bool {
+		return n.Type == html.ElementNode && n.Data == "section" && attrVal(n, "id") == "policy"
+	})
+	if policyNode == nil {
+		t.Fatalf("HTML /cookies missing section#policy")
+	}
+	var htmlPolicyRows []string
+	walkHTML(policyNode, func(n *html.Node) {
+		if n.Type == html.ElementNode && hasClass(n, "setting-row") {
+			rn := findFirst(n, func(c *html.Node) bool {
+				return c.Type == html.ElementNode && hasClass(c, "row-name")
+			})
+			if rn != nil {
+				// Strip trailing "(i)" info button/popover text by taking first text node.
+				for tc := rn.FirstChild; tc != nil; tc = tc.NextSibling {
+					if tc.Type == html.TextNode && strings.TrimSpace(tc.Data) != "" {
+						htmlPolicyRows = append(htmlPolicyRows, strings.TrimSpace(tc.Data))
+						break
+					}
+				}
+			}
+		}
+	})
+	jsonPolicyRows := make([]string, 0, len(polSec.Rows))
+	for _, r := range polSec.Rows {
+		jsonPolicyRows = append(jsonPolicyRows, r.Title)
+	}
+	if len(htmlPolicyRows) < 2 || len(htmlPolicyRows) != len(jsonPolicyRows) {
+		t.Fatalf("Policy row count mismatch: HTML=%v JSON=%v", htmlPolicyRows, jsonPolicyRows)
+	}
+	for i := range htmlPolicyRows {
+		if htmlPolicyRows[i] != jsonPolicyRows[i] {
+			t.Fatalf("Policy row[%d] mismatch: HTML=%q JSON=%q (HTML=%v JSON=%v)", i, htmlPolicyRows[i], jsonPolicyRows[i], htmlPolicyRows, jsonPolicyRows)
+		}
+	}
+	if jsonPolicyRows[0] != "Sites that sync" || jsonPolicyRows[len(jsonPolicyRows)-1] != "Revoke all" {
+		t.Fatalf("Policy row order = %v, want Sites that sync first and Revoke all last", jsonPolicyRows)
+	}
+	if len(polSec.Rows[0].Segmented) != 2 {
+		t.Fatalf("Policy 'Sites that sync' row must have 2-way Segmented control, got %+v", polSec.Rows[0].Segmented)
+	}
+	if polSec.Form != nil {
+		t.Fatalf("Policy section must not render a bottom Form below Revoke all")
+	}
+
+	// 4. Domains section has inline SearchPlaceholder, Tabs matching HTML #signin-tabs 1:1, and FormFirst.
+	if domSec.SearchPlaceholder == "" {
+		t.Fatalf("JSON /cookies Domains section missing SearchPlaceholder")
+	}
+	if !domSec.FormFirst {
+		t.Fatalf("JSON /cookies Domains section must set FormFirst=true")
+	}
+	tabsNode := findFirst(doc, func(n *html.Node) bool {
+		return n.Type == html.ElementNode && attrVal(n, "id") == "signin-tabs"
+	})
+	if tabsNode == nil {
+		t.Fatalf("HTML /cookies missing #signin-tabs")
+	}
+	type tabCheck struct {
+		val    string
+		label  string
+		active bool
+	}
+	var htmlTabs []tabCheck
+	walkHTML(tabsNode, func(n *html.Node) {
+		if n.Type == html.ElementNode && n.Data == "label" && hasClass(n, "tab") {
+			inp := findFirst(n, func(c *html.Node) bool {
+				return c.Type == html.ElementNode && c.Data == "input"
+			})
+			sp := findFirst(n, func(c *html.Node) bool {
+				return c.Type == html.ElementNode && c.Data == "span"
+			})
+			if inp != nil && sp != nil {
+				htmlTabs = append(htmlTabs, tabCheck{
+					val:    attrVal(inp, "value"),
+					label:  strings.TrimSpace(collapseText(sp)),
+					active: hasAttr(inp, "checked"),
+				})
+			}
+		}
+	})
+	if len(htmlTabs) == 0 || len(htmlTabs) != len(domSec.Tabs) {
+		t.Fatalf("Cookies domain tabs count mismatch: HTML=%+v JSON=%+v", htmlTabs, domSec.Tabs)
+	}
+	for i, ht := range htmlTabs {
+		jt := domSec.Tabs[i]
+		wantLabel := jt.Label + " (" + strconv.Itoa(jt.Count) + ")"
+		if ht.val != jt.ID || ht.active != jt.Active || ht.label != wantLabel {
+			t.Fatalf("Cookies tab[%d] mismatch: HTML=%+v JSON={ID:%s Label:%q Count:%d Active:%v}",
+				i, ht, jt.ID, jt.Label, jt.Count, jt.Active)
+		}
+	}
+
+	// 5. Machines parity: exact count, active roles, no redundant status badges, inline browser select on sending machine.
+	machinesNode := findFirst(doc, func(n *html.Node) bool {
+		return n.Type == html.ElementNode && n.Data == "section" && attrVal(n, "id") == "machines"
+	})
+	if machinesNode == nil {
+		t.Fatalf("HTML /cookies missing section#machines")
+	}
+	type machCheck struct {
+		name      string
+		role      string
+		hasSelect bool
+	}
+	var htmlMachines []machCheck
+	walkHTML(machinesNode, func(n *html.Node) {
+		if n.Type == html.ElementNode && n.Data == "li" && strings.HasPrefix(attrVal(n, "id"), "signin-machine-") {
+			nameNode := findFirst(n, func(c *html.Node) bool {
+				return c.Type == html.ElementNode && hasClass(c, "row-name")
+			})
+			curInput := findFirst(n, func(c *html.Node) bool {
+				return c.Type == html.ElementNode && c.Data == "input" && attrVal(c, "name") == "current"
+			})
+			selNode := findFirst(n, func(c *html.Node) bool {
+				return c.Type == html.ElementNode && c.Data == "select" && attrVal(c, "name") == "browser"
+			})
+			htmlMachines = append(htmlMachines, machCheck{
+				name:      strings.TrimSpace(collapseText(nameNode)),
+				role:      attrVal(curInput, "value"),
+				hasSelect: selNode != nil,
+			})
+		}
+	})
+	if len(htmlMachines) == 0 || len(htmlMachines) != len(machSec.Rows) {
+		t.Fatalf("Cookies machines count mismatch: HTML=%+v JSON=%d", htmlMachines, len(machSec.Rows))
+	}
+	for i, hm := range htmlMachines {
+		jr := machSec.Rows[i]
+		if jr.Title != hm.name {
+			t.Fatalf("Machine[%d] title mismatch: HTML=%q JSON=%q", i, hm.name, jr.Title)
+		}
+		if len(jr.Badges) != 0 {
+			t.Fatalf("Machine[%d] (%s) must not carry redundant role Badges when signed in: %+v", i, jr.Title, jr.Badges)
+		}
+		if len(jr.Segmented) != 4 {
+			t.Fatalf("Machine[%d] (%s) expected 4-way Segmented role control, got %d", i, jr.Title, len(jr.Segmented))
+		}
+		activeRole := ""
+		for _, seg := range jr.Segmented {
+			if seg.Active {
+				activeRole = seg.Value
+			}
+		}
+		if activeRole != hm.role {
+			t.Fatalf("Machine[%d] (%s) active role mismatch: HTML=%q JSON=%q", i, jr.Title, hm.role, activeRole)
+		}
+		jsonHasSelect := jr.Select != nil && len(jr.Select.Options) > 1
+		if jsonHasSelect != hm.hasSelect {
+			t.Fatalf("Machine[%d] (%s) inline browser select presence mismatch: HTML=%v JSON=%v", i, jr.Title, hm.hasSelect, jsonHasSelect)
+		}
 	}
 }
 

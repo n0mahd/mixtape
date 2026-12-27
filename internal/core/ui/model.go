@@ -133,6 +133,23 @@ type RowToggle struct {
 	Action  Action `json:"action"`
 }
 
+// RowSegmentOption is one option in a ListRow's inline segmented control.
+type RowSegmentOption struct {
+	Value  string `json:"value"`
+	Label  string `json:"label"`
+	Active bool   `json:"active,omitempty"`
+	Action Action `json:"action"`
+}
+
+// RowSelect is an inline dropdown selector attached to a ListRow.
+type RowSelect struct {
+	Name    string        `json:"name"`
+	Label   string        `json:"label,omitempty"`
+	Value   string        `json:"value,omitempty"`
+	Options []FieldOption `json:"options,omitempty"`
+	Action  Action        `json:"action"`
+}
+
 // Fact is a single key/value metadata entry inside an expandable RowDetails drawer.
 type Fact struct {
 	Key   string `json:"key"`
@@ -152,20 +169,27 @@ type RowDetails struct {
 
 // ListRow is a single row inside a Section list.
 type ListRow struct {
-	ID          string      `json:"id"`
-	Title       string      `json:"title"`
-	Subtitle    string      `json:"subtitle,omitempty"`
-	Meta        string      `json:"meta,omitempty"`
-	Icon        string      `json:"icon,omitempty"`
-	AvatarColor string      `json:"avatar_color,omitempty"`
-	Stripe      string      `json:"stripe,omitempty"`
-	Badges      []Badge     `json:"badges,omitempty"`
-	StatusTone  Tone        `json:"status_tone,omitempty"`
-	Route       string      `json:"route,omitempty"`
-	Actions     []Action    `json:"actions,omitempty"`
-	Toggle      *RowToggle  `json:"toggle,omitempty"`
-	Details     *RowDetails `json:"details,omitempty"`
-	Muted       bool        `json:"muted,omitempty"`
+	ID          string             `json:"id"`
+	Title       string             `json:"title"`
+	Subtitle    string             `json:"subtitle,omitempty"`
+	InfoPopover string             `json:"info_popover,omitempty"`
+	WrapText    bool               `json:"wrap_text,omitempty"`
+	Meta        string             `json:"meta,omitempty"`
+	Icon        string             `json:"icon,omitempty"`
+	AvatarColor string             `json:"avatar_color,omitempty"`
+	Stripe      string             `json:"stripe,omitempty"`
+	Badges      []Badge            `json:"badges,omitempty"`
+	StatusTone  Tone               `json:"status_tone,omitempty"`
+	Route       string             `json:"route,omitempty"`
+	Actions     []Action           `json:"actions,omitempty"`
+	Segmented   []RowSegmentOption `json:"segmented,omitempty"`
+	Select      *RowSelect         `json:"select,omitempty"`
+	Toggle      *RowToggle         `json:"toggle,omitempty"`
+	Hint        string             `json:"hint,omitempty"`
+	HintWarn    bool               `json:"hint_warn,omitempty"`
+	HintCLI     string             `json:"hint_cli,omitempty"`
+	Details     *RowDetails        `json:"details,omitempty"`
+	Muted       bool               `json:"muted,omitempty"`
 }
 
 // FieldKind identifies the input widget type for a Form field.
@@ -238,23 +262,26 @@ type DiffHunk struct {
 
 // Section is a Tactile Studio sheet containing tiles, rows, a form, markdown, or diffs.
 type Section struct {
-	ID          string          `json:"id"`
-	Title       string          `json:"title"`
-	Count       int             `json:"count,omitempty"`
-	Stripe      string          `json:"stripe,omitempty"`
-	Description string          `json:"description,omitempty"`
-	InfoPopover string          `json:"info_popover,omitempty"`
-	AdvancedCLI string          `json:"advanced_cli,omitempty"`
-	Tiles       []Tile          `json:"tiles,omitempty"`
-	Rows        []ListRow       `json:"rows,omitempty"`
-	Form        *Form           `json:"form,omitempty"`
-	Markdown    []MarkdownBlock `json:"markdown,omitempty"`
-	Diff        []DiffHunk      `json:"diff,omitempty"`
-	Actions     []Action        `json:"actions,omitempty"`
-	EmptyText   string          `json:"empty_text,omitempty"`
-	PageLimit   int             `json:"page_limit,omitempty"`
-	Collapsible bool            `json:"collapsible,omitempty"`
-	Collapsed   bool            `json:"collapsed,omitempty"`
+	ID                string          `json:"id"`
+	Title             string          `json:"title"`
+	Count             int             `json:"count,omitempty"`
+	Stripe            string          `json:"stripe,omitempty"`
+	Description       string          `json:"description,omitempty"`
+	InfoPopover       string          `json:"info_popover,omitempty"`
+	AdvancedCLI       string          `json:"advanced_cli,omitempty"`
+	SearchPlaceholder string          `json:"search_placeholder,omitempty"`
+	Tabs              []Tab           `json:"tabs,omitempty"`
+	FormFirst         bool            `json:"form_first,omitempty"`
+	Tiles             []Tile          `json:"tiles,omitempty"`
+	Rows              []ListRow       `json:"rows,omitempty"`
+	Form              *Form           `json:"form,omitempty"`
+	Markdown          []MarkdownBlock `json:"markdown,omitempty"`
+	Diff              []DiffHunk      `json:"diff,omitempty"`
+	Actions           []Action        `json:"actions,omitempty"`
+	EmptyText         string          `json:"empty_text,omitempty"`
+	PageLimit         int             `json:"page_limit,omitempty"`
+	Collapsible       bool            `json:"collapsible,omitempty"`
+	Collapsed         bool            `json:"collapsed,omitempty"`
 }
 
 // Tab is a navigation or filter tab within a Screen or BoardScreen.

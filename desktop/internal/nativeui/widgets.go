@@ -231,15 +231,20 @@ const (
 
 // Badge draws a compact mono pill badge.
 func (th *Theme) Badge(gtx layout.Context, label string, tone BadgeTone) layout.Dimensions {
-	return th.badgeSized(gtx, label, tone, unit.Sp(11), unit.Dp(2), unit.Dp(7), FontMonoMedium())
+	return th.badgeSized(gtx, label, tone, IconNone, unit.Sp(11), unit.Dp(2), unit.Dp(7), FontMonoMedium())
+}
+
+// BadgeWithIcon draws a compact mono pill badge with an optional leading icon.
+func (th *Theme) BadgeWithIcon(gtx layout.Context, label string, tone BadgeTone, icon IconKind) layout.Dimensions {
+	return th.badgeSized(gtx, label, tone, icon, unit.Sp(11), unit.Dp(2), unit.Dp(7), FontMonoMedium())
 }
 
 // NavBadge draws the compact 10.5sp rail notification pill (matching .nav-badge).
 func (th *Theme) NavBadge(gtx layout.Context, label string, tone BadgeTone) layout.Dimensions {
-	return th.badgeSized(gtx, label, tone, unit.Sp(10.5), unit.Dp(2), unit.Dp(5), FontMonoMedium())
+	return th.badgeSized(gtx, label, tone, IconNone, unit.Sp(10.5), unit.Dp(2), unit.Dp(5), FontMonoMedium())
 }
 
-func (th *Theme) badgeSized(gtx layout.Context, label string, tone BadgeTone, fontSize unit.Sp, padY, padX unit.Dp, f font.Font) layout.Dimensions {
+func (th *Theme) badgeSized(gtx layout.Context, label string, tone BadgeTone, icon IconKind, fontSize unit.Sp, padY, padX unit.Dp, f font.Font) layout.Dimensions {
 	var bg, border, fg color.NRGBA
 	switch tone {
 	case BadgeAccent:
@@ -273,7 +278,19 @@ func (th *Theme) badgeSized(gtx layout.Context, label string, tone BadgeTone, fo
 		Left:   padX,
 		Right:  padX,
 	}.Layout(inner, func(gtx layout.Context) layout.Dimensions {
-		return th.TextAligned(gtx, f, fontSize, fg, text.Start, 1, label)
+		if icon == IconNone {
+			return th.TextAligned(gtx, f, fontSize, fg, text.Start, 1, label)
+		}
+		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Right: unit.Dp(5)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+					return DrawIcon(gtx, icon, unit.Dp(11), fg)
+				})
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return th.TextAligned(gtx, f, fontSize, fg, text.Start, 1, label)
+			}),
+		)
 	})
 	call := m.Stop()
 
@@ -976,19 +993,21 @@ func (cb Checkbox) Layout(gtx layout.Context, th *Theme, b *widget.Bool) layout.
 // ListRow renders an item row inside a SectionCard with an optional 3px left
 // stripe bar, status dot, title, subtitle, mono metadata, and trailing action widget.
 type ListRow struct {
-	Title        string
-	Subtitle     string
-	Meta         string
-	Stripe       color.NRGBA
-	StatusTone   LEDTone
-	HasStatusDot bool
-	Muted        bool
-	Active       bool
-	Divider      bool
-	Expandable   bool
-	Expanded     bool
-	WrapText     bool
-	Trailing     layout.Widget
+	Title          string
+	Subtitle       string
+	Meta           string
+	TitleAccessory layout.Widget
+	Stripe         color.NRGBA
+	StatusTone     LEDTone
+	HasStatusDot   bool
+	Muted          bool
+	Active         bool
+	Divider        bool
+	Expandable     bool
+	Expanded       bool
+	WrapText       bool
+	Trailing       layout.Widget
+	Below          layout.Widget
 }
 
 // Layout draws the row, stacking Trailing cleanly below main text below 640dp.
@@ -998,6 +1017,20 @@ func (r ListRow) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 	titleCol := th.Palette.Ink
 	if r.Muted {
 		titleCol = th.Palette.Muted
+	}
+
+	titleRow := func(gtx layout.Context) layout.Dimensions {
+		if r.TitleAccessory == nil {
+			return th.Text(gtx, FontUISemiBold(), unit.Sp(13.5), titleCol, r.Title)
+		}
+		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return th.Text(gtx, FontUISemiBold(), unit.Sp(13.5), titleCol, r.Title)
+			}),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return layout.Inset{Left: unit.Dp(7)}.Layout(gtx, r.TitleAccessory)
+			}),
+		)
 	}
 
 	mainBlock := func(gtx layout.Context) layout.Dimensions {
@@ -1014,13 +1047,11 @@ func (r ListRow) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
 					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 						if r.Meta == "" {
-							return th.Text(gtx, FontUISemiBold(), unit.Sp(13.5), titleCol, r.Title)
+							return titleRow(gtx)
 						}
 						if narrow {
 							return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-									return th.Text(gtx, FontUISemiBold(), unit.Sp(13.5), titleCol, r.Title)
-								}),
+								layout.Rigid(titleRow),
 								layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 									return layout.Inset{Top: unit.Dp(2)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 										return th.Text(gtx, FontMono(), unit.Sp(11.5), th.Palette.Muted, r.Meta)
@@ -1028,10 +1059,8 @@ func (r ListRow) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 								}),
 							)
 						}
-						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Baseline}.Layout(gtx,
-							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-								return th.Text(gtx, FontUISemiBold(), unit.Sp(13.5), titleCol, r.Title)
-							}),
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Rigid(titleRow),
 							layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 								return layout.Inset{Left: unit.Dp(8)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 									return th.Text(gtx, FontMono(), unit.Sp(11.5), th.Palette.Muted, r.Meta)
@@ -1076,27 +1105,41 @@ func (r ListRow) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 		Left:   unit.Dp(14),
 		Right:  unit.Dp(14),
 	}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
+		var rowBody layout.Widget
 		if narrow && r.Trailing != nil {
-			return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
-				layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-					return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-						layout.Flexed(1, mainBlock),
-						layout.Rigid(chevronBlock),
-					)
-				}),
-				layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
-				layout.Rigid(r.Trailing),
-			)
+			rowBody = func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+							layout.Flexed(1, mainBlock),
+							layout.Rigid(chevronBlock),
+						)
+					}),
+					layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+					layout.Rigid(r.Trailing),
+				)
+			}
+		} else {
+			rowBody = func(gtx layout.Context) layout.Dimensions {
+				return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
+					layout.Flexed(1, mainBlock),
+					layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+						if r.Trailing == nil {
+							return layout.Dimensions{}
+						}
+						return layout.Inset{Left: unit.Dp(12)}.Layout(gtx, r.Trailing)
+					}),
+					layout.Rigid(chevronBlock),
+				)
+			}
 		}
-		return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx,
-			layout.Flexed(1, mainBlock),
-			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
-				if r.Trailing == nil {
-					return layout.Dimensions{}
-				}
-				return layout.Inset{Left: unit.Dp(12)}.Layout(gtx, r.Trailing)
-			}),
-			layout.Rigid(chevronBlock),
+		if r.Below == nil {
+			return rowBody(gtx)
+		}
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(rowBody),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+			layout.Rigid(r.Below),
 		)
 	})
 	call := m.Stop()

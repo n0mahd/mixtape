@@ -17,6 +17,7 @@ import (
 	"github.com/n0mahd/mixtape/internal/core/artifacts"
 	"github.com/n0mahd/mixtape/internal/core/board"
 	"github.com/n0mahd/mixtape/internal/core/catalog"
+	"github.com/n0mahd/mixtape/internal/core/cookies"
 	"github.com/n0mahd/mixtape/internal/core/dream"
 	"github.com/n0mahd/mixtape/internal/core/kernel"
 	coreroutines "github.com/n0mahd/mixtape/internal/core/routines"
@@ -2013,5 +2014,76 @@ func TestSharedProjectionsNavAndHookProposals(t *testing.T) {
 	})
 	if !updNewer.HubUpdateAvailable || updNewer.HubUpdateVersion != "v0.2.3" || updNewer.HubUpdateActionLabel != "Update to v0.2.3" {
 		t.Fatalf("newer version projection mismatch: %+v", updNewer)
+	}
+}
+
+func TestProjectCookiesSharedProjection(t *testing.T) {
+	idx := cookies.NewCookieIndex()
+	chrom := cookies.BrowserChromium
+	port := uint16(9223)
+	idx.Machines["m-src"] = cookies.MachineState{
+		Role:     cookies.RoleSource,
+		Consent:  cookies.Consent{Source: true},
+		Browser:  &chrom,
+		Browsers: []cookies.Browser{cookies.BrowserChromium, cookies.BrowserFirefox},
+	}
+	idx.Machines["m-sink-1"] = cookies.MachineState{
+		Role: cookies.RoleSink,
+		Sink: &cookies.SinkStatus{Open: false, CDPPort: &port},
+	}
+	idx.Machines["m-sink-2"] = cookies.MachineState{
+		Role: cookies.RoleSink,
+		Sink: &cookies.SinkStatus{Open: false, CDPPort: &port},
+	}
+	idx.Policy.Rules = []cookies.Rule{
+		{Pattern: "example.com", Verdict: cookies.VerdictKeep},
+		{Pattern: "blocked.example", Verdict: cookies.VerdictRevoke},
+	}
+	idx.Domains["example.com"] = cookies.DomainEntry{
+		Source:  "m-src",
+		Updated: 1700000000,
+		Cookies: []cookies.CookieMeta{{Name: "sid", Path: "/"}},
+	}
+
+	clients := []hubapi.Client{
+		{ID: "m-src", Machine: "laptop", User: "dev"},
+		{ID: "m-sink-1", Machine: "box-a", User: "dev"},
+		{ID: "m-sink-2", Machine: "box-b", User: "dev"},
+	}
+
+	proj := ui.ProjectCookies(ui.CookiesProjectionInput{
+		Index:   idx,
+		HubHost: "localhost",
+		Clients: clients,
+		NowUnix: 1700000120,
+	})
+	if proj.KeptCount != 1 || proj.RevokedCount != 1 || proj.AllCount != 2 || proj.CookiesKept != 1 {
+		t.Fatalf("unexpected counts: %+v", proj)
+	}
+	if proj.Totals != "1 domain · 1 cookie" {
+		t.Fatalf("Totals = %q, want %q", proj.Totals, "1 domain · 1 cookie")
+	}
+	if proj.EffectiveShow != "kept" || len(proj.Domains) != 1 || proj.Domains[0].Domain != "example.com" {
+		t.Fatalf("unexpected default show/domains: show=%q domains=%+v", proj.EffectiveShow, proj.Domains)
+	}
+	// Shared sink hint consolidation across box-a and box-b.
+	if len(proj.SharedHints) != 1 || !strings.Contains(proj.SharedHints[0].Text, "box-a, box-b") {
+		t.Fatalf("expected consolidated SharedHints for box-a, box-b; got %+v", proj.SharedHints)
+	}
+	if len(proj.Machines) != 3 || proj.Machines[0].SelectedBrowser != "chromium" || len(proj.Machines[0].Browsers) != 3 {
+		t.Fatalf("unexpected source machine projection: %+v", proj.Machines)
+	}
+
+	// Cookie-name search matches "sid" on example.com.
+	projSearch := ui.ProjectCookies(ui.CookiesProjectionInput{
+		Index:   idx,
+		HubHost: "localhost",
+		Clients: clients,
+		Query:   "sid",
+		Show:    "all",
+		NowUnix: 1700000120,
+	})
+	if len(projSearch.Domains) != 1 || projSearch.Domains[0].Domain != "example.com" {
+		t.Fatalf("cookie-name search failed: %+v", projSearch.Domains)
 	}
 }
