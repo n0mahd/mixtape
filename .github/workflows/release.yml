@@ -358,21 +358,37 @@ jobs:
             deploy/install.sh deploy/mixtape-hub.service deploy/hub.example.toml
           chmod 644 dist/mixtape-deploy.tar.gz
       - name: Write SHA256SUMS
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG:-}"
+          if [[ -z "$tag" && "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            tag="${GITHUB_REF_NAME}"
+          fi
           (
             cd dist
-            LC_ALL=C sha256sum \
-              Mixtape-macos-aarch64.app.tar.gz \
-              Mixtape-macos-x86_64.app.tar.gz \
-              mixtape-deploy.tar.gz \
-              mixtape-desktop-linux-aarch64.tar.gz \
-              mixtape-desktop-linux-x86_64.tar.gz \
-              mxtp-linux-aarch64 \
-              mxtp-linux-x86_64 \
-              mxtp-macos-aarch64 \
-              mxtp-macos-x86_64 > SHA256SUMS
+            {
+              if [[ -n "$tag" ]]; then
+                [[ "$tag" =~ ^v[0-9A-Za-z._-]+$ ]]
+                printf '# mixtape-release: %s\n' "$tag"
+              fi
+              LC_ALL=C sha256sum \
+                Mixtape-macos-aarch64.app.tar.gz \
+                Mixtape-macos-x86_64.app.tar.gz \
+                mixtape-deploy.tar.gz \
+                mixtape-desktop-linux-aarch64.tar.gz \
+                mixtape-desktop-linux-x86_64.tar.gz \
+                mxtp-linux-aarch64 \
+                mxtp-linux-x86_64 \
+                mxtp-macos-aarch64 \
+                mxtp-macos-x86_64
+            } > SHA256SUMS
           )
           cat dist/SHA256SUMS
+          # Note: GitHub Actions intentionally holds NO release-signing key.
+          # Before publishing the draft release, sign it offline with:
+          #   ./scripts/sign-release.sh --sign-github <tag>
       - name: Upload release artifact
         if: startsWith(inputs.tag, 'v') || startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

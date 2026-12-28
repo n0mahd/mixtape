@@ -24,14 +24,13 @@ Mixtape is early software by one developer and hasn't had an outside security re
 trust model is written down in `documents/architecture.md` and the guide, and some of its
 protections are still planned rather than built:
 
-- Prebuilt release binaries are checked by `deploy/get.sh` and `deploy/install.sh` against
-  `SHA256SUMS` fetched over the same HTTPS connection from the same GitHub release. That
-  catches a corrupted or mismatched file; the trust root is the repository's release
-  (whoever can publish one) and `deploy/get.sh` on `main`. Tagged release files also carry
-  GitHub build-provenance attestations
-  (`gh attestation verify <file> -R n0mahd/mixtape --signer-workflow n0mahd/mixtape/.github/workflows/release.yml --source-ref refs/tags/<tag>`),
-  which the installers do not check automatically. There is no separate owner signing key
-  yet.
+- Prebuilt release binaries are verified fail-closed against `SHA256SUMS` and its offline
+  owner-signed OpenSSH `SSHSIG` Ed25519 signature (`SHA256SUMS.sig`, namespace
+  `mixtape-release`, bound to `# mixtape-release: <tag>` on line 1) by `site/public/install.sh`,
+  `deploy/get.sh`, `deploy/install.sh`, Mixtape Hub's self-updater, and Mixtape Desktop's
+  self-updater and CLI installer. Tagged release files also carry GitHub build-provenance
+  attestations
+  (`gh attestation verify <file> -R n0mahd/mixtape --signer-workflow n0mahd/mixtape/.github/workflows/release.yml --source-ref refs/tags/<tag>`).
 - The `mxtp` builds the hub hands out are checked by SHA-256 against the hub's own
   checksum, not signed with a separate key.
 - Nothing yet scans content for risky instructions.

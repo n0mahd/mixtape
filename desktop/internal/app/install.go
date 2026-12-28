@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/n0mahd/mixtape/desktop/internal/updater"
+	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/safefs"
 )
 
@@ -134,14 +135,14 @@ func fetchMxtpText(ctx context.Context, rawURL string, maxBytes int64) (string, 
 	return fetchMxtpTextWithClient(ctx, newMxtpHTTPClient(u.Scheme, 20*time.Second), u, maxBytes)
 }
 
-func fetchMxtpTextWithClient(ctx context.Context, client *http.Client, u *url.URL, maxBytes int64) (string, error) {
+func fetchMxtpBytesWithClient(ctx context.Context, client *http.Client, u *url.URL, maxBytes int64) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil) // #nosec G704 -- URL validated by validateMxtpDownloadURL or updater.ValidateReleaseURL
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	resp, err := client.Do(req) // #nosec G704 -- strict per-hop redirect validation enforced by client
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer func() {
 		if closeErr := resp.Body.Close(); closeErr != nil {
@@ -149,14 +150,22 @@ func fetchMxtpTextWithClient(ctx context.Context, client *http.Client, u *url.UR
 		}
 	}()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("http %d", resp.StatusCode)
+		return nil, fmt.Errorf("http %d", resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if int64(len(data)) > maxBytes {
-		return "", fmt.Errorf("response exceeded %d bytes", maxBytes)
+		return nil, fmt.Errorf("response exceeded %d bytes", maxBytes)
+	}
+	return data, nil
+}
+
+func fetchMxtpTextWithClient(ctx context.Context, client *http.Client, u *url.URL, maxBytes int64) (string, error) {
+	data, err := fetchMxtpBytesWithClient(ctx, client, u, maxBytes)
+	if err != nil {
+		return "", err
 	}
 	return string(data), nil
 }
@@ -378,17 +387,37 @@ func InstallMxtpFromHub(ctx context.Context, home, hubOrigin string) (InstallOut
 	return installVerifiedMxtp(ctx, home, binaryURL, target, expectedSHA)
 }
 
-// InstallMxtpFromGitHub resolves the latest Mixtape GitHub release, verifies SHA256SUMS,
-// and installs mxtp atomically to ~/.local/bin/mxtp.
+// InstallMxtpFromGitHub resolves the latest Mixtape GitHub release, verifies
+// SHA256SUMS against its Ed25519 SSHSIG signature (SHA256SUMS.sig) and release
+// tag, verifies the downloaded binary's SHA-256, and installs mxtp atomically
+// to ~/.local/bin/mxtp.
 func InstallMxtpFromGitHub(ctx context.Context, home string) (InstallOutcome, error) {
+	return installMxtpFromGitHubWith(
+		ctx,
+		home,
+		nil,
+		strings.TrimSpace(os.Getenv("MIXTAPE_RELEASE_URL")),
+		mcrypto.VerifyPublicRelease,
+	)
+}
+
+func installMxtpFromGitHubWith(
+	ctx context.Context,
+	home string,
+	transport http.RoundTripper,
+	overrideURL string,
+	verifyRelease updater.VerifyReleaseFunc,
+) (InstallOutcome, error) {
 	target, err := ThisMxtpTarget()
 	if err != nil {
 		return InstallOutcome{}, err
 	}
-	overrideURL := strings.TrimSpace(os.Getenv("MIXTAPE_RELEASE_URL"))
-	rel, err := updater.ResolveRelease(ctx, nil, overrideURL)
+	rel, err := updater.ResolveRelease(ctx, transport, overrideURL)
 	if err != nil {
 		return InstallOutcome{}, err
+	}
+	if strings.TrimSpace(rel.Tag) == "" {
+		return InstallOutcome{}, errors.New("release signature verification failed: release tag is missing. Nothing was installed")
 	}
 	overrideAuthority := ""
 	if overrideURL != "" {
@@ -402,12 +431,30 @@ func InstallMxtpFromGitHub(ctx context.Context, home string) (InstallOutcome, er
 	if err != nil {
 		return InstallOutcome{}, fmt.Errorf("download release checksums (SHA256SUMS): %w", err)
 	}
-	metaClient := updater.NewStrictHTTPClient(nil, overrideAuthority, 20*time.Second)
-	sumsText, err := fetchMxtpTextWithClient(ctx, metaClient, sumsURL, maxMxtpTextBytes)
+	sigURL, err := updater.ValidateReleaseURL(base+"/SHA256SUMS.sig", overrideAuthority)
+	if err != nil {
+		return InstallOutcome{}, fmt.Errorf("download release signature (SHA256SUMS.sig): %w", err)
+	}
+	metaClient := updater.NewStrictHTTPClient(transport, overrideAuthority, 20*time.Second)
+	sumsBytes, err := fetchMxtpBytesWithClient(ctx, metaClient, sumsURL, maxMxtpTextBytes)
 	if err != nil {
 		return InstallOutcome{}, fmt.Errorf("download release checksums (SHA256SUMS): %w", err)
 	}
-	expectedSHA, ok := updater.ParseSHA256SUMSEntry(sumsText, filename)
+	sigBytes, err := fetchMxtpBytesWithClient(ctx, metaClient, sigURL, mcrypto.MaxPublicReleaseSigBytes)
+	if err != nil {
+		return InstallOutcome{}, fmt.Errorf("release signature verification failed: couldn't download SHA256SUMS.sig for %s (%w). Nothing was installed", rel.Tag, err)
+	}
+	if verifyRelease == nil {
+		verifyRelease = mcrypto.VerifyPublicRelease
+	}
+	if _, vErr := verifyRelease(sumsBytes, sigBytes, rel.Tag); vErr != nil {
+		return InstallOutcome{}, updater.FormatReleaseSigError(rel.Tag, vErr)
+	}
+	sumsMap, err := updater.ParseSHA256SUMSStrict(string(sumsBytes))
+	if err != nil {
+		return InstallOutcome{}, fmt.Errorf("the release SHA256SUMS file is invalid (%w). Nothing was installed", err)
+	}
+	expectedSHA, ok := sumsMap[filename]
 	if !ok {
 		return InstallOutcome{}, fmt.Errorf("the release SHA256SUMS file has no checksum for %s. Nothing was installed", filename)
 	}
@@ -415,7 +462,7 @@ func InstallMxtpFromGitHub(ctx context.Context, home string) (InstallOutcome, er
 	if err != nil {
 		return InstallOutcome{}, fmt.Errorf("download mxtp binary: %w", err)
 	}
-	binClient := updater.NewStrictHTTPClient(nil, overrideAuthority, 120*time.Second)
+	binClient := updater.NewStrictHTTPClient(transport, overrideAuthority, 120*time.Second)
 	return installVerifiedMxtpWithClient(ctx, binClient, home, binURL, target, expectedSHA)
 }
 

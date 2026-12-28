@@ -7,8 +7,13 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/binary"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/http"
@@ -17,7 +22,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
 )
 
 type tarSpec struct {
@@ -129,6 +138,64 @@ func buildRawPAXLinkpathTarGz(t *testing.T) []byte {
 func sha256HexBytes(b []byte) string {
 	s := sha256.Sum256(b)
 	return hex.EncodeToString(s[:])
+}
+
+func testAppendSSHStr(dst, data []byte) []byte {
+	dst = binary.BigEndian.AppendUint32(dst, uint32(len(data))) // #nosec G115 -- small fixed test buffers
+	return append(dst, data...)
+}
+
+func testGenerateReleaseKey(t *testing.T, id string) (ed25519.PrivateKey, mcrypto.PublicReleaseKey) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ed25519 key: %v", err)
+	}
+	var raw [mcrypto.Ed25519PublicKeyLen]byte
+	copy(raw[:], pub)
+	return priv, mcrypto.PublicReleaseKey{ID: id, PubKey: raw}
+}
+
+func testSignReleaseSums(t *testing.T, priv ed25519.PrivateKey, msg []byte) []byte {
+	t.Helper()
+	pub, ok := priv.Public().(ed25519.PublicKey)
+	if !ok {
+		t.Fatal("extract ed25519 pubkey")
+	}
+	digest := sha512.Sum512(msg)
+	var payload []byte
+	payload = append(payload, "SSHSIG"...)
+	payload = testAppendSSHStr(payload, []byte(mcrypto.PublicReleaseNamespace))
+	payload = testAppendSSHStr(payload, nil)
+	payload = testAppendSSHStr(payload, []byte("sha512"))
+	payload = testAppendSSHStr(payload, digest[:])
+
+	rawSig := ed25519.Sign(priv, payload)
+
+	var pubBlob []byte
+	pubBlob = testAppendSSHStr(pubBlob, []byte("ssh-ed25519"))
+	pubBlob = testAppendSSHStr(pubBlob, pub)
+
+	var sigBlob []byte
+	sigBlob = testAppendSSHStr(sigBlob, []byte("ssh-ed25519"))
+	sigBlob = testAppendSSHStr(sigBlob, rawSig)
+
+	var blob []byte
+	blob = append(blob, "SSHSIG"...)
+	blob = binary.BigEndian.AppendUint32(blob, 1)
+	blob = testAppendSSHStr(blob, pubBlob)
+	blob = testAppendSSHStr(blob, []byte(mcrypto.PublicReleaseNamespace))
+	blob = testAppendSSHStr(blob, nil)
+	blob = testAppendSSHStr(blob, []byte("sha512"))
+	blob = testAppendSSHStr(blob, sigBlob)
+
+	return pem.EncodeToMemory(&pem.Block{Type: "SSH SIGNATURE", Bytes: blob})
+}
+
+func testVerifierForKeys(keys []mcrypto.PublicReleaseKey) VerifyReleaseFunc {
+	return func(sumsBytes, sigBytes []byte, expectedTag string) (string, error) {
+		return mcrypto.VerifyPublicReleaseWithKeys(sumsBytes, sigBytes, expectedTag, keys, time.Now())
+	}
 }
 
 func TestSemVerParsingAndComparison(t *testing.T) {
@@ -457,8 +524,13 @@ func TestDownloadVerifyAtomicSwapAndRollback(t *testing.T) {
 	goodSHA := sha256HexBytes(goodTar)
 	assetName := PlatformLinuxX8664.AssetName()
 
-	badSums := strings.Repeat("0", 64) + "  " + assetName + "\n"
-	goodSums := goodSHA + "  " + assetName + "\n"
+	priv, pubKey := testGenerateReleaseKey(t, "primary-test")
+	verifyFn := testVerifierForKeys([]mcrypto.PublicReleaseKey{pubKey})
+
+	badSums := "# mixtape-release: v2.0.0\n" + strings.Repeat("0", 64) + "  " + assetName + "\n"
+	badSumsSig := testSignReleaseSums(t, priv, []byte(badSums))
+	goodSums := "# mixtape-release: v2.0.0\n" + goodSHA + "  " + assetName + "\n"
+	goodSumsSig := testSignReleaseSums(t, priv, []byte(goodSums))
 	serveBadSums := true
 
 	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -470,6 +542,16 @@ func TestDownloadVerifyAtomicSwapAndRollback(t *testing.T) {
 				}
 			} else {
 				if _, wErr := w.Write([]byte(goodSums)); wErr != nil {
+					_ = wErr
+				}
+			}
+		case "/dl/SHA256SUMS.sig":
+			if serveBadSums {
+				if _, wErr := w.Write(badSumsSig); wErr != nil {
+					_ = wErr
+				}
+			} else {
+				if _, wErr := w.Write(goodSumsSig); wErr != nil {
 					_ = wErr
 				}
 			}
@@ -500,7 +582,7 @@ func TestDownloadVerifyAtomicSwapAndRollback(t *testing.T) {
 	}
 
 	// 1. Bad SHA256SUMS MUST fail closed and leave existing binaries untouched.
-	_, err = DownloadAndApplyFromRelease(context.Background(), tlsSrv.Client().Transport, CanonicalHTTPSAuthority(u), rel, PlatformLinuxX8664, target, MaxArchiveBytes, nil)
+	_, err = DownloadAndApplyFromReleaseWithVerifier(context.Background(), tlsSrv.Client().Transport, CanonicalHTTPSAuthority(u), rel, PlatformLinuxX8664, target, MaxArchiveBytes, nil, verifyFn)
 	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "sha-256 verification failed") {
 		t.Fatalf("expected SHA-256 failure, got %v", err)
 	}
@@ -512,9 +594,9 @@ func TestDownloadVerifyAtomicSwapAndRollback(t *testing.T) {
 	// 2. Valid SHA256SUMS swaps all three binaries atomically!
 	serveBadSums = false
 	var stages []UpdateState
-	outcome, err := DownloadAndApplyFromRelease(context.Background(), tlsSrv.Client().Transport, CanonicalHTTPSAuthority(u), rel, PlatformLinuxX8664, target, MaxArchiveBytes, func(st UpdateState) {
+	outcome, err := DownloadAndApplyFromReleaseWithVerifier(context.Background(), tlsSrv.Client().Transport, CanonicalHTTPSAuthority(u), rel, PlatformLinuxX8664, target, MaxArchiveBytes, func(st UpdateState) {
 		stages = append(stages, st)
-	})
+	}, verifyFn)
 	if err != nil {
 		t.Fatalf("DownloadAndApplyFromRelease failed: %v", err)
 	}
@@ -727,15 +809,24 @@ func TestLegacyAndIncompleteArchiveRefusal(t *testing.T) {
 		{name: "Mixtape.app", typeflag: tar.TypeDir},
 		{name: "Mixtape.app/Contents/MacOS/mixtape-desktop", body: []byte("legacy-mac-v014")},
 	})
+	priv, pubKey := testGenerateReleaseKey(t, "primary-test")
+	verifyFn := testVerifierForKeys([]mcrypto.PublicReleaseKey{pubKey})
+
 	linuxAsset := PlatformLinuxX8664.AssetName()
 	macosAsset := PlatformMacosAarch64.AssetName()
-	sums := sha256HexBytes(linuxLegacyTar) + "  " + linuxAsset + "\n" +
+	sums := "# mixtape-release: v0.2.0\n" +
+		sha256HexBytes(linuxLegacyTar) + "  " + linuxAsset + "\n" +
 		sha256HexBytes(macosLegacyTar) + "  " + macosAsset + "\n"
+	sumsSig := testSignReleaseSums(t, priv, []byte(sums))
 
 	tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/dl/SHA256SUMS":
 			if _, wErr := w.Write([]byte(sums)); wErr != nil {
+				_ = wErr
+			}
+		case "/dl/SHA256SUMS.sig":
+			if _, wErr := w.Write(sumsSig); wErr != nil {
 				_ = wErr
 			}
 		case "/dl/" + linuxAsset:
@@ -775,7 +866,7 @@ func TestLegacyAndIncompleteArchiveRefusal(t *testing.T) {
 	if wErr := os.WriteFile(linUI, []byte("current-linux-ui"), 0o755); wErr != nil { // #nosec G306
 		t.Fatal(wErr)
 	}
-	_, err = DownloadAndApplyFromRelease(
+	_, err = DownloadAndApplyFromReleaseWithVerifier(
 		context.Background(),
 		tlsSrv.Client().Transport,
 		CanonicalHTTPSAuthority(u),
@@ -784,6 +875,7 @@ func TestLegacyAndIncompleteArchiveRefusal(t *testing.T) {
 		InstallTarget{Kind: TargetLinuxBinary, ExePath: linExe, InstallDir: linDir, Home: tmp},
 		MaxArchiveBytes,
 		nil,
+		verifyFn,
 	)
 	if err == nil || !strings.Contains(err.Error(), "mixtape-desktop-ui") {
 		t.Fatalf("expected Linux legacy archive rejection mentioning mixtape-desktop-ui, got %v", err)
@@ -809,7 +901,7 @@ func TestLegacyAndIncompleteArchiveRefusal(t *testing.T) {
 	if wErr := os.WriteFile(macUI, []byte("current-mac-ui"), 0o755); wErr != nil { // #nosec G306
 		t.Fatal(wErr)
 	}
-	_, err = DownloadAndApplyFromRelease(
+	_, err = DownloadAndApplyFromReleaseWithVerifier(
 		context.Background(),
 		tlsSrv.Client().Transport,
 		CanonicalHTTPSAuthority(u),
@@ -818,6 +910,7 @@ func TestLegacyAndIncompleteArchiveRefusal(t *testing.T) {
 		InstallTarget{Kind: TargetMacosAppBundle, ExePath: macExe, BundlePath: macBundle, ParentDir: macApps, Home: tmp},
 		MaxArchiveBytes,
 		nil,
+		verifyFn,
 	)
 	if err == nil || !strings.Contains(err.Error(), "Mixtape.app/Contents/MacOS/mixtape-desktop-ui") {
 		t.Fatalf("expected macOS legacy archive rejection mentioning mixtape-desktop-ui, got %v", err)
@@ -1098,5 +1191,206 @@ func TestRestartOverlayServiceIfActiveBestEffort(t *testing.T) {
 	mgr.triggerOverlayRestart()
 	if hookHome != linuxHome {
 		t.Fatalf("triggerOverlayRestart hook home = %q, want %q", hookHome, linuxHome)
+	}
+}
+
+func TestDesktopUpdaterPublicReleaseSignatureVerification(t *testing.T) {
+	primaryPriv, primaryKey := testGenerateReleaseKey(t, "primary-2026")
+	backupPriv, backupKey := testGenerateReleaseKey(t, "backup-2026")
+	untrustedPriv, _ := testGenerateReleaseKey(t, "attacker")
+	trustedKeys := []mcrypto.PublicReleaseKey{primaryKey, backupKey}
+
+	goodTar := buildTarGz(t, []tarSpec{
+		{name: "mixtape-desktop", body: []byte("new-desktop-v2")},
+		{name: "mixtape-desktop-ui", body: []byte("new-ui-v2")},
+	})
+	goodSHA := sha256HexBytes(goodTar)
+	assetName := PlatformLinuxX8664.AssetName()
+	validSums := fmt.Sprintf("# mixtape-release: v2.0.0\n%s  %s\n", goodSHA, assetName)
+	wrongTagSums := fmt.Sprintf("# mixtape-release: v0.1.0\n%s  %s\n", goodSHA, assetName)
+	malformedSums := fmt.Sprintf("# mixtape-release: v2.0.0\n%s  %s\ngarbage-line\n", goodSHA, assetName)
+	duplicateSums := fmt.Sprintf("# mixtape-release: v2.0.0\n%s  %s\n%s  %s\n", goodSHA, assetName, goodSHA, assetName)
+
+	cases := []struct {
+		name           string
+		sums           string
+		sig            []byte
+		missingSig     bool
+		useDefaultKeys bool
+		wantErr        error
+		wantSubstr     string
+	}{
+		{
+			name: "valid_primary_key",
+			sums: validSums,
+			sig:  testSignReleaseSums(t, primaryPriv, []byte(validSums)),
+		},
+		{
+			name: "valid_backup_key",
+			sums: validSums,
+			sig:  testSignReleaseSums(t, backupPriv, []byte(validSums)),
+		},
+		{
+			name:       "missing_sig_fails_closed",
+			sums:       validSums,
+			missingSig: true,
+			wantErr:    ErrReleaseSignature,
+			wantSubstr: "SHA256SUMS.sig",
+		},
+		{
+			name:       "tampered_sums_fails_closed",
+			sums:       validSums + "# tampered\n",
+			sig:        testSignReleaseSums(t, primaryPriv, []byte(validSums)),
+			wantErr:    mcrypto.ErrReleaseSigInvalid,
+			wantSubstr: "invalid or SHA256SUMS was modified",
+		},
+		{
+			name:       "wrong_release_tag_fails_closed",
+			sums:       wrongTagSums,
+			sig:        testSignReleaseSums(t, primaryPriv, []byte(wrongTagSums)),
+			wantErr:    mcrypto.ErrReleaseSigTagMismatch,
+			wantSubstr: "does not match expected release v2.0.0",
+		},
+		{
+			name:       "untrusted_key_fails_closed",
+			sums:       validSums,
+			sig:        testSignReleaseSums(t, untrustedPriv, []byte(validSums)),
+			wantErr:    mcrypto.ErrReleaseSigUntrustedKey,
+			wantSubstr: "not signed by a trusted Mixtape release key",
+		},
+		{
+			name:           "default_embedded_keys_reject_untrusted",
+			sums:           validSums,
+			sig:            testSignReleaseSums(t, untrustedPriv, []byte(validSums)),
+			useDefaultKeys: true,
+			wantErr:        mcrypto.ErrReleaseSigUntrustedKey,
+			wantSubstr:     "not signed by a trusted Mixtape release key",
+		},
+		{
+			name:       "malformed_line_fails_closed",
+			sums:       malformedSums,
+			sig:        testSignReleaseSums(t, primaryPriv, []byte(malformedSums)),
+			wantSubstr: "malformed line",
+		},
+		{
+			name:       "duplicate_line_fails_closed",
+			sums:       duplicateSums,
+			sig:        testSignReleaseSums(t, primaryPriv, []byte(duplicateSums)),
+			wantSubstr: "duplicate SHA256SUMS entry",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			installDir := filepath.Join(tmp, "bin")
+			if mkErr := os.MkdirAll(installDir, 0o755); mkErr != nil { // #nosec G301
+				t.Fatal(mkErr)
+			}
+			exePath := filepath.Join(installDir, "mixtape-desktop")
+			uiPath := filepath.Join(installDir, "mixtape-desktop-ui")
+			if wErr := os.WriteFile(exePath, []byte("old-desktop"), 0o755); wErr != nil { // #nosec G306
+				t.Fatal(wErr)
+			}
+			if wErr := os.WriteFile(uiPath, []byte("old-ui"), 0o755); wErr != nil { // #nosec G306
+				t.Fatal(wErr)
+			}
+
+			archiveDownloaded := atomic.Bool{}
+			tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/dl/SHA256SUMS":
+					if _, wErr := w.Write([]byte(tc.sums)); wErr != nil {
+						t.Errorf("write SHA256SUMS: %v", wErr)
+					}
+				case "/dl/SHA256SUMS.sig":
+					if tc.missingSig {
+						http.NotFound(w, r)
+						return
+					}
+					if _, wErr := w.Write(tc.sig); wErr != nil {
+						t.Errorf("write SHA256SUMS.sig: %v", wErr)
+					}
+				case "/dl/" + assetName:
+					archiveDownloaded.Store(true)
+					if _, wErr := w.Write(goodTar); wErr != nil {
+						t.Errorf("write archive: %v", wErr)
+					}
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer tlsSrv.Close()
+
+			u, err := ValidateHTTPSURL(tlsSrv.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rel := ResolvedRelease{
+				Tag:          "v2.0.0",
+				DownloadBase: tlsSrv.URL + "/dl",
+				ReleaseURL:   tlsSrv.URL + "/releases/tag/v2.0.0",
+			}
+			target := InstallTarget{
+				Kind:       TargetLinuxBinary,
+				ExePath:    exePath,
+				InstallDir: installDir,
+				Home:       tmp,
+			}
+
+			var applyErr error
+			if tc.useDefaultKeys {
+				_, applyErr = DownloadAndApplyFromRelease(
+					context.Background(),
+					tlsSrv.Client().Transport,
+					CanonicalHTTPSAuthority(u),
+					rel,
+					PlatformLinuxX8664,
+					target,
+					MaxArchiveBytes,
+					nil,
+				)
+			} else {
+				_, applyErr = DownloadAndApplyFromReleaseWithVerifier(
+					context.Background(),
+					tlsSrv.Client().Transport,
+					CanonicalHTTPSAuthority(u),
+					rel,
+					PlatformLinuxX8664,
+					target,
+					MaxArchiveBytes,
+					nil,
+					testVerifierForKeys(trustedKeys),
+				)
+			}
+
+			if tc.wantErr == nil && tc.wantSubstr == "" {
+				if applyErr != nil {
+					t.Fatalf("unexpected error: %v", applyErr)
+				}
+				got, rErr := os.ReadFile(exePath) // #nosec G304
+				if rErr != nil || string(got) != "new-desktop-v2" {
+					t.Fatalf("expected updated desktop binary, got %q (err=%v)", got, rErr)
+				}
+				return
+			}
+
+			if applyErr == nil {
+				t.Fatalf("expected error, got nil")
+			}
+			if tc.wantErr != nil && !errors.Is(applyErr, tc.wantErr) {
+				t.Fatalf("err = %v, want errors.Is(%v)", applyErr, tc.wantErr)
+			}
+			if tc.wantSubstr != "" && !strings.Contains(applyErr.Error(), tc.wantSubstr) {
+				t.Fatalf("err %q missing expected phrase %q", applyErr.Error(), tc.wantSubstr)
+			}
+			if archiveDownloaded.Load() {
+				t.Fatal("archive must NEVER be downloaded when signature or manifest validation fails")
+			}
+			got, rErr := os.ReadFile(exePath) // #nosec G304
+			if rErr != nil || string(got) != "old-desktop" {
+				t.Fatalf("existing binary modified despite failed verification: %q (err=%v)", got, rErr)
+			}
+		})
 	}
 }

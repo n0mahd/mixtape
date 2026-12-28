@@ -15,7 +15,42 @@ failures=0
 
 # Host tools the script may use; everything else is a stub or missing.
 host_tools=(bash sh env dirname id cat sed awk grep head tail mkdir touch rm ln install
-  cp mv chmod mktemp sleep git ls sha256sum tar gzip find)
+  cp mv chmod mktemp sleep git ls sha256sum tar gzip find ssh-keygen)
+
+# Generate ephemeral test-only Ed25519 signing keys (primary, backup, untrusted)
+# and create test-patched copies of the three shell installers with ONLY those
+# test pubkeys substituted. Production scripts never accept key-override env vars.
+keys_dir="$root/keys"
+mkdir -p "$keys_dir"
+chmod 700 "$keys_dir"
+ssh-keygen -q -t ed25519 -N "" -C "test-primary" -f "$keys_dir/primary"
+ssh-keygen -q -t ed25519 -N "" -C "test-backup" -f "$keys_dir/backup"
+ssh-keygen -q -t ed25519 -N "" -C "test-untrusted" -f "$keys_dir/untrusted"
+test_primary_key="$keys_dir/primary"
+test_backup_key="$keys_dir/backup"
+test_untrusted_key="$keys_dir/untrusted"
+test_primary_pub="$(awk '{print $1, $2}' "$keys_dir/primary.pub")"
+test_backup_pub="$(awk '{print $1, $2}' "$keys_dir/backup.pub")"
+
+prod_primary_pub="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILMmndox+/fMAG8SmLoqKFPq7qyUBqy8fsBgd5UL+27a"
+prod_backup_pub="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMS6j/oKdOh6Fx5WmuTodg3tIfJKChyrQy4/xpDhKA+3"
+
+test_repo="$root/test-repo"
+mkdir -p "$test_repo/deploy" "$test_repo/site/public"
+cp "$repo/go.mod" "$test_repo/go.mod"
+cp "$repo/deploy/mixtape-hub.service" "$repo/deploy/hub.example.toml" "$test_repo/deploy/"
+patch_test_script() {
+  local src="$1" dst="$2"
+  awk -v p1="$prod_primary_pub" -v t1="$test_primary_pub" -v p2="$prod_backup_pub" -v t2="$test_backup_pub" '{
+    while ((idx = index($0, p1)) > 0) { $0 = substr($0, 1, idx - 1) t1 substr($0, idx + length(p1)) }
+    while ((idx = index($0, p2)) > 0) { $0 = substr($0, 1, idx - 1) t2 substr($0, idx + length(p2)) }
+    print
+  }' "$src" >"$dst"
+  chmod +x "$dst"
+}
+patch_test_script "$repo/deploy/get.sh" "$test_repo/deploy/get.sh"
+patch_test_script "$repo/deploy/install.sh" "$test_repo/deploy/install.sh"
+patch_test_script "$repo/site/public/install.sh" "$test_repo/site/public/install.sh"
 
 stub() { # name body
   rm -f "$bin/$1"
@@ -23,24 +58,57 @@ stub() { # name body
   chmod +x "$bin/$1"
 }
 
-# Build a fake GitHub release directory with binaries, deploy archive and SHA256SUMS.
-make_release() {
-  local dir="$1" arch
-  arch="$(uname -m)"
+sign_sums() { # dir [key_file]
+  local dir="$1" key="${2:-$test_primary_key}"
+  rm -f "$dir/SHA256SUMS.sig"
+  ssh-keygen -Y sign -f "$key" -n mixtape-release "$dir/SHA256SUMS" </dev/null >/dev/null 2>&1
+}
+
+resign_desktop_release() { # dir tag [key_file]
+  local dir="$1" tag="$2" key="${3:-$test_primary_key}"
+  (
+    cd "$dir"
+    {
+      printf '# mixtape-release: %s\n' "$tag"
+      LC_ALL=C sha256sum \
+        Mixtape-macos-aarch64.app.tar.gz \
+        Mixtape-macos-x86_64.app.tar.gz \
+        mixtape-deploy.tar.gz \
+        mixtape-desktop-linux-aarch64.tar.gz \
+        mixtape-desktop-linux-x86_64.tar.gz \
+        mxtp-linux-aarch64 \
+        mxtp-linux-x86_64 \
+        mxtp-macos-aarch64 \
+        mxtp-macos-x86_64
+    } >SHA256SUMS
+  )
+  sign_sums "$dir" "$key"
+}
+
+# Build a fake GitHub release directory with binaries, deploy archive, signed SHA256SUMS and SHA256SUMS.sig.
+make_release() { # dir [tag] [key_file]
+  local dir="$1" tag="${2:-v0.1.0}" key="${3:-$test_primary_key}"
   mkdir -p "$dir"
   local f
   for f in mxtp-linux-x86_64 mxtp-linux-aarch64 mxtp-macos-x86_64 mxtp-macos-aarch64; do
     printf '#!/usr/bin/env bash\n# prebuilt %s\necho "Open this link to add a passkey (works once, for 15 minutes):"\necho\necho "  https://hub.example.ts.net:7443/setup/0123abcd"\n' "$f" >"$dir/$f"
     chmod +x "$dir/$f"
   done
-  tar -C "$repo" -czf "$dir/mixtape-deploy.tar.gz" deploy/install.sh deploy/mixtape-hub.service deploy/hub.example.toml
-  (cd "$dir" && LC_ALL=C sha256sum mixtape-deploy.tar.gz mxtp-linux-x86_64 mxtp-linux-aarch64 mxtp-macos-x86_64 mxtp-macos-aarch64 >SHA256SUMS)
+  tar -C "$test_repo" -czf "$dir/mixtape-deploy.tar.gz" deploy/install.sh deploy/mixtape-hub.service deploy/hub.example.toml
+  (
+    cd "$dir"
+    {
+      printf '# mixtape-release: %s\n' "$tag"
+      LC_ALL=C sha256sum mixtape-deploy.tar.gz mxtp-linux-x86_64 mxtp-linux-aarch64 mxtp-macos-x86_64 mxtp-macos-aarch64
+    } >SHA256SUMS
+  )
+  sign_sums "$dir" "$key"
 }
 
 # Build a full release directory including Mixtape.app (macOS) and mixtape-desktop (Linux).
-make_release_with_desktop() {
-  local dir="$1" stage a
-  make_release "$dir"
+make_release_with_desktop() { # dir [tag] [key_file]
+  local dir="$1" tag="${2:-v0.2.0}" key="${3:-$test_primary_key}" stage a
+  make_release "$dir" "$tag" "$key"
   stage="$(mktemp -d "$root/desktop-stage.XXXXXX")"
   for a in aarch64 x86_64; do
     rm -rf "$stage/mac"
@@ -71,19 +139,7 @@ make_release_with_desktop() {
     tar -C "$stage/lin" -czf "$dir/mixtape-desktop-linux-${a}.tar.gz" \
       icon-512.png mixtape-desktop mixtape-desktop-ui mixtape-passkey-helper mixtape.desktop
   done
-  (
-    cd "$dir"
-    LC_ALL=C sha256sum \
-      Mixtape-macos-aarch64.app.tar.gz \
-      Mixtape-macos-x86_64.app.tar.gz \
-      mixtape-deploy.tar.gz \
-      mixtape-desktop-linux-aarch64.tar.gz \
-      mixtape-desktop-linux-x86_64.tar.gz \
-      mxtp-linux-aarch64 \
-      mxtp-linux-x86_64 \
-      mxtp-macos-aarch64 \
-      mxtp-macos-x86_64 >SHA256SUMS
-  )
+  resign_desktop_release "$dir" "$tag" "$key"
 }
 
 # A fresh world: $home, $bin, $log. Pass tool names to leave out.
@@ -165,7 +221,7 @@ run() {
   out="$(env -i HOME="$home" PATH="$bin" USER=tester STUB_LOG="$log" \
     XDG_STATE_HOME="$w/state" XDG_RUNTIME_DIR="$w/run" XDG_CONFIG_HOME="$home/.config" \
     GIT_CONFIG_NOSYSTEM=1 CARGO_TARGET_DIR="$w/target" "$@" \
-    bash "$repo/deploy/install.sh" https://hub.example.ts.net:7443 </dev/null 2>&1)" || status=$?
+    bash "$test_repo/deploy/install.sh" https://hub.example.ts.net:7443 </dev/null 2>&1)" || status=$?
 }
 
 check() { # description command...
@@ -323,7 +379,7 @@ run_install() { # extra_env... -- extra_install_args...
   out="$(env -i HOME="$home" PATH="$bin" USER=tester STUB_LOG="$log" \
     XDG_STATE_HOME="$w/state" XDG_RUNTIME_DIR="$w/run" XDG_CONFIG_HOME="$home/.config" \
     GIT_CONFIG_NOSYSTEM=1 CARGO_TARGET_DIR="$w/target" ${env_args[@]+"${env_args[@]}"} \
-    bash "$repo/deploy/install.sh" ${install_args[@]+"${install_args[@]}"} https://hub.example.ts.net:7443 </dev/null 2>&1)" || status=$?
+    bash "$test_repo/deploy/install.sh" ${install_args[@]+"${install_args[@]}"} https://hub.example.ts.net:7443 </dev/null 2>&1)" || status=$?
 }
 
 run_get() { # [shell_cmd] env_args...
@@ -336,7 +392,7 @@ run_get() { # [shell_cmd] env_args...
   out="$(env -i HOME="$home" PATH="$bin" USER=tester STUB_LOG="$log" \
     XDG_STATE_HOME="$w/state" XDG_RUNTIME_DIR="$w/run" XDG_CONFIG_HOME="$home/.config" \
     GIT_CONFIG_NOSYSTEM=1 "$@" \
-    $sh_bin "$repo/deploy/get.sh" https://hub.example.ts.net:7443 </dev/null 2>&1)" || status=$?
+    $sh_bin "$test_repo/deploy/get.sh" https://hub.example.ts.net:7443 </dev/null 2>&1)" || status=$?
 }
 
 all_curl_https() {
@@ -351,7 +407,7 @@ make_tagged_clone() {
   local dir="$1" tag="$2"
   mkdir -p "$dir/deploy"
   touch "$dir/go.mod"
-  cp "$repo/deploy/install.sh" "$repo/deploy/mixtape-hub.service" "$repo/deploy/hub.example.toml" "$dir/deploy/"
+  cp "$test_repo/deploy/install.sh" "$test_repo/deploy/mixtape-hub.service" "$test_repo/deploy/hub.example.toml" "$dir/deploy/"
   "$real_git" -C "$dir" init -q -b main
   "$real_git" -C "$dir" add -A
   HOME="$home" "$real_git" -C "$dir" commit -q -m "release $tag"
@@ -468,7 +524,8 @@ case_name=empty-sha256sums-install
 world "$case_name" go
 rel="$w/release"
 make_release "$rel"
-: >"$rel/SHA256SUMS"
+printf '# mixtape-release: v0.1.0\n' >"$rel/SHA256SUMS"
+sign_sums "$rel"
 run_install STUB_RELEASE_DIR="$rel" -- --download
 check "exits non-zero" failed
 check "says SHA256SUMS has no entry" says "SHA256SUMS has no entry"
@@ -480,6 +537,7 @@ rel="$w/release"
 make_release "$rel"
 grep -v "mxtp-linux-$(uname -m)" "$rel/SHA256SUMS" >"$rel/SHA256SUMS.new"
 mv "$rel/SHA256SUMS.new" "$rel/SHA256SUMS"
+sign_sums "$rel"
 run_install STUB_RELEASE_DIR="$rel" -- --download
 check "exits non-zero" failed
 check "says SHA256SUMS has no entry for hub" says "SHA256SUMS has no entry for mxtp-linux-$(uname -m)"
@@ -533,7 +591,8 @@ case_name=get-sh-empty-sha256sums
 world "$case_name" go
 rel="$w/release"
 make_release "$rel"
-: >"$rel/SHA256SUMS"
+printf '# mixtape-release: v0.1.0\n' >"$rel/SHA256SUMS"
+sign_sums "$rel"
 run_get STUB_RELEASE_DIR="$rel"
 check "exits non-zero" failed
 check "says SHA256SUMS has no entry" says "SHA256SUMS has no entry for mixtape-deploy.tar.gz"
@@ -545,6 +604,7 @@ rel="$w/release"
 make_release "$rel"
 grep -v 'mixtape-deploy.tar.gz' "$rel/SHA256SUMS" >"$rel/SHA256SUMS.new"
 mv "$rel/SHA256SUMS.new" "$rel/SHA256SUMS"
+sign_sums "$rel"
 run_get STUB_RELEASE_DIR="$rel"
 check "exits non-zero" failed
 check "says SHA256SUMS has no entry" says "SHA256SUMS has no entry for mixtape-deploy.tar.gz"
@@ -567,7 +627,7 @@ run_site_install() { # [--sh shell_cmd] env_args...
   fi
   status=0
   out="$(env -i HOME="$home" PATH="$bin" USER=tester STUB_LOG="$log" "$@" \
-    $sh_bin "$repo/site/public/install.sh" </dev/null 2>&1)" || status=$?
+    $sh_bin "$test_repo/site/public/install.sh" </dev/null 2>&1)" || status=$?
 }
 
 case_name=site-install-syntax
@@ -577,7 +637,7 @@ check "passes sh -n syntax check" test "$status" -eq 0
 case_name=site-install-linux-x86_64
 world "$case_name" go
 rel="$w/release"
-make_release "$rel"
+make_release "$rel" v0.2.0
 run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
 check "succeeds on Linux x86_64" test "$status" -eq 0
 check "resolves latest release once" test "$(grep -c '/releases/latest' "$log")" -eq 1
@@ -593,7 +653,7 @@ check "prints Linux pair next step" says "mxtp pair <hub-url> <code>"
 case_name=site-install-linux-amd64-alias
 world "$case_name" go
 rel="$w/release"
-make_release "$rel"
+make_release "$rel" v0.2.0
 run_site_install STUB_OS=Linux STUB_ARCH=amd64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
 check "maps amd64 to x86_64" test "$status" -eq 0
 check "installed binary is linux x86_64" grep -q '# prebuilt mxtp-linux-x86_64' "$home/.local/bin/mxtp"
@@ -601,7 +661,7 @@ check "installed binary is linux x86_64" grep -q '# prebuilt mxtp-linux-x86_64' 
 case_name=site-install-linux-aarch64
 world "$case_name" go
 rel="$w/release"
-make_release "$rel"
+make_release "$rel" v0.2.0
 run_site_install STUB_OS=Linux STUB_ARCH=aarch64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
 check "succeeds on Linux aarch64" test "$status" -eq 0
 check "installed binary is linux aarch64" grep -q '# prebuilt mxtp-linux-aarch64' "$home/.local/bin/mxtp"
@@ -685,7 +745,7 @@ evil_stage="$w/evil-stage"
 mkdir -p "$evil_stage/Mixtape.app/Contents"
 printf 'pwn\n' >"$evil_stage/escape.txt"
 tar -P -C "$evil_stage" -czf "$rel/Mixtape-macos-aarch64.app.tar.gz" Mixtape.app/Contents/../../escape.txt
-(cd "$rel" && LC_ALL=C sha256sum Mixtape-macos-aarch64.app.tar.gz Mixtape-macos-x86_64.app.tar.gz mixtape-deploy.tar.gz mixtape-desktop-linux-aarch64.tar.gz mixtape-desktop-linux-x86_64.tar.gz mxtp-linux-aarch64 mxtp-linux-x86_64 mxtp-macos-aarch64 mxtp-macos-x86_64 >SHA256SUMS)
+resign_desktop_release "$rel" v0.2.0
 run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
 check "rejects tar with .. traversal" failed
 check "reports unsafe archive" says "Refusing to extract unsafe archive"
@@ -700,7 +760,7 @@ mkdir -p "$sym_stage/Mixtape.app/Contents/MacOS"
 printf '#!/bin/sh\n' >"$sym_stage/Mixtape.app/Contents/MacOS/mixtape-desktop"
 ln -s /etc/passwd "$sym_stage/Mixtape.app/Contents/leak"
 tar -C "$sym_stage" -czf "$rel/Mixtape-macos-aarch64.app.tar.gz" Mixtape.app
-(cd "$rel" && LC_ALL=C sha256sum Mixtape-macos-aarch64.app.tar.gz Mixtape-macos-x86_64.app.tar.gz mixtape-deploy.tar.gz mixtape-desktop-linux-aarch64.tar.gz mixtape-desktop-linux-x86_64.tar.gz mxtp-linux-aarch64 mxtp-linux-x86_64 mxtp-macos-aarch64 mxtp-macos-x86_64 >SHA256SUMS)
+resign_desktop_release "$rel" v0.2.0
 run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
 check "rejects tar containing symlinks before extraction" failed
 check "reports unsafe archive refusal" says "Refusing to extract unsafe archive"
@@ -720,7 +780,7 @@ printf 'pwned\n' >"$s2/Mixtape.app/Contents/out/pwned"
 tar -C "$s1" -cf "$w/sym-order.tar" Mixtape.app/Contents/out
 tar -C "$s2" -rf "$w/sym-order.tar" Mixtape.app/Contents/out/pwned
 gzip -n -c "$w/sym-order.tar" >"$rel/Mixtape-macos-aarch64.app.tar.gz"
-(cd "$rel" && LC_ALL=C sha256sum Mixtape-macos-aarch64.app.tar.gz Mixtape-macos-x86_64.app.tar.gz mixtape-deploy.tar.gz mixtape-desktop-linux-aarch64.tar.gz mixtape-desktop-linux-x86_64.tar.gz mxtp-linux-aarch64 mxtp-linux-x86_64 mxtp-macos-aarch64 mxtp-macos-x86_64 >SHA256SUMS)
+resign_desktop_release "$rel" v0.2.0
 run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
 check "rejects symlink-before-file tar before extraction" failed
 check "reports unsafe archive on symlink-before-file" says "Refusing to extract unsafe archive"
@@ -736,7 +796,7 @@ mkdir -p "$hl_stage/Mixtape.app/Contents/MacOS"
 printf '#!/bin/sh\n' >"$hl_stage/Mixtape.app/Contents/MacOS/mixtape-desktop"
 ln "$hl_stage/Mixtape.app/Contents/MacOS/mixtape-desktop" "$hl_stage/Mixtape.app/Contents/MacOS/hardlink"
 tar -C "$hl_stage" -czf "$rel/Mixtape-macos-aarch64.app.tar.gz" Mixtape.app
-(cd "$rel" && LC_ALL=C sha256sum Mixtape-macos-aarch64.app.tar.gz Mixtape-macos-x86_64.app.tar.gz mixtape-deploy.tar.gz mixtape-desktop-linux-aarch64.tar.gz mixtape-desktop-linux-x86_64.tar.gz mxtp-linux-aarch64 mxtp-linux-x86_64 mxtp-macos-aarch64 mxtp-macos-x86_64 >SHA256SUMS)
+resign_desktop_release "$rel" v0.2.0
 run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
 check "rejects tar containing hardlinks before extraction" failed
 check "reports unsafe archive on hardlink" says "Refusing to extract unsafe archive"
@@ -882,7 +942,7 @@ mkdir -p "$leg_stage"
 printf '#!/bin/sh\necho legacy-v014\n' >"$leg_stage/mixtape-desktop"
 chmod 755 "$leg_stage/mixtape-desktop"
 tar -C "$leg_stage" -czf "$rel/mixtape-desktop-linux-x86_64.tar.gz" mixtape-desktop
-(cd "$rel" && LC_ALL=C sha256sum Mixtape-macos-aarch64.app.tar.gz Mixtape-macos-x86_64.app.tar.gz mixtape-deploy.tar.gz mixtape-desktop-linux-aarch64.tar.gz mixtape-desktop-linux-x86_64.tar.gz mxtp-linux-aarch64 mxtp-linux-x86_64 mxtp-macos-aarch64 mxtp-macos-x86_64 >SHA256SUMS)
+resign_desktop_release "$rel" v0.1.4
 run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.1.4 DISPLAY=:0
 check "rejects legacy Linux archive missing mixtape-desktop-ui" failed
 check "reports missing required UI companion binary" says "missing the required UI companion binary (mixtape-desktop-ui)"
@@ -900,7 +960,7 @@ printf '#!/bin/sh\necho desktop\n' >"$empty_stage/mixtape-desktop"
 : >"$empty_stage/mixtape-desktop-ui"
 chmod 755 "$empty_stage/mixtape-desktop" "$empty_stage/mixtape-desktop-ui"
 tar -C "$empty_stage" -czf "$rel/mixtape-desktop-linux-x86_64.tar.gz" mixtape-desktop mixtape-desktop-ui
-(cd "$rel" && LC_ALL=C sha256sum Mixtape-macos-aarch64.app.tar.gz Mixtape-macos-x86_64.app.tar.gz mixtape-deploy.tar.gz mixtape-desktop-linux-aarch64.tar.gz mixtape-desktop-linux-x86_64.tar.gz mxtp-linux-aarch64 mxtp-linux-x86_64 mxtp-macos-aarch64 mxtp-macos-x86_64 >SHA256SUMS)
+resign_desktop_release "$rel" v0.2.0
 run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 DISPLAY=:0
 check "rejects Linux archive with empty mixtape-desktop-ui" failed
 check "reports missing required UI companion binary for empty file" says "missing the required UI companion binary (mixtape-desktop-ui)"
@@ -915,7 +975,7 @@ mkdir -p "$sym_lin"
 printf '#!/bin/sh\necho desktop\n' >"$sym_lin/mixtape-desktop"
 ln -s /etc/passwd "$sym_lin/mixtape-desktop-ui"
 tar -C "$sym_lin" -czf "$rel/mixtape-desktop-linux-x86_64.tar.gz" mixtape-desktop mixtape-desktop-ui
-(cd "$rel" && LC_ALL=C sha256sum Mixtape-macos-aarch64.app.tar.gz Mixtape-macos-x86_64.app.tar.gz mixtape-deploy.tar.gz mixtape-desktop-linux-aarch64.tar.gz mixtape-desktop-linux-x86_64.tar.gz mxtp-linux-aarch64 mxtp-linux-x86_64 mxtp-macos-aarch64 mxtp-macos-x86_64 >SHA256SUMS)
+resign_desktop_release "$rel" v0.2.0
 run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 DISPLAY=:0
 check "rejects Linux archive with symlinked mixtape-desktop-ui" failed
 check "reports unsafe archive refusal for symlinked mixtape-desktop-ui" says "Refusing to extract unsafe archive"
@@ -929,7 +989,7 @@ trav_lin="$w/trav-ui-lin"
 mkdir -p "$trav_lin/sub"
 printf '#!/bin/sh\necho evil\n' >"$trav_lin/mixtape-desktop-ui"
 tar -P -C "$trav_lin/sub" -czf "$rel/mixtape-desktop-linux-x86_64.tar.gz" ../mixtape-desktop-ui
-(cd "$rel" && LC_ALL=C sha256sum Mixtape-macos-aarch64.app.tar.gz Mixtape-macos-x86_64.app.tar.gz mixtape-deploy.tar.gz mixtape-desktop-linux-aarch64.tar.gz mixtape-desktop-linux-x86_64.tar.gz mxtp-linux-aarch64 mxtp-linux-x86_64 mxtp-macos-aarch64 mxtp-macos-x86_64 >SHA256SUMS)
+resign_desktop_release "$rel" v0.2.0
 run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 DISPLAY=:0
 check "rejects Linux archive with traversal mixtape-desktop-ui" failed
 check "reports unsafe archive refusal for traversal mixtape-desktop-ui" says "Refusing to extract unsafe archive"
@@ -947,7 +1007,7 @@ mkdir -p "$leg_mac/Mixtape.app/Contents/MacOS"
 printf '#!/bin/sh\necho legacy-mac-v014\n' >"$leg_mac/Mixtape.app/Contents/MacOS/mixtape-desktop"
 chmod 755 "$leg_mac/Mixtape.app/Contents/MacOS/mixtape-desktop"
 tar -C "$leg_mac" -czf "$rel/Mixtape-macos-aarch64.app.tar.gz" Mixtape.app
-(cd "$rel" && LC_ALL=C sha256sum Mixtape-macos-aarch64.app.tar.gz Mixtape-macos-x86_64.app.tar.gz mixtape-deploy.tar.gz mixtape-desktop-linux-aarch64.tar.gz mixtape-desktop-linux-x86_64.tar.gz mxtp-linux-aarch64 mxtp-linux-x86_64 mxtp-macos-aarch64 mxtp-macos-x86_64 >SHA256SUMS)
+resign_desktop_release "$rel" v0.1.4
 run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.1.4
 check "rejects legacy macOS archive missing mixtape-desktop-ui" failed
 check "reports missing macOS UI companion binary" says "missing the required UI companion binary (Mixtape.app/Contents/MacOS/mixtape-desktop-ui)"
@@ -958,7 +1018,7 @@ check "does not install mxtp when macOS desktop archive is rejected" test ! -e "
 case_name=site-install-custom-dir-on-path
 world "$case_name" go
 rel="$w/release"
-make_release "$rel"
+make_release "$rel" v0.2.0
 run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 MIXTAPE_INSTALL_DIR="$bin/"
 check "succeeds with custom MIXTAPE_INSTALL_DIR" test "$status" -eq 0
 check "installs to custom dir" test -x "$bin/mxtp"
@@ -999,6 +1059,7 @@ rel="$w/release"
 make_release "$rel"
 grep -v 'mxtp-linux-x86_64' "$rel/SHA256SUMS" >"$rel/SHA256SUMS.new"
 mv "$rel/SHA256SUMS.new" "$rel/SHA256SUMS"
+sign_sums "$rel"
 run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel"
 check "exits non-zero on missing SHA256SUMS entry" failed
 check "reports missing entry" says "SHA256SUMS has no entry for mxtp-linux-x86_64"
@@ -1008,7 +1069,8 @@ case_name=site-install-malformed-checksum
 world "$case_name" go
 rel="$w/release"
 make_release "$rel"
-printf 'not-a-valid-sha256  mxtp-linux-x86_64\n' >"$rel/SHA256SUMS"
+printf '# mixtape-release: v0.1.0\nnot-a-valid-sha256  mxtp-linux-x86_64\n' >"$rel/SHA256SUMS"
+sign_sums "$rel"
 run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel"
 check "exits non-zero on malformed checksum" failed
 check "reports missing valid entry" says "SHA256SUMS has no entry for mxtp-linux-x86_64"
@@ -1032,7 +1094,7 @@ case_name=site-install-shasum-fallback
 world "$case_name" go sha256sum
 stub shasum '[[ "$1" == -a && "$2" == 256 && "$3" == -c ]] || exit 2; exec '"$(command -v sha256sum)"' -c "$4"'
 rel="$w/release"
-make_release "$rel"
+make_release "$rel" v0.2.0
 run_site_install STUB_OS=Darwin STUB_ARCH=arm64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
 check "succeeds with shasum fallback when sha256sum is absent" test "$status" -eq 0
 check "installed binary via shasum" grep -q '# prebuilt mxtp-macos-aarch64' "$home/.local/bin/mxtp"
@@ -1043,11 +1105,168 @@ mkdir -p "$home/.local/bin"
 printf '#!/bin/sh\necho old\n' >"$home/.local/bin/mxtp"
 chmod 755 "$home/.local/bin/mxtp"
 rel="$w/release"
-make_release "$rel"
+make_release "$rel" v0.2.0
 run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0
 check "replaces existing mxtp atomically" test "$status" -eq 0
 check "new binary content in place" grep -q '# prebuilt mxtp-linux-x86_64' "$home/.local/bin/mxtp"
 check "no leftover temp files" bash -c "test -z \"\$(ls -A '$home/.local/bin' | grep -v '^mxtp\$')\""
+
+# --- Public release Ed25519 SSHSIG verification across all 3 installers --------------
+
+case_name=sig-backup-key-install-sh
+world "$case_name" go
+rel="$w/release"
+make_release "$rel" v0.2.3 "$test_backup_key"
+run_install STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.3 -- --download
+check "deploy/install.sh accepts backup-2026 signature" test "$status" -eq 0
+check "installs mxtp with backup signature" test -x "$home/.local/bin/mxtp"
+
+case_name=sig-backup-key-get-sh
+world "$case_name" go
+rel="$w/release"
+make_release "$rel" v0.2.3 "$test_backup_key"
+run_get STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.3
+check "deploy/get.sh accepts backup-2026 signature" test "$status" -eq 0
+check "installs hub with backup signature" test -x "$home/.local/bin/mxtp"
+
+case_name=sig-backup-key-site-install
+world "$case_name" go
+rel="$w/release"
+make_release "$rel" v0.2.3 "$test_backup_key"
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.3
+check "site/public/install.sh accepts backup-2026 signature" test "$status" -eq 0
+check "installs mxtp with backup signature" test -x "$home/.local/bin/mxtp"
+
+case_name=sig-missing-all-installers
+world "$case_name" go
+rel="$w/release"
+make_release "$rel" v0.2.3
+rm -f "$rel/SHA256SUMS.sig"
+run_install STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.3 -- --download
+check "deploy/install.sh fails closed on missing SHA256SUMS.sig" failed
+check "deploy/install.sh reports missing SHA256SUMS.sig" says "SHA256SUMS.sig"
+check "deploy/install.sh installs nothing" test ! -e "$home/.local/bin/mxtp"
+run_get STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.3
+check "deploy/get.sh fails closed on missing SHA256SUMS.sig" failed
+check "deploy/get.sh reports missing SHA256SUMS.sig" says "SHA256SUMS.sig"
+check "deploy/get.sh installs nothing" test ! -e "$home/.local/bin/mxtp"
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.3
+check "site/public/install.sh fails closed on missing SHA256SUMS.sig" failed
+check "site/public/install.sh reports missing SHA256SUMS.sig" says "SHA256SUMS.sig"
+check "site/public/install.sh installs nothing" test ! -e "$home/.local/bin/mxtp"
+
+case_name=sig-tampered-sums-all-installers
+world "$case_name" go
+rel="$w/release"
+make_release "$rel" v0.2.3
+printf '# tampered\n' >>"$rel/SHA256SUMS"
+run_install STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.3 -- --download
+check "deploy/install.sh rejects tampered SHA256SUMS" failed
+check "deploy/install.sh reports signature failure" says "Release signature verification failed"
+check "deploy/install.sh installs nothing" test ! -e "$home/.local/bin/mxtp"
+run_get STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.3
+check "deploy/get.sh rejects tampered SHA256SUMS" failed
+check "deploy/get.sh reports signature failure" says "Release signature verification failed"
+check "deploy/get.sh installs nothing" test ! -e "$home/.local/bin/mxtp"
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.3
+check "site/public/install.sh rejects tampered SHA256SUMS" failed
+check "site/public/install.sh reports signature failure" says "Release signature verification failed"
+check "site/public/install.sh installs nothing" test ! -e "$home/.local/bin/mxtp"
+
+case_name=sig-wrong-tag-all-installers
+world "$case_name" go
+rel="$w/release"
+make_release "$rel" v0.1.0
+run_install STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.3 -- --download
+check "deploy/install.sh rejects wrong release tag" failed
+check "deploy/install.sh reports tag mismatch" says "is for release v0.1.0, not expected v0.2.3"
+check "deploy/install.sh installs nothing" test ! -e "$home/.local/bin/mxtp"
+run_get STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.3
+check "deploy/get.sh rejects wrong release tag" failed
+check "deploy/get.sh reports tag mismatch" says "is for release v0.1.0, not expected v0.2.3"
+check "deploy/get.sh installs nothing" test ! -e "$home/.local/bin/mxtp"
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.3
+check "site/public/install.sh rejects wrong release tag" failed
+check "site/public/install.sh reports tag mismatch" says "is for release v0.1.0, not expected v0.2.3"
+check "site/public/install.sh installs nothing" test ! -e "$home/.local/bin/mxtp"
+
+case_name=sig-untrusted-key-all-installers
+world "$case_name" go
+rel="$w/release"
+make_release "$rel" v0.2.3 "$test_untrusted_key"
+run_install STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.3 -- --download
+check "deploy/install.sh rejects untrusted key" failed
+check "deploy/install.sh reports signature failure" says "Release signature verification failed"
+check "deploy/install.sh installs nothing" test ! -e "$home/.local/bin/mxtp"
+run_get STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.3
+check "deploy/get.sh rejects untrusted key" failed
+check "deploy/get.sh reports signature failure" says "Release signature verification failed"
+check "deploy/get.sh installs nothing" test ! -e "$home/.local/bin/mxtp"
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.3
+check "site/public/install.sh rejects untrusted key" failed
+check "site/public/install.sh reports signature failure" says "Release signature verification failed"
+check "site/public/install.sh installs nothing" test ! -e "$home/.local/bin/mxtp"
+
+case_name=sig-prod-scripts-reject-ephemeral-key
+world "$case_name" go
+rel="$w/release"
+make_release "$rel" v0.2.3 "$test_primary_key"
+status=0
+out="$(env -i HOME="$home" PATH="$bin" USER=tester STUB_LOG="$log" \
+  STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.3 \
+  sh "$repo/site/public/install.sh" </dev/null 2>&1)" || status=$?
+check "production site/public/install.sh rejects non-owner key" failed
+check "production site/public/install.sh reports signature failure" says "Release signature verification failed"
+status=0
+out="$(env -i HOME="$home" PATH="$bin" USER=tester STUB_LOG="$log" \
+  XDG_STATE_HOME="$w/state" XDG_RUNTIME_DIR="$w/run" XDG_CONFIG_HOME="$home/.config" \
+  STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.3 \
+  sh "$repo/deploy/get.sh" https://hub.example.ts.net:7443 </dev/null 2>&1)" || status=$?
+check "production deploy/get.sh rejects non-owner key" failed
+check "production deploy/get.sh reports signature failure" says "Release signature verification failed"
+status=0
+out="$(env -i HOME="$home" PATH="$bin" USER=tester STUB_LOG="$log" \
+  XDG_STATE_HOME="$w/state" XDG_RUNTIME_DIR="$w/run" XDG_CONFIG_HOME="$home/.config" \
+  STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.3 \
+  bash "$repo/deploy/install.sh" --download https://hub.example.ts.net:7443 </dev/null 2>&1)" || status=$?
+check "production deploy/install.sh rejects non-owner key" failed
+check "production deploy/install.sh reports signature failure" says "Release signature verification failed"
+
+case_name=sig-missing-ssh-keygen-fails-closed
+world "$case_name" go ssh-keygen
+rel="$w/release"
+make_release "$rel" v0.2.3
+run_install STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.3 -- --download
+check "deploy/install.sh fails closed without ssh-keygen" failed
+check "deploy/install.sh says ssh-keygen is missing" says "ssh-keygen"
+run_get STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.3
+check "deploy/get.sh fails closed without ssh-keygen" failed
+check "deploy/get.sh says ssh-keygen is missing" says "ssh-keygen"
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.3
+check "site/public/install.sh fails closed without ssh-keygen" failed
+check "site/public/install.sh says ssh-keygen is missing" says "ssh-keygen"
+
+case_name=sign-release-script-e2e
+world "$case_name" go
+patch_test_script "$repo/scripts/sign-release.sh" "$w/sign-release.sh"
+art_dir="$w/artifacts"
+mkdir -p "$art_dir"
+printf 'bin-a\n' >"$art_dir/mxtp-linux-x86_64"
+printf 'bin-b\n' >"$art_dir/mxtp-macos-aarch64"
+status=0
+out="$("$w/sign-release.sh" v0.2.3 "$art_dir" --key "$test_primary_key" 2>&1)" || status=$?
+check "sign-release.sh signs and self-verifies with primary key" test "$status" -eq 0
+check "SHA256SUMS starts with # mixtape-release: v0.2.3" test "$(head -n 1 "$art_dir/SHA256SUMS")" = "# mixtape-release: v0.2.3"
+check "SHA256SUMS.sig created" test -s "$art_dir/SHA256SUMS.sig"
+status=0
+out="$("$w/sign-release.sh" --verify-only v0.2.3 "$art_dir" 2>&1)" || status=$?
+check "sign-release.sh --verify-only passes" test "$status" -eq 0
+status=0
+out="$("$w/sign-release.sh" v0.2.3 "$art_dir" --key "$test_backup_key" 2>&1)" || status=$?
+check "sign-release.sh re-signs cleanly with backup key (no overwrite hang)" test "$status" -eq 0
+status=0
+out="$("$w/sign-release.sh" v0.2.3 "$art_dir" --key "$test_untrusted_key" 2>&1)" || status=$?
+check "sign-release.sh rejects untrusted key during self-verify" failed
 
 # --- Alternate awk / POSIX sh interpreters (when installed on this machine) ----------
 

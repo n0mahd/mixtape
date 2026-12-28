@@ -127,6 +127,15 @@ Each with what enforces it today. "Convention" means nothing fails when it is br
   one click, and reviews and signs **Send update** releases in-app (`GET /api/ui/send/review/{id}`
   before `POST /send/finish`, with browser fallback for external security keys) without any
   Local-vs-Live origin split.
+- **Signed public releases (offline Ed25519 SSHSIG):** Every Go GitHub-release updater/installer
+  (`internal/webauth/hub_update.go`, `desktop/internal/updater/updater.go`,
+  `desktop/internal/app/install.go`) and all three shell installers (`deploy/get.sh`,
+  `deploy/install.sh`, `site/public/install.sh`) verify `SHA256SUMS` + `SHA256SUMS.sig`
+  fail-closed against Mixtape's two embedded offline Ed25519 public keys (`primary-2026` and
+  `backup-2026` in `internal/crypto/public_release.go`), namespace `mixtape-release`, and Line 1
+  tag header `# mixtape-release: <tag>` before trusting any checksum or downloading any archive,
+  with zero trust-override environment variables in production installers (enforced by
+  `TestPublicReleaseKeysMatchShellInstallers`).
 - Remote access stays 100% self-hosted (Tailscale, Cloudflare Named Tunnel, or the user's
   own `mxtp relay` — never a Mixtape-hosted multi-tenant relay). Outbound tunnel tokens are
   write-only, held strictly in wiped `[]byte` buffers and `0600` files, and never echoed in
@@ -145,8 +154,6 @@ gateway and keystore, (5) pure-Go single-binary + two-process desktop cutover (c
 legacy Rust workspace retired at commit `bd4120a7` / tag `v0.1.4`).
 
 Next milestones:
-- **Signed release binaries with a separate owner signing key:** so `deploy/get.sh` and
-  initial downloads need no trust in GitHub Releases or the hub.
 - **Full signing view in Local Mixtape:** polling `/api/pending` and pinning the checked
   manifest SHA-256 locally before the owner taps on the hub.
 - **Desktop packaging & login autostart polish:** streamlined macOS `.app` and Linux
@@ -160,20 +167,18 @@ Structure first, ranked by what it costs the next change:
    is enforced across all 12 routes by `internal/web/parity_contract_test.go`. Continuing
    to extract remaining hub-state use cases behind `internal/core/` ports remains optional
    incremental work as areas are touched.
-2. Planned supply-chain protections not yet built: separate owner signing key for release
-   binaries verified automatically by `deploy/get.sh` and `deploy/install.sh`.
-3. `mxtp` client daemon (`deploy/mxtp-daemon.service` / `deploy/mxtp-daemon.plist`) is
+2. `mxtp` client daemon (`deploy/mxtp-daemon.service` / `deploy/mxtp-daemon.plist`) is
    still opt-in; the pairing installer defaults to the minute timer (`deploy/mxtp.timer`).
-4. Hub-run MCP servers share the hub's network namespace unless `network = false` is set
+3. Hub-run MCP servers share the hub's network namespace unless `network = false` is set
    in `mcp.toml`; an egress-filtered network namespace remains planned.
-5. `mxtp`'s local git copies do not run periodic `git gc --prune` yet, and `?have=` delta
+4. `mxtp`'s local git copies do not run periodic `git gc --prune` yet, and `?have=` delta
    packs are served by the hub while clients still request full trees on updates.
-6. Fonts in `internal/webviews/static/fonts/` are subsetted by hand (`LICENSES.md` holds
+5. Fonts in `internal/webviews/static/fonts/` are subsetted by hand (`LICENSES.md` holds
    the `fonttools` recipe); adding weights below 400 or non-`MIXTAPE` slab wordmarks
    requires re-subsetting.
-7. Global skill lock records (`.skill-lock.json`) live outside git on the hub machine
+6. Global skill lock records (`.skill-lock.json`) live outside git on the hub machine
    only; moving or mirroring them into `<knowledge>` remains an open design question.
-8. `desktop/internal/app/status.go` reads `mxtp`'s local state files directly rather than
+7. `desktop/internal/app/status.go` reads `mxtp`'s local state files directly rather than
    consuming a single typed `mxtp status --json` contract for every field.
 
 ## Open decisions (the owner's)

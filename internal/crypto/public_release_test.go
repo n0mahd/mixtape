@@ -8,12 +8,14 @@ import (
 	"crypto/sha512"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -365,19 +367,176 @@ func TestVerifyPublicRelease_PureGoHashAlgsAndRotation(t *testing.T) {
 }
 
 func TestVerifyPublicRelease_EmptyRegistryFailsClosed(t *testing.T) {
-	if len(PublicReleaseKeys) != 0 {
-		t.Fatalf("PublicReleaseKeys must remain empty until T-196e enrollment, got %d keys", len(PublicReleaseKeys))
-	}
 	priv, _ := testGenerateReleaseKey(t, "untrusted", 0)
 	sums := []byte("# mixtape-release: v0.2.3\ndeadbeef  mxtp-linux-x86_64\n")
 	sig := testSignSSHSIG(t, priv, sums, testSSHSigOptions{})
 
-	if _, err := VerifyPublicRelease(sums, sig, "v0.2.3"); !errors.Is(err, ErrReleaseSigNoTrustedKeys) {
-		t.Fatalf("VerifyPublicRelease with empty PublicReleaseKeys: got %v, want ErrReleaseSigNoTrustedKeys", err)
-	}
 	if _, err := VerifyPublicReleaseWithKeys(sums, sig, "v0.2.3", nil, time.Now()); !errors.Is(err, ErrReleaseSigNoTrustedKeys) {
 		t.Fatalf("VerifyPublicReleaseWithKeys with nil keys: got %v, want ErrReleaseSigNoTrustedKeys", err)
 	}
+	if _, err := VerifyPublicReleaseWithKeys(sums, sig, "v0.2.3", []PublicReleaseKey{}, time.Now()); !errors.Is(err, ErrReleaseSigNoTrustedKeys) {
+		t.Fatalf("VerifyPublicReleaseWithKeys with empty keys: got %v, want ErrReleaseSigNoTrustedKeys", err)
+	}
+}
+
+func TestVerifyPublicRelease_EmbeddedKeys(t *testing.T) {
+	if len(PublicReleaseKeys) != 2 {
+		t.Fatalf("expected 2 embedded PublicReleaseKeys (primary-2026, backup-2026), got %d", len(PublicReleaseKeys))
+	}
+
+	want := []struct {
+		id     string
+		sshPub string
+		rawHex string
+	}{
+		{
+			id:     "primary-2026",
+			sshPub: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILMmndox+/fMAG8SmLoqKFPq7qyUBqy8fsBgd5UL+27a",
+			rawHex: "b3269dda31fbf7cc006f1298ba2a2853eaeeac9406acbc7ec06077950bfb6eda",
+		},
+		{
+			id:     "backup-2026",
+			sshPub: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMS6j/oKdOh6Fx5WmuTodg3tIfJKChyrQy4/xpDhKA+3",
+			rawHex: "c4ba8ffa0a74e87a171e569ae4e8760ded21f24a0a1cab432e3fc690e1280fb7",
+		},
+	}
+
+	for i, w := range want {
+		k := PublicReleaseKeys[i]
+		if k.ID != w.id {
+			t.Fatalf("PublicReleaseKeys[%d].ID = %q, want %q", i, k.ID, w.id)
+		}
+		if k.SSHPubKey != w.sshPub {
+			t.Fatalf("PublicReleaseKeys[%d].SSHPubKey = %q, want %q", i, k.SSHPubKey, w.sshPub)
+		}
+		if k.NotAfterUnix != 0 {
+			t.Fatalf("PublicReleaseKeys[%d].NotAfterUnix = %d, want 0", i, k.NotAfterUnix)
+		}
+		parsed, err := ParseSSHED25519PublicKey(k.SSHPubKey)
+		if err != nil {
+			t.Fatalf("ParseSSHED25519PublicKey(%s): %v", k.ID, err)
+		}
+		if parsed != k.PubKey {
+			t.Fatalf("PublicReleaseKeys[%d] parsed SSH key does not match PubKey", i)
+		}
+		if gotHex := hex.EncodeToString(k.PubKey[:]); gotHex != w.rawHex {
+			t.Fatalf("PublicReleaseKeys[%d] raw hex = %s, want %s", i, gotHex, w.rawHex)
+		}
+		resolved, err := resolvePublicReleaseKey(k)
+		if err != nil || resolved != k.PubKey {
+			t.Fatalf("resolvePublicReleaseKey(%s) = (%x, %v)", k.ID, resolved, err)
+		}
+		if err := validateEd25519PublicKeyStrict(k.PubKey[:]); err != nil {
+			t.Fatalf("validateEd25519PublicKeyStrict(%s): %v", k.ID, err)
+		}
+	}
+
+	// VerifyPublicRelease must fail closed on untrusted keys, empty/tampered signatures, and missing/wrong tags.
+	untrustedPriv, _ := testGenerateReleaseKey(t, "untrusted", 0)
+	sums := []byte("# mixtape-release: v0.2.3\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  mxtp-linux-x86_64\n")
+	untrustedSig := testSignSSHSIG(t, untrustedPriv, sums, testSSHSigOptions{})
+	if _, err := VerifyPublicRelease(sums, untrustedSig, "v0.2.3"); !errors.Is(err, ErrReleaseSigUntrustedKey) {
+		t.Fatalf("VerifyPublicRelease untrusted key: got %v, want ErrReleaseSigUntrustedKey", err)
+	}
+	if _, err := VerifyPublicRelease(sums, nil, "v0.2.3"); !errors.Is(err, ErrReleaseSigInvalid) {
+		t.Fatalf("VerifyPublicRelease empty sig: got %v, want ErrReleaseSigInvalid", err)
+	}
+	// Crafted signature claiming to use embedded primary-2026 pubkey with forged sig bytes must fail strict Ed25519 verification.
+	forgedSig := testSignSSHSIG(t, untrustedPriv, sums, testSSHSigOptions{
+		pubKeyOverride: PublicReleaseKeys[0].PubKey[:],
+	})
+	if _, err := VerifyPublicRelease(sums, forgedSig, "v0.2.3"); !errors.Is(err, ErrReleaseSigInvalid) {
+		t.Fatalf("VerifyPublicRelease forged primary sig: got %v, want ErrReleaseSigInvalid", err)
+	}
+}
+
+func TestPublicReleaseKeysMatchShellInstallers(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+	rootFS, err := os.OpenRoot(repoRoot)
+	if err != nil {
+		t.Fatalf("open repo root: %v", err)
+	}
+	defer func() {
+		if closeErr := rootFS.Close(); closeErr != nil {
+			t.Errorf("close repo root: %v", closeErr)
+		}
+	}()
+
+	expectedKeys := make(map[string]bool, len(PublicReleaseKeys))
+	for _, k := range PublicReleaseKeys {
+		expectedKeys[strings.TrimSpace(k.SSHPubKey)] = true
+	}
+
+	sshKeyPattern := regexp.MustCompile(`ssh-ed25519\s+[A-Za-z0-9+/=]+`)
+	forbiddenOverrides := []string{
+		"MIXTAPE_SKIP_SIG",
+		"MIXTAPE_SKIP_VERIFY",
+		"MIXTAPE_SKIP_SIGNATURE",
+		"MIXTAPE_ALLOWED_SIGNERS",
+		"MIXTAPE_RELEASE_PUBKEY",
+		"MIXTAPE_RELEASE_KEY",
+		"SKIP_VERIFY",
+		"SKIP_SIG",
+		"ALLOWED_SIGNERS",
+		"RELEASE_PUBKEY",
+	}
+
+	productionInstallers := []string{
+		"deploy/get.sh",
+		"deploy/install.sh",
+		"site/public/install.sh",
+	}
+
+	checkFileKeys := func(relPath string, checkNoOverrides bool) {
+		t.Helper()
+		raw, rErr := rootFS.ReadFile(relPath)
+		if rErr != nil {
+			t.Fatalf("read %s: %v", relPath, rErr)
+		}
+		text := string(raw)
+
+		matches := sshKeyPattern.FindAllString(text, -1)
+		if len(matches) != len(expectedKeys) {
+			t.Fatalf("%s embeds %d ssh-ed25519 keys, want exact count %d (matches=%v)", relPath, len(matches), len(expectedKeys), matches)
+		}
+		gotKeys := make(map[string]bool, len(matches))
+		for _, m := range matches {
+			norm := strings.Join(strings.Fields(m), " ")
+			if gotKeys[norm] {
+				t.Fatalf("%s contains duplicate embedded key %q", relPath, norm)
+			}
+			gotKeys[norm] = true
+			if !expectedKeys[norm] {
+				t.Fatalf("%s contains stray embedded key %q not in crypto.PublicReleaseKeys", relPath, norm)
+			}
+		}
+		for wantKey := range expectedKeys {
+			if !gotKeys[wantKey] {
+				t.Fatalf("%s is missing embedded key %q from crypto.PublicReleaseKeys", relPath, wantKey)
+			}
+		}
+
+		if checkNoOverrides {
+			for _, bad := range forbiddenOverrides {
+				if strings.Contains(text, bad) {
+					t.Fatalf("%s must not contain trust-override/skip-verification variable %q", relPath, bad)
+				}
+			}
+			envFallbackRe := regexp.MustCompile(`(?i)\$\{?(?:mixtape_)?(?:skip_sig|skip_verify|skip_signature|allowed_signers|release_pubkey|release_key)(?:[:?=-]|\})`)
+			if m := envFallbackRe.FindString(text); m != "" && !strings.EqualFold(m, "${allowed_signers}") {
+				t.Fatalf("%s must not read trust-override environment variable (%q)", relPath, m)
+			}
+		}
+	}
+
+	for _, relPath := range productionInstallers {
+		checkFileKeys(relPath, true)
+	}
+	// Also keep scripts/sign-release.sh in lockstep with crypto.PublicReleaseKeys.
+	checkFileKeys("scripts/sign-release.sh", false)
 }
 
 func TestVerifyPublicRelease_AdversarialNegativeCases(t *testing.T) {

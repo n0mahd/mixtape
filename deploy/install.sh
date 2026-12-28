@@ -176,14 +176,81 @@ resolve_release() {
   return 0
 }
 
+fetch_sums_err=""
+
 fetch_sums() {
-  [[ -n "$tmp" ]] || tmp="$(mktemp -d)"
-  curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 10 --max-time 30 \
-    -o "$tmp/SHA256SUMS" "$release_url/SHA256SUMS" 2>/dev/null
+  fetch_sums_err=""
+  if [[ -z "$tmp" ]]; then
+    tmp="$(mktemp -d)"
+    chmod 700 "$tmp"
+  fi
+  if ! curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 10 --max-time 30 \
+    -o "$tmp/SHA256SUMS" "$release_url/SHA256SUMS" 2>/dev/null; then
+    fetch_sums_err="Couldn't download SHA256SUMS from $release_url. Nothing was installed."
+    return 1
+  fi
+  if ! curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 10 --max-time 30 \
+    -o "$tmp/SHA256SUMS.sig" "$release_url/SHA256SUMS.sig" 2>/dev/null; then
+    fetch_sums_err="Couldn't download SHA256SUMS.sig from $release_url. Nothing was installed."
+    return 1
+  fi
+  verify_release_sums "$tmp/SHA256SUMS" "$tmp/SHA256SUMS.sig" "$release_tag"
+}
+
+verify_release_sums() {
+  local sums_file="$1" sig_file="$2" expected_tag="$3"
+  local allowed_signers="$tmp/allowed_signers"
+  cat >"$allowed_signers" <<'EOF'
+mixtape-release-primary-2026 namespaces="mixtape-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILMmndox+/fMAG8SmLoqKFPq7qyUBqy8fsBgd5UL+27a
+mixtape-release-backup-2026 namespaces="mixtape-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMS6j/oKdOh6Fx5WmuTodg3tIfJKChyrQy4/xpDhKA+3
+EOF
+  chmod 600 "$allowed_signers"
+
+  local sig_ok=0 sig_err="" principal=""
+  for principal in mixtape-release-primary-2026 mixtape-release-backup-2026; do
+    if sig_err="$(ssh-keygen -Y verify -f "$allowed_signers" -I "$principal" -n mixtape-release -s "$sig_file" < "$sums_file" 2>&1)"; then
+      sig_ok=1
+      break
+    fi
+  done
+  if ((sig_ok != 1)); then
+    case "$sig_err" in
+      *"unknown option"*|*"illegal option"*|*"invalid option"*|*"usage: ssh-keygen"*)
+        fetch_sums_err="Installed ssh-keygen is too old to verify release signatures (OpenSSH 8.2+ required). Nothing was installed."
+        ;;
+      *)
+        fetch_sums_err="Release signature verification failed for SHA256SUMS. Nothing was installed."
+        ;;
+    esac
+    return 1
+  fi
+
+  local line1="" cr="" manifest_tag=""
+  IFS= read -r line1 < "$sums_file" || [[ -n "$line1" ]]
+  cr="$(printf '\r')"
+  line1="${line1%"$cr"}"
+  case "$line1" in
+    "# mixtape-release: "?*)
+      manifest_tag="${line1#"# mixtape-release: "}"
+      ;;
+    *)
+      fetch_sums_err="Signed SHA256SUMS is missing its '# mixtape-release: <tag>' header on line 1. Nothing was installed."
+      return 1
+      ;;
+  esac
+  if ! printf '%s\n' "$manifest_tag" | LC_ALL=C awk 'length($0) >= 1 && length($0) <= 128 && $0 ~ /^[!-~]+$/ { ok = 1 } END { exit !ok }'; then
+    fetch_sums_err="Signed SHA256SUMS has an invalid release tag header. Nothing was installed."
+    return 1
+  fi
+  if [[ -n "$expected_tag" && "$manifest_tag" != "$expected_tag" ]]; then
+    fetch_sums_err="Signed SHA256SUMS is for release $manifest_tag, not expected $expected_tag. Nothing was installed."
+    return 1
+  fi
+  return 0
 }
 
 expected_sum() {
-  awk -v f="$1" '$2 == f && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ { print $1; exit }' "$tmp/SHA256SUMS"
+  awk -v f="$1" '!/^[[:space:]]*#/ && NF == 2 && $2 == f && length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ { print $1; exit }' "$tmp/SHA256SUMS"
 }
 
 verify_sha256() {
@@ -209,6 +276,8 @@ elif [[ "$mode" == download || ! -f "$repo/go.mod" ]]; then
     die "Prebuilt hub builds are available for x86_64 and aarch64 only, not $arch. Run with --build on a checkout instead."
   command -v curl >/dev/null ||
     die "curl isn't installed. Install curl or run with --build to compile from source."
+  command -v ssh-keygen >/dev/null ||
+    die "ssh-keygen (OpenSSH) isn't installed, so downloaded builds can't be signature-verified. Install openssh or run with --build to compile from source."
   have_sha256 ||
     die "Neither sha256sum nor shasum is installed, so downloaded builds can't be verified."
   rc=0
@@ -219,7 +288,7 @@ elif [[ "$mode" == download || ! -f "$repo/go.mod" ]]; then
     die "Couldn't reach GitHub to check for a release. Nothing was installed."
   fi
   fetch_sums ||
-    die "Couldn't download SHA256SUMS from $release_url. Nothing was installed."
+    die "${fetch_sums_err:-Failed to download or verify SHA256SUMS from $release_url. Nothing was installed.}"
   [[ -n "$(expected_sum "$hub_asset")" ]] ||
     die "SHA256SUMS has no entry for $hub_asset. Nothing was installed."
   use_download=1
@@ -234,6 +303,8 @@ else
       fallback_reason="Prebuilt hub builds are available for x86_64 and aarch64 only, not $arch; building from source instead."
     elif ! command -v curl >/dev/null; then
       fallback_reason="curl isn't installed, so release $checkout_tag can't be downloaded; building from source instead."
+    elif ! command -v ssh-keygen >/dev/null; then
+      fallback_reason="ssh-keygen isn't installed, so release $checkout_tag signature can't be verified; building from source instead."
     elif ! have_sha256; then
       fallback_reason="sha256sum isn't installed, so release $checkout_tag can't be verified; building from source instead."
     else
@@ -244,7 +315,7 @@ else
       elif [[ -n "$release_tag" && "$release_tag" != "$checkout_tag" ]]; then
         fallback_reason="Latest release ($release_tag) differs from checkout tag $checkout_tag; building from source instead."
       elif ! fetch_sums; then
-        fallback_reason="Couldn't download SHA256SUMS for $checkout_tag; building from source instead."
+        fallback_reason="Couldn't download or verify signed SHA256SUMS for $checkout_tag; building from source instead."
       elif [[ -z "$(expected_sum "$hub_asset")" ]]; then
         fallback_reason="Release $checkout_tag has no $hub_asset build; building from source instead."
       else

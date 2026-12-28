@@ -32,6 +32,7 @@ import (
 	"syscall"
 	"time"
 
+	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
 	"github.com/n0mahd/mixtape/internal/safefs"
 )
 
@@ -44,6 +45,8 @@ const (
 	MaxArchiveEntries = 512
 	// MaxTextBytes caps downloaded metadata files like SHA256SUMS (256 KiB).
 	MaxTextBytes int64 = 256 * 1024
+	// MaxSigBytes caps downloaded armored SSHSIG signatures (SHA256SUMS.sig).
+	MaxSigBytes int64 = mcrypto.MaxPublicReleaseSigBytes
 
 	// GitHubReleasesLatest is the canonical GitHub Releases latest endpoint.
 	GitHubReleasesLatest = "https://github.com/n0mahd/mixtape/releases/latest"
@@ -498,6 +501,88 @@ func DetectInstallTarget(currentExe string, platform DesktopPlatform, home strin
 	}, nil
 }
 
+// VerifyReleaseFunc verifies SHA256SUMS against SHA256SUMS.sig for expectedTag.
+type VerifyReleaseFunc func(sumsBytes, sigBytes []byte, expectedTag string) (string, error)
+
+// ErrReleaseSignature indicates public release signature verification failed.
+var ErrReleaseSignature = errors.New("release signature verification failed")
+
+type releaseSigError struct {
+	msg   string
+	cause error
+}
+
+func (e *releaseSigError) Error() string { return e.msg }
+
+func (e *releaseSigError) Unwrap() []error {
+	if e.cause == nil {
+		return []error{ErrReleaseSignature}
+	}
+	return []error{ErrReleaseSignature, e.cause}
+}
+
+// FormatReleaseSigError returns a plain-English error wrapping ErrReleaseSignature
+// and the underlying crypto sentinel error.
+func FormatReleaseSigError(tag string, err error) error {
+	switch {
+	case errors.Is(err, mcrypto.ErrReleaseSigUntrustedKey):
+		return &releaseSigError{
+			msg:   "Release signature verification failed: SHA256SUMS.sig was not signed by a trusted Mixtape release key. Nothing was changed.",
+			cause: err,
+		}
+	case errors.Is(err, mcrypto.ErrReleaseSigTagMismatch):
+		return &releaseSigError{
+			msg:   fmt.Sprintf("Release signature verification failed: signed SHA256SUMS does not match expected release %s. Nothing was changed.", tag),
+			cause: err,
+		}
+	case errors.Is(err, mcrypto.ErrReleaseSigExpiredKey):
+		return &releaseSigError{
+			msg:   "Release signature verification failed: the signing key used for SHA256SUMS.sig has expired. Nothing was changed.",
+			cause: err,
+		}
+	case errors.Is(err, mcrypto.ErrReleaseSigNoTrustedKeys):
+		return &releaseSigError{
+			msg:   "Release signature verification failed: no trusted Mixtape release keys are configured. Nothing was changed.",
+			cause: err,
+		}
+	default:
+		return &releaseSigError{
+			msg:   "Release signature verification failed: SHA256SUMS.sig is invalid or SHA256SUMS was modified. Nothing was changed.",
+			cause: err,
+		}
+	}
+}
+
+// ParseSHA256SUMSStrict parses a SHA256SUMS manifest into filename -> lowercase
+// 64-hex SHA-256 digest, cleanly skipping blank and `#` comment lines (such as
+// `# mixtape-release: <tag>`) while rejecting malformed or duplicate lines.
+func ParseSHA256SUMSStrict(text string) (map[string]string, error) {
+	out := make(map[string]string)
+	for raw := range strings.SplitSeq(text, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			return nil, errors.New("malformed line in SHA256SUMS")
+		}
+		digest := fields[0]
+		if !isSHA256Hex(digest) {
+			return nil, errors.New("invalid SHA-256 digest in SHA256SUMS")
+		}
+		name := strings.TrimPrefix(strings.TrimPrefix(fields[1], "*"), "./")
+		if name == "" {
+			return nil, errors.New("empty filename in SHA256SUMS")
+		}
+		if _, dup := out[name]; dup {
+			return nil, fmt.Errorf("duplicate SHA256SUMS entry for %s", name)
+		}
+		out[name] = strings.ToLower(digest)
+	}
+	return out, nil
+}
+
 // ParseSHA256SUMSEntry parses a SHA256SUMS manifest and requires an exact
 // "<64-hex>  <assetName>" or "<64-hex> *<assetName>" entry matching assetName.
 func ParseSHA256SUMSEntry(text, assetName string) (string, bool) {
@@ -794,19 +879,19 @@ func resolveViaRedirect(ctx context.Context, transport http.RoundTripper, latest
 	return resolved, nil
 }
 
-func downloadText(ctx context.Context, transport http.RoundTripper, rawURL, overrideAuthority string, maxBytes int64) (string, error) {
+func downloadBytes(ctx context.Context, transport http.RoundTripper, rawURL, overrideAuthority string, maxBytes int64) ([]byte, error) {
 	u, err := ValidateReleaseURL(rawURL, overrideAuthority)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	client := NewStrictHTTPClient(transport, overrideAuthority, metaTimeout)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	defer func() {
 		if closeErr := resp.Body.Close(); closeErr != nil {
@@ -814,14 +899,22 @@ func downloadText(ctx context.Context, transport http.RoundTripper, rawURL, over
 		}
 	}()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("http %d", resp.StatusCode)
+		return nil, fmt.Errorf("http %d", resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if int64(len(data)) > maxBytes {
-		return "", fmt.Errorf("response exceeded %d bytes", maxBytes)
+		return nil, fmt.Errorf("response exceeded %d bytes", maxBytes)
+	}
+	return data, nil
+}
+
+func downloadText(ctx context.Context, transport http.RoundTripper, rawURL, overrideAuthority string, maxBytes int64) (string, error) {
+	data, err := downloadBytes(ctx, transport, rawURL, overrideAuthority, maxBytes)
+	if err != nil {
+		return "", err
 	}
 	return string(data), nil
 }
@@ -893,9 +986,10 @@ type ApplyOutcome struct {
 	RelaunchTarget RelaunchTarget
 }
 
-// DownloadAndApplyFromRelease downloads SHA256SUMS + archive, verifies SHA-256 BEFORE
-// extraction, validates and extracts into a same-FS 0700 staging directory, and atomically
-// swaps target with rollback on any error.
+// DownloadAndApplyFromRelease downloads SHA256SUMS + SHA256SUMS.sig + archive,
+// verifies the Ed25519 SSHSIG release signature and tag BEFORE trusting checksums
+// or downloading/extracting any archive bytes, validates and extracts into a
+// same-FS 0700 staging directory, and atomically swaps target with rollback on any error.
 func DownloadAndApplyFromRelease(
 	ctx context.Context,
 	transport http.RoundTripper,
@@ -906,8 +1000,40 @@ func DownloadAndApplyFromRelease(
 	maxBytes int64,
 	onStage func(UpdateState),
 ) (ApplyOutcome, error) {
+	return DownloadAndApplyFromReleaseWithVerifier(
+		ctx,
+		transport,
+		overrideAuthority,
+		release,
+		platform,
+		target,
+		maxBytes,
+		onStage,
+		mcrypto.VerifyPublicRelease,
+	)
+}
+
+// DownloadAndApplyFromReleaseWithVerifier is the testable form of
+// DownloadAndApplyFromRelease; a nil verifyRelease defaults to
+// crypto.VerifyPublicRelease against Mixtape's embedded trusted keys.
+func DownloadAndApplyFromReleaseWithVerifier(
+	ctx context.Context,
+	transport http.RoundTripper,
+	overrideAuthority string,
+	release ResolvedRelease,
+	platform DesktopPlatform,
+	target InstallTarget,
+	maxBytes int64,
+	onStage func(UpdateState),
+	verifyRelease VerifyReleaseFunc,
+) (ApplyOutcome, error) {
 	if err := ProbeDirWritable(target.StagingParent()); err != nil {
 		return ApplyOutcome{}, err
+	}
+	if strings.TrimSpace(release.Tag) == "" {
+		return ApplyOutcome{}, &releaseSigError{
+			msg: "Release signature verification failed: release tag is missing. Nothing was changed.",
+		}
 	}
 	assetName := platform.AssetName()
 	base := strings.TrimRight(strings.TrimSpace(release.DownloadBase), "/")
@@ -920,11 +1046,31 @@ func DownloadAndApplyFromRelease(
 	}
 
 	sumsURL := base + "/SHA256SUMS"
-	sumsText, err := downloadText(ctx, transport, sumsURL, overrideAuthority, MaxTextBytes)
+	sumsBytes, err := downloadBytes(ctx, transport, sumsURL, overrideAuthority, MaxTextBytes)
 	if err != nil {
 		return ApplyOutcome{}, fmt.Errorf("couldn't download release checksums (SHA256SUMS): %w", err)
 	}
-	expectedSHA, ok := ParseSHA256SUMSEntry(sumsText, assetName)
+	sigURL := base + "/SHA256SUMS.sig"
+	sigBytes, err := downloadBytes(ctx, transport, sigURL, overrideAuthority, MaxSigBytes)
+	if err != nil {
+		return ApplyOutcome{}, &releaseSigError{
+			msg:   fmt.Sprintf("Release signature verification failed: couldn't download SHA256SUMS.sig for %s (%v). Nothing was changed.", release.Tag, err),
+			cause: err,
+		}
+	}
+
+	if verifyRelease == nil {
+		verifyRelease = mcrypto.VerifyPublicRelease
+	}
+	if _, vErr := verifyRelease(sumsBytes, sigBytes, release.Tag); vErr != nil {
+		return ApplyOutcome{}, FormatReleaseSigError(release.Tag, vErr)
+	}
+
+	sumsMap, err := ParseSHA256SUMSStrict(string(sumsBytes))
+	if err != nil {
+		return ApplyOutcome{}, fmt.Errorf("this release's SHA256SUMS file is invalid (%w). Nothing was changed", err)
+	}
+	expectedSHA, ok := sumsMap[assetName]
 	if !ok {
 		return ApplyOutcome{}, fmt.Errorf("this release's SHA256SUMS file has no checksum for %s. Nothing was changed", assetName)
 	}
@@ -1419,6 +1565,7 @@ func u64Ptr(v uint64) *uint64 {
 type Manager struct {
 	home             string
 	transport        http.RoundTripper
+	verifyRelease    VerifyReleaseFunc
 	onOverlayRestart func(home string)
 	inFlight         atomic.Bool
 	restarting       atomic.Bool
@@ -1652,7 +1799,7 @@ func (m *Manager) InstallUpdate(ctx context.Context, onChange func(UpdateStatus)
 	}
 
 	latestDisplay := NormalizeVersionDisplay(release.Tag)
-	outcome, applyErr := DownloadAndApplyFromRelease(
+	outcome, applyErr := DownloadAndApplyFromReleaseWithVerifier(
 		ctx,
 		m.transport,
 		overrideAuthority,
@@ -1680,6 +1827,7 @@ func (m *Manager) InstallUpdate(ctx context.Context, onChange func(UpdateStatus)
 				CanSelfUpdate:  false,
 			}, onChange)
 		},
+		m.verifyRelease,
 	)
 	if applyErr != nil {
 		failed := UpdateStatus{

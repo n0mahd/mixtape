@@ -13,7 +13,7 @@ The hub (`mxtp hub` / `mixtape-hub`) is the single machine that holds your git-b
   - **Tailscale mode (`auth = "tailscale"`, default):** Tailscale signed in on your tailnet with **HTTPS Certificates** enabled in the Tailscale admin console (DNS page).
   - **Standalone passkey mode (`auth = "passkey"`):** no Tailscale required — run `mxtp hub init` to generate `hub.toml` and a starter `~/Knowledge` repo in one command, then front the hub's loopback TCP listener (`bind = "127.0.0.1:7443"`) with a reverse proxy (Caddy, nginx), a named Cloudflare Tunnel (`provider = "cloudflare"`), a self-hosted `mxtp relay` (`provider = "relay"`), or `http://localhost:<port>` for local testing. Passkeys require a **stable** HTTPS domain (or `localhost`).
 - **`git`** with `user.name` and `user.email` configured (`git config --global user.name …` and `user.email`), because every save creates a commit.
-- **`curl`, `tar`, and `sha256sum`** (or `shasum` on macOS) for prebuilt releases (or [Go](https://go.dev/dl/) matching `go.mod` / `mise.toml` if building from source).
+- **`curl`, `tar`, `ssh-keygen` (OpenSSH 8.2+), and `sha256sum`** (or `shasum` on macOS) for prebuilt releases (or [Go](https://go.dev/dl/) matching `go.mod` / `mise.toml` if building from source).
 - **`bubblewrap` (`bwrap`)** on Linux if you plan to run `kind = "hub"` MCP servers on the hub. Mixtape looks for root-owned `/usr/bin/bwrap` or `/bin/bwrap` (override with `MIXTAPE_HUB_BWRAP`). Without bubblewrap (including on macOS), the hub starts no hub-run MCP servers; `remote` and `local` MCP servers work everywhere.
 
 ## The knowledge repo layout
@@ -36,7 +36,7 @@ Any of these paths can be absent. If `~/Knowledge` does not exist, the install s
 
 ### Universal installer (macOS & Linux — Desktop + `mxtp`)
 
-To install `mxtp` and **Mixtape Desktop** (`Mixtape.app` on macOS, `mixtape-desktop` on graphical Linux sessions — auto-detects `x86_64` / `aarch64`, verifies `SHA256SUMS`, and atomically installs `~/.local/bin/mxtp`; set `MIXTAPE_CLI_ONLY=1` for CLI only, or `MIXTAPE_APP_DIR` to choose where `Mixtape.app` lands):
+To install `mxtp` and **Mixtape Desktop** (`Mixtape.app` on macOS, `mixtape-desktop` on graphical Linux sessions — auto-detects `x86_64` / `aarch64`, verifies the Ed25519 release signature `SHA256SUMS.sig` and `SHA256SUMS`, and atomically installs `~/.local/bin/mxtp`; set `MIXTAPE_CLI_ONLY=1` for CLI only, or `MIXTAPE_APP_DIR` to choose where `Mixtape.app` lands):
 
 ```sh
 curl -fsSL https://mxtp.dev/install.sh | sh
