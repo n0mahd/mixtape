@@ -871,6 +871,66 @@ check "installs mixtape-passkey-helper" grep -q '# prebuilt mixtape-passkey-help
 check "installs desktop entry with quoted full Exec path" grep -qF "Exec=\"$home/.local/bin/mixtape-desktop\" %u" "$home/.local/share/applications/mixtape.desktop"
 check "installs desktop icon" test -f "$home/.local/share/icons/hicolor/512x512/apps/mixtape.png"
 
+case_name=site-install-linux-desktop-cleans-legacy-and-hub-duplicates
+world "$case_name" go
+rel="$w/release"
+make_release_with_desktop "$rel"
+mkdir -p "$home/.local/share/applications" "$home/.local/share/icons/hicolor/512x512/apps"
+cat >"$home/.local/share/applications/mixtape-desktop.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Mixtape
+Exec="/home/tester/.local/bin/mixtape-desktop" %u
+Icon=mixtape-desktop
+EOF
+cat >"$home/.local/share/applications/Mixtape.desktop" <<'EOF'
+[Desktop Entry]
+Version=1.0
+Name=Mixtape
+Comment=Mixtape
+Exec=omarchy-launch-webapp "https://hub.example.ts.net:7443/"
+Terminal=false
+Type=Application
+Icon=/home/tester/.local/share/applications/icons/Mixtape.png
+StartupNotify=true
+EOF
+printf 'OLD-ICON\n' >"$home/.local/share/icons/hicolor/512x512/apps/mixtape-desktop.png"
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 DISPLAY=:0
+check "succeeds while cleaning legacy and hub duplicate entries" test "$status" -eq 0
+check "keeps canonical mixtape.desktop" test -f "$home/.local/share/applications/mixtape.desktop"
+check "keeps canonical mixtape.png" test -f "$home/.local/share/icons/hicolor/512x512/apps/mixtape.png"
+check "removes legacy mixtape-desktop.desktop" test ! -e "$home/.local/share/applications/mixtape-desktop.desktop"
+check "removes legacy mixtape-desktop.png" test ! -e "$home/.local/share/icons/hicolor/512x512/apps/mixtape-desktop.png"
+check "removes hub-generated Mixtape.desktop" test ! -e "$home/.local/share/applications/Mixtape.desktop"
+
+case_name=site-install-linux-desktop-preserves-symlinks-and-custom-entries
+world "$case_name" go
+rel="$w/release"
+make_release_with_desktop "$rel"
+mkdir -p "$home/.local/share/applications" "$home/.local/share/icons/hicolor/512x512/apps" "$w/symlink-targets"
+cat >"$w/symlink-targets/legacy.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Mixtape
+Exec="/home/tester/.local/bin/mixtape-desktop" %u
+EOF
+printf 'TARGET-ICON\n' >"$w/symlink-targets/legacy.png"
+ln -s "$w/symlink-targets/legacy.desktop" "$home/.local/share/applications/mixtape-desktop.desktop"
+ln -s "$w/symlink-targets/legacy.png" "$home/.local/share/icons/hicolor/512x512/apps/mixtape-desktop.png"
+cat >"$home/.local/share/applications/Mixtape.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=Mixtape
+Comment=My custom music app
+Exec=/usr/local/bin/custom-mixtape-player
+Icon=custom-mixtape
+EOF
+run_site_install STUB_OS=Linux STUB_ARCH=x86_64 STUB_RELEASE_DIR="$rel" STUB_RELEASE_TAG=v0.2.0 DISPLAY=:0
+check "succeeds without touching symlinks or custom entries" test "$status" -eq 0
+check "preserves symlinked mixtape-desktop.desktop" test -L "$home/.local/share/applications/mixtape-desktop.desktop"
+check "preserves symlinked mixtape-desktop.png" test -L "$home/.local/share/icons/hicolor/512x512/apps/mixtape-desktop.png"
+check "preserves unrelated custom Mixtape.desktop" grep -qF "Exec=/usr/local/bin/custom-mixtape-player" "$home/.local/share/applications/Mixtape.desktop"
+
 case_name=site-install-linux-desktop-spaces-in-path
 world "$case_name" go
 rel="$w/release"

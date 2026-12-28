@@ -1290,6 +1290,8 @@ func rewriteDesktopEntry(template, exePath string) (string, bool) {
 	return out.String(), true
 }
 
+const maxLegacyDesktopEntryBytes int64 = 16 * 1024
+
 func updateLinuxDesktopMetadataBestEffort(extractDir, exePath, home string) {
 	var dataHome string
 	if xdg := os.Getenv("XDG_DATA_HOME"); xdg != "" && filepath.IsAbs(xdg) {
@@ -1316,6 +1318,125 @@ func updateLinuxDesktopMetadataBestEffort(extractDir, exePath, home string) {
 		if data, err := os.ReadFile(iconSrc); err == nil { // #nosec G304 -- validated extracted archive file
 			iconsDir := filepath.Join(dataHome, "icons", "hicolor", "512x512", "apps")
 			writeMetadataFileBestEffort(iconsDir, "mixtape.png", data)
+		}
+	}
+
+	cleanupLegacyLinuxDesktopEntries(dataHome)
+	refreshLinuxDesktopCachesBestEffort(dataHome)
+}
+
+func isLegacyMixtapeDesktopEntry(content string) bool {
+	var hasName, hasExec bool
+	for raw := range strings.SplitSeq(content, "\n") {
+		line := strings.TrimSuffix(raw, "\r")
+		if line == "Name=Mixtape" {
+			hasName = true
+		}
+		if execVal, ok := strings.CutPrefix(line, "Exec="); ok && strings.Contains(execVal, "mixtape-desktop") {
+			hasExec = true
+		}
+	}
+	return hasName && hasExec
+}
+
+func isHubGeneratedMixtapeWebappEntry(content string) bool {
+	var hasName, hasComment, hasIcon, hasExec bool
+	for raw := range strings.SplitSeq(content, "\n") {
+		line := strings.TrimSuffix(raw, "\r")
+		switch {
+		case line == "Name=Mixtape":
+			hasName = true
+		case line == "Comment=Mixtape":
+			hasComment = true
+		case strings.HasPrefix(line, "Icon=") && strings.HasSuffix(line, "/icons/Mixtape.png"):
+			hasIcon = true
+		case strings.HasPrefix(line, "Exec="):
+			execVal := strings.TrimPrefix(line, "Exec=")
+			if strings.HasPrefix(execVal, "omarchy-launch-webapp ") || strings.HasPrefix(execVal, "xdg-open ") {
+				hasExec = true
+			}
+		}
+	}
+	return hasName && hasComment && hasIcon && hasExec
+}
+
+func cleanupLegacyLinuxDesktopEntries(xdgData string) {
+	if xdgData == "" || !filepath.IsAbs(xdgData) {
+		return
+	}
+	cleanData := filepath.Clean(xdgData)
+
+	appsDir := filepath.Join(cleanData, "applications")
+	if appsRoot, err := safefs.OpenRootNoSymlinkAncestors(appsDir); err == nil {
+		defer func() {
+			if closeErr := appsRoot.Close(); closeErr != nil {
+				_ = closeErr
+			}
+		}()
+		if data, rErr := appsRoot.ReadFileCapped("mixtape-desktop.desktop", maxLegacyDesktopEntryBytes); rErr == nil {
+			if isLegacyMixtapeDesktopEntry(string(data)) {
+				if rmErr := appsRoot.Remove("mixtape-desktop.desktop"); rmErr != nil {
+					_ = rmErr
+				}
+			}
+		}
+		if data, rErr := appsRoot.ReadFileCapped("Mixtape.desktop", maxLegacyDesktopEntryBytes); rErr == nil {
+			if isHubGeneratedMixtapeWebappEntry(string(data)) {
+				if rmErr := appsRoot.Remove("Mixtape.desktop"); rmErr != nil {
+					_ = rmErr
+				}
+			}
+		}
+	}
+
+	iconsDir := filepath.Join(cleanData, "icons", "hicolor", "512x512", "apps")
+	if iconsRoot, err := safefs.OpenRootNoSymlinkAncestors(iconsDir); err == nil {
+		defer func() {
+			if closeErr := iconsRoot.Close(); closeErr != nil {
+				_ = closeErr
+			}
+		}()
+		if canonInfo, cErr := iconsRoot.Lstat("mixtape.png"); cErr == nil && canonInfo.Mode()&os.ModeSymlink == 0 && canonInfo.Mode().IsRegular() {
+			if legInfo, lErr := iconsRoot.Lstat("mixtape-desktop.png"); lErr == nil && legInfo.Mode()&os.ModeSymlink == 0 && legInfo.Mode().IsRegular() {
+				if rmErr := iconsRoot.Remove("mixtape-desktop.png"); rmErr != nil {
+					_ = rmErr
+				}
+			}
+		}
+	}
+}
+
+func refreshLinuxDesktopCachesBestEffort(xdgData string) {
+	if xdgData == "" || !filepath.IsAbs(xdgData) {
+		return
+	}
+	cleanData := filepath.Clean(xdgData)
+
+	appsDir := filepath.Join(cleanData, "applications")
+	if root, err := safefs.OpenRootNoSymlinkAncestors(appsDir); err == nil {
+		if closeErr := root.Close(); closeErr != nil {
+			_ = closeErr
+		}
+		if bin, err := exec.LookPath("update-desktop-database"); err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if runErr := exec.CommandContext(ctx, bin, appsDir).Run(); runErr != nil { // #nosec G204,G702 -- LookPath("update-desktop-database") on symlink-checked XDG dir
+				_ = runErr
+			}
+			cancel()
+		}
+	}
+
+	hicolorDir := filepath.Join(cleanData, "icons", "hicolor")
+	if root, err := safefs.OpenRootNoSymlinkAncestors(hicolorDir); err == nil {
+		if closeErr := root.Close(); closeErr != nil {
+			_ = closeErr
+		}
+		if bin, err := exec.LookPath("gtk-update-icon-cache"); err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			if runErr := exec.CommandContext(ctx, bin, "-f", "-t", hicolorDir).Run(); runErr != nil { // #nosec G204,G702 -- LookPath("gtk-update-icon-cache") on symlink-checked XDG dir
+				_ = runErr
+			}
+			cancel()
 		}
 	}
 }

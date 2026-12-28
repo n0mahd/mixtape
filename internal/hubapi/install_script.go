@@ -464,33 +464,35 @@ fi
 if [ "$lingers" = no ]; then
   echo "Couldn't turn on lingering (loginctl enable-linger), so mxtp only runs while you're logged in. To keep it running when you're logged out, ask an admin to run: sudo loginctl enable-linger $login" >&2
 fi
-# Add a desktop app-launcher entry on Linux desktops (skipped on headless machines and macOS).
+# Add a desktop app-launcher entry on Linux desktops (skipped on headless machines, macOS,
+# and when the native Mixtape Desktop app is already installed).
 if command -v omarchy-launch-webapp >/dev/null 2>&1 || [ -n "${XDG_CURRENT_DESKTOP:-}" ] || [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
   apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-  icons="$apps/icons"
-  mkdir -p "$icons"
-  icon_tmp="$(mktemp)"
-  icon_status="$(curl -sSL -w '%{http_code}' -o "$icon_tmp" "$hub/static/icon-512.png" 2>/dev/null || true)"
-  if [ "$icon_status" = 200 ] && [ -s "$icon_tmp" ]; then
-    mv -f "$icon_tmp" "$icons/Mixtape.png"
-  else
-    rm -f "$icon_tmp"
-  fi
-  host="${hub#*://}"
-  host="${host%%/*}"
-  host="${host%%:*}"
-  wm_browser=chrome
-  if command -v xdg-settings >/dev/null 2>&1; then
-    case "$(xdg-settings get default-web-browser 2>/dev/null || true)" in
-      *brave*|*Brave*) wm_browser=brave ;;
-    esac
-  fi
-  if command -v omarchy-launch-webapp >/dev/null 2>&1; then
-    exec_cmd="omarchy-launch-webapp \"$hub/\""
-  else
-    exec_cmd="xdg-open \"$hub/\""
-  fi
-  cat > "$apps/Mixtape.desktop" <<DESKTOP
+  if [ ! -f "$apps/mixtape.desktop" ] && [ ! -x "$HOME/.local/bin/mixtape-desktop" ]; then
+    icons="$apps/icons"
+    mkdir -p "$icons"
+    icon_tmp="$(mktemp)"
+    icon_status="$(curl -sSL -w '%{http_code}' -o "$icon_tmp" "$hub/static/icon-512.png" 2>/dev/null || true)"
+    if [ "$icon_status" = 200 ] && [ -s "$icon_tmp" ]; then
+      mv -f "$icon_tmp" "$icons/Mixtape.png"
+    else
+      rm -f "$icon_tmp"
+    fi
+    host="${hub#*://}"
+    host="${host%%/*}"
+    host="${host%%:*}"
+    wm_browser=chrome
+    if command -v xdg-settings >/dev/null 2>&1; then
+      case "$(xdg-settings get default-web-browser 2>/dev/null || true)" in
+        *brave*|*Brave*) wm_browser=brave ;;
+      esac
+    fi
+    if command -v omarchy-launch-webapp >/dev/null 2>&1; then
+      exec_cmd="omarchy-launch-webapp \"$hub/\""
+    else
+      exec_cmd="xdg-open \"$hub/\""
+    fi
+    cat > "$apps/Mixtape.desktop" <<DESKTOP
 [Desktop Entry]
 Version=1.0
 Name=Mixtape
@@ -502,7 +504,8 @@ Icon=$icons/Mixtape.png
 StartupNotify=true
 StartupWMClass=${wm_browser}-${host}__-Default
 DESKTOP
-  update-desktop-database "$apps" >/dev/null 2>&1 || true
+    update-desktop-database "$apps" >/dev/null 2>&1 || true
+  fi
 fi
 finished=yes
 if [ "$lingers" = no ]; then
