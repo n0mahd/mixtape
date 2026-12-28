@@ -3894,3 +3894,238 @@ func TestMemoryScopePickerClickAndSearchPreservesScope(t *testing.T) {
 		t.Fatalf("switching scope away from global = %q, want /memory?kind=user&scope=sample-proj", got)
 	}
 }
+
+func TestTextInputSingleLinePlaceholderNeverWraps(t *testing.T) {
+	shaper, err := NewShaper()
+	if err != nil {
+		t.Fatalf("NewShaper: %v", err)
+	}
+	th := NewTheme(shaper, true)
+
+	shortTI := &TextInput{Placeholder: "Website"}
+	shortTI.Editor.SingleLine = true
+
+	longTI := &TextInput{Placeholder: "Allow or block a website (e.g. github.com or https://linear.app)"}
+	longTI.Editor.SingleLine = true
+
+	var ops op.Ops
+	measure := func(ti *TextInput, maxW int) layout.Dimensions {
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Now:         time.Now(),
+			Constraints: layout.Constraints{Max: image.Pt(maxW, 400)},
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+		}
+		return ti.Layout(gtx, th)
+	}
+
+	shortWide := measure(shortTI, 600)
+	longNarrow := measure(longTI, 220)
+	longWide := measure(longTI, 600)
+
+	if longNarrow.Size.Y != shortWide.Size.Y {
+		t.Fatalf("narrow single-line TextInput height = %d, want %d (single-line, no wrap)", longNarrow.Size.Y, shortWide.Size.Y)
+	}
+	if longWide.Size.Y != shortWide.Size.Y {
+		t.Fatalf("wide single-line TextInput height = %d, want %d", longWide.Size.Y, shortWide.Size.Y)
+	}
+
+	// Verify MaxLines: 1 placeholder measurement itself never exceeds single-line height.
+	ops.Reset()
+	gtxNarrow := layout.Context{
+		Ops:         &ops,
+		Now:         time.Now(),
+		Constraints: layout.Constraints{Max: image.Pt(200, 400)},
+		Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+	}
+	oneLineShort := th.TextAligned(gtxNarrow, FontUI(), unit.Sp(13), th.Palette.Muted, 0, 1, "Website")
+	ops.Reset()
+	oneLineLong := th.TextAligned(gtxNarrow, FontUI(), unit.Sp(13), th.Palette.Muted, 0, 1, longTI.Placeholder)
+	if oneLineLong.Size.Y != oneLineShort.Size.Y {
+		t.Fatalf("single-line placeholder height = %d, want %d", oneLineLong.Size.Y, oneLineShort.Size.Y)
+	}
+}
+
+func testCookiesDomainsScreen() coreui.Screen {
+	return coreui.Screen{
+		Route: "/cookies",
+		Title: "Cookies",
+		Kind:  "list",
+		Sections: []coreui.Section{
+			{
+				ID:        "cookies-domains",
+				Title:     "Domains",
+				Count:     1,
+				Stripe:    "cookies",
+				FormFirst: true,
+				Form: &coreui.Form{
+					ID:                 "cookies-add-site",
+					Title:              "Allow or block a website",
+					SubmitLabel:        "Allow website",
+					RequiresEditUnlock: true,
+					Action: coreui.Action{
+						ID:                 "cookies_site_add",
+						Label:              "Allow website",
+						Kind:               coreui.ActionMutate,
+						Tone:               coreui.ActionTonePrimary,
+						RequiresEditUnlock: true,
+					},
+					Fields: []coreui.Field{
+						{Name: "domain", Label: "Website", Kind: coreui.FieldText, Placeholder: "Allow or block a website (e.g. github.com or https://linear.app)", Required: true},
+					},
+					SecondaryActions: []coreui.Action{{
+						ID:                 "cookies_site_revoke",
+						Label:              "Block",
+						Kind:               coreui.ActionMutate,
+						Tone:               coreui.ActionToneDefault,
+						RequiresEditUnlock: true,
+					}},
+				},
+				Rows: []coreui.ListRow{
+					{ID: "dom-github", Title: "github.com", Subtitle: "from laptop · synced 2m ago", Badges: []coreui.Badge{{Label: "Allowed", Tone: coreui.ToneLive}}},
+				},
+			},
+		},
+	}
+}
+
+func TestCookiesInlineAllowWebsiteFormLayoutWideAndNarrow(t *testing.T) {
+	shaper, err := NewShaper()
+	if err != nil {
+		t.Fatalf("NewShaper: %v", err)
+	}
+	th := NewTheme(shaper, true)
+	scr := testCookiesDomainsScreen()
+	form := scr.Sections[0].Form
+
+	if !isInlineSingleTextForm(true, form) {
+		t.Fatalf("expected cookies-add-site with FormFirst=true to use inline single-text form layout")
+	}
+	if isInlineSingleTextForm(false, form) {
+		t.Fatalf("expected FormFirst=false not to use inline single-text form layout")
+	}
+
+	var sr ScreenRenderer
+	var ops op.Ops
+
+	measureForm := func(width int) layout.Dimensions {
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Now:         time.Now(),
+			Constraints: layout.Constraints{Max: image.Pt(width, 400)},
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+		}
+		return sr.layoutForm(gtx, th, form, true, ScreenCallbacks{})
+	}
+
+	wide := measureForm(900)
+	if wide.Size.X > 900 {
+		t.Fatalf("wide inline form overflowed: width=%d > 900", wide.Size.X)
+	}
+	if wide.Size.Y > 44 {
+		t.Fatalf("wide inline form should fit on a single row (<= 44px), got height=%d", wide.Size.Y)
+	}
+
+	narrow := measureForm(460)
+	if narrow.Size.X > 460 {
+		t.Fatalf("narrow inline form overflowed: width=%d > 460", narrow.Size.X)
+	}
+	if narrow.Size.Y <= wide.Size.Y {
+		t.Fatalf("narrow inline form should stack buttons below input: narrow.Y=%d <= wide.Y=%d", narrow.Size.Y, wide.Size.Y)
+	}
+
+	// Render the full screen at 1280x760 and 720x760 (content widths ~1040 and ~490).
+	for _, sz := range []image.Point{{X: 1040, Y: 760}, {X: 490, Y: 760}} {
+		ops.Reset()
+		var router input.Router
+		gtx := layout.Context{
+			Ops:         &ops,
+			Now:         time.Now(),
+			Source:      router.Source(),
+			Constraints: layout.Exact(sz),
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+		}
+		dims := sr.Layout(gtx, th, scr, ScreenCallbacks{})
+		router.Frame(&ops)
+		if dims.Size != sz {
+			t.Fatalf("screen layout size = %v, want %v", dims.Size, sz)
+		}
+	}
+}
+
+func TestCookiesInlineFormSubmitBlockAndEnter(t *testing.T) {
+	shaper, err := NewShaper()
+	if err != nil {
+		t.Fatalf("NewShaper: %v", err)
+	}
+	th := NewTheme(shaper, true)
+	scr := testCookiesDomainsScreen()
+
+	var sr ScreenRenderer
+	var gotActions []coreui.Action
+	cb := ScreenCallbacks{
+		OnAction: func(a coreui.Action, _ string, _ []byte) {
+			gotActions = append(gotActions, a)
+		},
+	}
+
+	var router input.Router
+	var ops op.Ops
+	render := func() {
+		ops.Reset()
+		gtx := layout.Context{
+			Ops:         &ops,
+			Now:         time.Now(),
+			Source:      router.Source(),
+			Constraints: layout.Exact(image.Pt(1040, 760)),
+			Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+		}
+		sr.Layout(gtx, th, scr, cb)
+		router.Frame(&ops)
+	}
+
+	sr.ScreenSeq = 1
+	render()
+
+	ti := sr.inputs["cookies-add-site:domain"]
+	if ti == nil {
+		t.Fatalf("expected cookies-add-site:domain input to be initialized")
+	}
+
+	// 1. Typing a domain and clicking the secondary "Block" button submits cookies_site_revoke with domain.
+	ti.Editor.SetText("linear.app")
+	sr.click("formsec:cookies-add-site:0:cookies_site_revoke").Click()
+	render()
+	if len(gotActions) != 1 {
+		t.Fatalf("expected 1 action after clicking Block, got %d (%+v)", len(gotActions), gotActions)
+	}
+	if gotActions[0].ID != "cookies_site_revoke" || gotActions[0].Payload["domain"] != "linear.app" {
+		t.Fatalf("Block action = %+v, want ID=cookies_site_revoke domain=linear.app", gotActions[0])
+	}
+
+	// 2. Pressing Enter inside the single-line input submits the primary Allow website action.
+	ti.Editor.SetText("github.com")
+	router.Queue(key.FocusEvent{Focus: true})
+	ops.Reset()
+	gtxFocus := layout.Context{
+		Ops:         &ops,
+		Now:         time.Now(),
+		Source:      router.Source(),
+		Constraints: layout.Exact(image.Pt(1040, 760)),
+		Metric:      unit.Metric{PxPerDp: 1, PxPerSp: 1},
+	}
+	gtxFocus.Execute(key.FocusCmd{Tag: &ti.Editor})
+	sr.Layout(gtxFocus, th, scr, cb)
+	router.Frame(&ops)
+
+	router.Queue(key.Event{Name: key.NameReturn, State: key.Press})
+	render()
+	if len(gotActions) != 2 {
+		t.Fatalf("expected 2 actions after pressing Enter, got %d (%+v)", len(gotActions), gotActions)
+	}
+	if gotActions[1].ID != "cookies_site_add" || gotActions[1].Payload["domain"] != "github.com" {
+		t.Fatalf("Enter action = %+v, want ID=cookies_site_add domain=github.com", gotActions[1])
+	}
+}

@@ -814,7 +814,12 @@ func (s *SearchInput) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 			}),
 			layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
 				if s.Editor.Len() == 0 && s.Placeholder != "" {
-					th.Text(gtx, FontUI(), unit.Sp(13), th.Palette.Muted, s.Placeholder)
+					pm := op.Record(gtx.Ops)
+					pDims := th.TextAligned(gtx, FontUI(), unit.Sp(13), th.Palette.Muted, text.Start, 1, s.Placeholder)
+					pCall := pm.Stop()
+					cl := clip.Rect(image.Rectangle{Max: image.Pt(gtx.Constraints.Max.X, pDims.Size.Y)}).Push(gtx.Ops)
+					pCall.Add(gtx.Ops)
+					cl.Pop()
 				}
 				tm := op.Record(gtx.Ops)
 				paint.ColorOp{Color: th.Palette.Ink}.Add(gtx.Ops)
@@ -2207,7 +2212,16 @@ func (ti *TextInput) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 		Right:  unit.Dp(10),
 	}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
 		if ti.Editor.Len() == 0 && ti.Placeholder != "" {
-			th.Text(gtx, f, sz, th.Palette.Muted, ti.Placeholder)
+			if ti.Editor.SingleLine {
+				pm := op.Record(gtx.Ops)
+				pDims := th.TextAligned(gtx, f, sz, th.Palette.Muted, text.Start, 1, ti.Placeholder)
+				pCall := pm.Stop()
+				cl := clip.Rect(image.Rectangle{Max: image.Pt(gtx.Constraints.Max.X, pDims.Size.Y)}).Push(gtx.Ops)
+				pCall.Add(gtx.Ops)
+				cl.Pop()
+			} else {
+				th.Text(gtx, f, sz, th.Palette.Muted, ti.Placeholder)
+			}
 		}
 		tm := op.Record(gtx.Ops)
 		fg := th.Palette.Ink
@@ -2227,7 +2241,8 @@ func (ti *TextInput) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 	if minH <= 0 {
 		minH = gtx.Dp(unit.Dp(34))
 	}
-	rect := image.Rectangle{Max: image.Pt(gtx.Constraints.Max.X, max(dims.Size.Y, minH))}
+	h := max(dims.Size.Y, minH)
+	rect := image.Rectangle{Max: image.Pt(gtx.Constraints.Max.X, h)}
 	rad := gtx.Dp(unit.Dp(6))
 	bg := th.Palette.Field
 	if ti.ReadOnly {
@@ -2235,7 +2250,16 @@ func (ti *TextInput) Layout(gtx layout.Context, th *Theme) layout.Dimensions {
 	}
 	FillRoundedRect(gtx.Ops, rect, rad, bg)
 	StrokeRoundedRect(gtx.Ops, rect, rad, 1, th.Palette.HairStrong)
-	call.Add(gtx.Ops)
+	yOff := (h - dims.Size.Y) / 2
+	cl := clip.Rect(rect).Push(gtx.Ops)
+	if yOff > 0 {
+		st := op.Offset(image.Pt(0, yOff)).Push(gtx.Ops)
+		call.Add(gtx.Ops)
+		st.Pop()
+	} else {
+		call.Add(gtx.Ops)
+	}
+	cl.Pop()
 	return layout.Dimensions{Size: rect.Max}
 }
 
