@@ -1360,6 +1360,43 @@ func isHubGeneratedMixtapeWebappEntry(content string) bool {
 	return hasName && hasComment && hasIcon && hasExec
 }
 
+func rootHasExactEntry(root *safefs.Root, want string) bool {
+	dir, err := root.OpenFile(".", os.O_RDONLY, 0)
+	if err != nil {
+		return true
+	}
+	defer func() {
+		if closeErr := dir.Close(); closeErr != nil {
+			_ = closeErr
+		}
+	}()
+	names, err := dir.Readdirnames(-1)
+	if err != nil {
+		return true
+	}
+	for _, name := range names {
+		if name == want {
+			return true
+		}
+	}
+	return false
+}
+
+func isSameFileAsCanonical(root *safefs.Root, canonicalName, candidateName string) bool {
+	if !rootHasExactEntry(root, canonicalName) {
+		return false
+	}
+	canonInfo, cErr := root.Lstat(canonicalName)
+	if cErr != nil {
+		return false
+	}
+	candInfo, err := root.Lstat(candidateName)
+	if err != nil {
+		return false
+	}
+	return os.SameFile(canonInfo, candInfo)
+}
+
 func cleanupLegacyLinuxDesktopEntries(xdgData string) {
 	if xdgData == "" || !filepath.IsAbs(xdgData) {
 		return
@@ -1373,17 +1410,21 @@ func cleanupLegacyLinuxDesktopEntries(xdgData string) {
 				_ = closeErr
 			}
 		}()
-		if data, rErr := appsRoot.ReadFileCapped("mixtape-desktop.desktop", maxLegacyDesktopEntryBytes); rErr == nil {
-			if isLegacyMixtapeDesktopEntry(string(data)) {
-				if rmErr := appsRoot.Remove("mixtape-desktop.desktop"); rmErr != nil {
-					_ = rmErr
+		if !isSameFileAsCanonical(appsRoot, "mixtape.desktop", "mixtape-desktop.desktop") {
+			if data, rErr := appsRoot.ReadFileCapped("mixtape-desktop.desktop", maxLegacyDesktopEntryBytes); rErr == nil {
+				if isLegacyMixtapeDesktopEntry(string(data)) {
+					if rmErr := appsRoot.Remove("mixtape-desktop.desktop"); rmErr != nil {
+						_ = rmErr
+					}
 				}
 			}
 		}
-		if data, rErr := appsRoot.ReadFileCapped("Mixtape.desktop", maxLegacyDesktopEntryBytes); rErr == nil {
-			if isHubGeneratedMixtapeWebappEntry(string(data)) {
-				if rmErr := appsRoot.Remove("Mixtape.desktop"); rmErr != nil {
-					_ = rmErr
+		if !isSameFileAsCanonical(appsRoot, "mixtape.desktop", "Mixtape.desktop") {
+			if data, rErr := appsRoot.ReadFileCapped("Mixtape.desktop", maxLegacyDesktopEntryBytes); rErr == nil {
+				if isHubGeneratedMixtapeWebappEntry(string(data)) {
+					if rmErr := appsRoot.Remove("Mixtape.desktop"); rmErr != nil {
+						_ = rmErr
+					}
 				}
 			}
 		}
@@ -1397,7 +1438,7 @@ func cleanupLegacyLinuxDesktopEntries(xdgData string) {
 			}
 		}()
 		if canonInfo, cErr := iconsRoot.Lstat("mixtape.png"); cErr == nil && canonInfo.Mode()&os.ModeSymlink == 0 && canonInfo.Mode().IsRegular() {
-			if legInfo, lErr := iconsRoot.Lstat("mixtape-desktop.png"); lErr == nil && legInfo.Mode()&os.ModeSymlink == 0 && legInfo.Mode().IsRegular() {
+			if legInfo, lErr := iconsRoot.Lstat("mixtape-desktop.png"); lErr == nil && legInfo.Mode()&os.ModeSymlink == 0 && legInfo.Mode().IsRegular() && !os.SameFile(canonInfo, legInfo) {
 				if rmErr := iconsRoot.Remove("mixtape-desktop.png"); rmErr != nil {
 					_ = rmErr
 				}

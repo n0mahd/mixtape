@@ -33,7 +33,7 @@ func TestInstallScriptGuardsDesktopShortcutWhenNativeInstalled(t *testing.T) {
 		"https://hub.example.ts.net:7443",
 		"  linux-x86_64) sum="+strings.Repeat("0", 64)+" ;;\n",
 	)
-	guard := `if [ ! -f "$apps/mixtape.desktop" ] && [ ! -x "$HOME/.local/bin/mixtape-desktop" ]; then`
+	guard := `if [ ! -f "$apps/mixtape.desktop" ] && [ ! -x "$HOME/.local/bin/mixtape-desktop" ] && ! command -v mixtape-desktop >/dev/null 2>&1; then`
 	guardIdx := strings.Index(script, guard)
 	if guardIdx == -1 {
 		t.Fatalf("install script missing native desktop guard %q", guard)

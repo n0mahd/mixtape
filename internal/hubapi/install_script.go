@@ -468,7 +468,7 @@ fi
 # and when the native Mixtape Desktop app is already installed).
 if command -v omarchy-launch-webapp >/dev/null 2>&1 || [ -n "${XDG_CURRENT_DESKTOP:-}" ] || [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
   apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-  if [ ! -f "$apps/mixtape.desktop" ] && [ ! -x "$HOME/.local/bin/mixtape-desktop" ]; then
+  if [ ! -f "$apps/mixtape.desktop" ] && [ ! -x "$HOME/.local/bin/mixtape-desktop" ] && ! command -v mixtape-desktop >/dev/null 2>&1; then
     icons="$apps/icons"
     mkdir -p "$icons"
     icon_tmp="$(mktemp)"

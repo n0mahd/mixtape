@@ -150,7 +150,7 @@ is_legacy_mixtape_desktop() {
       if (substr($0, 1, 5) == "Exec=" && index($0, "mixtape-desktop") > 0) has_exec = 1
     }
     END { exit !(!too_big && has_name && has_exec) }
-  ' "$1" 2>/dev/null
+  ' < "$1" 2>/dev/null
 }
 
 is_hub_mixtape_webapp_desktop() {
@@ -166,7 +166,7 @@ is_hub_mixtape_webapp_desktop() {
       if (substr($0, 1, 5) == "Exec=" && (substr($0, 6, 22) == "omarchy-launch-webapp " || substr($0, 6, 9) == "xdg-open ")) has_exec = 1
     }
     END { exit !(!too_big && has_name && has_comment && has_icon && has_exec) }
-  ' "$1" 2>/dev/null
+  ' < "$1" 2>/dev/null
 }
 
 cleanup_legacy_linux_desktop_entries() {
