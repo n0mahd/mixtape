@@ -1781,10 +1781,10 @@ func (sr *ScreenRenderer) layoutSection(gtx layout.Context, th *Theme, secKey st
 		return layout.Rigid(func(gtx layout.Context) layout.Dimensions {
 			if card.NoPad {
 				return layout.Inset{Top: unit.Dp(12), Bottom: unit.Dp(12), Left: unit.Dp(14), Right: unit.Dp(14)}.Layout(gtx, func(gtx layout.Context) layout.Dimensions {
-					return sr.layoutForm(gtx, th, sec.Form, cb)
+					return sr.layoutForm(gtx, th, sec.Form, sec.FormFirst, cb)
 				})
 			}
-			return sr.layoutForm(gtx, th, sec.Form, cb)
+			return sr.layoutForm(gtx, th, sec.Form, sec.FormFirst, cb)
 		})
 	}
 
@@ -2479,7 +2479,18 @@ func (sr *ScreenRenderer) layoutRowDetails(gtx layout.Context, th *Theme, expand
 	return layout.Dimensions{Size: image.Pt(w, h)}
 }
 
-func (sr *ScreenRenderer) layoutForm(gtx layout.Context, th *Theme, form *coreui.Form, cb ScreenCallbacks) layout.Dimensions {
+func isInlineSingleTextForm(formFirst bool, form *coreui.Form) bool {
+	if !formFirst || form == nil || len(form.Fields) != 1 {
+		return false
+	}
+	f := form.Fields[0]
+	return f.Kind == coreui.FieldText && f.Help == ""
+}
+
+func (sr *ScreenRenderer) layoutForm(gtx layout.Context, th *Theme, form *coreui.Form, formFirst bool, cb ScreenCallbacks) layout.Dimensions {
+	if isInlineSingleTextForm(formFirst, form) {
+		return sr.layoutInlineForm(gtx, th, form, cb)
+	}
 	var children []layout.FlexChild
 
 	for _, f := range form.Fields {
@@ -2523,7 +2534,7 @@ func (sr *ScreenRenderer) layoutForm(gtx layout.Context, th *Theme, form *coreui
 			a := secAct
 			clk := sr.click("formsec:" + form.ID + ":" + strconv.Itoa(i) + ":" + a.ID)
 			if clk.Clicked(gtx) {
-				sr.dispatchAction(a, cb)
+				sr.dispatchFormSecondaryAction(form, a, cb)
 			}
 			ws = append(ws, func(gtx layout.Context) layout.Dimensions {
 				return actionButton(a, false).Layout(gtx, th, clk)
@@ -2533,6 +2544,129 @@ func (sr *ScreenRenderer) layoutForm(gtx layout.Context, th *Theme, form *coreui
 	}))
 
 	return layout.Flex{Axis: layout.Vertical}.Layout(gtx, children...)
+}
+
+func (sr *ScreenRenderer) layoutInlineForm(gtx layout.Context, th *Theme, form *coreui.Form, cb ScreenCallbacks) layout.Dimensions {
+	sr.ensureMaps()
+	field := form.Fields[0]
+	fk := form.ID + ":" + field.Name
+	ti := sr.inputs[fk]
+	if ti == nil {
+		ti = &TextInput{
+			Placeholder: field.Placeholder,
+			Mono:        isTechnicalField(field),
+			ReadOnly:    field.ReadOnly,
+		}
+		sr.inputs[fk] = ti
+	}
+	ti.Placeholder = field.Placeholder
+	ti.Editor.SingleLine = true
+	ti.Editor.Submit = true
+
+	submitted := false
+	for {
+		ev, ok := ti.Editor.Update(gtx)
+		if !ok {
+			break
+		}
+		if _, isSub := ev.(widget.SubmitEvent); isSub {
+			submitted = true
+		} else {
+			sr.dirty[fk] = true
+		}
+	}
+	if submitted {
+		sr.submitForm(form, cb)
+	}
+
+	submitLabel := form.SubmitLabel
+	if submitLabel == "" {
+		submitLabel = "Save"
+	}
+	submitClick := sr.click("formsubmit:" + form.ID)
+	if submitClick.Clicked(gtx) {
+		sr.submitForm(form, cb)
+	}
+
+	submitVariant := ButtonPrimary
+	switch form.Action.Tone {
+	case coreui.ActionTonePrimary:
+		submitVariant = ButtonPrimary
+	case coreui.ActionToneDanger:
+		submitVariant = ButtonDanger
+	case coreui.ActionToneDefault:
+		submitVariant = ButtonSecondary
+	}
+
+	secClicks := make([]*widget.Clickable, len(form.SecondaryActions))
+	for i, secAct := range form.SecondaryActions {
+		a := secAct
+		clk := sr.click("formsec:" + form.ID + ":" + strconv.Itoa(i) + ":" + a.ID)
+		if clk.Clicked(gtx) {
+			sr.dispatchFormSecondaryAction(form, a, cb)
+		}
+		secClicks[i] = clk
+	}
+
+	// On narrow viewports (e.g. 720px window with sidebar), stack buttons below the full-width input.
+	if gtx.Constraints.Max.X < gtx.Dp(unit.Dp(560)) {
+		ws := make([]layout.Widget, 0, 1+len(form.SecondaryActions))
+		ws = append(ws, func(gtx layout.Context) layout.Dimensions {
+			return HardwareButton{
+				Label:   submitLabel,
+				Variant: submitVariant,
+			}.Layout(gtx, th, submitClick)
+		})
+		for i, secAct := range form.SecondaryActions {
+			a := secAct
+			clk := secClicks[i]
+			ws = append(ws, func(gtx layout.Context) layout.Dimensions {
+				return actionButton(a, false).Layout(gtx, th, clk)
+			})
+		}
+		return layout.Flex{Axis: layout.Vertical}.Layout(gtx,
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return ti.Layout(gtx, th)
+			}),
+			layout.Rigid(layout.Spacer{Height: unit.Dp(8)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return WrapRow(gtx, unit.Dp(8), unit.Dp(8), ws)
+			}),
+		)
+	}
+
+	row := make([]layout.FlexChild, 0, 3+2*len(form.SecondaryActions))
+	row = append(row,
+		layout.Flexed(1, func(gtx layout.Context) layout.Dimensions {
+			return ti.Layout(gtx, th)
+		}),
+		layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+		layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+			return HardwareButton{
+				Label:   submitLabel,
+				Variant: submitVariant,
+			}.Layout(gtx, th, submitClick)
+		}),
+	)
+	for i, secAct := range form.SecondaryActions {
+		a := secAct
+		clk := secClicks[i]
+		row = append(row,
+			layout.Rigid(layout.Spacer{Width: unit.Dp(8)}.Layout),
+			layout.Rigid(func(gtx layout.Context) layout.Dimensions {
+				return actionButton(a, false).Layout(gtx, th, clk)
+			}),
+		)
+	}
+	return layout.Flex{Axis: layout.Horizontal, Alignment: layout.Middle}.Layout(gtx, row...)
+}
+
+func (sr *ScreenRenderer) dispatchFormSecondaryAction(form *coreui.Form, a coreui.Action, cb ScreenCallbacks) {
+	if a.Kind == coreui.ActionMutate && len(a.Payload) == 0 {
+		sr.submitFormWithAction(form, a, cb)
+		return
+	}
+	sr.dispatchAction(a, cb)
 }
 
 func (sr *ScreenRenderer) layoutField(gtx layout.Context, th *Theme, form *coreui.Form, fk string, f coreui.Field, cb ScreenCallbacks) layout.Dimensions {
@@ -2671,10 +2805,16 @@ func (sr *ScreenRenderer) layoutField(gtx layout.Context, th *Theme, form *coreu
 }
 
 func (sr *ScreenRenderer) submitForm(form *coreui.Form, cb ScreenCallbacks) {
+	if form == nil {
+		return
+	}
+	sr.submitFormWithAction(form, form.Action, cb)
+}
+
+func (sr *ScreenRenderer) submitFormWithAction(form *coreui.Form, act coreui.Action, cb ScreenCallbacks) {
 	if form == nil || cb.OnAction == nil {
 		return
 	}
-	act := form.Action
 	payload := make(map[string]string, len(act.Payload)+len(form.Fields))
 	for k, v := range act.Payload {
 		payload[k] = v
