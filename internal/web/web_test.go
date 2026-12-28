@@ -674,7 +674,8 @@ func TestUpdatesRestartSchedulesCallbackAndRefusesWhenNotReady(t *testing.T) {
 	}
 	newBin := []byte("#!/bin/sh\necho 'mxtp 9.9.9'\n")
 	sum := sha256.Sum256(newBin)
-	sumsTxt := fmt.Sprintf("%s  mxtp-%s\n", hex.EncodeToString(sum[:]), hostTarget)
+	sumsTxt := fmt.Sprintf("# mixtape-release: v9.9.9\n%s  mxtp-%s\n", hex.EncodeToString(sum[:]), hostTarget)
+	fakeSig := []byte("-----BEGIN SSH SIGNATURE-----\ntest\n-----END SSH SIGNATURE-----\n")
 
 	relSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -683,6 +684,10 @@ func TestUpdatesRestartSchedulesCallbackAndRefusesWhenNotReady(t *testing.T) {
 		case "/releases/download/v9.9.9/SHA256SUMS":
 			if _, wErr := io.WriteString(w, sumsTxt); wErr != nil {
 				t.Errorf("write SHA256SUMS: %v", wErr)
+			}
+		case "/releases/download/v9.9.9/SHA256SUMS.sig":
+			if _, wErr := w.Write(fakeSig); wErr != nil {
+				t.Errorf("write SHA256SUMS.sig: %v", wErr)
 			}
 		case "/releases/download/v9.9.9/mxtp-" + hostTarget:
 			if _, wErr := w.Write(newBin); wErr != nil {
@@ -706,6 +711,12 @@ func TestUpdatesRestartSchedulesCallbackAndRefusesWhenNotReady(t *testing.T) {
 		Source:            src,
 		UIEvents:          env.state.UIEvents,
 		RestartFlushDelay: 5 * time.Millisecond,
+		VerifyRelease: func(sumsBytes, sigBytes []byte, expectedTag string) (string, error) {
+			if string(sumsBytes) != sumsTxt || string(sigBytes) != string(fakeSig) || expectedTag != "v9.9.9" {
+				return "", fmt.Errorf("unexpected release signature inputs for tag %q", expectedTag)
+			}
+			return "test-key", nil
+		},
 	})
 	restartedCh := make(chan string, 2)
 	updater.SetRestartHandler(func(path string) {

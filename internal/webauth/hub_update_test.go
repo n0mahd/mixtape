@@ -3,8 +3,13 @@ package webauth
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
+	"encoding/binary"
 	"encoding/hex"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"io"
@@ -17,6 +22,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	mcrypto "github.com/n0mahd/mixtape/internal/crypto"
 )
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
@@ -135,16 +142,87 @@ func sha256HexBytes(b []byte) string {
 	return hex.EncodeToString(s[:])
 }
 
+func testAppendSSHStr(dst, data []byte) []byte {
+	dst = binary.BigEndian.AppendUint32(dst, uint32(len(data))) // #nosec G115 -- small fixed test buffers
+	return append(dst, data...)
+}
+
+func testGenerateTestReleaseKey(t *testing.T, id string) (ed25519.PrivateKey, mcrypto.PublicReleaseKey) {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ed25519 key: %v", err)
+	}
+	var raw [mcrypto.Ed25519PublicKeyLen]byte
+	copy(raw[:], pub)
+	return priv, mcrypto.PublicReleaseKey{ID: id, PubKey: raw}
+}
+
+func testSignPublicRelease(t *testing.T, priv ed25519.PrivateKey, msg []byte) []byte {
+	t.Helper()
+	pub, ok := priv.Public().(ed25519.PublicKey)
+	if !ok {
+		t.Fatal("extract ed25519 pubkey")
+	}
+	digest := sha512.Sum512(msg)
+	var payload []byte
+	payload = append(payload, "SSHSIG"...)
+	payload = testAppendSSHStr(payload, []byte(mcrypto.PublicReleaseNamespace))
+	payload = testAppendSSHStr(payload, nil)
+	payload = testAppendSSHStr(payload, []byte("sha512"))
+	payload = testAppendSSHStr(payload, digest[:])
+
+	rawSig := ed25519.Sign(priv, payload)
+
+	var pubBlob []byte
+	pubBlob = testAppendSSHStr(pubBlob, []byte("ssh-ed25519"))
+	pubBlob = testAppendSSHStr(pubBlob, pub)
+
+	var sigBlob []byte
+	sigBlob = testAppendSSHStr(sigBlob, []byte("ssh-ed25519"))
+	sigBlob = testAppendSSHStr(sigBlob, rawSig)
+
+	var blob []byte
+	blob = append(blob, "SSHSIG"...)
+	blob = binary.BigEndian.AppendUint32(blob, 1)
+	blob = testAppendSSHStr(blob, pubBlob)
+	blob = testAppendSSHStr(blob, []byte(mcrypto.PublicReleaseNamespace))
+	blob = testAppendSSHStr(blob, nil)
+	blob = testAppendSSHStr(blob, []byte("sha512"))
+	blob = testAppendSSHStr(blob, sigBlob)
+
+	return pem.EncodeToMemory(&pem.Block{Type: "SSH SIGNATURE", Bytes: blob})
+}
+
+func testVerifierForKeys(keys []mcrypto.PublicReleaseKey) func([]byte, []byte, string) (string, error) {
+	return func(sumsBytes, sigBytes []byte, expectedTag string) (string, error) {
+		return mcrypto.VerifyPublicReleaseWithKeys(sumsBytes, sigBytes, expectedTag, keys, time.Now())
+	}
+}
+
 func TestHubUpdaterEndToEndVerifyProbeSwapConfirmAndRestartLatch(t *testing.T) {
 	hostTarget, ok := ThisTarget()
 	if !ok {
 		t.Skip("unsupported test host target")
 	}
 
+	priv, pubKey := testGenerateTestReleaseKey(t, "primary-test")
+
 	goodScript := []byte("#!/bin/sh\necho 'mxtp 9.9.9'\n")
 	goodSHA := sha256HexBytes(goodScript)
 	badProbeScript := []byte("#!/bin/sh\necho 'not-mixtape 9.9.9'\n")
 	badProbeSHA := sha256HexBytes(badProbeScript)
+
+	manifestForMode := func(m int32) string {
+		switch m {
+		case 0:
+			return fmt.Sprintf("# mixtape-release: v9.9.9\n%s  mxtp-%s\n", goodSHA, hostTarget)
+		case 1:
+			return fmt.Sprintf("# mixtape-release: v9.9.9\n%s  mxtp-%s\n", strings.Repeat("0", 64), hostTarget)
+		default:
+			return fmt.Sprintf("# mixtape-release: v9.9.9\n%s  mxtp-%s\n", badProbeSHA, hostTarget)
+		}
+	}
 
 	var mode atomic.Int32 // 0 = good, 1 = bad checksum, 2 = bad probe
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -152,17 +230,13 @@ func TestHubUpdaterEndToEndVerifyProbeSwapConfirmAndRestartLatch(t *testing.T) {
 		case "/releases/latest":
 			http.Redirect(w, r, "/releases/tag/v9.9.9", http.StatusFound)
 		case "/releases/download/v9.9.9/SHA256SUMS":
-			var line string
-			switch mode.Load() {
-			case 0:
-				line = fmt.Sprintf("%s  mxtp-%s\n", goodSHA, hostTarget)
-			case 1:
-				line = fmt.Sprintf("%s  mxtp-%s\n", strings.Repeat("0", 64), hostTarget)
-			case 2:
-				line = fmt.Sprintf("%s  mxtp-%s\n", badProbeSHA, hostTarget)
-			}
-			if _, wErr := io.WriteString(w, line); wErr != nil {
+			if _, wErr := io.WriteString(w, manifestForMode(mode.Load())); wErr != nil {
 				t.Errorf("write SHA256SUMS: %v", wErr)
+			}
+		case "/releases/download/v9.9.9/SHA256SUMS.sig":
+			sig := testSignPublicRelease(t, priv, []byte(manifestForMode(mode.Load())))
+			if _, wErr := w.Write(sig); wErr != nil {
+				t.Errorf("write SHA256SUMS.sig: %v", wErr)
 			}
 		case "/releases/download/v9.9.9/mxtp-" + hostTarget:
 			payload := goodScript
@@ -204,6 +278,7 @@ func TestHubUpdaterEndToEndVerifyProbeSwapConfirmAndRestartLatch(t *testing.T) {
 		Source:            src,
 		UIEvents:          ui,
 		RestartFlushDelay: 10 * time.Millisecond,
+		VerifyRelease:     testVerifierForKeys([]mcrypto.PublicReleaseKey{pubKey}),
 	})
 
 	// 1. CheckLatest discovers v9.9.9 and bumps UIEvents.
@@ -305,15 +380,22 @@ func TestHubUpdaterVersionedSymlinkAndReadOnlyManagedMode(t *testing.T) {
 		t.Skip("unsupported test host target")
 	}
 
+	priv, pubKey := testGenerateTestReleaseKey(t, "primary-test")
 	newBin := []byte("#!/bin/sh\necho 'mxtp 2.0.0'\n")
 	newSHA := sha256HexBytes(newBin)
+	sumsContent := fmt.Sprintf("# mixtape-release: v2.0.0\n%s *./mxtp-%s\n", newSHA, hostTarget)
+	sumsSig := testSignPublicRelease(t, priv, []byte(sumsContent))
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/releases/latest":
 			http.Redirect(w, r, "/releases/tag/v2.0.0", http.StatusFound)
 		case "/releases/download/v2.0.0/SHA256SUMS":
-			if _, wErr := fmt.Fprintf(w, "%s *./mxtp-%s\n", newSHA, hostTarget); wErr != nil {
+			if _, wErr := io.WriteString(w, sumsContent); wErr != nil {
 				t.Errorf("write SHA256SUMS: %v", wErr)
+			}
+		case "/releases/download/v2.0.0/SHA256SUMS.sig":
+			if _, wErr := w.Write(sumsSig); wErr != nil {
+				t.Errorf("write SHA256SUMS.sig: %v", wErr)
 			}
 		case "/releases/download/v2.0.0/mxtp-" + hostTarget:
 			if _, wErr := w.Write(newBin); wErr != nil {
@@ -356,6 +438,7 @@ func TestHubUpdaterVersionedSymlinkAndReadOnlyManagedMode(t *testing.T) {
 		StateDir:       state1,
 		CurrentExe:     curLink,
 		Source:         src,
+		VerifyRelease:  testVerifierForKeys([]mcrypto.PublicReleaseKey{pubKey}),
 	})
 	upSym.SetRestartHandler(func(string) {})
 	outSym, err := upSym.ApplyUpdate(context.Background())
@@ -382,6 +465,7 @@ func TestHubUpdaterVersionedSymlinkAndReadOnlyManagedMode(t *testing.T) {
 		StateDir:       state2,
 		CurrentExe:     "",
 		Source:         src,
+		VerifyRelease:  testVerifierForKeys([]mcrypto.PublicReleaseKey{pubKey}),
 	})
 	outRO, err := upRO.ApplyUpdate(context.Background())
 	if err != nil {
@@ -419,5 +503,177 @@ func TestProbeStagedBinaryRejectsUnsafePaths(t *testing.T) {
 	}
 	if _, err := ProbeStagedBinary(context.Background(), linkBin); !errors.Is(err, ErrUpdateProbe) || !errors.Is(err, ErrUnsafePath) {
 		t.Fatalf("symlink path err = %v, want ErrUpdateProbe + ErrUnsafePath", err)
+	}
+}
+
+func TestHubUpdaterPublicReleaseSignatureVerification(t *testing.T) {
+	hostTarget, ok := ThisTarget()
+	if !ok {
+		t.Skip("unsupported test host target")
+	}
+
+	primaryPriv, primaryKey := testGenerateTestReleaseKey(t, "primary-2026")
+	backupPriv, backupKey := testGenerateTestReleaseKey(t, "backup-2026")
+	untrustedPriv, _ := testGenerateTestReleaseKey(t, "attacker")
+	trustedKeys := []mcrypto.PublicReleaseKey{primaryKey, backupKey}
+
+	newBin := []byte("#!/bin/sh\necho 'mxtp 3.0.0'\n")
+	newSHA := sha256HexBytes(newBin)
+	validSums := fmt.Sprintf("# mixtape-release: v3.0.0\n%s  mxtp-%s\n", newSHA, hostTarget)
+	wrongTagSums := fmt.Sprintf("# mixtape-release: v0.1.0\n%s  mxtp-%s\n", newSHA, hostTarget)
+	malformedSums := fmt.Sprintf("# mixtape-release: v3.0.0\n%s  mxtp-%s\nnot-valid-line\n", newSHA, hostTarget)
+	duplicateSums := fmt.Sprintf("# mixtape-release: v3.0.0\n%s  mxtp-%s\n%s  mxtp-%s\n", newSHA, hostTarget, newSHA, hostTarget)
+
+	cases := []struct {
+		name           string
+		sums           string
+		sig            []byte
+		missingSig     bool
+		useDefaultKeys bool
+		wantErr        error
+		wantSubstr     string
+	}{
+		{
+			name: "valid_primary_key",
+			sums: validSums,
+			sig:  testSignPublicRelease(t, primaryPriv, []byte(validSums)),
+		},
+		{
+			name: "valid_backup_key",
+			sums: validSums,
+			sig:  testSignPublicRelease(t, backupPriv, []byte(validSums)),
+		},
+		{
+			name:       "missing_sig_fails_closed",
+			sums:       validSums,
+			missingSig: true,
+			wantErr:    ErrUpdateSignature,
+			wantSubstr: "SHA256SUMS.sig",
+		},
+		{
+			name:       "tampered_sums_fails_closed",
+			sums:       validSums + "# tampered\n",
+			sig:        testSignPublicRelease(t, primaryPriv, []byte(validSums)),
+			wantErr:    mcrypto.ErrReleaseSigInvalid,
+			wantSubstr: "invalid or SHA256SUMS was modified",
+		},
+		{
+			name:       "wrong_release_tag_fails_closed",
+			sums:       wrongTagSums,
+			sig:        testSignPublicRelease(t, primaryPriv, []byte(wrongTagSums)),
+			wantErr:    mcrypto.ErrReleaseSigTagMismatch,
+			wantSubstr: "does not match expected release v3.0.0",
+		},
+		{
+			name:       "untrusted_key_fails_closed",
+			sums:       validSums,
+			sig:        testSignPublicRelease(t, untrustedPriv, []byte(validSums)),
+			wantErr:    mcrypto.ErrReleaseSigUntrustedKey,
+			wantSubstr: "not signed by a trusted Mixtape release key",
+		},
+		{
+			name:           "default_embedded_keys_reject_untrusted",
+			sums:           validSums,
+			sig:            testSignPublicRelease(t, untrustedPriv, []byte(validSums)),
+			useDefaultKeys: true,
+			wantErr:        mcrypto.ErrReleaseSigUntrustedKey,
+			wantSubstr:     "not signed by a trusted Mixtape release key",
+		},
+		{
+			name:       "malformed_line_fails_closed",
+			sums:       malformedSums,
+			sig:        testSignPublicRelease(t, primaryPriv, []byte(malformedSums)),
+			wantErr:    ErrUpdateChecksum,
+			wantSubstr: "malformed line",
+		},
+		{
+			name:       "duplicate_line_fails_closed",
+			sums:       duplicateSums,
+			sig:        testSignPublicRelease(t, primaryPriv, []byte(duplicateSums)),
+			wantErr:    ErrUpdateChecksum,
+			wantSubstr: "duplicate SHA256SUMS entry",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			binDownloaded := atomic.Bool{}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/releases/latest":
+					http.Redirect(w, r, "/releases/tag/v3.0.0", http.StatusFound)
+				case "/releases/download/v3.0.0/SHA256SUMS":
+					if _, wErr := io.WriteString(w, tc.sums); wErr != nil {
+						t.Errorf("write SHA256SUMS: %v", wErr)
+					}
+				case "/releases/download/v3.0.0/SHA256SUMS.sig":
+					if tc.missingSig {
+						http.NotFound(w, r)
+						return
+					}
+					if _, wErr := w.Write(tc.sig); wErr != nil {
+						t.Errorf("write SHA256SUMS.sig: %v", wErr)
+					}
+				case "/releases/download/v3.0.0/mxtp-" + hostTarget:
+					binDownloaded.Store(true)
+					if _, wErr := w.Write(newBin); wErr != nil {
+						t.Errorf("write binary: %v", wErr)
+					}
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			src, err := ParseReleaseOverride(srv.URL, true)
+			if err != nil {
+				t.Fatalf("ParseReleaseOverride: %v", err)
+			}
+			stateDir := t.TempDir()
+			binDir := t.TempDir()
+			exePath := filepath.Join(binDir, "mxtp")
+			origExe := []byte("#!/bin/sh\necho 'mxtp 1.0.0'\n")
+			if wErr := os.WriteFile(exePath, origExe, 0o755); wErr != nil { // #nosec G306
+				t.Fatal(wErr)
+			}
+
+			cfg := HubUpdaterConfig{
+				CurrentVersion: "1.0.0",
+				HostTarget:     hostTarget,
+				StateDir:       stateDir,
+				CurrentExe:     exePath,
+				Source:         src,
+			}
+			if !tc.useDefaultKeys {
+				cfg.VerifyRelease = testVerifierForKeys(trustedKeys)
+			}
+			up := NewHubUpdater(cfg)
+
+			_, applyErr := up.ApplyUpdate(context.Background())
+			if tc.wantErr == nil {
+				if applyErr != nil {
+					t.Fatalf("ApplyUpdate unexpected error: %v", applyErr)
+				}
+				got, rErr := os.ReadFile(exePath) // #nosec G304
+				if rErr != nil || !bytes.Equal(got, newBin) {
+					t.Fatalf("expected updated binary, got %q (err=%v)", got, rErr)
+				}
+				return
+			}
+
+			if !errors.Is(applyErr, tc.wantErr) {
+				t.Fatalf("ApplyUpdate err = %v, want errors.Is(%v)", applyErr, tc.wantErr)
+			}
+			if tc.wantSubstr != "" && !strings.Contains(applyErr.Error(), tc.wantSubstr) {
+				t.Fatalf("ApplyUpdate err %q missing expected phrase %q", applyErr.Error(), tc.wantSubstr)
+			}
+			if binDownloaded.Load() {
+				t.Fatal("binary should NEVER be downloaded when signature or manifest validation fails")
+			}
+			got, rErr := os.ReadFile(exePath) // #nosec G304
+			if rErr != nil || !bytes.Equal(got, origExe) {
+				t.Fatalf("existing binary modified despite failed verification (err=%v)", rErr)
+			}
+		})
 	}
 }

@@ -60,7 +60,7 @@ Mixtape checks quietly in the background for newer versions of Mixtape Desktop a
    - **Settings → Updates** (`/settings#updates`) displays the current Mixtape Hub version, a quiet **Check now** button, **Update Hub** / **Stage updates** when available, connected-machine rollout (**Send update**), and an optional collapsed **Advanced** section for terminal installs.
    - **This machine → App updates** (`/_desktop/this-machine#app-updates`) and the system tray menu offer the same calm status and **Check now** / **Update** / **Restart to update** controls for Mixtape Desktop (plus a compact update strip in the unpaired/offline window).
 3. **Verification & atomic swap:**
-   - Both Mixtape Desktop and Mixtape Hub resolve updates strictly over HTTPS, verify exact `SHA256SUMS` digests before replacing any file, probe the host binary, and swap atomically (`Mixtape.app` on macOS, `~/.local/bin/mixtape-desktop` or `~/.local/bin/mxtp` / versioned symlink on Linux).
+   - Both Mixtape Desktop and Mixtape Hub resolve updates strictly over HTTPS, verify the offline owner-signed Ed25519 `SSHSIG` release signature (`SHA256SUMS.sig`) and `# mixtape-release: <tag>` header fail-closed before trusting `SHA256SUMS`, verify exact SHA-256 digests before replacing any file, probe the host binary, and swap atomically (`Mixtape.app` on macOS, `~/.local/bin/mixtape-desktop` or `~/.local/bin/mxtp` / versioned symlink on Linux).
    - On read-only or externally managed Hub installs (such as containers or system packages), **Stage updates** still prepares verified client binaries for connected machines without attempting to overwrite the Hub binary.
 
 ## Working offline

@@ -81,12 +81,35 @@ type PublicReleaseKey struct {
 }
 
 // PublicReleaseKeys holds Mixtape's embedded trusted offline public-release
-// signing keys (primary and cold-standby Ed25519 keys).
+// signing keys (primary and cold-backup Ed25519 keys).
 //
-// Intentionally empty until the owner enrolls the offline public-release keys
-// in T-196e. VerifyPublicRelease fails closed with ErrReleaseSigNoTrustedKeys
-// whenever this slice is empty so unsigned releases can never silently pass.
-var PublicReleaseKeys []PublicReleaseKey
+// VerifyPublicRelease fails closed whenever a manifest signature is missing,
+// malformed, expired, signed by an untrusted key, or bound to a different
+// release tag.
+var PublicReleaseKeys = []PublicReleaseKey{
+	{
+		ID:        "primary-2026",
+		SSHPubKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILMmndox+/fMAG8SmLoqKFPq7qyUBqy8fsBgd5UL+27a",
+		PubKey: [Ed25519PublicKeyLen]byte{
+			0xb3, 0x26, 0x9d, 0xda, 0x31, 0xfb, 0xf7, 0xcc,
+			0x00, 0x6f, 0x12, 0x98, 0xba, 0x2a, 0x28, 0x53,
+			0xea, 0xee, 0xac, 0x94, 0x06, 0xac, 0xbc, 0x7e,
+			0xc0, 0x60, 0x77, 0x95, 0x0b, 0xfb, 0x6e, 0xda,
+		},
+		NotAfterUnix: 0,
+	},
+	{
+		ID:        "backup-2026",
+		SSHPubKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMS6j/oKdOh6Fx5WmuTodg3tIfJKChyrQy4/xpDhKA+3",
+		PubKey: [Ed25519PublicKeyLen]byte{
+			0xc4, 0xba, 0x8f, 0xfa, 0x0a, 0x74, 0xe8, 0x7a,
+			0x17, 0x1e, 0x56, 0x9a, 0xe4, 0xe8, 0x76, 0x0d,
+			0xed, 0x21, 0xf2, 0x4a, 0x0a, 0x1c, 0xab, 0x43,
+			0x2e, 0x3f, 0xc6, 0x90, 0xe1, 0x28, 0x0f, 0xb7,
+		},
+		NotAfterUnix: 0,
+	},
+}
 
 type parsedSSHSig struct {
 	pubKey    [Ed25519PublicKeyLen]byte

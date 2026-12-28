@@ -5565,3 +5565,41 @@ machine fault at all: a global skill whose only project has its own skill of tha
 - **Consequences.** Owners can review and cryptographically sign updates end-to-end inside
   Mixtape Desktop without touching a browser or terminal, while keeping the review-before-sign
   invariant and browser fallback intact.
+
+## 00XX · 2026-12-28 · Offline Ed25519 release signing (OpenSSH SSHSIG)
+
+- **Context.** Prebuilt Mixtape binaries (`mxtp`, Mixtape Desktop, and `mixtape-deploy.tar.gz`)
+  previously verified `SHA256SUMS` over HTTPS from GitHub Releases without an independent
+  owner signature, leaving initial installs and in-app self-updates trusting GitHub Releases
+  and CI storage. We need offline owner signing that works natively across both Go binaries
+  (zero new dependencies) and stock macOS/Linux shell installers (zero third-party tools like
+  `minisign` or `cosign`, and without relying on `openssl pkeyutl` which breaks on macOS LibreSSL).
+- **Decision.**
+  - **Primary + cold-backup Ed25519 keys embedded in code & installers:** Embed two offline
+    Ed25519 release-signing public keys (`primary-2026` and `backup-2026`) in
+    `internal/crypto/public_release.go` (`PublicReleaseKeys`), `deploy/get.sh`,
+    `deploy/install.sh`, `site/public/install.sh`, and `scripts/sign-release.sh`. A unit test
+    (`TestPublicReleaseKeysMatchShellInstallers`) enforces 1-to-1 exact set equality across
+    Go and all shell scripts and forbids any trust-override / skip-verification environment
+    variables in production shell installers.
+  - **OpenSSH `PROTOCOL.sshsig` v1 dual verification with namespace & release-tag binding:**
+    Every signed release signs `SHA256SUMS` into `SHA256SUMS.sig` in namespace
+    `mixtape-release`, with Line 1 of `SHA256SUMS` pinned strictly to
+    `# mixtape-release: <tag>` to prevent cross-release downgrade or replay attacks.
+    - Go updaters (`internal/webauth/hub_update.go`, `desktop/internal/updater/updater.go`,
+      `desktop/internal/app/install.go`) verify `SHA256SUMS` + `SHA256SUMS.sig` fail-closed
+      via pure-Go strict Ed25519 `crypto.VerifyPublicRelease` before trusting any checksum or
+      downloading any binary/archive, with strict `SHA256SUMS` parsing (rejecting malformed or
+      duplicate entries).
+    - Shell installers (`deploy/get.sh`, `deploy/install.sh`, `site/public/install.sh`) verify
+      fail-closed via stock OpenSSH `ssh-keygen -Y verify` against the two embedded principals
+      (`mixtape-release-primary-2026`, `mixtape-release-backup-2026`) and Line 1 tag check
+      before trusting any checksum or executing any extracted script.
+  - **Offline signing workflow (`scripts/sign-release.sh`):** GitHub Actions never holds a
+    release-signing private key. Maintainers sign releases offline in one command via 1Password
+    SSH agent (`ssh-keygen -Y sign -U`, so private keys never touch disk) or a local offline
+    key file, with immediate self-verification against the embedded public keys.
+- **Consequences.** Compromising GitHub Releases or CI artifacts alone can no longer serve
+  forged `mxtp` or Mixtape Desktop binaries to existing updaters or fresh shell installers;
+  rotating from `primary-2026` to `backup-2026` works seamlessly without breaking existing
+  installations.

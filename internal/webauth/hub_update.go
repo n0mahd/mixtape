@@ -65,10 +65,55 @@ const (
 var (
 	ErrUpdateBusy          = errors.New("webauth: an update is already in progress")
 	ErrUpdateUntrustedHost = errors.New("webauth: refusing release URL on untrusted host or scheme")
+	ErrUpdateSignature     = errors.New("webauth: release signature verification failed")
 	ErrUpdateChecksum      = errors.New("webauth: SHA-256 verification failed")
 	ErrUpdateProbe         = errors.New("webauth: staged binary probe failed")
 	ErrUpdateNeedsConfirm  = errors.New("webauth: applying a hub update requires a fresh passkey tap grant")
 )
+
+type updateSigError struct {
+	msg   string
+	cause error
+}
+
+func (e *updateSigError) Error() string { return e.msg }
+
+func (e *updateSigError) Unwrap() []error {
+	if e.cause == nil {
+		return []error{ErrUpdateSignature}
+	}
+	return []error{ErrUpdateSignature, e.cause}
+}
+
+func formatPublicReleaseSigError(tag string, err error) error {
+	switch {
+	case errors.Is(err, mcrypto.ErrReleaseSigUntrustedKey):
+		return &updateSigError{
+			msg:   "Release signature verification failed: SHA256SUMS.sig was not signed by a trusted Mixtape release key. Nothing was changed.",
+			cause: err,
+		}
+	case errors.Is(err, mcrypto.ErrReleaseSigTagMismatch):
+		return &updateSigError{
+			msg:   fmt.Sprintf("Release signature verification failed: signed SHA256SUMS does not match expected release %s. Nothing was changed.", tag),
+			cause: err,
+		}
+	case errors.Is(err, mcrypto.ErrReleaseSigExpiredKey):
+		return &updateSigError{
+			msg:   "Release signature verification failed: the signing key used for SHA256SUMS.sig has expired. Nothing was changed.",
+			cause: err,
+		}
+	case errors.Is(err, mcrypto.ErrReleaseSigNoTrustedKeys):
+		return &updateSigError{
+			msg:   "Release signature verification failed: no trusted Mixtape release keys are configured. Nothing was changed.",
+			cause: err,
+		}
+	default:
+		return &updateSigError{
+			msg:   "Release signature verification failed: SHA256SUMS.sig is invalid or SHA256SUMS was modified. Nothing was changed.",
+			cause: err,
+		}
+	}
+}
 
 // HubUpdateState is the lifecycle state of the Mixtape Hub self-updater.
 type HubUpdateState string
@@ -538,7 +583,7 @@ func canStageInStateDir(stateDir string) bool {
 }
 
 // ParseSHA256Sums parses a SHA256SUMS manifest into filename -> lowercase
-// 64-hex SHA-256 digest, matching crates/mixtape-web/src/hub_update.rs.
+// 64-hex SHA-256 digest.
 func ParseSHA256Sums(text string) map[string]string {
 	out := make(map[string]string)
 	for raw := range strings.SplitSeq(text, "\n") {
@@ -560,6 +605,36 @@ func ParseSHA256Sums(text string) map[string]string {
 		}
 	}
 	return out
+}
+
+// ParseSHA256SumsStrict parses a SHA256SUMS manifest into filename -> lowercase
+// 64-hex SHA-256 digest, cleanly skipping blank and `#` comment lines (such as
+// `# mixtape-release: <tag>`) while rejecting any malformed or duplicate entry.
+func ParseSHA256SumsStrict(text string) (map[string]string, error) {
+	out := make(map[string]string)
+	for raw := range strings.SplitSeq(text, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) != 2 {
+			return nil, fmt.Errorf("%w: malformed line in SHA256SUMS", ErrUpdateChecksum)
+		}
+		digest, nameTok := fields[0], fields[1]
+		if !IsHex64(digest) {
+			return nil, fmt.Errorf("%w: invalid SHA-256 digest in SHA256SUMS", ErrUpdateChecksum)
+		}
+		name := strings.TrimPrefix(strings.TrimPrefix(nameTok, "*"), "./")
+		if name == "" {
+			return nil, fmt.Errorf("%w: empty filename in SHA256SUMS", ErrUpdateChecksum)
+		}
+		if _, dup := out[name]; dup {
+			return nil, fmt.Errorf("%w: duplicate SHA256SUMS entry for %s", ErrUpdateChecksum, name)
+		}
+		out[name] = strings.ToLower(digest)
+	}
+	return out, nil
 }
 
 // ProbeStagedBinary runs `<staged> --version` with UpdateProbeTimeout (retrying
@@ -623,6 +698,10 @@ type HubUpdaterConfig struct {
 	Transport http.RoundTripper
 	// RestartFlushDelay optionally overrides UpdateRestartFlushDelay.
 	RestartFlushDelay time.Duration
+	// VerifyRelease optionally overrides public release signature verification
+	// for deterministic unit tests. Production callers MUST leave this nil so
+	// crypto.VerifyPublicRelease verifies against Mixtape's embedded keys.
+	VerifyRelease func(sumsBytes, sigBytes []byte, expectedTag string) (string, error)
 }
 
 // HubUpdater is the fail-closed self-updater for Mixtape Hub and its
@@ -638,6 +717,7 @@ type HubUpdater struct {
 	maxBinaryBytes    int64
 	transport         http.RoundTripper
 	restartFlushDelay time.Duration
+	verifyRelease     func(sumsBytes, sigBytes []byte, expectedTag string) (string, error)
 
 	mu        sync.Mutex
 	status    HubUpdateStatus
@@ -657,6 +737,10 @@ func NewHubUpdater(cfg HubUpdaterConfig) *HubUpdater {
 	if flushDelay == 0 {
 		flushDelay = UpdateRestartFlushDelay
 	}
+	verifyFn := cfg.VerifyRelease
+	if verifyFn == nil {
+		verifyFn = mcrypto.VerifyPublicRelease
+	}
 	u := &HubUpdater{
 		currentVersion:    curVer,
 		hostTarget:        cfg.HostTarget,
@@ -668,6 +752,7 @@ func NewHubUpdater(cfg HubUpdaterConfig) *HubUpdater {
 		maxBinaryBytes:    maxBin,
 		transport:         cfg.Transport,
 		restartFlushDelay: flushDelay,
+		verifyRelease:     verifyFn,
 	}
 	swap := u.swapMode()
 	var reasonPtr *string
@@ -1168,6 +1253,11 @@ func (u *HubUpdater) fetchVerifiedTargets(
 	swapMode HubSwapMode,
 	stagingDir string,
 ) ([]verifiedTarget, error) {
+	if strings.TrimSpace(resolved.Tag) == "" {
+		return nil, &updateSigError{
+			msg: "Release signature verification failed: release tag is missing. Nothing was changed.",
+		}
+	}
 	dlRoot := strings.TrimRight(resolved.DownloadBase.String(), "/")
 	sumsURL, err := url.Parse(dlRoot + "/SHA256SUMS")
 	if err != nil {
@@ -1177,14 +1267,51 @@ func (u *HubUpdater) fetchVerifiedTargets(
 	if err != nil {
 		return nil, err
 	}
-	sumsText, err := readTextResponseCapped(sumsResp, MaxSHA256SumsBytes)
+	sumsBytes, err := readBytesResponseCapped(sumsResp, MaxSHA256SumsBytes, "SHA256SUMS")
 	if closeErr := sumsResp.Body.Close(); closeErr != nil {
 		_ = closeErr
 	}
 	if err != nil {
 		return nil, err
 	}
-	sums := ParseSHA256Sums(sumsText)
+
+	sigURL, err := url.Parse(dlRoot + "/SHA256SUMS.sig")
+	if err != nil {
+		return nil, err
+	}
+	sigResp, err := u.fetchAllowlisted(ctx, sigURL, UpdateMetaTimeout)
+	if err != nil {
+		if errors.Is(err, ErrUpdateUntrustedHost) {
+			return nil, err
+		}
+		return nil, &updateSigError{
+			msg:   fmt.Sprintf("Release signature verification failed: couldn't download SHA256SUMS.sig for %s (%v). Nothing was changed.", resolved.Tag, err),
+			cause: err,
+		}
+	}
+	sigBytes, err := readBytesResponseCapped(sigResp, mcrypto.MaxPublicReleaseSigBytes, "SHA256SUMS.sig")
+	if closeErr := sigResp.Body.Close(); closeErr != nil {
+		_ = closeErr
+	}
+	if err != nil {
+		return nil, &updateSigError{
+			msg:   fmt.Sprintf("Release signature verification failed: couldn't read SHA256SUMS.sig for %s (%v). Nothing was changed.", resolved.Tag, err),
+			cause: err,
+		}
+	}
+
+	verifyFn := u.verifyRelease
+	if verifyFn == nil {
+		verifyFn = mcrypto.VerifyPublicRelease
+	}
+	if _, vErr := verifyFn(sumsBytes, sigBytes, resolved.Tag); vErr != nil {
+		return nil, formatPublicReleaseSigError(resolved.Tag, vErr)
+	}
+
+	sums, err := ParseSHA256SumsStrict(string(sumsBytes))
+	if err != nil {
+		return nil, err
+	}
 
 	type pendingTarget struct {
 		target   string
@@ -1241,29 +1368,29 @@ func (u *HubUpdater) fetchVerifiedTargets(
 	return verified, nil
 }
 
-func readTextResponseCapped(resp *http.Response, maxBytes int64) (string, error) {
+func readBytesResponseCapped(resp *http.Response, maxBytes int64, label string) ([]byte, error) {
 	defer func() {
 		if closeErr := resp.Body.Close(); closeErr != nil {
 			_ = closeErr
 		}
 	}()
 	if resp.ContentLength > maxBytes {
-		return "", fmt.Errorf("%w: SHA256SUMS exceeded %d bytes", ErrTooLarge, maxBytes)
+		return nil, fmt.Errorf("%w: %s exceeded %d bytes", ErrTooLarge, label, maxBytes)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
 	if err != nil {
-		return "", fmt.Errorf("read SHA256SUMS: %w", err)
+		return nil, fmt.Errorf("read %s: %w", label, err)
 	}
 	if int64(len(data)) > maxBytes {
-		return "", fmt.Errorf("%w: SHA256SUMS exceeded %d bytes", ErrTooLarge, maxBytes)
+		return nil, fmt.Errorf("%w: %s exceeded %d bytes", ErrTooLarge, label, maxBytes)
 	}
 	if resp.ContentLength >= 0 && int64(len(data)) != resp.ContentLength {
-		return "", errors.New("webauth: SHA256SUMS download was truncated")
+		return nil, fmt.Errorf("webauth: %s download was truncated", label)
 	}
 	if !utf8.Valid(data) {
-		return "", errors.New("webauth: SHA256SUMS was not valid UTF-8")
+		return nil, fmt.Errorf("webauth: %s was not valid UTF-8", label)
 	}
-	return string(data), nil
+	return data, nil
 }
 
 func downloadBinaryVerified(resp *http.Response, dest, expectedSHA256 string, maxBytes int64, assetName string) error {
