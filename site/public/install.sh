@@ -139,6 +139,66 @@ atomic_install_file() {
   staged=""
 }
 
+is_legacy_mixtape_desktop() {
+  awk '
+    BEGIN { has_name = 0; has_exec = 0; total = 0; too_big = 0 }
+    {
+      total += length($0) + 1
+      if (total > 16384) { too_big = 1; exit }
+      sub(/\r$/, "")
+      if ($0 == "Name=Mixtape") has_name = 1
+      if (substr($0, 1, 5) == "Exec=" && index($0, "mixtape-desktop") > 0) has_exec = 1
+    }
+    END { exit !(!too_big && has_name && has_exec) }
+  ' < "$1" 2>/dev/null
+}
+
+is_hub_mixtape_webapp_desktop() {
+  awk '
+    BEGIN { has_name = 0; has_comment = 0; has_icon = 0; has_exec = 0; total = 0; too_big = 0 }
+    {
+      total += length($0) + 1
+      if (total > 16384) { too_big = 1; exit }
+      sub(/\r$/, "")
+      if ($0 == "Name=Mixtape") has_name = 1
+      if ($0 == "Comment=Mixtape") has_comment = 1
+      if (substr($0, 1, 5) == "Icon=" && length($0) >= 23 && substr($0, length($0) - 17) == "/icons/Mixtape.png") has_icon = 1
+      if (substr($0, 1, 5) == "Exec=" && (substr($0, 6, 22) == "omarchy-launch-webapp " || substr($0, 6, 9) == "xdg-open ")) has_exec = 1
+    }
+    END { exit !(!too_big && has_name && has_comment && has_icon && has_exec) }
+  ' < "$1" 2>/dev/null
+}
+
+cleanup_legacy_linux_desktop_entries() {
+  xdg_data="$1"
+  canon_icon_installed="$2"
+  [ -n "$xdg_data" ] && [ ! -L "$xdg_data" ] && [ -d "$xdg_data" ] || return 0
+
+  apps_dir="$xdg_data/applications"
+  if [ ! -L "$apps_dir" ] && [ -d "$apps_dir" ]; then
+    legacy_desktop="$apps_dir/mixtape-desktop.desktop"
+    if [ ! -L "$legacy_desktop" ] && [ -f "$legacy_desktop" ] && is_legacy_mixtape_desktop "$legacy_desktop"; then
+      rm -f "$legacy_desktop" || true
+    fi
+    hub_desktop="$apps_dir/Mixtape.desktop"
+    if [ ! -L "$hub_desktop" ] && [ -f "$hub_desktop" ] && is_hub_mixtape_webapp_desktop "$hub_desktop"; then
+      rm -f "$hub_desktop" || true
+    fi
+  fi
+
+  if [ "$canon_icon_installed" -eq 1 ]; then
+    icons_dir="$xdg_data/icons/hicolor/512x512/apps"
+    if [ ! -L "$xdg_data/icons" ] && [ ! -L "$xdg_data/icons/hicolor" ] &&
+      [ ! -L "$xdg_data/icons/hicolor/512x512" ] && [ ! -L "$icons_dir" ] && [ -d "$icons_dir" ]; then
+      canon_icon="$icons_dir/mixtape.png"
+      legacy_icon="$icons_dir/mixtape-desktop.png"
+      if [ ! -L "$canon_icon" ] && [ -f "$canon_icon" ] && [ ! -L "$legacy_icon" ] && [ -f "$legacy_icon" ]; then
+        rm -f "$legacy_icon" || true
+      fi
+    fi
+  fi
+}
+
 validate_tar_entries() {
   archive="$1"
   mode="$2"
@@ -458,12 +518,18 @@ main() {
           }
         ' "$extract_dir/mixtape.desktop" > "$tmp/mixtape.desktop"
         atomic_install_file "$tmp/mixtape.desktop" "$data_home/applications" "mixtape.desktop" 644
-        if command -v update-desktop-database >/dev/null 2>&1; then
-          update-desktop-database "$data_home/applications" >/dev/null 2>&1 || true
-        fi
       fi
+      icon_installed=0
       if [ -f "$extract_dir/icon-512.png" ]; then
         atomic_install_file "$extract_dir/icon-512.png" "$data_home/icons/hicolor/512x512/apps" "mixtape.png" 644
+        icon_installed=1
+      fi
+      cleanup_legacy_linux_desktop_entries "$data_home" "$icon_installed"
+      if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "$data_home/applications" >/dev/null 2>&1 || true
+      fi
+      if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -f -t "$data_home/icons/hicolor" >/dev/null 2>&1 || true
       fi
     fi
     desktop_installed=1

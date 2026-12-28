@@ -1394,3 +1394,291 @@ func TestDesktopUpdaterPublicReleaseSignatureVerification(t *testing.T) {
 		})
 	}
 }
+
+func isCaseInsensitiveDir(t *testing.T, dir string) bool {
+	t.Helper()
+	lower := filepath.Join(dir, "casecheck")
+	if err := os.WriteFile(lower, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := os.Remove(lower); err != nil {
+			t.Logf("cleanup %s: %v", lower, err)
+		}
+	}()
+	lowerInfo, err := os.Lstat(lower)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upperInfo, err := os.Lstat(filepath.Join(dir, "CASECHECK"))
+	if err != nil {
+		return false
+	}
+	return os.SameFile(lowerInfo, upperInfo)
+}
+
+func TestCleanupLegacyLinuxDesktopEntries(t *testing.T) {
+	const (
+		canonicalDesktop = "[Desktop Entry]\nType=Application\nName=Mixtape\nExec=\"/home/user/.local/bin/mixtape-desktop\" %u\nIcon=mixtape\n"
+		legacyDesktop    = "[Desktop Entry]\nType=Application\nName=Mixtape\nExec=\"/home/user/.local/bin/mixtape-desktop\" %u\nIcon=mixtape-desktop\n"
+		hubWebappOmarchy = "[Desktop Entry]\nVersion=1.0\nName=Mixtape\nComment=Mixtape\nExec=omarchy-launch-webapp \"https://hub.example.ts.net:7443/\"\nTerminal=false\nType=Application\nIcon=/home/user/.local/share/applications/icons/Mixtape.png\nStartupNotify=true\n"
+		hubWebappXdgOpen = "[Desktop Entry]\nVersion=1.0\nName=Mixtape\nComment=Mixtape\nExec=xdg-open \"https://hub.example.ts.net:7443/\"\nTerminal=false\nType=Application\nIcon=/home/user/.local/share/applications/icons/Mixtape.png\nStartupNotify=true\n"
+	)
+
+	t.Run("removes legacy and hub-generated duplicates while keeping canonical files", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			hubBody string
+		}{
+			{name: "omarchy-launch-webapp", hubBody: hubWebappOmarchy},
+			{name: "xdg-open", hubBody: hubWebappXdgOpen},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				xdgData := t.TempDir()
+				caseInsensitive := isCaseInsensitiveDir(t, xdgData)
+				appsDir := filepath.Join(xdgData, "applications")
+				iconsDir := filepath.Join(xdgData, "icons", "hicolor", "512x512", "apps")
+				if err := os.MkdirAll(appsDir, 0o755); err != nil { // #nosec G301
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(iconsDir, 0o755); err != nil { // #nosec G301
+					t.Fatal(err)
+				}
+
+				canonDesktopPath := filepath.Join(appsDir, "mixtape.desktop")
+				legacyDesktopPath := filepath.Join(appsDir, "mixtape-desktop.desktop")
+				hubDesktopPath := filepath.Join(appsDir, "Mixtape.desktop")
+				canonIconPath := filepath.Join(iconsDir, "mixtape.png")
+				legacyIconPath := filepath.Join(iconsDir, "mixtape-desktop.png")
+
+				if !caseInsensitive {
+					for path, body := range map[string]string{
+						canonDesktopPath:  canonicalDesktop,
+						legacyDesktopPath: legacyDesktop,
+						hubDesktopPath:    tc.hubBody,
+						canonIconPath:     "PNG-CANONICAL",
+						legacyIconPath:    "PNG-LEGACY",
+					} {
+						if err := os.WriteFile(path, []byte(body), 0o644); err != nil { // #nosec G306
+							t.Fatal(err)
+						}
+					}
+
+					cleanupLegacyLinuxDesktopEntries(xdgData)
+
+					if _, err := os.Lstat(canonDesktopPath); err != nil {
+						t.Fatalf("canonical mixtape.desktop should be preserved: %v", err)
+					}
+					if _, err := os.Lstat(canonIconPath); err != nil {
+						t.Fatalf("canonical mixtape.png should be preserved: %v", err)
+					}
+					for _, removed := range []string{legacyDesktopPath, hubDesktopPath, legacyIconPath} {
+						if _, err := os.Lstat(removed); !errors.Is(err, os.ErrNotExist) {
+							t.Fatalf("expected %s to be removed, lstat err=%v", removed, err)
+						}
+					}
+					return
+				}
+
+				// Case-insensitive filesystem (e.g. macOS APFS):
+				// 1. Legacy mixtape-desktop.desktop and mixtape-desktop.png are removed alongside canonical files.
+				for path, body := range map[string]string{
+					canonDesktopPath:  canonicalDesktop,
+					legacyDesktopPath: legacyDesktop,
+					canonIconPath:     "PNG-CANONICAL",
+					legacyIconPath:    "PNG-LEGACY",
+				} {
+					if err := os.WriteFile(path, []byte(body), 0o644); err != nil { // #nosec G306
+						t.Fatal(err)
+					}
+				}
+				cleanupLegacyLinuxDesktopEntries(xdgData)
+				if _, err := os.Lstat(canonDesktopPath); err != nil {
+					t.Fatalf("canonical mixtape.desktop should be preserved: %v", err)
+				}
+				if _, err := os.Lstat(canonIconPath); err != nil {
+					t.Fatalf("canonical mixtape.png should be preserved: %v", err)
+				}
+				for _, removed := range []string{legacyDesktopPath, legacyIconPath} {
+					if _, err := os.Lstat(removed); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("expected %s to be removed, lstat err=%v", removed, err)
+					}
+				}
+
+				// 2. Separate sub-dir without mixtape.desktop: Hub-generated Mixtape.desktop is removed.
+				hubOnlyXdg := t.TempDir()
+				hubOnlyApps := filepath.Join(hubOnlyXdg, "applications")
+				if err := os.MkdirAll(hubOnlyApps, 0o755); err != nil { // #nosec G301
+					t.Fatal(err)
+				}
+				hubOnlyDesktop := filepath.Join(hubOnlyApps, "Mixtape.desktop")
+				if err := os.WriteFile(hubOnlyDesktop, []byte(tc.hubBody), 0o644); err != nil { // #nosec G306
+					t.Fatal(err)
+				}
+				cleanupLegacyLinuxDesktopEntries(hubOnlyXdg)
+				if _, err := os.Lstat(hubOnlyDesktop); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("expected Hub-generated %s to be removed, lstat err=%v", hubOnlyDesktop, err)
+				}
+
+				// 3. When mixtape.desktop exists on a case-insensitive FS, os.SameFile preserves it even if content matches Hub entry.
+				sameFileXdg := t.TempDir()
+				sameFileApps := filepath.Join(sameFileXdg, "applications")
+				if err := os.MkdirAll(sameFileApps, 0o755); err != nil { // #nosec G301
+					t.Fatal(err)
+				}
+				sameFileCanon := filepath.Join(sameFileApps, "mixtape.desktop")
+				if err := os.WriteFile(sameFileCanon, []byte(tc.hubBody), 0o644); err != nil { // #nosec G306
+					t.Fatal(err)
+				}
+				cleanupLegacyLinuxDesktopEntries(sameFileXdg)
+				if _, err := os.Lstat(sameFileCanon); err != nil {
+					t.Fatalf("canonical mixtape.desktop must be preserved via os.SameFile on case-insensitive FS: %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("preserves canonical files when legacy candidate resolves to the same inode", func(t *testing.T) {
+		xdgData := t.TempDir()
+		appsDir := filepath.Join(xdgData, "applications")
+		iconsDir := filepath.Join(xdgData, "icons", "hicolor", "512x512", "apps")
+		if err := os.MkdirAll(appsDir, 0o755); err != nil { // #nosec G301
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(iconsDir, 0o755); err != nil { // #nosec G301
+			t.Fatal(err)
+		}
+
+		canonDesktopPath := filepath.Join(appsDir, "mixtape.desktop")
+		if err := os.WriteFile(canonDesktopPath, []byte(hubWebappOmarchy), 0o644); err != nil { // #nosec G306
+			t.Fatal(err)
+		}
+		if !isCaseInsensitiveDir(t, xdgData) {
+			if err := os.Link(canonDesktopPath, filepath.Join(appsDir, "Mixtape.desktop")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		canonIconPath := filepath.Join(iconsDir, "mixtape.png")
+		if err := os.WriteFile(canonIconPath, []byte("PNG-CANONICAL"), 0o644); err != nil { // #nosec G306
+			t.Fatal(err)
+		}
+		if err := os.Link(canonIconPath, filepath.Join(iconsDir, "mixtape-desktop.png")); err != nil {
+			t.Fatal(err)
+		}
+
+		cleanupLegacyLinuxDesktopEntries(xdgData)
+
+		if _, err := os.Lstat(canonDesktopPath); err != nil {
+			t.Fatalf("canonical mixtape.desktop should be preserved when same inode: %v", err)
+		}
+		if _, err := os.Lstat(filepath.Join(iconsDir, "mixtape-desktop.png")); err != nil {
+			t.Fatalf("hardlinked mixtape-desktop.png should not be unlinked when same inode as mixtape.png: %v", err)
+		}
+	})
+
+	t.Run("keeps legacy icon when canonical mixtape.png is absent", func(t *testing.T) {
+		xdgData := t.TempDir()
+		iconsDir := filepath.Join(xdgData, "icons", "hicolor", "512x512", "apps")
+		if err := os.MkdirAll(iconsDir, 0o755); err != nil { // #nosec G301
+			t.Fatal(err)
+		}
+		legacyIconPath := filepath.Join(iconsDir, "mixtape-desktop.png")
+		if err := os.WriteFile(legacyIconPath, []byte("PNG-LEGACY"), 0o644); err != nil { // #nosec G306
+			t.Fatal(err)
+		}
+
+		cleanupLegacyLinuxDesktopEntries(xdgData)
+
+		if _, err := os.Lstat(legacyIconPath); err != nil {
+			t.Fatalf("legacy mixtape-desktop.png must not be removed without canonical mixtape.png: %v", err)
+		}
+	})
+
+	t.Run("refuses to remove symlinks even when pointing to matching files", func(t *testing.T) {
+		xdgData := t.TempDir()
+		appsDir := filepath.Join(xdgData, "applications")
+		iconsDir := filepath.Join(xdgData, "icons", "hicolor", "512x512", "apps")
+		targetsDir := filepath.Join(xdgData, "targets")
+		for _, d := range []string{appsDir, iconsDir, targetsDir} {
+			if err := os.MkdirAll(d, 0o755); err != nil { // #nosec G301
+				t.Fatal(err)
+			}
+		}
+
+		legacyTarget := filepath.Join(targetsDir, "legacy.desktop")
+		hubTarget := filepath.Join(targetsDir, "hub.desktop")
+		iconTarget := filepath.Join(targetsDir, "legacy.png")
+		if err := os.WriteFile(legacyTarget, []byte(legacyDesktop), 0o644); err != nil { // #nosec G306
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(hubTarget, []byte(hubWebappOmarchy), 0o644); err != nil { // #nosec G306
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(iconTarget, []byte("PNG-TARGET"), 0o644); err != nil { // #nosec G306
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(iconsDir, "mixtape.png"), []byte("PNG-CANONICAL"), 0o644); err != nil { // #nosec G306
+			t.Fatal(err)
+		}
+
+		legacyLink := filepath.Join(appsDir, "mixtape-desktop.desktop")
+		hubLink := filepath.Join(appsDir, "Mixtape.desktop")
+		iconLink := filepath.Join(iconsDir, "mixtape-desktop.png")
+		if err := os.Symlink(legacyTarget, legacyLink); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(hubTarget, hubLink); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(iconTarget, iconLink); err != nil {
+			t.Fatal(err)
+		}
+
+		cleanupLegacyLinuxDesktopEntries(xdgData)
+
+		for _, link := range []string{legacyLink, hubLink, iconLink} {
+			info, err := os.Lstat(link)
+			if err != nil {
+				t.Fatalf("symlink %s should not have been removed: %v", link, err)
+			}
+			if info.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("%s is no longer a symlink", link)
+			}
+		}
+	})
+
+	t.Run("refuses to remove custom user-authored or oversized desktop entries", func(t *testing.T) {
+		xdgData := t.TempDir()
+		appsDir := filepath.Join(xdgData, "applications")
+		if err := os.MkdirAll(appsDir, 0o755); err != nil { // #nosec G301
+			t.Fatal(err)
+		}
+
+		customLegacy := filepath.Join(appsDir, "mixtape-desktop.desktop")
+		customHub := filepath.Join(appsDir, "Mixtape.desktop")
+		if err := os.WriteFile(customLegacy, []byte("[Desktop Entry]\nName=Mixtape\nExec=/usr/local/bin/my-custom-music-app\n"), 0o644); err != nil { // #nosec G306
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(customHub, []byte("[Desktop Entry]\nName=Mixtape\nComment=My Custom Playlist App\nExec=/usr/bin/my-player\nIcon=my-player\n"), 0o644); err != nil { // #nosec G306
+			t.Fatal(err)
+		}
+
+		cleanupLegacyLinuxDesktopEntries(xdgData)
+
+		for _, keep := range []string{customLegacy, customHub} {
+			if _, err := os.Lstat(keep); err != nil {
+				t.Fatalf("custom user file %s must not be removed: %v", keep, err)
+			}
+		}
+
+		// Oversized (> 16 KiB) file must also be skipped without removal.
+		oversized := legacyDesktop + strings.Repeat("# padding\n", 2000)
+		if err := os.WriteFile(customLegacy, []byte(oversized), 0o644); err != nil { // #nosec G306
+			t.Fatal(err)
+		}
+		cleanupLegacyLinuxDesktopEntries(xdgData)
+		if _, err := os.Lstat(customLegacy); err != nil {
+			t.Fatalf("oversized file %s must not be removed: %v", customLegacy, err)
+		}
+	})
+}
