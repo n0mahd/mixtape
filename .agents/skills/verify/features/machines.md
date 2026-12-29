@@ -13,8 +13,14 @@ workstation CLI (decisions 0019, 0031).
 - `POST /machines/{id}/remove`
 - `POST /machines/{id}/gateway/revoke`
 - `GET /install`
+- `GET /install.sh`
 - `GET /install/{name}`
+- `GET /api/builds`
+- `GET /api/builds/{name}`
 - `POST /api/pair`
+- `GET /api/release`
+- `POST /api/report`
+- `GET /api/events`
 - `POST /settings/tokens`
 - `POST /settings/tokens/{id}/remove`
 - `GET /api/admin/machines`
@@ -29,12 +35,12 @@ workstation CLI (decisions 0019, 0031).
   3. A closed `<details class="row pair-terminal">` (**Terminal or headless server**, inside `section.pair-card`) holding `curl -fsSL <hub>/install | sh -s -- <code>` when `<state>/dist/` has builds, or `mxtp pair <hub> <code>` + a `dist/` notice when empty.
   4. When builds exist, a separate sibling `<details class="row other-ways">` (**Other ways**, outside `section.pair-card`) holding `ssh you@machine '<command>'` and `mxtp machines add you@machine` (each with Copy; no hub-side SSH form).
   A code works once; a wrong hub address is refused before the code is spent. Even when `<state>/dist/` is empty, Desktop pairing, iPhone QR, and `mxtp pair` still work — only `GET /install` refuses without a matching build in `<state>/dist/`.
-- **Local Hub pairing & native macOS Hub**: `mxtp hub pair-local` pairs the local machine directly to a local hub without a manual pair-code flow; native macOS hubs run via `dev.mxtp.hub.plist` and resolve hostnames via cross-platform `machine_hostname`.
+- **Local Hub pairing & native macOS Hub**: `mxtp hub pair-local` issues a one-time pairing code and prints `mxtp pair <origin> <code>` to run locally; Mixtape Desktop manages native macOS local hubs via `dev.mxtp.hub.plist` (`desktop/internal/app/services.go`).
 - **Forget / remove**: removing a machine from its row opens a plain form confirmation (`confirm=1`) before forgetting the machine and unpairing its clients. Tracking a machine before pairing remains available through the CLI (`mxtp machines track` / `POST /api/admin/machines`).
-- **Unpair & Gateway token**: **Unpair** a client (with confirmation): its token stops working; its files stay. Each paired client also renders `.gateway-row` showing MCP gateway token status + passkey-confirmed **Revoke** (`POST /machines/{id}/gateway/revoke`, redirecting to `?flash=revoked` or `?flash=unconfirmed`).
-- **Status & quick actions**: the title count shows `"{count} · {reporting} reporting"` (pluralising `"1 machine"` vs `"N machines"`), with **Refresh status**; per machine `"N paired"`, per client `"Update N, up to date · seen just now"` / `"Update N, N behind"`, `.client-version.muted` (`mxtp X.Y.Z`), 5-min quiet state (calm `asleep or offline` vs `warn` `can't reach the hub (<cause>)`), conditional **Copy sync command** (`mxtp run`, shown per client only when behind, quiet >= 5 min / never seen, or faulted), expandable genuine machine faults only (decision 0089; non-faults and notes route to Home or their own tabs), `"Kept N local edits"` (for a week), a dismissible T3 Code overlay discovery tip (signed in, T3 present without overlay, linking to `/_desktop/this-machine` + `mxtp t3-overlay enable`), and one row per agent harness present (`skills`, `instructions`, `hooks · MCP`). Only agent harnesses are listed: T3 Code, Herdr, and Claude Desktop (`HarnessKind::is_host()`) never show as harness rows or under "Not set up here". Outside skills ("N outside") are always in normal ink; before a machine has applied its first update, broken links and separate/missing instructions are in normal ink too, not warn.
-- **Install script** `GET /install`: once pairing succeeded it stops an earlier install's
-  timer or launchd agent (a failed download or pairing leaves it running); then it prints the first run's plan (`mxtp run --dry-run`);
+- **Unpair & Gateway token**: **Unpair** a client (with confirmation): its token stops working; its files stay. Each paired client also renders `.gateway-row` showing MCP gateway token status + passkey-confirmed **Revoke** (`POST /machines/{id}/gateway/revoke`, redirecting to `?flash=revoked` on success or returning HTTP `403` when unconfirmed).
+- **Status & quick actions**: the title count pluralises `"1 machine"` vs `"N machines"` (`webviews.Plural`), with **Refresh status**; per machine `"N paired"`, per client `"Update N, up to date · seen just now"` / `"Update N, N behind"`, `.client-version.muted` (`mxtp X.Y.Z`), 5-min quiet state (calm `asleep or offline` vs `warn` `can't reach the hub (<cause>)`), conditional **Copy sync command** (`mxtp run`, shown per client only when behind, quiet >= 5 min / never seen, or faulted), expandable genuine machine faults only (`item.Kind.IsFault()` / `isClientMessageFault`, decision 0089; non-faults and notes route to Home or their own tabs; extracted recovery commands render inside `<details class="cli-disclosure fault-cli"><summary>Advanced / CLI</summary>`), `"Kept N local edits"` (up to `catalog.MaxKeptEdits`, appending `" or more"` when capped), a dismissible T3 Code overlay discovery tip (signed in, T3 present without overlay, linking to `/_desktop/this-machine` + `mxtp t3-overlay enable`), and one row per agent harness present (`skills`, `instructions`, `hooks · MCP`). Only agent harnesses are listed: T3 Code, Herdr, and Claude Desktop (`kernel.HarnessKind.IsHost()`) never show as harness rows or under "Not set up here". Outside skills ("N outside") are always in normal ink; before a machine has applied its first update, broken links and separate/missing instructions are in normal ink too, not warn.
+- **Install script** `GET /install` / `GET /install.sh`: checks `git` (Xcode CLT on macOS) and systemd/launchd user session before pairing; once pairing succeeded it stops an earlier install's
+  timer/daemon or launchd agent (a failed download or pairing leaves it running); then it prints the first run's plan (`mxtp run --dry-run`);
   when `/dev/tty` can be opened it asks "Apply this now, and keep this machine up
   to date from here on? [Y/n]" once (read from `/dev/tty`), and "n" leaves mxtp paired
   with the timer or agent not started (on macOS its plist goes to
@@ -43,14 +49,10 @@ workstation CLI (decisions 0019, 0031).
   agent again and says so (or that it couldn't), and names a plist that would start mxtp
   at the next login; without a terminal (SSH, the journeys) it applies
   as before. The hub's address and each build's SHA-256 are filled in;
-  `/install/mxtp-linux-<arch>` (GET) serves `<state>/dist/mxtp-linux-<arch>`; no build
-  yet → "No mxtp builds on this hub yet."; other names 404. Paired machines
+  `/install/mxtp-{linux,macos}-<arch>` (GET) serves `<state>/dist/mxtp-{linux,macos}-<arch>`; when no build exists, `GET /install` returns HTTP `200` with a shell script that prints `"No mxtp builds on this hub yet."` to stderr and exits `1`; other names 404. Paired machines
   download the same file to self-update, only when its SHA-256 is the one an owner-signed
   update names (see mxtp.md).
-  Beside the timer it writes `~/.config/systemd/user/mxtp-wake.service` (the file as in
-  `deploy/`), appends `mxtp sandbox-paths` `ReadWritePaths=` to `mxtp.service`, disables legacy `mixtaped.*` / `dev.mixtapeai.*` units/plists on upgrade, and runs `systemctl --user enable --now mxtp-wake.service` after enabling
-  the timer; on macOS `mxtp-wake.plist` (`dev.mxtp.mxtp-wake`, KeepAlive) beside
-  `mxtp.plist`. If the listener can't start, the install still says Done and that
+  Beside the timer it writes `~/.config/systemd/user/mxtp-wake.service`, appends `mxtp sandbox-paths` `ReadWritePaths=` to `mxtp.service`, enables `mxtp.timer` + `mxtp-wake.service` (then cleans up legacy `mixtaped.*` / `dev.mixtapeai.*` units/plists after the new units enable), enables lingering on Linux, and writes `~/.local/share/applications/Mixtape.desktop` on non-headless Linux desktops only when native `mixtape-desktop` is not installed; on macOS `mxtp-wake.plist` (`dev.mxtp.mxtp-wake`, KeepAlive) beside `mxtp.plist`. If the listener can't start, the install still says Done and that
   mxtp still checks every minute. Stopping an earlier install stops its listener too; a
   "n" or a stop part way starts neither / starts both again with the timer.
 - **Install over SSH** with `mxtp machines add <target>` on the owner's computer (CLI
@@ -60,7 +62,7 @@ workstation CLI (decisions 0019, 0031).
   reach ssh. The old `/machines/pair/ssh` route is gone (404) and `mxtp hub add-machine`
   only says where the command went.
 - **CLI**: Settings → CLI tokens (shown once; revocable) or `mxtp hub token <name>`;
-  `mxtp login` (`mxtp auth <hub> <token>` deprecated), `mxtp machines [list|track|remove|add]`,
+  `mxtp login` (aliased as `mxtp auth`), `mxtp machines [list|track|remove|add]`,
   `mxtp pair-code`, `mxtp hub pair-code`, `mxtp hub pair-local`.
 
 ## How to get to it (user POV)
@@ -69,11 +71,9 @@ CLI tokens: left side banner → **Settings** → **CLI tokens**.
 
 ## Journeys
 - `e2e/journeys/day-in-the-life/hooks-and-machines-day.spec.mjs`: a hook skipped where its
-  script isn't, Claude Code notes not in Mixtape yet, and `NotAFault` skill/catalog conflicts
+  script isn't, Claude Code notes not in Mixtape yet, and non-fault skill/catalog conflicts
   never turn a Machines card red (notes and skill conflicts route to Home's To review / their
-  own tabs; decision 0089; unit test
-  `machines_page_shows_only_machine_faults_never_imports_or_skipped_hooks` in
-  `internal/web/`).
+  own tabs; decision 0089; Go unit tests in `internal/web/board_cookies_machines_settings_test.go` and `internal/hubapi/install_script_test.go`).
 - `e2e/journeys/distribute/machines.spec.mjs`: `The open Machines page picks up a newly paired machine without a reload` · Add a machine shows Desktop / iPhone QR / `details.pair-terminal` and sibling `details.other-ways` (SSH & `mxtp machines add`, no form) · Removing a machine asks first, then forgets it · Unpair a client: its token stops working (after its confirmation) · T3 Code and Herdr aren't listed as harness rows and T3 discovery tip dismisses cleanly · Removing a paired machine also unpairs its clients.
 - `e2e/journeys/distribute/install.spec.mjs`: with no build, `GET /install` refuses while pairing codes / Desktop / QR / `mxtp pair` still issue cleanly · with only another architecture's build, refuses without installing or spending the code · a tampered `mxtp-linux-<arch>` download is refused by SHA-256 without running or spending the code · the script carries the hub's address and build checksum · running the script installs, pairs, runs the first pass, and sets up systemd timer and wake.
 - `e2e/journeys/distribute/cli.spec.mjs`: a CLI token from Settings drives `mxtp machines`

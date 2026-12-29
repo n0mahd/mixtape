@@ -3,9 +3,9 @@
 Every screen looks as approved (`documents/design.md`: Mixtape's Tactile Studio UI, with the cassette emblem and `Alfa Slab One` wordmark in the persistent left rail / mobile top bar on every page and uppercase `24px` `Alfa Slab One` section mastheads / calm `24px` `Inter` detail headings) at desktop and phone width, in the light theme (warm paper `#F5F2EB`) and the dark theme (near black `#0D0C10`), and the System / Light / Dark switch in the rail (plus Settings' phone-only Appearance segmented control) picks between them.
 
 For non-Hub visual gates (all equally mandatory before marking a PR Ready or merging), see:
-- [Mixtape Desktop](./desktop.md) (`desktop/` — real-display window captures, native `/_desktop/this-machine`, tray Home/Reload & stuck-document recovery, macOS `1024px` HIG icon)
-- [T3 Code Overlay](./t3-overlay.md) (`t3_overlay/` — real T3 Code `t3code://app` top-left brand button, Home Work Board stage, docked pill & drawer captures)
-- [Herdr Desktop Overlay](./herdr-overlay.md) (`herdr_overlay.rs` — real Herdr `herdr-app check` & Light/Dark `herdr-app shot` captures)
+- [Mixtape Desktop](./desktop.md) (`desktop/` — `verify-desktop` paired side-by-side Web Hub vs Pure-Go Gio Desktop PNGs at `1280×760` and `720×760`, `/_desktop/this-machine`, close-to-tray + reopen)
+- [T3 Code Overlay](./t3-overlay.md) (`internal/overlay/` — real T3 Code `t3code://app` tape-only cassette Home icon, shared embedded Work Board iframe, collision-free responsive pill & drawer captures)
+- [Herdr Desktop Overlay](./herdr-overlay.md) (`internal/overlay/herdr.go` — real Herdr `herdr-app check` & Light/Dark `herdr-app shot` captures)
 - [iOS Companion & Native Hub](./ios.md) (`ios/` — Simulator/device Light & Dark captures across Board → Hub → Safari Sync)
 - [Public site](./site.md) (`site/` — `mxtp.dev` Light & Dark desktop/phone captures)
 - [Public docs](./docs.md) (`docs/` — `docs.mxtp.dev` `node docs/verify.mjs` captures)
@@ -31,9 +31,11 @@ For non-Hub visual gates (all equally mandatory before marking a PR Ready or mer
 - `GET /skills/tidy`
 - `GET /signin`
 - `GET /setup/{token}`
-- `GET /static/{*path}`
+- `GET /static/{path...}`
 
 ## Sub-features
+- **Shared Tactile Studio design tokens (`internal/core/ui/tokens.json`):** single source of truth for light/dark palettes (`#F5F2EB` / `#0D0C10`), 5 brand cassette stripes, 7 section stripes (`board`, `skills`, `instructions`, `memory`, `hooks`, `mcp`, `cookies`), and layout metrics (`rail_width: 204`, `sheet_radius: 8`, `top_trim: 3`, `stripe_lamp: 12×4`) shared across Web `mixtape.css` and Desktop `nativeui/theme.go`.
+- **Recent visual contracts (verified in `internal/web/parity_contract_test.go` & `internal/ui/ui_test.go`):** tight rail & bottom-right optimistic/Desktop toasts (Web `.board-toast` stays bottom-center), compact clickable `.agent-chip` harness picker (`min-height: 28px`, `14px` icon, `5px` dot), neutral clean catalog rows (zero status dots / no explainer sentence on clean `/hooks` rows), and inline `/cookies` `form.signin-add` / `FormFirst` Allow website bar.
 - Each screen in light and dark: front (Get started at 2 of 3), front on a new hub with no
   passkey (`front-first-run`), skills list, skills with a drawer open, skill detail,
   instructions list and detail, memory list, memory with Select on, the memory confirm page
@@ -52,19 +54,19 @@ The 204px left side banner (desktop) or collapsible left drawer opened from the 
 ## Journeys
 - `e2e/journeys/visual/screens.spec.mjs`: `<screen> (<scheme>)` (covering all 17 screens including `hook-new`, `hook-edit`), `front: first run (<scheme>)`, `skills with a drawer open`, `machines with a pairing command`, `sign-in: passkey`, `sign-in: setup link`, `sign-in: first run`, `sign-in: closed`.
 - `e2e/journeys/visual/theme.spec.mjs`: `System, Light and Dark each apply and are remembered (device in <light|dark>)`, `the theme switch is reachable and named on every width`, `Dark picked and a dark device give the same colours`.
-- `e2e/journeys/visual/structure.spec.mjs`: `the stylesheet has no @media nested in @media`, `desktop styles apply and no baselined screen leaks machine identity` (computed styles of known controls at 1280px in light mode — 204px brushed-plate left side banner, persistent rail `.brand-word` in `Alfa Slab One`, `24px` uppercase `Alfa Slab One` section `h1` and calm `Inter` `h1.detail-title`, beveled `linear-gradient` buttons, 8px sheets, pill switches, segmented filters, red `!`, plain notices — plus assertion that no screen leaks host/user/home/`world.root`).
-- `e2e/journeys/board.spec.mjs`: 5 non-baselined visual proof PNGs (`overview-banner-desktop-light.png` + `board-{desktop,phone}-{light,dark}.png`).
+- `e2e/journeys/visual/structure.spec.mjs`: `the stylesheet has no @media nested in @media`, `desktop styles apply and no baselined screen leaks machine identity` (computed styles of known controls at 1280px in light mode — brushed-plate left side banner `180..220px`, persistent rail `.brand-word` in `Alfa Slab One`, `24px` uppercase `Alfa Slab One` section `h1` and calm `Inter` `h1.detail-title`, beveled `linear-gradient` buttons, 8px sheets, pill switches, segmented filters, red `!`, plain notices — plus assertion that no screen leaks host/user/home/`world.root`).
+- `e2e/journeys/board.spec.mjs`: non-baselined visual proof PNGs under `target/verify/board-proof/` (`overview-banner-desktop-light.png`, `v2-{needs,running,activity,done,plain}-desktop-{scheme}.png`, `v2-{needs,running,activity,done}-phone-{scheme}.png`, plus mobile/embed/desktop captures).
 
 ## Evidence
 - Pixels: `toHaveScreenshot` with `maxDiffPixelRatio: 0` (`e2e/playwright.config.mjs`). Exact comparison is stable over repeated runs with 4 workers.
 - Words: each screen's text in light (`<screen>.txt`, port and dates normalised, masked parts as `[masked]`), so any wording change fails with the exact line in the diff.
-Baselines live in `e2e/baselines/{desktop,phone}/journeys/visual/screens.spec.mjs/*.png` (75 active files per project; desktop currently also has 4 orphaned `rail-collapsed-*.png` files to clean up in a product/e2e PR). A failing comparison attaches expected, actual and diff to the report.
+Baselines live in `e2e/baselines/{desktop,phone}/journeys/visual/screens.spec.mjs/` (**66 files per project**: 48 `.png` + 18 `.txt`). A failing comparison attaches expected, actual and diff to the report.
 
 ## Gaps
 - Real devices and Safari/Firefox rendering: Chromium only.
 - Hover states aren't captured.
 - Baselines are taken in the device's scheme (System); Light and Dark picked by hand are checked by `theme.spec.mjs` through tokens and the ground colour, not pixels.
-- Newer Hub UI screens (`/board`, styled `not_found.html` 404, `/artifacts`, `/cookies`, `/_desktop/this-machine`, `/oauth/authorize`, `/memory#dreaming`) are not yet in `SCREENS` / `e2e/baselines/` (note: if `/board` is added to `SCREENS`, `board.html`'s uppercase `<h2 class="board-sec-label">` will need handling in `structure.spec.mjs`).
+- Newer Hub UI screens (`EXTRA_SCREENS`: `/board`, `/agents`, `/artifacts`, `/cookies`, `/skills/updates`, `/mcp/activity`, plus styled `not_found.html` 404, `/_desktop/this-machine`, `/oauth/authorize`, `/memory#dreaming`) are not yet in `SCREENS` / `e2e/baselines/`.
 
 ## Gotchas
 - Don't use `toHaveScreenshot({ stylePath })`: Playwright injects it as an inline `<style>`, the hub's CSP blocks it, and the owner fixture fails on the CSP violation. `animations: "disabled"` in the config already stops transitions, and masks work.

@@ -29,7 +29,7 @@ without sideways scrolling.
 - `POST /auth/signin/finish`
 - `POST /send/start`
 - `POST /send/finish`
-- `GET /static/{*path}`
+- `GET /static/{path...}`
 
 ## Sub-features
 - axe on all 17 signed-in screens (`SCREENS` in `e2e/lib/screens.mjs`, including `hook-new`,
@@ -49,7 +49,7 @@ without sideways scrolling.
   the PR #81 mobile top bar + collapsible left drawer (`≤720px`) at 412, 390, 360 and 320px: collapsed
   by default with zero overflow, setting `inert` / `aria-hidden` on background content and
   trapping `Tab` inside the open drawer, accessible `(i)` info tooltips, closing cleanly on backdrop tap, Escape, or nav click (plus CSS no-JS stacked fallback and `prefers-reduced-motion: reduce`).
-- Additional keyboard & ARIA controls: Markdown editor `role="tablist"` (`ArrowLeft`/`ArrowRight` + `Ctrl/Cmd+S`), `Escape` clearing `[data-filter-list]` and closing `details.confirm-remove`, Board native `<dialog id="board-lightbox">`, and Artifacts keyboard-activatable drop zone.
+- Additional keyboard & ARIA controls: `role="tablist"` in Markdown editors (`ArrowLeft`/`ArrowRight` + `Ctrl/Cmd+S`), `/board`, and `/agents/{slug}`; `Escape` clearing `[data-filter-list]` and closing `details.confirm-remove`, `[data-update-pop]`, and `details[data-more-menu][open]`; Board native `<dialog id="board-lightbox">`; and Artifacts keyboard-activatable drop zone.
 
 ## How to get to it (user POV)
 Any page; Tab from the address bar. Skills → a row → Read the skill → Edit → Save.
@@ -57,7 +57,7 @@ Any page; Tab from the address bar. Skills → a row → Read the skill → Edit
 ## Journeys
 - `e2e/journeys/a11y/axe.spec.mjs`: `axe: all signed-in screens (<scheme>)` (17 `SCREENS`), `axe: sign-in (light and dark)`, `axe: front, first run (light and dark)` (plus spot `AxeBuilder` checks in `e2e/journeys/distribute/background-sync.spec.mjs`).
 - `e2e/journeys/a11y/keyboard.spec.mjs`: `Tab reaches the skip link, the nav and the page, with a visible focus ring, at <1280|390|320>px`, `a skill is opened, edited and saved by keyboard alone`, `a passkey sign-in is started by keyboard alone`, `every nav item and icon button has an accessible name`, `Settings and sign-out can be reached from every page`, `an (i) opens by keyboard, one at a time, closes on Escape, and stays on screen at 390px`, `mobile drawer makes background inert while open, traps Tab inside #nav-rail, and clears on close or desktop widen`.
-- `e2e/journeys/a11y/reflow.spec.mjs`: `reflow at <200%|1280px|390px|320px>`, `the mobile top bar and collapsible left drawer work cleanly at <412|390|360|320>px` (`inert`/`aria-hidden`, Escape/backdrop/nav close, Settings `#appearance`), and the full-menu mobile drawer check (Cookies + Artifacts enabled — currently **10 `.nav > li` / 13 items** including `Board` and `Agents`, see Gaps).
+- `e2e/journeys/a11y/reflow.spec.mjs`: `reflow at <200%|1280px|390px|320px>`, `the mobile top bar and collapsible left drawer work cleanly at <412|390|360|320>px` (`inert`/`aria-hidden`, Escape/backdrop/nav close, Settings `#appearance`), and the full-menu mobile drawer check (Cookies + Artifacts enabled, asserting `10` `.nav > li` items).
 - `e2e/journeys/a11y/sticky-aside.spec.mjs`: tall sticky detail asides scroll cleanly, in-aside `(i)` popovers stay inside bounds, and narrow/phone views stack cleanly.
 - `e2e/journeys/visual/theme.spec.mjs`: `the theme switch is reachable and named on every width`.
 
@@ -65,11 +65,11 @@ Any page; Tab from the address bar. Skills → a row → Read the skill → Edit
 Per-step screenshots (`results/<test>/NN-*.png`): focus states (skip link, nav link, first control in main, Save), reflow screens at `200%`, `1280px`, `390px`, and `320px`, and `sticky-aside.spec.mjs` captures. In `axe.spec.mjs`, screenshots and JSON violation attachments are emitted only when a serious/critical violation is found (0 attachments when clean). The keyboard save asserts the new commit and file contents in `~/Knowledge`.
 
 ## Gaps
-- **Known E2E test drift (outside `.agents/skills/verify/`)**: adding unconditional `Board` at the top of `#nav-rail .nav` increased the full-menu count from `9` to `10` `.nav > li` (13 total items), causing `e2e/journeys/a11y/reflow.spec.mjs:175` (`toHaveCount(9)`) to fail and leaving `"Board"` omitted from `SECTIONS` in `keyboard.spec.mjs:12`.
-- Newer screens (`/board`, `/artifacts`, `/artifacts/{slug}`, `/artifacts/domains`, `/cookies`, `/proposals`, `/skills/new`, `/skills/updates`, `/skills/add-github`, `/mcp/new`, `/mcp/activity`, `/_desktop/this-machine`) are not yet in `SCREENS` (`e2e/lib/screens.mjs`) for automated axe/reflow/keyboard sweeps, and no Playwright a11y test runs the mobile nav fallback with `javaScriptEnabled: false`.
+- `e2e/journeys/a11y/reflow.spec.mjs` now asserts `toHaveCount(10)` on `.nav > li`, though its visibility loops (and `SECTIONS` in `keyboard.spec.mjs`) still omit `"Board"` (gated by `boardEnabled`) and `"Agents"`.
+- `EXTRA_SCREENS` (`board`, `agents`, `artifacts`, `cookies`, `skills-updates`, `mcp-activity` in `e2e/lib/screens.mjs`) and detail/subroutes (`/agents/{slug}`, `/artifacts/{slug}`, `/artifacts/domains`, `/proposals`, `/skills/new`, `/skills/add-github`, `/mcp/new`, `/_desktop/this-machine`) are not yet wired into `axe.spec.mjs` / `reflow.spec.mjs` / `keyboard.spec.mjs`, and no Playwright a11y test runs the mobile nav fallback with `javaScriptEnabled: false`.
 - No screen-reader run (NVDA/VoiceOver); axe and accessible names stand in for it.
 - 200% zoom is emulated as half the CSS width, not real browser zoom. On a phone, 200% is ~206px, below WCAG's 320px floor, so it's skipped there.
-- No known axe violations are marked (`KNOWN` in `axe.spec.mjs` is empty; `<span class="num" aria-hidden="true">` elements remain hidden via CSS `display: none`).
+- No known axe violations are marked (`KNOWN` in `axe.spec.mjs` is empty; `.section-head .num` elements stay hidden via `display: none`).
 - Hover colours aren't checked (axe reads the resting state).
 
 ## Gotchas

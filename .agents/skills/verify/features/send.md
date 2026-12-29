@@ -8,7 +8,9 @@ list or mxtp build waits. The UI says "update", never "release".
 ## Routes
 - `POST /send/review` (no-JS: builds the pending update and goes to its check page)
 - `GET /send/review/{id}` ("Check before sending", decision 0040)
+- `GET /api/ui/send/review/{id}` (UI JSON review payload for native Desktop Send Update modal; same-origin, session-bound 10-min TTL, `no-store`/`NoCompress`, sets `pr.shown = true`)
 - `GET /send/check` (Local Mixtape check-code landing)
+- `POST /api/ui/action` (`send_update` returns `403 passkey_required` + `send_review_url` to trigger Desktop review modal)
 - `GET /api/pending`
 - `GET /api/release`
 - `GET /api/events` (SSE instant wake stream for paired machines)
@@ -30,49 +32,36 @@ list or mxtp build waits. The UI says "update", never "release".
 
 ## Sub-features
 - Background sync (decision 0108): the first passkey's enrolment runs the sign-in tap at
-  once (`sign_in_with_sync`), signing a full-scope, never-expiring hybrid post-quantum
-  `Ed25519 + ML-DSA-87` delegation (`post_quantum`, with startup keystore PQ upgrade to
-  `ML-KEM-768 + X25519`), awaiting Update #1 inline on a brand-new hub (`latest().is_none()`), and coalescing subsequent saves via `distribute::worker` (pages, CLI, `/gateway/mixtape`, outside commits picked up by the 2s ref watcher, failed-push exponential retry `30s`..`15m`, hooks, MCP servers, scripts) with no tap. Home shows no Send while sync is on.
-- **I Sync & updates** in Settings (`#sync-and-updates`, showing update history 5 rows at a time + `"Show older updates (N remaining)"`, commit summaries, passkey/auto-sync provenance, and **Send update** when paused or when a new passkey list, trusted-key recovery, or mxtp build waits; To review's `Sync` group also surfaces it); one passkey tap signs update N. Newly enrolled passkeys are excluded from `allowCredentials` (`passkeyNote`) and rejected by `/send/finish` until an already-trusted key signs their introduction (`distribute/trust.rs`).
+  once (`FlowSignInSync`), signing a full-scope, never-expiring hybrid post-quantum
+  `Ed25519 + ML-DSA-87` delegation (`delegation.json`, mode `0600`), awaiting Update #1 inline on a brand-new hub (`wr.Releases.Latest() == nil`), and coalescing subsequent saves via `hubapi.NudgeSync` (`internal/hubapi/distribute.go`) with no tap. Home shows no Send while sync is on.
+- **Sync & updates** in Settings (`#sync-and-updates`, showing update history 5 rows at a time + `"Show older updates (N remaining)"`, commit summaries, passkey/auto-sync provenance, and **Send update** when paused or when a new passkey list, trusted-key recovery, or mxtp build waits; To review's `Sync` group also surfaces it); one passkey tap signs update N. `handleSendFinish` (`internal/web/home_handlers.go`) enforces 10-min TTL + session binding, unshown-review refusal (`403`), signature verification, and monotonic WebAuthn `sign_count` (`ExtractAssertionSignCount` + `RecordAssertionUse` → `403` on `ErrSignCountReplay`).
+- **Native Desktop Send Update review modal (`desktop/internal/nativeui/send_review_modal.go`)**: triggered when `POST /api/ui/action` (`send_update`) returns `403 passkey_required` with `send_review_url`. Drives `POST /send/start` → `GET /api/ui/send/review/{id}` (structured review cards `Builds`/`Passkeys`/`Hooks`/`MCP`/`Flagged`/`Others` + spaced 4-byte code pill `A1B2 C3D4`) → `POST /send/start` with `pending` → native passkey assertion → `POST /send/finish`, with primary CTA **Sign & Send** (or **Refresh & sign again** / **Enroll this device** / **Review & sign in browser**).
 - Send pushes Knowledge first when it has unpushed commits; public skills are never pushed.
-- Nothing new: no tap, no new update; Settings says "Your machines have every saved change".
-  Nothing is new only when the newest update carries the owner's signature: after an
-  update background sync's delegation signed, Send signs the same content again as the
-  next number (one tap), so a machine that refused the delegated one can catch up.
+- Nothing new: no tap, no new update; `handleSendStart` compares `pr.manifestBytes` against `wr.Releases.Latest()` via `hubapi.ManifestEqualContent` and returns `{"nothing": true, "message": "Your machines already have everything."}` when content matches.
 - Passkey prompt closed: closing the passkey prompt on **Send update** (Settings `#updates` or Home `NeedsTap`) sends nothing and shows `"The passkey prompt was closed. Try again."`; closing on **Resume sync** shows `"The passkey prompt was closed, so sync stays paused."`. Under decision 0108, saves while paused commit directly (`?saved=<sha>`, flash `"Saved and committed as <sha>."`) with no passkey prompt until the owner uses **Send update** or **Resume sync**.
-- SSE instant wake (`GET /api/events`): paired machines authenticate with their client Bearer token to hold an SSE stream (`event: release`, `data: {"latest":N}` on connect and every stored update; 25s keepalive; `MAX_PER_CLIENT = 4`, `MAX_OPEN = 64`; closes immediately on unpair/re-pair/shutdown).
+- SSE instant wake (`GET /api/events`): paired machines authenticate with their client Bearer token to hold an SSE stream (`event: release`, `data: {"latest":N}` on connect and every stored update; 25s keepalive; `WakeMaxPerClient = 4`, `WakeMaxOpen = 64`; closes immediately on unpair/re-pair/shutdown).
 - Public skills with unpushed commits: "Public skills reach your machines after you push
   them." Once the owner pushes by hand, Home counts the change and Send carries it.
 - Check before sending also lists every MCP server in `mcp.toml` that is new ("New server":
   runs, env with key-like values as `••••`, agents) or changed (a diff); a removed server
   needs no look. A linked `mcp.toml`, or a command reaching the knowledge repo through a
-  link, is flagged ("…so your machines will refuse it"). Rust:
-  `internal/hubapi/`
-  (`first_send_lists_every_mcp_server_without_its_keys`, `a_changed_mcp_server_shows_its_diff`,
-  `an_unchanged_mcp_toml_is_one_tap_and_a_removed_server_needs_no_look`,
-  `links_in_mcp_are_flagged`).
+  link, is flagged ("…so your machines will refuse it").
 - A key in `mcp.toml`, at HEAD or in any commit not yet pushed, stops the send before the
   push ("…so Mixtape won't push or send it"; an earlier commit asks for a rewrite), and so
-  does a history git can't read. Rust: `internal/hubapi/`
-  (`an_mcp_toml_holding_a_key_is_never_pushed_or_sent`,
-  `a_knowledge_history_that_cant_be_read_is_never_pushed_or_sent`).
+  does a history git can't read.
 - A server whose command is a shell or interpreter given inline code (`sh -c`, `node -e`,
-  `python -c`, `perl -e`, `deno eval`, `env -C`) gets the problem mark and "Runs shell
-  code: check it yourself" (Mixtape doesn't read that code). Removing `MCP.toml` in another
-  case needs a look. Rust: `internal/hubapi/`
-  (`inline_code_is_left_to_the_owner`, `removing_a_case_variant_mcp_toml_needs_a_look`).
-- Settings → **I Sync & updates** lists "Update N · date · passkey name" with commit
+  `python -c`, `perl -e`, `deno eval`, `env -C`) gets the problem mark and `"Runs shell code: check it yourself"` / `"Runs inline code: check it yourself"` (`internal/core/catalog/mcp.go`). Removing `MCP.toml` in another case needs a look.
+- Settings → **Sync & updates** lists "Update N · date · passkey name" with commit
   summaries, newest first (auto-synced background updates show "· Auto-synced").
 - Background sync delegation (`POST /delegation/start` — Resume or Turn on — with no
   expiry unless a script asks for a `ttl`, `POST /delegation/finish`, Pause through
   `POST /settings/sync/pause` or `POST /delegation/revoke`, `GET /delegation/status` with
   `never_expires`, `paused`, and `post_quantum`): full-scope hybrid `Ed25519 + ML-DSA-87`
-  delegation (`mixtape-verify`), so machines take every content and config change and refuse
+  delegation, so machines take every content and config change and refuse
   only a changed passkey list or mxtp build
-  (`internal/client/security_regression_test.go`, `internal/client/security_regression_test.go`,
-  `internal/signer/delegation.go`). Legacy pre-0108 routine-only delegations are
+  (`internal/client/security_regression_test.go`, `internal/signer/delegation.go`). Legacy pre-0108 routine-only delegations are
   retired and refused cleanly.
-- `/releases` redirects to Settings → Updates.
+- `/releases` redirects to Settings → Updates (`/settings#updates`).
 - The check page also opens when the update carries a new or changed file the content
   scanner flags, or that is too large to check ("Not scanned: too large"), in a
   **Flagged** section: each file with the red `!`, its path and a few words; its lines
@@ -80,7 +69,7 @@ list or mxtp build waits. The UI says "update", never "release".
 
 - **Background sync** (signed-in owner): the sync key in the rail footer
   (`a.live-pill[data-sync]`, `synced` | `syncing` | `held` | `paused` | `off`, to
-  `/settings#sync`) reads **Synced**, **Syncing…**, **Not synced** (`held`), **Paused**, or **Off**; Settings' `#sync[data-sync]` block inside **I Sync & updates** (`#sync-and-updates`) has **Pause sync** while on and **Resume sync** / **Turn on background sync** otherwise (checking WebAuthn `signCount` against regression on `/delegation/finish`), its (i) listing what syncs on its own and what always asks for a passkey. Home's To review shows a sync row only when paused (`data-sync-notice="paused"`, **Resume**), off (`off`), a boundary waits (`needs-tap`, **Send update**), or a push failed (`failed`, calm, no passkey ask). Signed-out visitors see none of it.
+  `/settings#sync`) reads **Synced**, **Syncing…**, **Not synced** (`held`), or **Paused** (`paused`/`off`); Settings' `#sync[data-sync]` block inside **Sync & updates** (`#sync-and-updates`) has **Pause sync** while on and **Resume sync** / **Turn on background sync** otherwise (checking WebAuthn `signCount` against regression on `/delegation/finish`), its (i) listing what syncs on its own and what always asks for a passkey. Home's To review shows a sync row when paused (`data-sync-notice="paused"`, **Resume**), off (`off`), or a boundary waits (`needs-tap`, **Send update**). Signed-out visitors see none of it.
 
 ## How to get to it (owner's view)
 Any edit page → Save (background sync sends it). Settings → **I Sync & updates** (`#sync`) → **Pause sync** / **Resume sync** / **Turn on background sync**. While paused, or when background sync holds a change for a tap (the rail key reads **Not synced**): Settings → **I Sync & updates** (`#updates`) → **Send update**, or Home → To review → **Send update**.
@@ -127,14 +116,10 @@ mxtp, sign counts checked at every step):
 - laptop comes back six updates behind, catches up in one run and keeps its hand edit to
   Mixtape's copy in `~/.local/state/mixtape-client/replaced` ("Kept 1 local edit")
 - a machine paired during background sync takes the owner's update, then the newest, in
-  one run (`e2e/journeys/distribute/catch-up.spec.mjs`). The "Needs an update signed with
-  your passkey" note and Send signing the same content again (decision 0083) are covered
-  by `internal/web/board_cookies_machines_settings.go` (`paired`) and `distribute/tests/` unit
-  tests, not a journey
+  one run (`e2e/journeys/distribute/catch-up.spec.mjs`). `handleSendFinish` `sign_count` replay protection and `GET /api/ui/send/review/{id}` guards/parity are verified in `internal/web/home_handlers_test.go`.
 
 ## Gaps
-- Concurrent multi-tab sends (`PENDING_PER_SESSION = 4` cap in `distribute`) are unit-tested
-  rather than driven across multiple browser tabs in Playwright.
+- Concurrent multi-tab sends (`ceremoniesPerSession = 4` delegation ceremony cap in `internal/signer/delegation.go`) are unit-tested rather than driven across multiple browser tabs in Playwright.
 
 ## Gotchas
 - Every world publishes an mxtp build to the hub's `dist`, so after enrolment Update 1

@@ -11,7 +11,9 @@ and mxtp applies it, also in each project checkout (documents/skills.md, decisio
 - `POST /skills/{home}/{name}/agents`
 - `POST /skills/{home}/{name}/machines`
 - `POST /skills/{home}/{name}/use`
+- `GET /skills/confirm`
 - `POST /skills/bulk`
+- `POST /api/ui/action` (`skill_agents`, `skill_machines`, `skill_use`, `skills_bulk_agents`)
 - `POST /api/admin/skills/{home}/{name}/agents`
 - `GET /api/admin/skills/{home}/{name}/machines`
 - `POST /api/admin/skills/{home}/{name}/machines`
@@ -21,27 +23,20 @@ and mxtp applies it, also in each project checkout (documents/skills.md, decisio
 - `GET /api/release`
 
 ## Sub-features
-- Per-agent switches: one switch per skill on its collapsed row (all agents) and one per
-  agent in its drawer and on its page. Every switch toggles in place: one press is one
-  commit (sent by background sync with no tap), back on the same list or page with the
-  row left open; there is no "Turn X off?" page any more. An agent that reads the same folder as another and has no setting of its own shows a
-  locked switch with the reason behind an ⓘ. On project skills, if Claude Code is wanted in `placements.toml` but `<project>/.claude/skills/<name>` is not linked locally (`project_claude_gap`), Claude and all-agents render OFF with an inline `.toggle-why.warn` gap/block note and flipping ON links locally.
-- Per-machine controls (`machines-off`, `machines-on`, T-106 Smart Hybrid): skill detail pages render `<div id="machines-slot"><details id="machines">` whenever ≥2 machines are paired or 1 machine has a `requires` skip/override (collapsed `All N` on normal skills; auto-expanded on exceptions or `?open=machines`). Each machine switch is a reversible 1-click optimistic toggle (`Auto` ↔ `Off`, or `Auto`-missing-`requires` ↔ `On` using `data-on-value`/`data-off-value`), with a 1-click `Reset to automatic` / `Use on all machines` button and zero-JS POST-Redirect-GET fallback. `/skills` shows calm `.row-meta` (`X of N machines`, `Off on all machines`, `Missing <tool>`, `Turned off`) only when not active on all machines, plus `.drawer-machines` and a **Manage machines** link (`/skills/{home}/{name}?open=machines#machines`). When the hub itself does not receive a skill (`machines-off` or missing `requires`), bogus local missing-agent flags, `.marks`, and `#machine-diff-slot` are suppressed.
+- **Compact "Who gets it" clickable agent logo chips & per-agent switches (`internal/webviews/templates/skill_place.html`, `internal/ui/screens_catalog.go`):** one switch per skill on its collapsed row (all agents, `aria-label="Every agent uses <name>"`) and a compact `ul.toggles.agent-chips` strip inside the drawer and skill detail page (**All Agents** chip + clickable logo chips for present harnesses on Web Hub; Desktop/iOS emits all 12 chips: `All Agents` + all 11 agent harnesses regardless of hub install state). Every chip/switch toggles optimistically in place: one press is one commit (sent by background sync with no tap). On project skills, `buildSkillPlace` (`internal/web/skills_handlers.go`) locks the 6 `.agents/skills/` harnesses (`codex`, `antigravity`, `amp`, `cursor`, `copilot`, `kiro`) with an inline reason. Flat list sections (`not .Groups`) show `All on`/`All off`; GitHub packs (`From owner/repo`) place `Enable all (N)` / `Disable all (N)` inside `details.more-menu`. `POST /skills/bulk` requires `confirmed=1` or redirects to `/skills/confirm` for `off`, `delete`, and `move`.
+- Per-machine controls (`machines-off`, `machines-on`, T-106 Smart Hybrid): skill detail pages render `<div id="machines-slot"><details id="machines">` whenever ≥2 machines are paired or 1 machine has a `requires` skip/override (collapsed `All N` on normal skills; auto-expanded on exceptions or `?open=machines`). Each machine switch is a reversible 1-click optimistic toggle (`Auto` ↔ `Off`, or `Auto`-missing-`requires` ↔ `On` using `data-on-value`/`data-off-value`), with a 1-click `Reset to automatic` / `Use on all machines` button and zero-JS POST-Redirect-GET fallback. `/skills` shows calm `.row-meta` (`X of N machines`, `Off on all machines`, `Missing <tool>`, `Turned off`) only when not active on all machines, plus `.drawer-machines` and a **Manage machines** link (`/skills/{home}/{name}?open=machines#machines`).
 - mxtp: an agent a skill is off for gets no link, or, when it reads a folder that must
-  hold the skill for others, its own setting across **5 native switch-off harnesses**: Claude Code `skillOverrides` (`~/.claude/settings.json` and repo `.claude/settings.local.json`), Codex `[[skills.config]] enabled = false` (home and project skills, keyed by path), OpenCode `permission.skill.<name> = "deny"` (comments kept), Pi `-skills/<name>/SKILL.md`, and Copilot CLI `disabledSkills` (`~/.copilot/settings.json`). The owner's entries stay. During `mxtp run`, `Desired::keep_what_runs_here` enforces `MachineMode::{Off,On,Auto}` (recording `Report::missing_requires` even when forced `On`), `project::place` disables project skills with `MachineMode::Off`, and `unlink_unused_skill_dir` prunes stale symlinks in unused skill folders pointing into Mixtape's store or `<adopt_root>/skills/...` for any excluded skill.
+  hold the skill for others, its own setting across **5 native switch-off harnesses** (`internal/harness/switches.go`): Claude Code `skillOverrides` (`~/.claude/settings.json` and repo `.claude/settings.local.json`), Codex `[[skills.config]] enabled = false` (home and project skills, keyed by path), OpenCode `permission.skill.<name> = "deny"` (comments kept), Pi `-skills/<name>/SKILL.md`, and Copilot CLI `disabledSkills` (`~/.copilot/settings.json`). The owner's entries stay. During `mxtp run`, `Desired.KeepWhatRunsHere` (`internal/client/desired.go`) enforces `MachineMode::{Off,On,Auto}` (recording `MissingRequires` even when forced `On`), `internal/client/plan.go` disables project skills with `MachineModeOff`, and `harness.PlanSkillLinksAdopting` prunes stale symlinks in unused skill folders pointing into Mixtape's store or `<adopt_root>/skills/...` for any excluded skill.
 - A closed row on the Skills list carries only its summary, its row switch and a link to
-  the skill's page; its drawer (provenance, risk ack, agent switches, Use in…, Move to Global, auto-update, `.drawer-machines` / **Manage machines**) loads when the row is
+  the skill's page; its drawer (provenance, risk ack, compact agent chips, Use in…, Move to Global, auto-update, `.drawer-machines` / **Manage machines**) loads when the row is
   opened by click, Enter or Space (`GET /skills/{home}/{name}/drawer`). `?open=<key>` still
   draws that row's drawer on the page, and without script the link reaches every switch.
 - "Use in…": this project only / **One project only** (moves the folder), globally, only these projects
   (`only-projects`: a global skill linked into the listed projects' checkouts, not home).
   A project skill limited to some projects is one change (both repos). On project skills,
-  **Move to Global** appears beside **Use in…** (carrying any lock entry to global
-  `.skill-lock.json`).
-- Project checkouts under `project_roots` (`~/Projects`): project skills are linked into
-  `.claude/skills` as relative symlinks listed in `.git/info/exclude`; hub-side saves and
-  moves apply `.claude/skills` symlinking and `.git/info/exclude` updates immediately on
-  the hub machine as well as via `mxtp` on paired machines.
+  **Move to Global** appears beside **Use in…** (commits destination and removes source tree via `MoveSkillFolder`).
+- Project checkouts under `project_roots` (`~/Projects`): `mxtp` links project skills into
+  `.claude/skills` as relative symlinks listed in `.git/info/exclude`.
 - Refusals (session ended, dirty file, locked index) show their reason in place; the form
   posts once; nothing is left changed on disk.
 
@@ -96,14 +91,15 @@ second project, notes):
 
 ## Gaps
 - Browser journeys drive the skill page's switches, `details#machines`, the list row's all-agents switch, a
-  drawer's per-agent switch, Use in… (global skill), and `All off` (`perf/big-store.spec.mjs`). Not driven in a browser (HTTP/unit tests in `internal/web/skills_handlers.go`, `library.rs`, and `admin_api.rs`): locked switches (needs OpenCode on the hub), Only these projects on a project's own skill, project-skill `project_claude_gap` unlinked/blocked UX, project-skill `machines-off` enforcement, `mxtp skills machines` CLI/API, and an unreadable placements.toml. Built-in MCP `set_skill_placement` does not yet write `machines_off`/`machines_on`.
+  drawer's per-agent switch, Use in… (global skill), and `All off` (`perf/big-store.spec.mjs`). Not driven in a browser (HTTP/unit tests in `internal/web/skills_handlers_test.go`, `internal/ui/agent_chips_test.go`, and `internal/hubapi/admin_api.go`): locked switches, Only these projects on a project's own skill, project-skill `machines-off` enforcement, `mxtp skills machines` CLI/API, and an unreadable `placements.toml`. Built-in MCP `set_skill_placement` does not yet write `machines_off`/`machines_on`.
 
 ## Gotchas
 - The solver usually needs no switch in the home folders (an off agent just gets no link);
   OpenCode and Copilot CLI (alongside Claude Code, Codex, and Pi) have native switch files when a shared folder must hold the skill for another agent.
   The journey checks the outcome per agent (`sees`: a readable link and no switch) rather
   than which mechanism mxtp picked.
-- Switch names are short: `"Claude uses pdf-tools"`, not `"Claude Code"`; machine switch names are `"Use <skill> on <machine>"`. In non-JS PRG mode, a per-agent drawer switch returns to `/skills?scope=global&open=private/deploy&turned=…` (raw `/`, not URL-encoded; row `agent=all` switches omit `open=`); in JS optimistic mode the page stays in place. A row's drawer also holds Use in…'s `<summary>`, so open the row with `:scope > summary`. Switches show only for agents whose home folder exists on the hub's machine (`agentsOnHub` in `e2e/lib/library.mjs`).
+- Switch names are short: `"Claude uses pdf-tools"`, not `"Claude Code"`; machine switch names are `"Use <skill> on <machine>"`; the leading All Agents chip uses `aria-label="All agents for <name>"` in the list drawer vs `"Every agent uses <name>"` on detail/row. In non-JS PRG mode, `handleSkillAgents` (`back=list`) redirects to `/skills` via `finishSave` (appending `sent=`); in JS optimistic mode the page stays in place. A row's drawer also holds Use in…'s `<summary>`, so open the row with `:scope > summary`.
+- **Fresh `control-mixtape` hub has no agent markers in `world/home/`:** Web Hub's **Who gets it** chip strip checks harnesses installed on the **hub machine itself** (`world/home/.claude`, `.codex`, etc.) rather than paired client machines (`world/machines/<name>/`). In a fresh `control-mixtape` world without `.claude`/`.codex` created inside `world/home/`, skill detail pages show `"No agent set up on this machine reads skill folders."` (`agentsOnHub` in `e2e/lib/library.mjs` creates those markers when needed).
 - `details#machines` is hidden when `0` machines are paired or when `1` machine is paired with no `requires` skip/override. Clicking a forced-ON (`MachineMode::On`) switch when `requires` is missing returns it to `auto` (not `off`). Stale adopted-symlink pruning requires `adopt = [...]` in `client.toml`.
 - Adding OpenCode's `permission.skill` after the owner's last key puts a comma before
   their comment; the mxtp journey allows exactly that change to their lines.

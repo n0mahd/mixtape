@@ -32,7 +32,8 @@ This feature has no hub routes of its own; it drives Send and the client API.
   for those agents only, after the next Send and `mxtp run`.
 - A project checkout (`~/Projects/shop`, cloned from its remote) gets its own `stock` skill
   in every harness run inside it.
-- Offline MCP config probes (`e2e/lib/mcp-probe.mjs`) verify Claude Code plugin MCP, Codex TOML `# mixtape:` markers (surviving `codex mcp add`), Pi `mcp.json`, and Antigravity `mcp_config.json`; unified gateway mode (`mxtp mcp-proxy`) also wires Codex, Antigravity, and T3 Code.
+- Offline MCP config probes (`e2e/lib/mcp-probe.mjs`) verify Claude Code plugin MCP, Codex TOML (`codex-mcp.json` preserves recognition even when `codex mcp add` strips `# mixtape:` comments), Pi `mcp.json`, and Antigravity `mcp_config.json`; unified gateway mode (`mxtp mcp-proxy`) also wires Codex, Antigravity, and T3 Code. Antigravity also reconciles `.gemini/antigravity-cli/skills` and T3-isolated `.t3/userdata/providers/antigravity/<64-hex>/config/{hooks.json,AGENTS.md,mcp_config.json}`.
+- **39 golden fixture tests** in `internal/harness/testdata/fixtures/` (`go test ./internal/harness/...`) cover all 14 `Kind` entries (11 agent harnesses + 3 hosts: `t3`, `herdr`, `claude-desktop`).
 
 ## How to get to it (user POV)
 
@@ -54,7 +55,7 @@ viewport; phone skips with that reason). Probes are in `e2e/lib/harnesses.mjs`
 - Claude Code runs the `no-rm` hook cleanly
 - a skill switched off for some agents is gone for them only
 - a project checkout's own skill shows inside it
-- every harness mxtp knows is probed (keeps the probes in step with `mixtape-harness` layouts)
+- every harness mxtp knows is probed (keeps the probes in step with `internal/harness` layouts)
 
 `e2e/journeys/harnesses/skill-plugin.spec.mjs`: a server written as
 `${HOME}/Knowledge/bin/server.js` is skipped by mxtp, and Claude Code (offline, throwaway

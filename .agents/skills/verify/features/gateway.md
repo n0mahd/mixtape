@@ -6,14 +6,31 @@ bridges to a stdio command it runs itself (hub servers). Servers come only from 
 signed update's `mcp.toml`.
 
 ## Routes
-- /gateway/{server}, routed for any method: POST for messages, GET and DELETE passed through for remote servers, `/gateway/mixtape` for the built-in Core Mixtape MCP server, and `/gateway/all` for the unified lazy meta-endpoint (the map test reads `get`/`post`/`put`/`patch`/`delete`, skipping `any(...)`)
+- `ANY /gateway/{server}` (`POST` for messages, `GET` and `DELETE` passed through for remote servers)
+- `ANY /gateway/mixtape` (built-in Core Mixtape MCP server)
+- `ANY /gateway/all` (unified lazy meta-endpoint)
+- `ANY /mcp` (dispatches Remote MCP JSON-RPC vs HTML `handleMCPPage`)
 - `POST /api/gateway/token`
 - `POST /machines/{id}/gateway/revoke`
+- `GET /mcp/new`
+- `POST /mcp/save`
+- `POST /mcp/bring-in`
+- `POST /mcp/bring-in/remote`
 - `GET /mcp/bring-in/key`
 - `POST /mcp/bring-in/key`
 - `POST /mcp/keys`
 - `POST /mcp/keys/{name}/remove`
+- `GET /mcp/{name}/edit`
+- `POST /mcp/{name}/remove`
+- `GET /api/admin/mcp`
+- `GET /api/admin/mcp/outside`
+- `POST /api/admin/mcp/import`
+- `GET /api/admin/mcp/secrets`
+- `PUT /api/admin/mcp/secrets/{name}`
+- `DELETE /api/admin/mcp/secrets/{name}`
 - `GET /api/admin/mcp/activity`
+- `PUT /api/admin/mcp/{name}`
+- `DELETE /api/admin/mcp/{name}`
 - `GET /mcp/activity`
 - `GET /mcp/approve/{id}`
 - `POST /mcp/approve/{id}`
@@ -57,14 +74,18 @@ signed update's `mcp.toml`.
 - **Revoke**: Machines, per client, `.gateway-row` **Revoke** behind passkey confirmation.
 - **Secrets on the MCP page**: Secrets section, Add secret (name + write-only field) and per key Set/Replace and Remove, each behind passkey confirmation (`set_key`, `drop_key:<name>`). The answer is a redirect; the page never holds a key, not even as a value attribute.
 - **Import (with its key)**: Outside Mixtape, keyed hub-local servers get **Import** (`aria-label="Import <name> with its key"`) via `/mcp/bring-in/key`; the confirmation page names each step and passkey confirmation (`bring_in_key`) moves the secret into the hub keystore and adds the server to `mcp.toml` after checking the agent file's exact SHA-256. Pi, Antigravity, and Codex remove the old entry and keep a redacted backup; read-only agent configs (Claude Code `~/.claude.json`, OpenCode, Cursor, etc.) stay untouched with manual cleanup guidance.
-- **Built-in Mixtape MCP server (`/gateway/mixtape` and `/mcp`)**: Streamable HTTP JSON-RPC endpoint authenticated by each machine's `atg_…` gateway token (on `/gateway/mixtape`) or an OAuth 2.1 access token (on `/mcp`), reserving the server name `"mixtape"`. Exposes 22 always-on core tools (`tools.json`: read tools `mixtape_status`, `list_skills`, `read_skill`, `list_hooks`, `read_hook`, `list_instructions`, `read_instruction`, `list_memory`, `read_memory`, `list_mcp_servers`, `list_machines`, `list_review_items`, `list_proposals`; write/propose tools `upsert_skill`, `delete_skill`, `set_skill_placement`, `upsert_instruction`, `upsert_memory`, `set_skill_agents`, `add_skill_from_github`, `bring_in`, `propose_hook`, plus `request_secret_link` issuing 30-minute single-use `/mcp/connect/{id}` URLs), plus 7 Artifacts tools (`artifact_tools.json`: `list_artifacts`, `read_artifact`, `read_artifact_file`, `publish_artifact`, `promote_artifact`, `list_artifact_comments`, `reply_artifact_comment`) conditionally exposed **only while Artifacts is enabled** — plus Board, Routines, and Agent Workspace tools (42 tools total in `core_mcp_schema.go`: 26 read-only, 16 write; `mixtape:read` OAuth tokens fail closed and hide all 16 write tools). Also serves enriched Chat Context (`internal/hubapi/core_mcp.go`): bounded `initialize` `instructions` (`<= 12 KiB`), `prompts/list` & `prompts/get`, and `resources/list` & `resources/read` (`mixtape://...`). Inputs are validated (secrets refused; for an agent, text the content scanner flags refused and no file written executable; hooks go through staged `propose_hook` / `bring_in` proposals for owner passkey review, decision 0109), committed atomically via `mixtape-web::change` with `Mixtape-Change: mcp`, logged without arguments/results, and never sign or store a release without a passkey tap. In per-server mode, `mxtp` auto-wires `"mixtape"` into Claude Code, OpenCode, Pi (native HTTP + token file), and Claude Desktop (`mxtp mcp-stdio` in `claude_desktop_config.json`, tracked in `claude-desktop-mcp.json`).
+- **Built-in Mixtape MCP server (`/gateway/mixtape` and `/mcp`)**: Streamable HTTP JSON-RPC endpoint (`12 MiB` body cap) authenticated by each machine's `atg_…` gateway token (on `/gateway/mixtape`) or an OAuth 2.1 access token (on `/mcp`), reserving the server name `"mixtape"`. Exposes **43 tools total** in `internal/hubapi/core_mcp_schema.go` & `core_mcp_board.go` (**26 read-only, 17 write**; `mixtape:read` OAuth tokens fail closed and hide all 17 write tools):
+  - *Base (31)*: read (`mixtape_status`, `list_skills`, `read_skill`, `list_hooks`, `read_hook`, `list_instructions`, `read_instruction`, `list_memory`, `read_memory`, `list_mcp_servers`, `list_machines`, `list_agent_workspaces`, `read_agent_workspace`, `list_discovered_agents`, `preview_agent_migration`, `list_routines`, `read_routine`, `list_review_items`, `list_proposals`) and write (`bring_in`, `upsert_skill`, `delete_skill`, `set_skill_placement`, `upsert_instruction`, `upsert_memory`, `set_skill_agents`, `add_skill_from_github`, `propose_edit`, `propose_hook`, `request_secret_link`, `backup_agent_workspace`).
+  - *Board (5)*: read (`board_status`, `board_read_context`, `board_actions`) and write (`board_reply`, `board_workflow_action`).
+  - *Artifacts (7, gated on `ArtifactsActive() != nil`)*: read (`list_artifacts`, `read_artifact`, `read_artifact_file`, `list_artifact_comments`) and write (`publish_artifact`, `promote_artifact`, `reply_artifact_comment`).
+  Also serves enriched Chat Context (`internal/hubapi/core_mcp.go`): bounded `initialize` `instructions` (`<= 12 KiB`, global `AGENTS.md` `<= 7 KiB`), `prompts/list` & `prompts/get`, and `resources/list` & `resources/read` (`mixtape://...`). Inputs are validated (secrets refused; for an agent, text the content scanner flags refused and no file written executable; hooks go through staged `propose_hook` / `bring_in` proposals for owner passkey review, decision 0109), committed atomically via `internal/hubapi/change.go` with `Mixtape-Change: mcp`, logged without arguments/results, and never sign or store a release without a passkey tap. In per-server mode, `mxtp` auto-wires `"mixtape"` into Claude Code, OpenCode, Pi (native HTTP + token file), and Claude Desktop (`mxtp mcp-stdio` in `claude_desktop_config.json`, tracked in `claude-desktop-mcp.json`).
 - **Optional Remote MCP over OAuth 2.1 + PKCE (`S256`) (`internal/hubapi/mcp_oauth.go`)**: lets cloud/desktop chat apps (ChatGPT Desktop Work, Claude Desktop Enterprise) connect privately to `<hub>/mcp` over Cloudflare Tunnel or Mixtape Relay, gated by owner passkey consent (`GET`/`POST` `/oauth/authorize` with `FormActionOrigin` CSP and mandatory PKCE `S256`). Serves public RFC 9728 / RFC 8414 discovery (`GET` `/.well-known/oauth-protected-resource`, `GET` `/.well-known/oauth-protected-resource/mcp`, `GET` `/.well-known/oauth-authorization-server`), RFC 7591 dynamic client registration (`POST` `/oauth/register`), rotating token exchange (`POST` `/oauth/token`; only SHA-256 digests stored in `0600` `oauth-tokens.json`, refresh-token replay revokes the whole grant family), and 1-click revocation in **Settings → Connected apps** (`POST` `/settings/connected-apps/{id}/revoke`).
 - **Unified lazy meta-endpoint (`/gateway/all`) & stdio bridges (`mxtp mcp-proxy`, `mxtp mcp-stdio`)**: reserves `"all"` alongside `"mixtape"`, exposing `search`, `describe`, `call` (single or concurrent batch up to 10), and `resume` across every gateway server permitted to the calling machine (decision 0114). Setting `gateway_mode = "unified"` in `mcp.toml` (decision 0120) wires `"mixtape"` + `"mixtape-gateway"` into Claude Code, OpenCode, Pi (native HTTP + token file), Claude Desktop (`mxtp mcp-stdio` / `mxtp mcp-stdio --server all`), and non-token-file harnesses including Codex, Antigravity, and T3 Code (via stdio `mxtp mcp-proxy mixtape` / `all`). In per-server mode, Claude Desktop bridges individual servers via `mxtp mcp-stdio --server <name>`.
-- **Passkey-backed human tool approvals (`/mcp/approve/{id}`)**: `approve_tools` globs and `approve_destructive = true` pause matching calls in memory (15-min TTL, single-use, machine-bound `apr_…`), returning the approval URL; after the owner approves in the hub UI, the agent resumes once via the `resume` meta-tool on `/gateway/all`.
-- **Hub-managed OAuth2 & browser connect links (`/mcp/{name}/oauth/*`, `/mcp/connect/{id}`)**: remote servers with `auth = "oauth2"` run RFC 9728/8414 discovery, RFC 7591 dynamic client registration, PKCE S256, keystore token storage, and automatic refresh. `/gateway/*`, `/mcp`, `/api/gateway/token`, `/mcp/connect/{id}`, `/mcp/approve/{id}`, and `/oauth/*` are all excluded from HTTP compression (`compress.rs`).
+- **Passkey-backed human tool approvals (`/mcp/approve/{id}`)**: `approve_tools` globs and `approve_destructive = true` pause matching calls in memory (15-min TTL, single-use, machine-bound `apr_…`, max 256 pending), returning the approval URL; after the owner approves in the hub UI, the agent resumes once via the `resume` meta-tool on `/gateway/all`.
+- **Hub-managed OAuth2 & browser connect links (`/mcp/{name}/oauth/*`, `/mcp/connect/{id}`)**: remote servers with `auth = "oauth2"` run RFC 9728/8414 discovery, RFC 7591 dynamic client registration, PKCE S256, keystore token storage, and automatic refresh. `/gateway/*`, `/api/gateway/token`, `/mcp/connect/{id}`, `/mcp/approve/{id}`, and `/oauth/{authorize,register,token}` are excluded from HTTP compression (`internal/webauth/compress.go`); on `/mcp`, `MarkNoCompress` applies only when `IsRemoteMCPRequest` is true (HTML `GET /mcp` compresses).
 - **Tools Explorer, probes & Try tool (`/mcp/{name}/tools`, `/probe`, `/try`)**: passive `tools/list` cache plus explicit `initialize` + `tools/list` reachability/credential probes, effect badges (`Reads only`, `Makes changes`, `Can delete`), and an owner-only Try tool form.
-- **Response secret-masking & Activity log (`/mcp/activity`, `/api/admin/mcp/activity`)**: `MaskSet` scrubs raw, base64, and URL-encoded keystore/OAuth secrets from upstream headers, JSON-RPC answers/errors, and bodies up to 1 MiB; every call records a `call_…` reference, verdict, duration, and status, filterable in the UI and via `mxtp mcp activity`.
-- **CLI**: `mxtp hub keystore list|set|remove|export|restore`, `mxtp mcp-proxy [server|all]`, `mxtp mcp-stdio [--server <name>]`, `mxtp mcp activity`.
+- **Response secret-masking & Activity log (`/mcp/activity`, `/api/admin/mcp/activity`)**: `MaskSet` scrubs raw, base64, URL-safe base64, and percent-encoded keystore/OAuth secrets from upstream headers, JSON-RPC answers/errors, and bodies up to 1 MiB; every call records a `call_…` reference, verdict, duration, and status (25 rows/page via **Show more**, capped at `Limit: 200` server-side), filterable in the UI and via `mxtp mcp activity`.
+- **CLI**: `mxtp hub keystore status|list|set|remove|export|restore` (`backup`/`import` aliases), `mxtp mcp-proxy [server|all]`, `mxtp mcp-stdio [--server <name>]`, `mxtp mcp activity`.
 
 ## How to get to it (user POV)
 - Left side banner → **MCP** (Shared hub endpoint `/gateway/all` banner, `#approvals` Pending tool approvals, gateway servers, Secrets, **Tools & Try**, **Activity log**).
@@ -86,13 +107,13 @@ Preconditions:
 - `e2e/journeys/distribute/gateway.spec.mjs`: a key set with the CLI, a remote server sent in an update, an agent calling it with its gateway token, the use log in Settings and revoking with a tap, at 1280, 390 and 320 wide · mxtp replaces a token the hub no longer holds on its next run, and after a revoke fetches none and reports it.
 - `e2e/journeys/security/gateway.spec.mjs`: machine/tool scoping, signed-only enforcement, secret/argument non-leakage, token isolation, and `/mcp/activity` Clear filters + Auto-refresh switch.
 - `e2e/journeys/security/hub-sandbox.spec.mjs` and `hub-sandbox-refused.spec.mjs`: a real hub-run server walled off, and a hub that can't wall one off.
-- Rust: `internal/gateway/` (`remote.rs`, `hub_run.rs`, `sandbox.rs`, `sdk.rs` against `rmcp` at both protocol versions, `executor_features.rs`, `expose_sites.rs`), `internal/hubapi/gateway_mount.go` tests (signed-only servers, revocation, the log page), `internal/hubapi/mcp_oauth.go` & `internal/hubapi/mcp_oauth.go` (OAuth 2.1 + PKCE + refresh replay revocation + Connected apps), `internal/hubapi/core_mcp_test.go` (built-in Mixtape MCP auth, tools, Chat Context, secret refusal, git commits, no-release invariant, audit log), `internal/hub/`, and `internal/keystore/`.
+- Go suites: `internal/gateway/{gateway,mask,meta,oauth,sandbox,stdio}_test.go`, `internal/hubapi/{core_mcp,board_mcp,oauth_gateway}_test.go`, `internal/keystore/{keystore,vault}_test.go`, and `internal/web/mcp_handlers_test.go`.
 
 ## Evidence
 Screenshots of Machines with a gateway line and the revoke tap, and of Settings' use log.
 
 ## Gaps
-- Browser E2E journeys for `/mcp/approve/{id}` passkey approval resume, `/mcp/{name}/tools` Try tool, OAuth2 `/mcp/connect/{id}`, and Remote MCP OAuth 2.1 `/oauth/authorize` + Settings → Connected apps currently rely on Rust integration tests (`internal/gateway/gateway_test.go`, `internal/hubapi/core_mcp_test.go`, and `internal/hubapi/mcp_oauth.go`) rather than Playwright specs.
+- Browser E2E journeys for `/mcp/approve/{id}` passkey approval resume, `/mcp/{name}/tools` Try tool, OAuth2 `/mcp/connect/{id}`, and Remote MCP OAuth 2.1 `/oauth/authorize` + Settings → Connected apps currently rely on Go integration tests (`internal/gateway/gateway_test.go`, `internal/hubapi/core_mcp_test.go`, and `internal/hubapi/oauth_gateway_test.go`) rather than Playwright specs.
 
 ## Gotchas
 - The gateway serves nothing until an update is signed after `mcp.toml` gains a hub or
@@ -102,7 +123,7 @@ Screenshots of Machines with a gateway line and the revoke tap, and of Settings'
   relative paths to probe; an absolute path into the knowledge repo in its args or env
   makes the hub refuse to run it. It can write only in `<state>/mcp-servers/<name>/`, so
   markers go there.
-- The journeys and the Rust tests need bubblewrap at `/usr/bin/bwrap` or `/bin/bwrap`,
+- The journeys and the Go tests need bubblewrap at `/usr/bin/bwrap` or `/bin/bwrap`,
   owned by root, with unprivileged user namespaces allowed (CI turns off Ubuntu's AppArmor
   restriction). The hub never takes `bwrap` from its PATH; a journey that needs a hub with
   none sets `MIXTAPE_HUB_BWRAP` to a path where there is none.
