@@ -8,7 +8,12 @@ validated for size/file caps and safe paths/symlinks), and from the source's rem
 the hub can't serve it and the update names one.
 
 ## Routes
+- `GET /install`
+- `GET /install.sh`
 - `GET /install/{name}`
+- `GET /api/builds`
+- `GET /api/builds/{name}`
+- `GET /api/pending`
 - `POST /api/pair`
 - `GET /api/release`
 - `GET /api/events`
@@ -43,7 +48,7 @@ the hub can't serve it and the update names one.
   `GET /api/admin/projects`,
   `GET /api/admin/proposals`, `POST /api/admin/proposals/{id}/approve`, `POST /api/admin/proposals/{id}/decline`,
   `GET /api/admin/dream`, `PATCH /api/admin/dream`,
-  `GET /api/admin/board`, `POST /api/admin/board/action`,
+  `GET /api/admin/board`, `POST /api/admin/board/action`, `GET /api/admin/board/contexts/{machine_id}/{sha256}`, `GET /api/admin/board/actions`,
   `GET /api/admin/cookies`, `GET /api/admin/cookies/discovered`, `POST /api/admin/cookies/revoke`, `POST /api/admin/cookies/off`,
   `GET /api/admin/machines`, `POST /api/admin/machines`, `DELETE /api/admin/machines/{target}`, `POST /api/admin/pair-code`,
   `GET /api/admin/settings`, `PATCH /api/admin/settings`, `POST /api/admin/settings/artifacts`,
@@ -52,7 +57,7 @@ the hub can't serve it and the update names one.
 
 ## Sub-features
 - **The hub from the terminal** (decision 0098, "Full CLI parity and built-in mixtape
-  agent skill"): `mxtp` is the single binary (`mxtp hub …` and `mxtp relay …` on Linux/macOS, plus full client CLI everywhere). `mxtp login <hub> [token]` (aliased `mxtp auth`; token from stdin or hidden prompt when not given) saves `~/.config/mixtape/cli.toml`; then `mxtp preview|skills|instructions|memory|hooks|mcp|review|proposals|projects|cookies|artifacts|board|agents|routines|machines|pair-code|settings|sync|gateway …` mirror the hub's pages with `--json`. Key additions: `mxtp skills machines <name> [--off M|--on M|--auto M|--reset]`, `mxtp skills scope`, `mxtp skills updates check|apply [<name>|--all] [--overwrite-conflicts]`, universal `outside|import|propose` across `skills|instructions|memory|hooks|mcp` (`hooks import` supports `--allow-tool`), `mxtp instructions agents <global|<project>>` & `claude-reads-agents-md`, `mxtp hooks enable|disable`, `mxtp mcp activity`, `mxtp cookies enable|disable|status|doctor|sync|launch|discover|browser-mcp|list|revoke|revoke-all|off`, `mxtp artifacts publish|import|list|show|versions|promote|rollback|export|pull|comments|reply|share|shares|unshare|delete|restore|visibility|domains|nudge [--as-owner]`, `mxtp settings artifacts on|off`, `mxtp dream status|configure|run|maybe`, `mxtp board status|reply|signal|resume|withdraw|context|previews|actions|remote-actions|sync`, `mxtp machines list|add|track|remove`, `mxtp agents …`, `mxtp routines …`, and `mxtp gateway status`. 401 without a live CLI token (the message names `mxtp login`), 403 on a read-only hub. Each change is one commit with `Mixtape-Change: cli` and `Mixtape-Cli-Token: <id>` (never the token). With background sync on, every change, hooks and MCP servers included, is sent ("Saved to hub and sent to your machines as update N."); while it is paused or off, `{committed: true, sent: false, needs_passkey: true, hub_url}` and a message naming `<hub>/settings#sync`. `mxtp sync pause` (`lock`, its old name) pauses background sync; there is no resume, passkey or signing route for a token. `mxtp mcp secrets set <name>` reads the value from stdin or a no-echo prompt (a value as an argument is refused before anything is sent); the hub stores it in the keystore and never answers with it; `secrets list` gives names only.
+  agent skill"): `mxtp` is the single binary (`mxtp hub …` and `mxtp relay …` on Linux/macOS, plus full client CLI everywhere). `mxtp login <hub> [token]` (aliased `mxtp auth`; reads token from stdin line when omitted) saves `~/.config/mixtape/cli.toml`; then `mxtp preview|skills|instructions|memory|hooks|mcp|review|proposals|projects|cookies|artifacts|board|agents|routines|machines|pair-code|settings|sync|gateway …` mirror the hub's pages with `--json`. Key additions: `mxtp skills machines <name> [--off M|--on M|--auto M|--reset]`, `mxtp skills scope`, `mxtp skills updates check|apply [<name>|--all] [--overwrite-conflicts]`, universal `outside|import|propose` across `skills|instructions|memory|hooks|mcp` (`hooks import` supports `--allow-tool`), `mxtp instructions agents <global|<project>>` & `claude-reads-agents-md`, `mxtp hooks enable|disable`, `mxtp mcp activity`, `mxtp cookies enable|disable|status|doctor|sync|launch|discover|browser-mcp|list|revoke|revoke-all|off`, `mxtp artifacts publish|import|list|show|versions|promote|rollback|export|pull|comments|reply|share|shares|unshare|delete|restore|visibility|domains|nudge [--as-owner]`, `mxtp settings artifacts on|off`, `mxtp dream status|configure|run|maybe`, `mxtp board status|reply|signal|resume|withdraw|context|previews|actions|remote-actions|sync`, `mxtp machines list|add|track|remove`, `mxtp agents …`, `mxtp routines …`, and `mxtp gateway status`. 401 without a live CLI token (the message names `mxtp login`), 403 on a read-only hub. Each change is one commit with `Mixtape-Change: cli` and `Mixtape-Cli-Token: <id>` (never the token). With background sync on, every change, hooks and MCP servers included, is sent ("Saved to hub and sent to your machines as update N."); while it is paused or off, `{committed: true, sent: false, needs_passkey: true, hub_url}` and a message naming `<hub>/settings#sync`. `mxtp sync pause` (`lock`, its old name) pauses background sync; there is no resume, passkey or signing route for a token. `mxtp mcp secrets set <name>` reads the value from stdin (a value as an argument is refused before anything is sent; note: `readSecretFromReader` does not currently disable terminal echo via termios); the hub stores it in the keystore and never answers with it; `secrets list` gives names only.
 - **Structured status, daemon, themes, overlays, board & stdio bridges**:
   - `mxtp status [--json]`: human output includes `Work Board remote replies: …`; `--json` is consumed by Mixtape Desktop and scripts, classifying benign `requires` misses with `catalog.IsBenignRequiresSkip` so they never show as faults.
   - `mxtp daemon`: long-lived warm apply daemon (`deploy/mxtp-daemon.service`, `deploy/mxtp-daemon.plist`) remembering checked copies in memory, reacting to `mxtp wake` pokes on its `0600` `apply.sock`, spawning cooperative Cookie sync, WAL-debounced T3 Work Board sync, `runAgentSyncLoop`, `runRoutineSyncLoop`, and conditional T3/Herdr overlay proxy (`t3.Overlay || IsHerdrOverlayEnabled`), and exiting cleanly on self-update. `mxtp run` also performs best-effort Cookie sync, Board sync, `runOneShotRoutineSync`, and due `dream` runs.
@@ -64,7 +69,7 @@ the hub can't serve it and the update names one.
 - **Linux `.desktop` entry dedup & `only-projects` managed symlinks**: Desktop updater (`desktop/internal/updater/updater.go`) cleans up legacy `mixtape-desktop.desktop` and hub-generated `Mixtape.desktop` entries while preserving symlinks/unrelated entries (and hub `/install` skips generating `Mixtape.desktop` when native `mixtape-desktop` is installed). `skillsInWithManagedRoots` (`internal/client/desired.go`) + `store.IsManagedSkillSymlink` (`internal/store/harness.go`) validate raw symlink targets (without `EvalSymlinks`, handling `/var`↔`/private/var`), ignore untracked external symlinks in project skill folders, and cleanly manage `only-projects` symlinks + `.git/info/exclude` + dangling symlink cleanup (`internal/client/plan.go`).
 - **Always-on built-in skills (`mixtape` and `dream`, plus conditional `mixtape-artifacts` skill & hook)**:
   every pass on a paired machine keeps `~/.local/share/mixtape/builtin-skills/mixtape/SKILL.md`
-  and `dream/SKILL.md` (plus `mixtape-artifacts/SKILL.md` and `~/.local/share/mixtape/builtin-hooks/artifacts/run.sh` `0555` `PostToolUse` `mxtp artifacts nudge` hook when Artifacts is on; all written read-only only when absent or different so an idle run writes nothing), registers built-in T3 themes, and links skills like Global skills (`~/.claude/skills/...`, `~/.agents/skills/...`). The owner's own skill of the same name wins; `placements.toml` or this machine's switches turn them off. They aren't counted on the Machines page and aren't offered under Bring in.
+  and `dream/SKILL.md` (plus `mixtape-artifacts/SKILL.md` and `~/.local/share/mixtape/builtin-hooks/artifacts/run.sh` `0555` `PostToolUse` `mxtp artifacts nudge` hook when Artifacts is on; all written read-only only when absent or different so an idle run writes nothing), links skills like Global skills (`~/.claude/skills/...`, `~/.agents/skills/...`), and registers built-in T3 themes when `knowledgeDir != ""` (`readDesiredT3`). The owner's own skill of the same name wins; `placements.toml` or this machine's switches turn them off. They aren't counted on the Machines page and aren't offered under Bring in.
 - **Instant wake** (decision 0094): `mxtp wake
   [--trigger=systemd|launchd|exec]` holds `GET /api/events` open with the machine token
   ("Listening to <hub> for new updates."). The hub sends `event: release` /
@@ -94,9 +99,9 @@ the hub can't serve it and the update names one.
   fails. Anything that differs from the commit last checked out there (`refs/mixtape/applied`:
   an edit, a new or odd-named file, a commit or a staged file made in the copy) is kept under
   `~/.local/state/mixtape-client/replaced/<date>/` before a fresh tree is checked out, named as
-  "Kept N files edited in Mixtape's read-only copies before updating them: …" in the
+  "Kept N file(s) edited in Mixtape's read-only copies before updating them: …" in the
   output and summary, and in the report (`kept`, at most 50; `kept_edits`, the last seven
-  days). A dry run says "would keep …". A link there refuses the update with the command
+  days). A dry run says `"would keep <file> edited on this machine in Mixtape's copy of <source> before updating it: …"`. A link there refuses the update with the command
   that removes it. One pass at a time (`<sources>/.lock`, waiting up to 2 s); a stale git
   lock (any `*.lock` in a copy's `.git`) is cleared; each pass first puts back a copy an
   interrupted update left aside, even when the hub can't be reached. Entries git was told
@@ -108,8 +113,7 @@ the hub can't serve it and the update names one.
   included; an old tree left for the owner is said once and carried in
   every report with a quoted `chmod -R u+w … && rm -rf …`; three busy runs in a row reach
   the report.
-- A settings file saved between planning and writing is left as it is ("it changed since
-  the plan was made, … the next run plans again"); the next run writes Mixtape's entries
+- A settings file saved between planning and writing is left as it is (`"<path> changed while mxtp was planning; left alone until the next pass"`); the next run writes Mixtape's entries
   beside the saved setting.
 - The plan names what goes: lines `~/.claude/CLAUDE.md` loses ("removing 1 line: `…`"),
   a hand-made hook a Mixtape hook replaces, a whole-file re-format; each keeps a copy, as
@@ -127,14 +131,13 @@ the hub can't serve it and the update names one.
   `~/.config/muse/AGENTS.md`, `~/.grok/AGENTS.md`,
   `~/.copilot/copilot-instructions.md`, `~/.kiro/steering/AGENTS.md` (Cursor has no home file).
 - Hooks: a `# mixtape:<name>` matcher group in `~/.claude/settings.json` and
-  `~/.codex/hooks.json`; a `mixtape:<name>` key in `~/.gemini/config/hooks.json`;
+  `~/.codex/hooks.json`; a `mixtape:<name>` key in `~/.gemini/config/hooks.json` (plus T3-isolated Antigravity profile `hooks.json` via `store.T3AntigravityConfigDirs`);
   `~/.grok/hooks/mixtape.json` (when Claude Code is also present, hooks whose `(Name, Event)` are already placed in Claude are deduplicated while Grok-only hooks are still written);
   `~/.copilot/hooks/mixtape.json`; none for Amp, Muse, OpenCode, Pi, Cursor, Kiro.
 - Slash commands: `<knowledge>/commands/<name>.md` linked for Claude Code
   (`~/.claude/commands`, shared by Grok Build), Grok Build (`~/.grok/commands`), Pi
-  (`~/.pi/agent/prompts`), and rendered read-only into
-  `~/.local/share/mixtape/sources/rendered/` and linked for OpenCode. Edited rendered copies
-  are kept under `replaced/` before replacement.
+  (`~/.pi/agent/prompts`), and written directly as `0644` files to
+  `~/.config/opencode/commands/<name>.md` for OpenCode (`ActionWriteFile`, no `sources/rendered/` symlink or `replaced/` backup).
 - Owner's files kept: settings.json minus Mixtape's group is byte-for-byte the owner's;
   owner keys in Antigravity's hooks.json, Grok's own hook files, Muse settings, OpenCode
   `opencode.jsonc` (comments), Codex `config.toml` unchanged; an own skill folder at a

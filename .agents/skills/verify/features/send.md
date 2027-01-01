@@ -10,7 +10,7 @@ list or mxtp build waits. The UI says "update", never "release".
 - `GET /send/review/{id}` ("Check before sending", decision 0040)
 - `GET /api/ui/send/review/{id}` (UI JSON review payload for native Desktop Send Update modal; same-origin, session-bound 10-min TTL, `no-store`/`NoCompress`, sets `pr.shown = true`)
 - `GET /send/check` (Local Mixtape check-code landing)
-- `POST /api/ui/action` (`send_update` returns `403 passkey_required` + `send_review_url` to trigger Desktop review modal)
+- `POST /api/ui/action` (`send_update` returns `403 passkey_required` + `send_review_url` pointing to `/settings#updates` to trigger Desktop review modal)
 - `GET /api/pending`
 - `GET /api/release`
 - `GET /api/events` (SSE instant wake stream for paired machines)
@@ -34,33 +34,23 @@ list or mxtp build waits. The UI says "update", never "release".
 - Background sync (decision 0108): the first passkey's enrolment runs the sign-in tap at
   once (`FlowSignInSync`), signing a full-scope, never-expiring hybrid post-quantum
   `Ed25519 + ML-DSA-87` delegation (`delegation.json`, mode `0600`), awaiting Update #1 inline on a brand-new hub (`wr.Releases.Latest() == nil`), and coalescing subsequent saves via `hubapi.NudgeSync` (`internal/hubapi/distribute.go`) with no tap. Home shows no Send while sync is on.
-- **Sync & updates** in Settings (`#sync-and-updates`, showing update history 5 rows at a time + `"Show older updates (N remaining)"`, commit summaries, passkey/auto-sync provenance, and **Send update** when paused or when a new passkey list, trusted-key recovery, or mxtp build waits; To review's `Sync` group also surfaces it); one passkey tap signs update N. `handleSendFinish` (`internal/web/home_handlers.go`) enforces 10-min TTL + session binding, unshown-review refusal (`403`), signature verification, and monotonic WebAuthn `sign_count` (`ExtractAssertionSignCount` + `RecordAssertionUse` → `403` on `ErrSignCountReplay`).
-- **Native Desktop Send Update review modal (`desktop/internal/nativeui/send_review_modal.go`)**: triggered when `POST /api/ui/action` (`send_update`) returns `403 passkey_required` with `send_review_url`. Drives `POST /send/start` → `GET /api/ui/send/review/{id}` (structured review cards `Builds`/`Passkeys`/`Hooks`/`MCP`/`Flagged`/`Others` + spaced 4-byte code pill `A1B2 C3D4`) → `POST /send/start` with `pending` → native passkey assertion → `POST /send/finish`, with primary CTA **Sign & Send** (or **Refresh & sign again** / **Enroll this device** / **Review & sign in browser**).
+- **Sync & updates** in Settings (`#sync-and-updates`, showing update history 5 rows at a time + `"Show older updates (N remaining)"`, passkey/auto-sync provenance — note: `UpdateHistoryRow.Summary` is not currently populated by `ProjectSettingsUpdates`/`renderSettings` — and **Send update** when paused or when a new passkey list, trusted-key recovery, or mxtp build waits; To review's `Sync` group also surfaces it); one passkey tap signs update N. `handleSendFinish` (`internal/web/home_handlers.go`) enforces 10-min TTL + session binding, unshown-review refusal (`403`), signature verification, and monotonic WebAuthn `sign_count` (`ExtractAssertionSignCount` + `RecordAssertionUse` → `403` on `ErrSignCountReplay`).
+- **Native Desktop Send Update review modal (`desktop/internal/nativeui/send_review_modal.go`)**: triggered when `POST /api/ui/action` (`send_update`) returns `403 passkey_required` with `send_review_url`. Drives `POST /send/start` → `GET /api/ui/send/review/{id}` (structured review cards `Builds`/`Passkeys`/`Hooks`/`MCP servers`/`Flagged`/`Others` + spaced 4-byte code pill `A1B2 C3D4`) → `POST /send/start` with `pending` → native passkey assertion → `POST /send/finish`, with primary CTA **Sign & Send** (or **Refresh & sign again** / **Enroll this device** / **Review & sign in browser**).
 - Send pushes Knowledge first when it has unpushed commits; public skills are never pushed.
 - Nothing new: no tap, no new update; `handleSendStart` compares `pr.manifestBytes` against `wr.Releases.Latest()` via `hubapi.ManifestEqualContent` and returns `{"nothing": true, "message": "Your machines already have everything."}` when content matches.
 - Passkey prompt closed: closing the passkey prompt on **Send update** (Settings `#updates` or Home `NeedsTap`) sends nothing and shows `"The passkey prompt was closed. Try again."`; closing on **Resume sync** shows `"The passkey prompt was closed, so sync stays paused."`. Under decision 0108, saves while paused commit directly (`?saved=<sha>`, flash `"Saved and committed as <sha>."`) with no passkey prompt until the owner uses **Send update** or **Resume sync**.
 - SSE instant wake (`GET /api/events`): paired machines authenticate with their client Bearer token to hold an SSE stream (`event: release`, `data: {"latest":N}` on connect and every stored update; 25s keepalive; `WakeMaxPerClient = 4`, `WakeMaxOpen = 64`; closes immediately on unpair/re-pair/shutdown).
 - Public skills with unpushed commits: "Public skills reach your machines after you push
   them." Once the owner pushes by hand, Home counts the change and Send carries it.
-- Check before sending also lists every MCP server in `mcp.toml` that is new ("New server":
-  runs, env with key-like values as `••••`, agents) or changed (a diff); a removed server
-  needs no look. A linked `mcp.toml`, or a command reaching the knowledge repo through a
-  link, is flagged ("…so your machines will refuse it").
-- A key in `mcp.toml`, at HEAD or in any commit not yet pushed, stops the send before the
-  push ("…so Mixtape won't push or send it"; an earlier commit asks for a rewrite), and so
-  does a history git can't read.
-- A server whose command is a shell or interpreter given inline code (`sh -c`, `node -e`,
-  `python -c`, `perl -e`, `deno eval`, `env -C`) gets the problem mark and `"Runs shell code: check it yourself"` / `"Runs inline code: check it yourself"` (`internal/core/catalog/mcp.go`). Removing `MCP.toml` in another case needs a look.
-- Settings → **Sync & updates** lists "Update N · date · passkey name" with commit
-  summaries, newest first (auto-synced background updates show "· Auto-synced").
-- Background sync delegation (`POST /delegation/start` — Resume or Turn on — with no
-  expiry unless a script asks for a `ttl`, `POST /delegation/finish`, Pause through
+- Check before sending also lists every MCP server in `mcp.toml` that is added, changed, or removed (`ReviewMCPChanges` triggers `Review.NeedsLook()` whenever `len(r.MCP) > 0`; `buildSendReviewPayload` emits `Facts` for added `remote`/`hub` servers and a masked `Diff` for `local`/changed/removed servers, with secret-looking env values masked to `••••`).
+- Background sync (`hubapi.runAutoReleaseRound`) and `hubapi.HandleSendStart`/`HandleSendFinish` check `mcp.toml` at HEAD and unpushed commits for keys (`checkKnowledgeMCPKeys`/`checkMCPKeys`) before pushing. *(Product gap: `webMux` `handleSendStart`/`handleSendFinish` in `internal/web/home_handlers.go` shadow `apiMux` and do not currently invoke `checkKnowledgeMCPKeys`, and `catalog.InlineCode` is not currently wired into `internal/store/review*.go`.)*
+- Settings → **Sync & updates** lists "Update N · date · passkey name", newest first (auto-synced background updates show "· Auto-synced").
+- Background sync delegation (`POST /delegation/start` — Resume or Turn on, always passing `nil` TTL — `POST /delegation/finish`, Pause through
   `POST /settings/sync/pause` or `POST /delegation/revoke`, `GET /delegation/status` with
   `never_expires`, `paused`, and `post_quantum`): full-scope hybrid `Ed25519 + ML-DSA-87`
   delegation, so machines take every content and config change and refuse
   only a changed passkey list or mxtp build
-  (`internal/client/security_regression_test.go`, `internal/signer/delegation.go`). Legacy pre-0108 routine-only delegations are
-  retired and refused cleanly.
+  (`internal/signer/delegation.go`). Legacy `KeyAlgES256` and unknown algorithms are refused on load (`OpenDelegationStore` still accepts legacy `KeyAlgEdDSA` delegations without `PQSecretKey`).
 - `/releases` redirects to Settings → Updates (`/settings#updates`).
 - The check page also opens when the update carries a new or changed file the content
   scanner flags, or that is too large to check ("Not scanned: too large"), in a

@@ -14,7 +14,7 @@ rendering `artifacts_off.html` ("Artifacts are off" with an **Open Settings** li
 - `POST /artifacts/domains/remove`
 - `POST /artifacts/domains/{name}/check`
 - `POST /artifacts/domains/{name}/remove`
-- `POST /artifacts/upload`
+- `POST /artifacts/upload` (CSRF-checked redirect stub to `/artifacts`; browser uploads use `/artifacts/upload/{start,blob/{sha},finish,zip}`)
 - `POST /artifacts/upload/start`
 - `PUT /artifacts/upload/blob/{sha}`
 - `POST /artifacts/upload/finish`
@@ -75,7 +75,7 @@ rendering `artifacts_off.html` ("Artifacts are off" with an **Open Settings** li
 - **Publish & guided upload UI** (`/artifacts` & `/artifacts/{slug}`, T-108f):
   - `/artifacts` (signed in): guided upload controls (**Upload HTML / files**, **Upload folder**, drag-and-drop drop zone, and **Live** / **Preview** target selector, default Live) supporting a folder, single `.html`/`.md`, or `.zip`; when signed out (`!signed_in && can_sign_in`), renders a calm **Publish** section with a **Sign in to publish** CTA (`/signin?next=/artifacts`) and collapsible CLI disclosure (`mxtp artifacts import`).
   - `/artifacts/{slug}` (signed in): **Upload new version** button (`data-art-upload-toggle`) opening a collapsible `#art-upload-panel` bound to that artifact's slug/title with file/folder/drop-zone upload, optional `"What changed (optional)"` note, and **Live** / **Preview** toggle defaulting to **Preview** when `seen_by_others` (public or has live share links) and **Live** otherwise.
-  - Files are hashed in the browser (SHA-256): start → only missing blobs are sent → finish. A `.zip` goes up whole (`POST /artifacts/upload/zip` with `?slug=&title=&message=&preview=1`) and is checked by the hub (no ZIP64, encryption, symlinks, duplicates or zip bombs). Secrets in any text file refuse the publish.
+  - Files are hashed in the browser (SHA-256): start → only missing blobs are sent → finish. A `.zip` goes up whole (`POST /artifacts/upload/zip` with `?slug=&title=&message=&preview=1`) and is checked by the hub (no ZIP64, encryption, symlinks, duplicates or zip bombs). Secrets in any text file or printable ASCII runs (`>= 16` bytes) inside binary payloads refuse the publish.
 - **List**: filter All / Private / Public / Shared; Recently deleted with Restore (30 days).
 - **Artifact page**: **Upload new version**, Open, Copy link, Export .zip, Delete; tabs Preview (sandboxed iframe `sandbox="allow-scripts allow-forms allow-downloads"` pointing at `/a/~<grant>/<site>/`, version picker, phone/tablet/desktop widths), Versions (Promote / Roll back, newest 50), Files (raw links), Comments (by version and optional file; Add, Resolve, Reopen), Sharing (Private/Public toggle, share links, plus inline **Add a custom domain for this artifact** and **Attach an existing domain** forms).
 - **Preview** (`/a/[~<grant>/]<slug>[--v<n>]/…`): `Content-Security-Policy: sandbox allow-scripts
@@ -89,7 +89,7 @@ rendering `artifacts_off.html` ("Artifacts are off" with an **Open Settings** li
   under an active wildcard; share links at `/s/<token>/` on `artifact_public_url`, with a
   password page (`POST /s/<token>/__unlock`) and a signed 12-hour path grant redirecting `303` to **`/s/<token>/~<grant>/`** (no
   cookie); 5 tries per link per 15 minutes. Serves `/.well-known/mixtape-artifacts/<challenge>` and `/.well-known/mixtape-artifacts/ask` (Caddy on-demand TLS).
-- **Domains** (`/artifacts/domains`): inline **Turn on the public listener** (**Enable public listener**) setup when off (or collapsible **Public listener settings** when on), add (exact or `*.base`) → DNS records (TXT `_mixtape-challenge.<base>`) and proxy snippets (Caddy, cloudflared, Nginx, Funnel) → **Check now** (TXT, then an HTTPS probe through the proxy) → status labels (`Waiting for DNS`, `Verified, not reaching this hub yet`, `Live`, `Failing`); attach an exact domain to one artifact or every public one, plus collapsed **Advanced / CLI** disclosure.
+- **Domains** (`/artifacts/domains`): inline **Turn on the public listener** (**Enable public listener**) setup when off (or collapsible **Public listener settings** when on), add (exact or `*.base`) → DNS records (TXT `_mixtape-challenge.<base>`) and proxy snippets (Caddy, cloudflared, Nginx, Funnel) → **Check now** (TXT, then an HTTPS probe through the proxy) → status labels (`Waiting for DNS`, `Verified, not reaching this hub yet`, `Live`, `Failing`); attach an exact domain to one artifact (note: attaching an exact domain to `all` public artifacts is offered in UI/handlers, but `handlePublicDomain` currently only serves `DomainTargetArtifact` on exact domains and drops `DomainTargetAllPublic` to `404`), plus collapsed **Advanced / CLI** disclosure.
 - **API and CLI** (`/api/artifacts/*`, `mxtp artifacts …`): the CLI token acts as the
   owner; a paired machine's client token acts as an agent (unless `--as-owner` is passed from an interactive TTY; agents can publish, promote a private artifact, read manifests, blobs and comments, reply). An agent's publish to a public or
   shared artifact lands in preview. `/api/admin/artifacts/*` refuses a machine token
@@ -136,7 +136,8 @@ Screenshots of Settings toggle, `/artifacts`, sandboxed preview (phone/tablet/de
 
 ## Gaps
 - Real public DNS TXT propagation and Caddy on-demand TLS against external networks are mocked at the DNS/probe boundary in `artifacts.spec.mjs`.
-- Browser `.zip`/folder upload, `/artifacts/{slug}` **Upload new version** panel, signed-out `/artifacts` **Sign in to publish** CTA, and live UI public-listener enable/rebind/disable are currently verified in Go router tests (`internal/web/artifacts_handlers_test.go`, `internal/web/hub_parity_test.go`) rather than Playwright.
+- Live UI public-listener validation/action dispatch, DNS/probe checks, and list/detail HTML are covered in `internal/web/artifacts_handlers_test.go`, and Settings Artifacts-off hiding is covered in `internal/web/hub_parity_test.go`; browser `.zip`/folder upload execution, `#art-upload-panel` upload-new-version flow, and signed-out `/artifacts` **Sign in to publish** CTA are not yet driven end to end in Playwright.
+- Product gap: `handlePublicDomain` (`internal/web/artifacts_handlers.go`) drops exact domains targeting `DomainTargetAllPublic` to `404` even though the UI and detail links advertise `https://<domain>/<slug>/`.
 
 ## Gotchas
 - Only `/artifacts/{slug}` and `/board` add `frame-src 'self'` to their CSP; `/a/<site>/*` must never include `allow-same-origin` in its sandbox CSP.

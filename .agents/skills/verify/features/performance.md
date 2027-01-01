@@ -6,6 +6,7 @@ and apply.
 ## Routes
 - `GET /`
 - `GET /skills`
+- `GET /skills/{home}/{name}/drawer`
 - `POST /skills/bulk`
 - `GET /skills/tidy`
 - `GET /skills/{home}/{name}`
@@ -28,6 +29,8 @@ and apply.
 - `POST /api/pair`
 - `GET /api/release`
 - `GET /api/source/{key}/{commit}`
+- `GET /api/pack`
+- `GET /ui/events`
 - `POST /api/report`
 - `GET /static/{path...}`
 
@@ -38,9 +41,9 @@ and apply.
 - **Read-only live dogfood sweep & SSE idle watch (`e2e/journeys/live/live.spec.mjs`):** aborts all non-GET/HEAD requests, sweeps all 14 `LIVE_SCREENS` + discovered detail pages across Desktop (`1440×900`) & Phone (`390×844`) × Light/Dark, checks PJAX nav + Back/Forward (zero double-fetches), and runs a 10s `/ui/events` SSE idle watch asserting `0` reconnects and `0` main-frame reloads.
 - **Pure-Go Gio Desktop RAM & Wayland ANR budgets (`desktop/`):** daemon (`CGO_ENABLED=0`, `SetGCPercent(20)`, `SetMemoryLimit(12 MiB)`, `bench_linux_test.go` enforces `<= 22 MiB` idle RSS and zero WebKit/GTK3/Gio linkage), disposable UI child (`SetGCPercent(15)`, `SetMemoryLimit(20 MiB)`, exits `0` on window close; `d.cache.Release()`, debounced `FreeOSMemory`, `trimMetalDrawables()` capping `CAMetalLayer.maximumDrawableCount = 2` on macOS, `path_cache.go` capped at `128`, async `refreshSystemThemeAsync()` preventing Wayland/DBus ANR; `render_test.go` enforces 200-frame `HeapAlloc` delta `<= 4 MiB`, `HeapInuse < 48 MiB`, Linux app+Gio PSS `< 100 MiB`).
 - **Hub hot-path budgets & caches:**
-  - Git subprocess fork budget constants (`internal/hubapi/fork_budget.go`: `MaxBackgroundSyncGitForks = 18`, `MaxOwnerSendGitForks = 20`) plus coalesced Live release worker (`internal/hubapi/distribute.go`).
+  - Git subprocess fork budget constants (`internal/hubapi/fork_budget.go`: `MaxBackgroundSyncGitForks = 18`, `MaxOwnerSendGitForks = 20`) plus coalesced `SyncWorker` (`internal/hubapi/distribute.go`).
   - Cached & delta tree packs (`internal/hubapi/trees.go`, `internal/hubapi/trees_test.go`): `?have=<tree>` delta packs, `PackCache` (`<= 16` packs, `<= 16 MiB` total/per-pack), `MaxConcurrentPacks = 4` (503 on saturation), `io.Copy` streaming for oversized packs.
-  - Build-time asset minification & pre-compression (`internal/webviews/assets_icons_test.go`, `internal/web/perf_speedups_test.go`, `internal/hubapi/perf_speedups_test.go`) and hub systemd unit memory/malloc tuning (`deploy/mixtape-hub.service`: `MemoryMax=2G`, `TasksMax=512`, `MALLOC_ARENA_MAX=2`, `GLIBC_TUNABLES`, `MemoryTHP=disable`).
+  - Init-time `gzip.BestCompression` asset pre-compression (`internal/webviews/assets.go`, `internal/webviews/assets_icons_test.go`, `internal/web/perf_speedups_test.go`, `internal/hubapi/perf_speedups_test.go`) and hub systemd unit memory/malloc tuning (`deploy/mixtape-hub.service`: `MemoryMax=2G`, `TasksMax=512`, `MALLOC_ARENA_MAX=2`, `GLIBC_TUNABLES`, `MemoryTHP=disable`).
 - `mxtp pair` with a code from `mxtp hub pair-code`, then one timed `mxtp run` that places all 300 bulk skills in `~/.claude/skills`.
 
 ## How to get to it (user POV)
@@ -58,8 +61,8 @@ a number fails when it is over 2× its baseline and over its tightened floor (50
 600 ms load, 1.5 s Save, 2.5 s Send and mxtp run), or when any screen exceeds its HTML KB /
 DOM node budget or interactive filter/drawer latency ceiling. Screenshots of the bulk skills
 list, the save and the send; `mxtp-run.txt` holds the run's output.
-First recorded numbers (desktop): pages 88–363 ms to load, Save 175 ms, Send 311 ms,
-`mxtp run` 284 ms.
+Current baseline (`e2e/perf-baseline.json`, desktop): pages 19–72 ms to load, Save 114 ms, Send 323 ms,
+`mxtp run` 448 ms, optimistic `All off` 4.1 ms.
 
 ## Gaps
 - Current performance debt in `documents/strategy.md` (periodic `git gc --prune` on client copies; clients requesting full trees instead of `?have=` deltas) is not directly measured by `big-store.spec.mjs`.
@@ -68,6 +71,6 @@ First recorded numbers (desktop): pages 88–363 ms to load, Save 175 ms, Send 3
 
 ## Gotchas
 - `big-store.spec.mjs` uses `mxtpAsync` from `e2e/lib/screens.mjs` to capture exact execution `ms` (`machine().mxtp()` in `e2e/lib/world.mjs` is already async `spawn`).
-- Run it alone with `npm run perf` (one worker, desktop): beside other workers a 300-skill page took 1.2 s against 0.2 s alone.
+- Run it alone with `cd e2e && npm run perf` (one worker, desktop): beside other workers a 300-skill page took 1.2 s against 0.2 s alone.
 - Re-record with `MIXTAPE_PERF_RECORD=1` and say why in the commit.
 - The journey creates `~/.claude` on the machine so Claude Code counts as installed and the skills have somewhere to go.

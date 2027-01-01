@@ -49,20 +49,20 @@
   `POST /settings/dream`, loading hub harness facts via `s.state.MachineFacts()`; Desktop puts
   Dreaming controls first with `Past Dreams` collapsed by default); `/memory#dreaming` shows a compact status summary bar linking to
   `/settings#dreaming` while keeping `POST /memory/dream` compatible. Off by default;
-  enabling or changing scopes, schedule, machine, or allowlisted agent (`DreamAgent`)
+  enabling or changing scopes, schedule, machine, or allowlisted agent (`dream.Agent` in `internal/core/dream/dream.go`)
   requires passkey session verification (24-hour window or confirmation grant), while
   turning it off is 1-click without re-verification. CLI & Admin API parity via
   `GET`/`PATCH /api/admin/dream` and `mxtp dream status [--json]|configure|run|maybe`.
   Paired machines compute Antigravity's `--settings=` MCP tool allowlist dynamically from
   active scopes (skipping cleanly when all 3 scopes are `Off`), enforce `dream.lock` and
   60-minute failure backoff, report finished runs via `POST /api/dream/report` (client
-  bearer token matching the reported machine; secrets masked before saving to 0600
+  bearer token; handler unconditionally binds `report.Machine = client.Machine`; secrets masked before saving to 0600
   `dream-runs.json`, capped at 10), and query fleet status via `GET /api/dream/status`.
 - Content scanner (decision "Content scanner flags risky text without blocking"): a flagged note shows the red `!` and
   a few words on its row, and its page has the flag at the top of the margin with its lines
   behind an expand, plus owner-only SHA-256-pinned **Dismiss** / **Restore** controls
   (`POST /flags/dismiss`, `POST /flags/restore` in `security.md`). Clean notes show nothing.
-- List with live filters (`data-live`, a plain GET without script): text (name, description), Host (All Hosts / Shared / each host
+- List with live filters (`data-live`, a plain GET without script): text (name, description), Host (`All hosts` / `Shared` / each host
   named in `metadata.host`), Kind tabs (all, user, feedback, project, reference, untyped);
   host-scoped notes show their host; "No note matches."; collapsible **In Mixtape**
   (initial 15-row window with **Show more** pagination) and **Outside Mixtape** sections.
@@ -101,13 +101,13 @@
   none. A project page lists only that project's notes.
 - **Universal outside memory & stray Global import** (`#outside`, `POST /import/stray-note`,
   `POST /import/notes`, `GET /api/admin/memory/outside`, `POST /api/admin/memory/import`):
-  hub-local registered project notes, hub-local unregistered (`stray_memory`) Claude Code
+  hub-local registered project notes, hub-local unregistered (`store.StrayNotes` / JSON `stray_notes`) Claude Code
   notes (importable directly into Global `memory/<slug>.md`), and paired remote machines'
   outside notes (`catalog.Report.MemoryOutside`, zero-secret bounded metadata) all surface with
   calm machine pills, 1-click **Import**, **Import all** (local project + stray + clean
   staged non-replacing remote note proposals in one commit), machine-qualified
-  **Leave it outside** (`memory:<machine>:<shown>`), collapsible CLI disclosure, and
-  **Sign in to import** when signed out. CLI supports `mxtp memory outside [--machine M]`,
+  **Leave it outside** (`memory:<machine_lower>:<shown>`), collapsible CLI disclosure, and
+  **Sign in to import** when signed out. Note: `GET /api/admin/memory/outside` returns hub-local `project_notes` and `stray_notes` only (ignoring `?machine=`); CLI supports `mxtp memory outside`,
   `mxtp memory import [name|key|--all] [--machine M] [--dry-run] [--json]`, and
   `mxtp memory propose [name|key|--all] [--dry-run] [--json]`. Built-in MCP `bring_in`
   supports clean `stray-note:<folder>/<file>` items and refuses flagged or replacing proposals.
@@ -140,17 +140,17 @@ Preconditions:
 - laptop's mxtp sends its notes once; a note with a key stays there
 - the hub refuses a note holding a key, even sent by hand
 - Home's To review leads to Memory, where each note shows with a preview
-- Bring in commits the note and syncs it with no tap; Decline drops the other
+- **Import** (or **Use this copy**) commits the note and syncs it with no tap; **Decline** drops the other
 - the next update carries the note to workstation, and laptop sends nothing again
 
 `e2e/journeys/catalog/instructions-memory-outside-import.spec.mjs`:
-- T-108d stray Global memory import (`POST /import/stray-note`), remote outside memory (`On other machines` + zero-secret `Report::memory_outside`), signed-out **Sign in to import**, machine-qualified **Leave it outside**, and atomic **Import all** (`POST /import/notes`)
+- T-108d stray Global memory import (`POST /import/stray-note`), remote outside memory (`On other machines` + zero-secret `catalog.Report.MemoryOutside`), signed-out **Sign in to import**, machine-qualified **Leave it outside**, and atomic **Import all** (`POST /import/notes`)
 
-Unit tests: `internal/hubapi/proposals.go` & `internal/web/instructions_memory_handlers.go` / `internal/ui/projections.go` (auth, body limit,
+Unit tests: `internal/hubapi/proposals_test.go`, `internal/web/instructions_memory_handlers_test.go`, `internal/ui/ui_test.go` (auth, body limit,
 keys refused, per-login limit, auto-supersede via `ProposalTargetKey`, approve commits and drops the text,
 decline drops it, signed out and read-only refused), `internal/client/e2e_sync_test.go`
 (once per content, idle run writes and sends nothing, keys, `[keep]` and links stay), and
-`internal/client/dream.go` / `internal/hubapi/dream.go` (Dreaming policy,
+`internal/client/dream_test.go` / `internal/hubapi/dream.go` (Dreaming policy,
 Antigravity `--settings=` allowlist, fail-closed soft-denial, Claude child-agent session counting).
 
 `e2e/journeys/catalog/dream.spec.mjs`:
@@ -184,8 +184,8 @@ Visual baselines for Memory with Select on and the confirm page.
   `import.md`; bringing one in while sync is Live sends it with no tap in
   `day-in-the-life/multi-machine-day.spec.mjs`.
 
-- Notes from another machine whose legacy `mxtp` predates `Report::memory_outside` and proposals still show only as Home's "2 notes on laptop aren't in Mixtape yet"; modern `mxtp` populates `/memory#outside` (`On other machines`) and `#from-machines`.
-- Skill, hook, and instruction proposals are driven on their own section pages (`skills-outside-import`, `hooks-outside-import`, `instructions-memory-outside-import`), while the unified `/proposals` page and `Kind::Edit` proposals are covered by unit tests only.
+- Notes from another machine whose legacy `mxtp` predates `catalog.Report.MemoryOutside` and proposals still show only as Home's "2 notes on laptop aren't in Mixtape yet"; modern `mxtp` populates `/memory#outside` (`On other machines`) and `#from-machines`.
+- Skill, hook, and instruction proposals are driven on their own section pages (`skills-outside-import`, `hooks-outside-import`, `instructions-memory-outside-import`), while the unified `/proposals` page and `catalog.ProposalEdit` proposals are covered by unit tests only.
 
 ## Gotchas
 - `memory/index.md` has no frontmatter and isn't listed as a note.

@@ -12,6 +12,8 @@
 - `POST /skills/bulk`
 - `GET /skills/tidy`
 - `POST /skills/tidy`
+- `GET /tidy` (alias for `/skills/tidy`)
+- `POST /tidy` (alias for `/skills/tidy`)
 - `GET /skills/updates`
 - `POST /skills/updates/check`
 - `GET /skills/updates/all`
@@ -43,6 +45,7 @@
 - `GET /import/compare`
 - `GET /import/compare-copies`
 - `GET /proposals`
+- `GET /from-machines` (alias for `/proposals`)
 - `POST /proposals/{id}/approve`
 - `POST /proposals/{id}/decline`
 - `POST /flags/dismiss`
@@ -67,8 +70,8 @@
 - `POST /api/admin/skills/{home}/{name}/scope`
 
 ## Sub-features
-- **List & GitHub provenance grouping (`#global`, `#github`):** Global skills split into **Your skills** (`#global`, personal skills without a GitHub source) and **Imported from GitHub** (`#github`, grouping *every* GitHub-sourced skill—including 1-skill repos—into `From owner/repo` packs). Large clean packs (`>= 6` skills, no filter query, `0` pending updates, `0` flags) auto-collapse at rest (`data-default-folded="true" data-folded="true"`). Quiet pack headers show a GitHub icon, `<enabled> / <total> on`, `N update(s)` warn badge only when pending, and `AutoLabel` only when off (`"Auto-update off"`) or mixed (`"<k>/<n> auto"`), never a noisy green auto-update pill. Grouped rows suppress redundant repo-name `ToolTag` badges and emit exception-only `UpdateBadge` (`Update`, `Auto`, `Manual`). Pack actions (`Enable all (N)`, `Disable all (N)`, `Check for updates`, `Remove group…`) sit inside `<details class="more-menu" data-more-menu>`; flat sections (`not .Groups`) show section-level `All on` / `All off`.
-- **Pending proposals, tool skills & outside skills:** **Pending skill proposals** (`#skill-proposals`, staged `catalog.ProposalSkill` items from paired machines with passkey-confirmed Approve, Decline, and Review), collapsible **Agent & tool skills** (`#built-in`, tool/vendor-bundled skills on Web Hub; `screens_catalog.go` also renders Mixtape built-ins `$mixtape`/`$dream`/conditional `$mixtape-artifacts` on Desktop) with calm `tool_tag` badges plus passkey-confirmed **Copy into Mixtape** (`POST /import/skill` `allow_tool=1`) and **Leave it outside**, and **Outside Mixtape** (`#outside`) for both hub-local and paired remote-machine outside skills with machine pills, status badges (`Ready to import`, `Differs` with **Review proposal**, `Waiting to upload`, `Blocked`, calm neutral `Installed by <tool>`), collapsible CLI disclosures (`mxtp skills propose <name> [--allow-tool]`), 1-click passkey-confirmed **Import** / **Copy into Mixtape**, **Import all** (atomic commit excluding tool-managed, flagged, secret, and script-bearing remote proposals), machine-qualified **Leave it outside** (`skill:<machine>:<path>`), and **Sign in to import** when signed out.
+- **List & GitHub provenance grouping (`#global`, `#github`):** Global skills split into **Your skills** (`#global`, personal skills without a GitHub source) and **Imported from GitHub** (`#github`, grouping *every* GitHub-sourced skill—including 1-skill repos—into `From owner/repo` packs). Large clean packs (`>= 6` skills, no filter query, `0` pending updates, `0` flags) auto-collapse at rest (`data-default-folded="true" data-folded="true"`). Quiet pack headers show a GitHub icon, `<enabled> / <total> on`, `N update(s)` warn badge only when pending, and `AutoLabel` only when off (`"Auto-update off"`) or mixed (`"<k>/<n> auto"`), never a noisy green auto-update pill. Grouped rows suppress redundant repo-name `ToolTag` badges and emit exception-only `UpdateBadge` (`Update`, `Auto`, `Manual`). Pack actions (`Enable all (<ToggleableCount>)`, `Disable all (<ToggleableCount>)` — excluding `public` skills — `Check for updates`, `Remove group…`) sit inside `<details class="more-menu" data-more-menu>`; flat sections (`not .Groups`) show section-level `All on` / `All off`.
+- **Pending proposals, tool skills & outside skills:** **Pending skill proposals** (`#skill-proposals`, staged `catalog.ProposalSkill` items from paired machines with passkey-confirmed Approve, Decline, and Review), collapsible **Agent & tool skills** (`#built-in`, tool/vendor-bundled skills on Web Hub; `internal/ui/screens_catalog.go` renders harness `SkillDirs` `SkillBuiltIn` entries on Desktop) with calm `tool_tag` badges plus passkey-confirmed **Copy into Mixtape** (`POST /import/skill` `allow_tool=1`) and **Leave it outside**, and **Outside Mixtape** (`#outside`) for both hub-local and paired remote-machine outside skills with machine pills, status badges (`Ready to import`, `Differs` with **Review proposal**, `Waiting to upload`, `Blocked`, calm neutral `Installed by <tool>`), collapsible CLI disclosures (`mxtp skills propose <name> [--allow-tool]`), 1-click passkey-confirmed **Import** / **Copy into Mixtape**, **Import all** (atomic commit excluding tool-managed, flagged, secret, and script-bearing remote proposals), machine-qualified **Leave it outside** (`skill:<machine>:<path>`), and **Sign in to import** when signed out.
 - **Lazy row drawer (`GET /skills/{home}/{name}/drawer`) & compact agent logo chips:** collapsed rows show only summary + row switch + detail link (no `.row-desc`); expanding loads description, risk ack, compact clickable agent logo chips (`ul.toggles.agent-chips`, `All Agents` + present harnesses), **Use in…**, **Auto-update** switch (tracked skills), provenance (`Tool`/`Source`/`Author`/`Homepage`), `.drawer-machines` (**Manage machines**), file path/count, **Open on GitHub** / **Copy URL**, **Read the skill**, and **Delete…**.
 - **Bulk select & modal remove:** Select bar (`#bulk`) posts to `/skills/bulk` with **Remove selected** (`data-confirm-bulk-delete`) and pack **Remove group…** (`data-confirm-modal`); with JS active, both open `openConfirmModal(...)` and post `confirmed=1` directly (falling back to `/skills/confirm` without JS).
 - Filter box (`data-live`, matches name, description, and `tool_tag` / provenance fields;
@@ -78,8 +81,7 @@
 - Machine picker: when only the hub is selectable, it renders as muted context (`on <hub>`) instead of a dropdown with disabled options; a `<select>` appears only when switchable alternatives exist.
 - Editor preview: markdown editors (`edit.html`, new instruction creation) offer a JS-only **Edit / Preview** tab backed by `POST /preview/markdown` (authenticated, CSRF-checked, Bluemonday-sanitised HTML, strips YAML frontmatter, resolves `[[wiki]]` links); without JS the form submits normally.
 - Skill page: description, rendered body, "Lives in" (`Global, private` / `Global, public` / `The <project> repo`), provenance facts (`Source`, `Author`, `Homepage`) & **Open on GitHub** / **Copy URL**, file path, extra files, compact `.agent-chips` agents picker, Smart Hybrid **Machines** disclosure (`details#machines`), **Duplicate skill** (`POST /skills/{home}/{name}/duplicate`), and **Copy raw markdown**. Missing skills return `404` (styled Tactile Studio `not_found.html` `"Not in the mixtape."` + **Back to Home** for browser HTML requests; plain-text `"Not in the mixtape.\n"` for non-HTML callers).
-- Project `From <source>` groups also offer **Move to Global** and carry lock records into
-  the hub's global `.skill-lock.json` when moving between scopes.
+- Per-skill **Move to Global** in `skill_place.html` moves a project skill folder to Global (`MoveSkillFolder` copies files and removes the source folder; it does not currently carry `.skill-lock.json` / `skills-lock.json` records, and project sections populate flat `Rows` rather than `From <source>` groups).
 - Edit and Save (passkey session): one commit of exactly that file, `Edit skill <name> in
   Mixtape`, in the repo that owns it. Knowledge saves also send via background sync (or a
   passkey tap when sync is paused). Public saves are never pushed. Project saves commit to
@@ -116,7 +118,7 @@
   whose SKILL.md declares hooks, the confirmation says the change shows on the check before
   sending, and it does.
 
-- **Optional `requires` & per-machine controls (`T-106`, decision 0121)**: `SKILL.md` YAML frontmatter accepts `requires: [ardia]` or `requires: ardia`. Each machine checks every entry on `PATH` (plus `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`) or as an absolute/`~/` path; missing binaries skip the skill cleanly as a non-fault `SkillSkipped` report. On `/skills`, calm `.row-meta` summarizes machine state (`"<k> of <n> machines"`, `"Off on all machines"`, `"Missing <tool>"`, or `"Turned off"`, omitted when all machines receive it) and `.drawer-machines` links **Manage machines** to `/skills/{home}/{name}?open=machines#machines`. On `/skills/{home}/{name}`, a Smart Hybrid `details#machines` disclosure (`POST /skills/{home}/{name}/machines`) stays hidden for 0 paired or 1 normal machine, collapses (`Machines · All N`) for 2+ normal machines, and auto-expands on `requires`-skipped or overridden skills, offering reversible 1-click toggles (`Auto` ↔ `Off`, `Auto`-missing ↔ `On`), 1-click `Use on all machines` / `Reset to automatic`, suppression of bogus local missing-agent flags/marks/`machine_differs` when the hub itself does not receive the skill, and client pruning of stale adopted symlinks.
+- **Optional `requires` & per-machine controls (`T-106`, decision 0121)**: `SKILL.md` YAML frontmatter accepts `requires: [ardia]` or `requires: ardia`. Each machine checks every entry on `PATH` (plus `~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`) or as an absolute/`~/` path; missing binaries skip the skill cleanly as a non-fault `SkillSkipped` report. On `/skills`, calm `.row-meta` summarizes machine state (`"<k> of <n> machines"`, `"Off on all machines"`, `"Missing <tool>"`, or `"Turned off"`, omitted when all machines receive it) and `.drawer-machines` links **Manage machines** to `/skills/{home}/{name}?open=machines#machines`. On `/skills/{home}/{name}`, a Smart Hybrid `details#machines` disclosure (`POST /skills/{home}/{name}/machines`) stays hidden for 0 paired or 1 normal machine, collapses (`Machines · All N`) for 2+ normal machines, and auto-expands whenever `hasOverrides || activeCount < n` (including `n == 1` with an exception or `?open=machines`), offering reversible 1-click toggles (`Auto` ↔ `Off`, `Auto`-missing ↔ `On`), 1-click `Use on all machines` / `Reset to automatic`, suppression of bogus local missing-agent flags/marks/`machine_differs` when the hub itself does not receive the skill, and client pruning of stale adopted symlinks.
 - Toolbar (signed in): **Updates** (`/skills/updates`) and **Add from GitHub** (keeps `?scope=<project>`). A tracked skill's drawer has its Auto-update switch (see `updates.md`).
 
 ## How to get to it (user POV)
@@ -165,6 +167,8 @@ throwaway private skills):
 - Select: deleting skills asks first and removes them in one commit
 - Select with nothing chosen is refused in place
 - Duplicate skill copies its folder in one commit and Copy raw markdown is present
+- per-agent, every-agent, list-row and drawer switches toggle optimistically in one commit each
+- Use in… scopes to chosen projects, returns globally, or moves folder into one project
 
 `e2e/journeys/catalog/skill-machines.spec.mjs`:
 - T-106 Smart Hybrid `Machines` disclosure, optimistic autosave, zero-JS PRG, real `mxtp` enforcement, and stale adopted-symlink pruning
@@ -186,8 +190,8 @@ without the file's text.
 ## Gaps
 - Library browser journeys cover new, delete, confirm, bulk (off/on, move, delete) and
   the file viewer. Not driven in a browser (HTTP tests in
-  `internal/web/skills_handlers.go` only): moves Project → Global or to the public repo,
-  carrying a `skills` CLI record between locks, the Conflict mark, groups other than
+  `internal/web/skills_handlers_test.go` only): moves Project → Global or to the public repo,
+  the Conflict mark, groups other than
   From owner/repo (`updates.md`), and Copy path. Needs attention is driven only for a
   skill machines skip (`security/paths.spec.mjs`). Switches and "Use in…" are in
   `placements.md`; Import and Tidy up in `import.md`; Check for updates in

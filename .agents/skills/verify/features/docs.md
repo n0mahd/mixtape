@@ -16,8 +16,9 @@ User and agent documentation built from `docs/content/` into `docs/public/` (hum
 
 ## Gaps
 - `docs/verify.mjs` does not exercise `.copy-btn`, `#copy-md-btn`, TOC scroll-spy, `/` or `Cmd/Ctrl+K` search shortcuts, keyboard search arrow/Enter navigation, `404.html`, raw `.md` / `llms*.txt` HTTP serving, or `docs/worker.js` redirects; its interactive Sections 2 and 3 also do not attach console/pageerror/response listeners (only Section 1 does).
+- `verifyCodeParity()` in `docs/build.mjs` currently scans `internal/hubapi/core_mcp_schema.go` (38 tools) and does not yet scan the 5 board MCP tools declared in `internal/hubapi/core_mcp_board.go` (all 5 are currently documented in `docs/content/mcp-tools.md`).
 
 ## Gotchas
-- `scripts/check.sh` (and manual `workflow_dispatch` `.github/workflows/ci.yml`) enforce `node docs/build.mjs --check`; never edit `docs/public/` by hand without updating `docs/content/`, `docs/assets/`, or `site/public/` and rebuilding.
+- `scripts/check.sh` (`--fast`, `--touched`, `--full`; not `--go`) and manual `workflow_dispatch` `.github/workflows/ci.yml` enforce `node docs/build.mjs --check`; never edit `docs/public/` by hand without updating `docs/content/`, `docs/assets/`, or `site/public/` and rebuilding.
 - `node docs/verify.mjs` resolves Playwright from `e2e/node_modules`; install `e2e/` dependencies first if running in a fresh checkout.
 - Passing `node docs/verify.mjs` alone does not replace visually inspecting the 9 generated PNGs in `target/docs-verify/` with `read_file`.

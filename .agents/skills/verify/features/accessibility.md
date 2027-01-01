@@ -43,7 +43,7 @@ without sideways scrolling.
   sends, with background sync or passkey tap), and the commit lands in the knowledge repo.
 - Keyboard: start a passkey sign-in from a signed-out browser.
 - Every visible nav link, button and `role=img` has an accessible name.
-- Settings and sign-out reachable from every page (both widths).
+- Settings and sign-out reachable by keyboard from `/skills` (`keyboard.spec.mjs`; intended for every page and both widths).
 - Reflow at 200% and 1280px (desktop), 390px (phone) and 320px (both), sticky detail aside
   scrolling (`sticky-aside.spec.mjs`: tall detail asides scroll cleanly, in-aside `(i)` popovers stay within bounds, narrow/phone views stack statically), and
   the PR #81 mobile top bar + collapsible left drawer (`≤720px`) at 412, 390, 360 and 320px: collapsed
@@ -57,7 +57,7 @@ Any page; Tab from the address bar. Skills → a row → Read the skill → Edit
 ## Journeys
 - `e2e/journeys/a11y/axe.spec.mjs`: `axe: all signed-in screens (<scheme>)` (17 `SCREENS`), `axe: sign-in (light and dark)`, `axe: front, first run (light and dark)` (plus spot `AxeBuilder` checks in `e2e/journeys/distribute/background-sync.spec.mjs`).
 - `e2e/journeys/a11y/keyboard.spec.mjs`: `Tab reaches the skip link, the nav and the page, with a visible focus ring, at <1280|390|320>px`, `a skill is opened, edited and saved by keyboard alone`, `a passkey sign-in is started by keyboard alone`, `every nav item and icon button has an accessible name`, `Settings and sign-out can be reached from every page`, `an (i) opens by keyboard, one at a time, closes on Escape, and stays on screen at 390px`, `mobile drawer makes background inert while open, traps Tab inside #nav-rail, and clears on close or desktop widen`.
-- `e2e/journeys/a11y/reflow.spec.mjs`: `reflow at <200%|1280px|390px|320px>`, `the mobile top bar and collapsible left drawer work cleanly at <412|390|360|320>px` (`inert`/`aria-hidden`, Escape/backdrop/nav close, Settings `#appearance`), and the full-menu mobile drawer check (Cookies + Artifacts enabled, asserting `10` `.nav > li` items).
+- `e2e/journeys/a11y/reflow.spec.mjs`: `reflow at <200%|1280px|390px|320px>`, `the mobile top bar and collapsible left drawer work cleanly at <412|390|360|320>px` (`inert`/`aria-hidden`, Escape/backdrop/nav close, Settings `#appearance`), and the full-menu mobile drawer check (Cookies + Artifacts enabled, run at `390x844`, `360x640`, and `320x568`, asserting `10` `.nav > li` items).
 - `e2e/journeys/a11y/sticky-aside.spec.mjs`: tall sticky detail asides scroll cleanly, in-aside `(i)` popovers stay inside bounds, and narrow/phone views stack cleanly.
 - `e2e/journeys/visual/theme.spec.mjs`: `the theme switch is reachable and named on every width`.
 

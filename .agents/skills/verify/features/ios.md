@@ -11,10 +11,10 @@ None (native iOS app; talks to the paired Hub over HTTPS, including `POST` `/api
 - **Chromeless native iOS Board & Hub tabs (`ContentView.swift`, `AppState.swift`, `HubWebView.swift`)**:
   - Three-tab bar in exact order: **Board** (`square.grid.2x2`, default on launch & after pairing, opens `<hubURL>/board`), **Hub** (`rectangle.stack`, opens `<hubURL>/`), and **Safari Sync** (`safari`).
   - Hosts the paired HTTPS Hub inside full-bleed `WKWebView`s sharing `WKWebsiteDataStore.default()` (zero double sign-in across Board and Hub; `AppState.authSessionGeneration` / `WebViewController.syncAuthSessionIfNeeded` reloads the sibling tab on `.onAppear` after sign-in/passkey completion) with custom User-Agent token `MixtapeIOS/1` (locked to the canonical paired HTTPS origin via `PasskeySecurityGate`).
-  - Allows paired-origin `/board/preview/...`, `/a/~grant/...`, and `about:` subframes inside `WKWebView` (cancelling external/file subframes), blocks passkey IPC on `/board/preview/*`, `/a/*`, and `/s/*`, restricts programmatic `window.open` popups to paired-origin `/auth/app/*`, `/send/*`, and `/signin/*` (while allowing direct `.linkActivated` `target="_blank"` clicks to paired-origin URLs in `SFSafariViewController`), and routes external top-level `http(s)` links out to `SFSafariViewController` (`mailto:`/`tel:` via `UIApplication.shared.open`).
+  - Allows paired-origin subframes and `about:` inside `WKWebView` (cancelling external/file subframes), blocks passkey IPC on `/board/preview`, `/a`, `/s` and their subpaths (`/*`), restricts programmatic `window.open` popups (main-frame only, rejecting untrusted artifact paths) to paired-origin `/auth/app`, `/send`, `/signin` and their subpaths (while allowing direct `.linkActivated` `target="_blank"` clicks to paired-origin URLs in `SFSafariViewController`), and routes external top-level `http(s)` links out to `SFSafariViewController` (`mailto:`/`tel:` via `UIApplication.shared.open`).
   - Safe-area background matches Tactile Studio (`StudioColor.ground`), and in-app `AppState.openHub(path:)` / `targetTab(forHubPath:)` routes exact `/board` (plus slash/query/fragment) to Board and other Hub paths (including `/board/preview/*`) to Hub.
 - **Native Secure Enclave Face ID / Touch ID WebAuthn passkeys (`ios/Mixtape/Passkey/`)**:
-  - `NativePasskeyAuthenticator.swift`, `PasskeyBridgeScript.swift`, and `WebAuthnCodec.swift` bridge WebAuthn ceremonies inside `WKWebView` to hardware-backed Secure Enclave ES256 keys isolated to the `<TEAM_ID>.<bundleId>.passkeys` Keychain access group (strictly separate from the shared extension Keychain group).
+  - `NativePasskeyAuthenticator.swift`, `PasskeyBridgeScript.swift`, and `WebAuthnCodec.swift` bridge WebAuthn ceremonies inside `WKWebView` to hardware-backed Secure Enclave ES256 keys isolated to the `<TEAM_ID>.<bundleId>.passkeys` Keychain access group (strictly separate from the shared extension Keychain group; iOS Simulator uses software P-256 Keychain keys and falls back to omitting `kSecAttrAccessGroup`).
   - Supports **1Password / system-browser bootstrap** via an in-app `SFSafariViewController` sheet when signing in with an existing passkey before enrolling the iPhone's Secure Enclave passkey.
 - **Pairing (`PairingView.swift`, `QRScannerView.swift`, `PairingParser.swift`)**:
   - Pairs via `mixtape://pair?...` (and `mixtape://<host>/pair?...`) custom URL-scheme hand-off (no Universal Links associated-domains entitlement), camera QR scan of the Hub's Machines → Add a machine iPhone QR code, pasted `mxtp pair` command (or bare `<url> <code>`), or **Manual** Hub URL + 4–32 alphanumeric code entry. Incoming URL re-pairing while already paired shows a confirmation alert, and re-pairing against the **same** hub URL passes `replaces` for token rotation (switching hubs sends `nil`). Immediately registers Safari as a cookie source (`POST /api/cookies/sync` with `cookies: nil`, `browsers: ["safari"]`) on pair, launch, foreground, and refresh.
@@ -38,7 +38,7 @@ None (native iOS app; talks to the paired Hub over HTTPS, including `POST` `/api
 xcodebuild test \
   -project ios/Mixtape.xcodeproj \
   -scheme Mixtape \
-  -destination 'platform=iOS Simulator,name=iPhone 16 Pro'
+  -destination 'platform=iOS Simulator,name=iPhone 16 Pro' # or installed Simulator name (e.g. iPhone 18 Pro per ios/README.md)
 ```
 
 Covers `PairingParserTests`, `CookieFilterTests`, `HubClientTests`, `NativePasskeyTests`, and `BoardTabTests` (tab order & default `.board` routing, `unpair()` reset, `/board/preview/...` subframe navigation policy, and Secure Enclave WebAuthn CBOR/COSE codec / origin binding).
@@ -83,6 +83,7 @@ On Linux or any host without macOS and Xcode (`xcodebuild` / iOS Simulator unava
 ## Gaps
 
 - No macOS / `xcodebuild` CI job runs in `.github/workflows/` yet (neither `MixtapeTests` nor UI tests run in CI); physical-device Face ID / Touch ID Secure Enclave and Safari Web Extension cookie push remain manual real-device checks.
+- Product gaps noted from source audit: `PasskeySecurityGate.isUntrustedArtifactPath` blocks `/board/preview*`, `/a*`, and `/s*` but does not yet list `/api/board/preview*` (which `HandleBoardPreview` also serves); `ios/Mixtape/Info.plist` sets `MixtapeKeychainGroup` using `$(AppIdentifierPrefix)$(MIXTAPE_BUNDLE_ID)` which can expand empty in `Info.plist` and fall back to omitting `kSecAttrAccessGroup`.
 
 ## Gotchas
 

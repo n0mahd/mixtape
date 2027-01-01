@@ -11,7 +11,7 @@ None (client-side GPUI mod in `~/.config/herdr-app/mods/mixtape-overlay/` talkin
 - **CLI lifecycle (`mxtp herdr-overlay`)**:
   - `mxtp herdr-overlay enable [--port 47391 | --port=47391]` — requires a paired machine (`~/.config/mixtape/client.toml`), ensures the ML-DSA-44 identity keypair (`t3-overlay-key.bin`) exists, installs the 4 managed files (`mod.json`, `main.js`, `overlay-core.js`, `mark.svg`) into `<HERDR_APP_HOME>/mods/mixtape-overlay/` (default `~/.config/herdr-app/`) with symlink-safe atomic writes, ensures the shared loopback overlay service (`mxtp-t3-overlay.service` / `dev.mxtp.t3-overlay.plist`, also auto-spawned by `mxtp daemon` when enabled) is running, and if Mixtape Look is installed adds the docked `Mixtape` panel tab (`Files | Changes | Mixtape`).
   - `mxtp herdr-overlay disable` — strips the `mixtape` panel from `layouts/mixtape.json` first, removes the 4 managed files plus Herdr 0.1.21's auto-generated `gpui-kit.d.ts` and `jsconfig.json`, and keeps the shared overlay service running when T3 Code overlay is still enabled (`DisableHerdrOutcome.KeptSharedService == true`, stopping and removing it only when neither overlay needs it).
-  - `mxtp herdr-overlay [status] [--json]` — default subcommand when invoked with no args; strictly read-only, reporting `herdr_detected`, `enabled`, `mod_installed`, `service`, `service_installed`, `listening`, `session_present`, `port`, `url`, and `look_integrated`.
+  - `mxtp herdr-overlay [status] [--json]` — default subcommand when invoked with no args; strictly read-only, printing `installed=%v listening=%v url=%s` in plain text or all 10 fields (`herdr_detected`, `enabled`, `mod_installed`, `service`, `service_installed`, `listening`, `session_present`, `port`, `url`, `look_integrated`) with `--json`.
 - **Shared runtime, tabs & security (`overlay-session.json` + `overlay-core.js`)**:
   - Reads the shared `0600` session file `~/.local/state/mixtape-client/run/overlay-session.json` (port + bearer token, retrying once on 401/network rotation) rather than storing any hub token in Herdr config.
   - Shares `internal/overlay/assets/overlay-core.js` (single source of truth with T3 Code's `/__mixtape__/overlay-core.js`) and exposes up to **7 tabs** (`Skills` with per-agent and per-project `only_projects` toggles, `Instructions`, `Memory` with kind pills, `Hooks`, `MCP` with OAuth/secret connect links, feature-gated `Artifacts` with `Promote vN`, and `Review` single/batch import), Markdown detail views, header `Sync` / `Hub ↗`, and an offline **"Start Mixtape overlay"** recovery action.
@@ -20,7 +20,7 @@ None (client-side GPUI mod in `~/.config/herdr-app/mods/mixtape-overlay/` talkin
   - Standalone (`mods/mixtape-overlay/`): opens on any Herdr layout from the Command Palette (`"Mixtape"`) or `herdr-app do mod.open --name mixtape-overlay`.
   - Mixtape Look (`mxtp themes apply herdr-desktop [--mode auto|light|dark] [--install-only]`): integrates as a docked tab (`Files | Changes | Mixtape`) alongside matte Tactile Studio Light & Dark themes.
 - **Mixtape Desktop toggle**:
-  - Mixtape Desktop's native `/_desktop/this-machine` tab exposes a one-click Herdr Desktop Overlay toggle wired to `mxtp herdr-overlay enable|disable|status`.
+  - Mixtape Desktop exposes a one-click Herdr Desktop Overlay toggle wired to `set_herdr_overlay` (`mxtp herdr-overlay enable|disable|status`) in both its native Gio **This machine** view (`desktop/internal/nativeui/this_machine.go`, rendered when `st.HerdrOverlay != nil`) and the web `/_desktop/this-machine` template (`internal/webviews/templates/desktop_this_machine.html`).
 
 ## How to get to it (user POV)
 
@@ -33,7 +33,7 @@ None (client-side GPUI mod in `~/.config/herdr-app/mods/mixtape-overlay/` talkin
 ### 1. Go unit & CLI tests (always run, including headless hosts)
 
 ```sh
-go test -race -count=1 ./internal/overlay/... ./internal/client/... -run 'Herdr|ThemesAndHerdr|OverlayCLI|RefreshHerdr'
+go test -race -count=1 ./internal/overlay/... ./internal/client/... -run 'Herdr|ThemesAndHerdr|OverlayCLI|RefreshHerdr|TestOverlaySharedEmbeddedWorkBoardAndBuildID|TestSessionGuardLifecycleOwnershipAndSymlinkRefusal'
 ```
 
 Also exercise `mxtp herdr-overlay status --json` against an isolated `HOME` (or `control-mixtape mxtp ... -- herdr-overlay status --json`) to confirm clean JSON output and exit code `0`.

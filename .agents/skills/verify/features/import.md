@@ -23,12 +23,16 @@ is gone (decision 0030, documents/skills.md).
 - `POST /skills/tidy`
 - `GET /tidy` (alias for `/skills/tidy`)
 - `POST /tidy` (alias for `/skills/tidy`)
+- `POST /hooks/new/import`
 - `POST /mcp/bring-in`
+- `POST /mcp/bring-in/remote`
+- `POST /mcp/bring-in/key`
 - `POST /api/admin/skills/import`
 - `POST /api/admin/instructions/import`
 - `POST /api/admin/memory/import`
 - `POST /api/admin/hooks/import`
 - `POST /api/admin/mcp/import`
+- `POST /api/admin/review/bring-in`
 
 ## Sub-features
 - **Import** per skill, note or hook, and **Import all** per kind: the item is
@@ -40,9 +44,9 @@ is gone (decision 0030, documents/skills.md).
   outside copy, keeping a copy of anything not byte-identical under
   `~/.local/state/mixtape-client/replaced/<date>/`.
 - **Universal Import Parity (T-108a–f)**:
-  - **Skills (`skills.md`)**: hub-local & remote paired-machine outside skills on `/skills#outside` & `#skill-proposals`, passkey-confirmed **Copy into Mixtape** (`allow_tool=1`, grant `import_tool_skill`) for local/remote tool-managed skills under `#built-in` / `#outside`, and passkey-confirmed **Import all** (`POST /import/skills`, grant `import_all_skills` when staged remote proposals are included; excludes tool-managed, flagged, secret, and script-bearing skills).
+  - **Skills (`skills.md`)**: hub-local & remote paired-machine outside skills on `/skills#outside` & `#skill-proposals`, passkey-confirmed **Copy into Mixtape** (`POST /import/skill` with `allow_tool=1`, grant `import_tool_skill`) for local tool-managed skills under `#built-in` (remote tool-managed skills under `#outside` approve their staged proposal via `POST /proposals/{id}/approve` with grant `approve_proposal:<id>`), and passkey-confirmed **Import all** (`POST /import/skills`, grant `import_all_skills` when staged remote proposals are included; local skips kept/tool/plugin/codex-system/blocked/existing/secret skills; remote proposals additionally skip script-bearing skills).
   - **Memory & Instructions (`memory.md`, `instructions.md`)**: hub-local stray Claude Code notes into Global `memory/<slug>.md` (`POST /import/stray-note`), remote paired-machine outside memory (`On other machines`) + atomic `/import/notes`, and atomic `/import/instructions` merging local + remote home instruction files into Global `AGENTS.md`.
-  - **Hooks (`hooks.md`)**: hub-local outside hooks (with inline `OutsideHook.CleanupNotice()` notices in `outside_hooks.html` for Grok/Copilot/`settings.local.json`, project-repo scope badge & hard-block, explicit `allow_tool=1` for tool-owned hooks, and `~/.local/bin/*` owner recognition) plus remote outside hooks with calm neutral tool pills, **Review proposal** when staged, shortened/redacted fallback to `mxtp hooks propose` / **New hook**, or passkey-confirmed direct **Import** (`POST /import/remote-hook`, grant `import_remote_hook`, defaulting to **Only on `<machine>`**).
+  - **Hooks (`hooks.md`)**: hub-local outside hooks (explicit `allow_tool=1` for tool-owned hooks, and `~/.local/bin/*` owner recognition) plus remote outside hooks with calm neutral tool pills, **Review proposal** when staged, or passkey-confirmed direct **Import** (`POST /import/remote-hook`, grant `import_remote_hook`, defaulting to **Only on `<machine>`**). (Note: `outside_hooks.html` has template slots for `CleanupNotice`, `Project`, `Flag`, and `ShortenedOrRedacted`, but `hooks_handlers.go` does not currently populate them.)
   - **MCP, Cookies & Artifacts**: remote/keyed MCP import (`mcp.md`, `gateway.md`), zero-decryption browser cookie domain discovery (`cookies.md`), and `mxtp artifacts import` + signed-out `/artifacts` CTA (`artifacts.md`).
 - A clash with an identical item in Mixtape copies nothing; a different one shows
   **Compare** (`/import/compare`) and can take theirs (`/import/skill/theirs`).
@@ -59,7 +63,7 @@ is gone (decision 0030, documents/skills.md).
 ## How to get to it (user POV)
 - Skills, Instructions, Memory, Hooks, and MCP → **Outside Mixtape** (`#outside`) → **Import** / **Import all** / **Compare** / **Leave it outside**; Skills → **Tidy up**; Cookies → **From your browsers** (`#signin-discovered`); Artifacts → **Publish** / **Upload new version**.
 - Terminal: `mxtp {skills,instructions,memory,mcp} outside|import`, `mxtp hooks import [--allow-tool]`, `mxtp {skills,hooks,instructions,memory,mcp} propose`, `mxtp cookies discover`, and `mxtp artifacts import`.
-- Built-in MCP: `list_review_items` and `bring_in` (supports `skill:`, `instruction:`, `note:`, `stray-note:`, `mcp:`, and `hook:` ids; stages `hook:` as a pending proposal for owner passkey review).
+- Built-in MCP: `list_review_items` and `bring_in` (supports `skill:`, `instruction:`, `note:`, `stray-note:`, `mcp:`, and `hook:` ids; MCP `bring_in` stages `hook:` as a pending proposal for owner passkey review, whereas Admin CLI `POST /api/admin/review/bring-in` commits `hook:` directly as owner).
 
 ## Driving it with control-mixtape
 

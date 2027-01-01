@@ -19,7 +19,7 @@ GitHub source and updated in place (documents/skills.md).
 - `GET /api/admin/skills/updates`
 - `POST /api/admin/skills/updates/check`
 - `POST /api/admin/skills/updates/apply`
-- `POST /api/ui/action` (`skill_updates_check`, `skill_updates_apply`, `skills_updates_auto`, `skill_add_github`)
+- `POST /api/ui/action` (`skill_updates_check`, `skill_updates_apply`, `skills_updates_auto` / `skill_updates_auto`, `skill_add_github`, `check_updates`, `apply_updates`)
 - `GET /updates/status`
 - `GET /updates/version`
 - `POST /updates/check`
@@ -27,16 +27,15 @@ GitHub source and updated in place (documents/skills.md).
 - `POST /updates/restart`
 
 ## Sub-features
-- **Hub & `dist/` self-updater (`internal/webauth/hub_update.go`)** (`GET /updates/status`, `GET /updates/version`, `POST /updates/check`, `POST /updates/apply`, `POST /updates/restart`): strict HTTPS allowlist (`github.com/n0mahd/mixtape/releases/...`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`), fail-closed Ed25519 `PROTOCOL.sshsig` v1 `SHA256SUMS.sig` + `SHA256SUMS` + `--version` probe inside a `0700` staging directory, atomic `<state_dir>/dist/mxtp-*` staging + writable Hub binary swap (read-only/Docker hubs still stage `dist/` cleanly), optional in-place restart via `POST /updates/restart`, and mandatory fresh-tap `hub_update` passkey grant (never callable via CLI or MCP tokens).
+- **Hub & `dist/` self-updater (`internal/webauth/hub_update.go`)** (`GET /updates/status`, `GET /updates/version`, `POST /updates/check`, `POST /updates/apply`, `POST /updates/restart`): strict HTTPS allowlist (`api.github.com/repos/n0mahd/mixtape/releases*`, `github.com/n0mahd/mixtape/releases/...`, `objects.githubusercontent.com`, `release-assets.githubusercontent.com`), fail-closed Ed25519 `PROTOCOL.sshsig` v1 `SHA256SUMS.sig` + `SHA256SUMS` + `--version` probe inside a `0700` staging directory, atomic `<state_dir>/dist/mxtp-*` staging + writable Hub binary swap (read-only/Docker hubs still stage `dist/` cleanly), optional in-place restart via `POST /updates/restart`, and mandatory fresh-tap `hub_update` passkey grant (never callable via CLI or MCP tokens).
 - **Unified bottom-left update button & popover** (`#rail-update`, `#rail-update-btn`, `#rail-update-pop` in `base.html`/`mixtape.js`/`mixtape.css`, plus Hub version & check/update controls in `/settings#updates`): 100% hidden when up to date; surfaces calm `[↑] Update` / `[↑] Updating…` / `[↻] Restart to update` / `[↻] Restarting…` in the bottom-left rail footer across expanded rail, collapsed icon-only rail (`html[data-rail-collapsed="true"]`), and phone drawer; opens an anchored popover covering Desktop, Hub (writable self-update or read-only `Stage updates`), and staged machine builds (`Send to machines` POSTing to `/send/review`) with zero GitHub/release/SHA-256 jargon and automatic post-restart reload via `GET /updates/version`.
 - **Check for updates**: one check at a time over every source (`Server.skillUpdates` for Web UI; separate `State.skillUpdates` cache for Admin API); a page after a check asks GitHub nothing.
 - Per skill: unedited skills update; edited ones merge (3-way line merge); a clash is shown and nothing is written. The lock entry moves to the new folder hash; an execute-bit change counts.
 - **Update all** (`/skills/updates/all`): batch preview classifying every updatable skill
   as Clean, Merged, Conflict (enabled & unticked by default, with explicit opt-in overwrite controls:
   **Select all** / **Select none** when applicable + conflicts exist, **Select conflicts** / **Deselect conflicts**, live `N selected` counter, dynamic submit labels `Update & overwrite N conflict(s)` / `Overwrite N conflict(s)`, **Overwrite all conflicts (N)**, plus CLI parity
-  via `mxtp skills updates apply --overwrite-conflicts`), Flagged (disabled — content scanner flag, `100755` executable or non-`100644` mode; Admin API also checks `harness.StartsByItself`, tree truncation, and `>1 MiB` caps; `Flagged` always beats `Conflict`) or Error (disabled);
-  applies selected skills in one atomic commit per affected repo with stale-folder checks
-  under the git lock.
+  via `mxtp skills updates apply --overwrite-conflicts`), Flagged (disabled — content scanner flag, `100755` executable or non-`100644` mode; Admin API also checks `harness.StartsByItself`; `Flagged` always beats `Conflict`) or Error (disabled — including truncated trees and size-cap violations: `256 KiB` per text file, `20 MiB` `MaxTreeBytes` per skill, `32 MiB` aggregate fetch cap);
+  applies selected skills in one atomic commit per affected repo (stale-folder `currentSkillLocalPin` checks run before `hubapi.CommitChange`).
 - **Auto-update preferences & held review items** (`POST /skills/updates/auto`): settings live in
   `mixtape/placements.toml` (`[updates] auto-update-all` and per-skill `auto-update`),
   surfaced as inline **Auto-update** switches directly on `/skills/updates` as well as each
@@ -46,8 +45,7 @@ GitHub source and updated in place (documents/skills.md).
   is updated atomically on disk after commit (creating parent `0700` dir, refusing symlinks)
   so updated or kept-mine global skills advance to the new tree hash and show
   `"Current, with your edits"` on subsequent checks rather than re-offering v1.
-- Rate limits say when to try again; redirects stay on the API's origin; a folder hash
-  that doesn't add up is refused. A passkey session is required to preview or apply updates (`handleSkillUpdatePreview` calls `requireOwnerPage` first and redirects unauthenticated callers to `/signin?next=...`).
+- Non-200 GitHub responses surface `"github returned HTTP <status> ..."`; redirects stay on the API's origin; Admin API and MCP verify downloaded blob SHAs against git blob hashes (Web Hub's `fetchGitHubBlob` checks 40-hex SHA format only). A passkey session is required to preview or apply updates (`handleSkillUpdatePreview` calls `requireOwnerPage` first and redirects unauthenticated callers to `/signin?next=...`).
 
 - Update all's rows each have a tick (Clean and Merged ticked by default; Conflict unticked
   by default unless opted in with **Select conflicts** / individual tick / **Overwrite all conflicts**);
@@ -120,9 +118,13 @@ gaining a 0755 script; acme/extras for Add from GitHub):
   discover again …") with no commit, no folder and the lock untouched; discovering again
   adds the new version
 
+`e2e/journeys/distribute/bottom-left-update.spec.mjs` and `e2e/journeys/distribute/self-update.spec.mjs`:
+- `#rail-update` bottom-left update button/popover and Hub & `dist/` self-updater workflows.
+
 ## Gaps
 - Not driven in a browser (HTTP tests only): a file removed upstream, an edited project
   skill, rate limits and unknown repos.
+- Product gaps noted from source audit: Web Hub `fetchGitHubBlob` does not yet verify downloaded blob SHAs (unlike Admin API/MCP), and GitHub rate-limit handlers do not parse `Retry-After`/`X-RateLimit-*` headers.
 
 ## Gotchas
 - Keep-my-edits / merged global skills advance their tree hash in `.skill-lock.json` on

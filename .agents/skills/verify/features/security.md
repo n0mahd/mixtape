@@ -27,18 +27,42 @@ Only the secrets journey looks at files on disk, because leaked files are its su
 - `POST /auth/signin/start`
 - `POST /auth/signin/finish`
 - `POST /auth/signout`
+- `POST /auth/confirm/start`
+- `POST /auth/confirm/finish`
+- `POST /auth/app/confirm/start`
+- `POST /auth/app/confirm/poll`
+- `GET /auth/app/confirm/{id}`
+- `POST /auth/app/confirm/{id}`
 - `GET /auth/recovery`
 - `POST /auth/recovery/redeem`
 - `POST /auth/recovery/generate`
 - `POST /auth/recovery/revoke`
 - `GET /settings`
 - `POST /settings`
+- `POST /settings/passkey-window`
+- `POST /settings/passkey-lock`
+- `POST /settings/signout-everywhere`
 - `POST /settings/keys/{id}/remove`
 - `POST /settings/tokens`
 - `POST /settings/tokens/{id}/remove`
+- `POST /settings/connected-apps/{id}/revoke`
 - `GET /settings/tunnel/status`
 - `POST /settings/tunnel`
 - `POST /settings/tunnel/disconnect`
+- `GET /.well-known/oauth-protected-resource`
+- `GET /.well-known/oauth-protected-resource/mcp`
+- `GET /.well-known/oauth-authorization-server`
+- `POST /oauth/register`
+- `GET /oauth/authorize`
+- `POST /oauth/authorize`
+- `POST /oauth/token`
+- `GET /board/preview/{machine_id}/{file}`
+- `GET /api/board/preview/{machine_id}/{file}`
+- `GET /a/{site}`
+- `GET /a/{site}/{rest...}`
+- `GET /s/{token}`
+- `GET /s/{token}/{rest...}`
+- `GET /api/events`
 - `GET /releases`
 - `POST /send/start`
 - `POST /send/finish`
@@ -80,7 +104,7 @@ Threat table rows and the tests that prove them (all under `e2e/journeys/securit
 |---|---|
 | Public-release Ed25519 SSHSIG verification | `internal/crypto/public_release.go` (`internal/crypto/public_release_test.go`: `TestVerifyPublicRelease_*`, `TestPublicReleaseKeysMatchShellInstallers`), `internal/webauth/hub_update.go`, `desktop/internal/updater/updater.go`, and `deploy/test-install.sh`: fail-closed `PROTOCOL.sshsig` v1 verification of `SHA256SUMS` + `SHA256SUMS.sig` (namespace `mixtape-release`, line-1 `# mixtape-release: <tag>`, 16 KiB cap, strict canonical Ed25519 point/order checks) against embedded primary/backup owner keys (`primary-2026`, `backup-2026`) across Hub updater, Desktop updater, `deploy/get.sh`, `deploy/install.sh`, and `site/public/install.sh` |
 | Hub compromise: the hub can't sign | `updates.spec.mjs`: edited update bytes refused; update signed by a key the machine never enrolled refused (with a control signed by the owner's key, accepted); `send.spec.mjs`: a stolen session can't finish a send without the passkey, and an old owner assertion can't sign a new update; `POST /send/finish` enforces WebAuthn §6.1.1 monotonic `sign_count` rollback protection and updates `last_used` via `RecordAssertionUse` before saving a release, while `GET /api/ui/send/review/{id}` enforces same-origin, session-bound 10-min TTL review-before-sign gating (`internal/web/home_handlers_test.go`). Background sync's delegation (`POST /delegation/start`, `POST /delegation/finish`, Pause via `POST /settings/sync/pause` or `POST /delegation/revoke`, `GET /delegation/status`; also signed by the sign-in tap) uses hybrid `Ed25519 + ML-DSA-87`, requires a passkey tap, ends everywhere with Pause's revocation epoch, and can never change the trusted passkeys or mxtp builds on any client (`internal/crypto/`, `internal/client/security_regression_test.go`, `internal/signer/delegation.go`); keystore startup automatically upgrades legacy X25519 files to hybrid `ML-KEM-768 + X25519` (`internal/keystore/{keystore,vault}.go`) |
-| Standalone `PasskeyOnly`, rate limits & zero-leak 404 | `internal/web/security_regression_test.go` & `internal/hubapi/state_and_security_test.go`: fail-closed `303`/`401` across all non-exempt routes ignoring spoofed `Tailscale-User-Login`/`X-Forwarded-User`, one-time setup link required for enrolment, unauthenticated `/auth/*` & `/setup/*` `429` rate limits + isolated `FlowEnrol`/`FlowConfirm` ceremonies |
+| Standalone `PasskeyOnly`, rate limits & zero-leak 404 | `internal/hubapi/admin_api_test.go`, `internal/web/recovery_handlers_test.go`, `internal/webauth/auth_test.go`, `internal/web/security_regression_test.go`, & `internal/hubapi/state_and_security_test.go`: fail-closed `303`/`401` across all non-exempt routes ignoring spoofed `Tailscale-User-Login`/`X-Forwarded-User`, one-time setup link required for enrolment, unauthenticated `/auth/*` & `/setup/*` `429` rate limits + isolated `FlowEnrol`/`FlowConfirm` ceremonies |
 | Passkey confirmation gates & verification window | `internal/webauth/auth.go` (`internal/webauth/auth_test.go`): single-use session/action-bound grants (`POST /auth/confirm/start`, `POST /auth/confirm/finish`, `POST /auth/app/confirm/start`, `POST /auth/app/confirm/{id}`), lockable verification window (`POST /settings/passkey-window`, `POST /settings/passkey-lock`, `POST /settings/signout-everywhere`), and mandatory fresh taps for `app_signin:*`, `hub_update`, `tunnel_config`, `recovery_generate`, and `recovery_revoke` |
 | Passkey recovery codes | `internal/signer/recovery.go` (`recovery_test.go`) & `internal/web/recovery_handlers.go` (`recovery_handlers_test.go`): 6 one-time 128-bit Crockford Base32 codes stored only as per-code salted SHA-256 hashes in symlink-refused `0600` `recovery-codes.json` with wiped `[]byte` buffers; generate/revoke demand fresh passkey tap (`recovery_generate`/`recovery_revoke`) and `no-store` + `NoCompress`; redeem enforces same-origin, isolated `5/15m` per-IP + `20/15m` global rate limits separate from `GET /auth/recovery`'s `30/min` limiter, constant-time atomic burn before minting a 15-minute single-use `/setup/{token}` link (never sets a session cookie), and identical generic errors to prevent enumeration |
 | Live outbound tunnel & origin migration | `internal/hub/tunnel_manager.go` (`tunnel_manager_test.go`), `internal/relay/tunnel.go` (`tunnel_test.go`), & `internal/web/settings_tunnel_handlers.go` (`settings_tunnel_test.go`): 4 fail-closed guards (`AuthModePasskey`, loopback listener distinct from `artifact_bind`, strict `https://` URL, enrolled passkey or active setup link), write-only wiped `[]byte` tokens (`0600` symlink-refused, passed via `TUNNEL_TOKEN` env never argv), rollback on failure, safe `localhost`→`https://` origin migration with 15-min setup link, fresh-tap `tunnel_config` apply vs 1-click Disconnect |
@@ -98,8 +122,8 @@ Threat table rows and the tests that prove them (all under `e2e/journeys/securit
 | Secret leaks | `secrets.spec.mjs`: passkey private key, session cookie, CSRF token and used pairing code appear in no file of the world; each token only in its own 0600 machine file; hub state 0600/0700 |
 | Bad client writes | `updates.spec.mjs`: every refusal leaves the machine's files byte-identical; `paths.spec.mjs` |
 | Replay of an old release | `updates.spec.mjs`: update 1 after update 2 refused (no rollbacks); update 1 relabelled as 3 refused |
-| Tampering in transit, at the hub's tree endpoint or at GitHub | `updates.spec.mjs`: force-pushed main ignored (the hub serves the pinned tree; with its tree endpoint down, the remote's pinned commit is used); with the tree endpoint down, pinned commit pruned from the remote refused and another commit stored under the pinned id refused. A hub serving a wrong or unsafe tree is covered by `internal/client/e2e_sync_test.go` (`a_tree_the_hub_changed_is_refused`, `a_hub_tree_with_an_escaping_symlink_is_refused`) and `internal/hubapi/` (`the_hub_refuses_what_no_update_pins_and_wrong_auth`, `the_hub_refuses_unverified_releases_unsafe_trees_and_excess_concurrency`) |
-| Strict CSP, CSRF tokens, cookies & BREACH walls | `headers.spec.mjs`; `sessions.spec.mjs`; `internal/webauth/compress.go` & `internal/web/` (masked CSRF per response, `Sec-Fetch-Site` compression gate, `NoCompress` on secret/token/gateway/wake/OAuth/`/ui/events`/`/api/cookies/sync`/`/preview/markdown`/`/mcp`/`/mcp/approve/`/`/mcp/connect/`/`/board/preview/`/artifact routes; HTTPS uses `__Host-mixtape; Secure; HttpOnly; SameSite=Strict` + HSTS while `http://localhost` uses non-`Secure` `mixtape=; HttpOnly; SameSite=Strict` and omits HSTS) |
+| Tampering in transit, at the hub's tree endpoint or at GitHub | `updates.spec.mjs`: force-pushed main ignored (the hub serves the pinned tree; with its tree endpoint down, the remote's pinned commit is used); with the tree endpoint down, pinned commit pruned from the remote refused and another commit stored under the pinned id refused. A hub serving a wrong or unsafe tree is covered by Go tests in `internal/client/e2e_sync_test.go` and `internal/hubapi/trees_test.go` |
+| Strict CSP, CSRF tokens, cookies & BREACH walls | `headers.spec.mjs`; `sessions.spec.mjs`; `internal/webauth/compress.go` & `internal/web/` (masked CSRF per response, `Sec-Fetch-Site` compression gate, `NoCompress` on secret/token/gateway/OAuth/`/api/events`/`/ui/events`/`/api/cookies/sync`/`/preview/markdown`/`/mcp` (Remote MCP)/`/mcp/approve/`/`/mcp/connect/`/`/board/preview/`/artifact routes, plus dynamic `writeJSONNoCompress` on `/api/ui/send/review/{id}`; HTTPS uses `__Host-mixtape; Secure; HttpOnly; SameSite=Strict` + HSTS while `http://localhost` uses non-`Secure` `mixtape=; HttpOnly; SameSite=Strict` and omits HSTS) |
 | Live parts of a page (filters, polled lists, parts loaded later) | `live-swap.spec.mjs`: a hostile skill description stays text after a live filter and its drawer; a swapped fragment's `<script>` and inline handler never run; a cross-origin `data-poll`, `data-live` or `data-load` asks the other origin nothing; Back reloads; without script the filters are plain GETs |
 | Signed-in pages kept in the browser by the installable app | `headers.spec.mjs`: `/sw.js` carries the headers, registers at scope `/`, serves no response itself (`fromServiceWorker()` false) and leaves CacheStorage empty after browsing signed in |
 | Sessions last 24 hours; passkey ceremonies 5 minutes; an unsigned Send 10 minutes | `expiry.spec.mjs`: a session survives a hub restart within 24 h and writes, then is refused (403, pages signed out) after 24 h and stays refused after another restart; a sign-in and an added passkey finished after 5 minutes are refused with a clear message, a Send signed after 10 minutes is refused and stores nothing; each has a just-inside-the-window control that works |
@@ -162,7 +186,7 @@ says why, so a green run isn't read as proof of them.
   has the same limit.
 - **SSH target check and the target after `--`**: there is no real SSH host to attack; the
   fake `ssh` runs whatever it is given.
-- **`Secret<T>` (no Debug/Display/Serialize, zeroed on drop)**: a type-level rule; the
+- **Redacted secret wrappers (`crypto.SecretBytes`, `webauth.SecretString`, `client.SecretString`, `signer.SecretToken`)**: type-level redaction/zeroing rules; the
   secrets journey only sees what reaches a file or log, not values held in memory.
 - **Atomic writes in mxtp**: nothing injects a crash mid-write, so a non-atomic write
   would still pass every journey.
@@ -171,7 +195,7 @@ says why, so a green run isn't read as proof of them.
 - **Supply chain (`go.sum`, `golangci-lint`/`gosec`/`nilaway`, pinned toolchain, SSHSIG release verification)**: static checks run via `scripts/check.sh` and `internal/crypto/public_release_test.go` + `deploy/test-install.sh`, outside the Playwright browser suites.
 - **Content scanner patterns**: the journeys check that flags show and never block; each
   pattern, and what must not be flagged, is covered by the table tests in
-  `internal/core/scan/scan.go` (and secrets by `internal/core/secret/secret_test.go`),
+  `internal/core/scan/scan_test.go` (and secrets by `internal/core/secret/secret_test.go`),
   not end to end.
 
 ## Gaps
