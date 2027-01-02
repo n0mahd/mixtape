@@ -401,12 +401,12 @@ test("read-only interactive flows: Board tabs, drawers, live filters, PJAX Back/
   let onHome = false;
   const onHomeNav = (frame) => {
     if (frame === page.mainFrame()) {
+      if (watchingIdle) mainFrameNavs++;
       try {
         if (new URL(frame.url()).pathname === "/") {
           onHome = true;
           sseConnectedSinceNav = 0;
           lastHomeActivityAt = Date.now();
-          if (watchingIdle) mainFrameNavs++;
         }
       } catch {}
     }
