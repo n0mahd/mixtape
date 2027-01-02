@@ -24,7 +24,7 @@ This feature has no hub routes of its own; it drives Send and the client API.
 - Global skills from Knowledge and public skills (deploy, pdf-tools, review) are listed by
   every harness mxtp treats as present.
 - The global `AGENTS.md` is loaded, where the harness can say which instruction files it
-  read (and `[instructions] global-off` opt-outs + local project instruction bridges are applied by `mxtp`).
+  read. *(Product gap: `[instructions] global-off` and local project instruction bridges are saved/rendered in Hub UI/API, but `internal/client/desired.go` & `plan.go` do not yet apply them during `mxtp run`.)*
 - The `no-rm` hook (pre-tool-use, Bash) is seen where Mixtape writes hooks and the harness can
   show them offline; Claude Code also runs it.
 - Slash commands are placed for Claude Code, Grok Build, Pi (`~/.pi/agent/prompts`), and OpenCode (`~/.config/opencode/commands`).
@@ -32,7 +32,8 @@ This feature has no hub routes of its own; it drives Send and the client API.
   for those agents only, after the next Send and `mxtp run`.
 - A project checkout (`~/Projects/shop`, cloned from its remote) gets its own `stock` skill
   in every harness run inside it.
-- Offline MCP config probes (`e2e/lib/mcp-probe.mjs`) verify Claude Code plugin MCP, Codex TOML `# mixtape:` markers (surviving `codex mcp add`), Pi `mcp.json`, and Antigravity `mcp_config.json`; unified gateway mode (`mxtp mcp-proxy`) also wires Codex, Antigravity, and T3 Code.
+- Offline MCP config probes (`e2e/lib/mcp-probe.mjs`) verify Claude Code plugin MCP, Codex TOML (`codex-mcp.json` preserves recognition even when `codex mcp add` strips `# mixtape:` comments), Pi `mcp.json`, and Antigravity `mcp_config.json`; unified gateway mode (`mxtp mcp-proxy`) also wires Codex, Antigravity, and T3 Code. Antigravity also reconciles `.gemini/antigravity-cli/skills` and T3-isolated `.t3/userdata/providers/antigravity/<64-hex>/config/hooks.json` (`store.T3AntigravityConfigDirs`; profile-local `AGENTS.md` and `mcp_config.json` are not yet reconciled by `mxtp`).
+- **39 golden fixture tests** in `internal/harness/testdata/fixtures/` (`go test ./internal/harness/...`) cover all 14 `Kind` entries (11 agent harnesses + 3 hosts: `t3`, `herdr`, `claude-desktop`).
 
 ## How to get to it (user POV)
 
@@ -54,7 +55,7 @@ viewport; phone skips with that reason). Probes are in `e2e/lib/harnesses.mjs`
 - Claude Code runs the `no-rm` hook cleanly
 - a skill switched off for some agents is gone for them only
 - a project checkout's own skill shows inside it
-- every harness mxtp knows is probed (keeps the probes in step with `mixtape-harness` layouts)
+- every harness mxtp knows is probed (keeps the probes in step with `internal/harness` layouts)
 
 `e2e/journeys/harnesses/skill-plugin.spec.mjs`: a server written as
 `${HOME}/Knowledge/bin/server.js` is skipped by mxtp, and Claude Code (offline, throwaway
@@ -85,6 +86,7 @@ fresh git folder outside the repo and the real HOME.
 | Cursor, Kiro | nothing: recorded as a gap | `cursor-agent` has no offline listing; `kiro-cli` lists only after a sign-in |
 | Claude Desktop (MCP host) | wired via `mxtp mcp-stdio` in `claude_desktop_config.json` (tracked in `claude-desktop-mcp.json`) | verified by `internal/harness/` and `internal/client/mcp_proxy.go` (consumes skills/memory/instructions via MCP rather than harness folders) |
 | T3 Code (host) | `mcpServers` in `~/.t3/userdata/settings.json` (`t3-mcp.json`), regular-file themes in `~/.t3/userdata/themes/*.json` (`t3-themes.json`), optional `keybindings.json` | verified by `internal/harness/`, `internal/overlay/themes.go`, and `internal/overlay/overlay_test.go` |
+| Herdr (host) | GPUI mod (`mods/mixtape-overlay/`), Mixtape Look (`layouts/mixtape.json`) & matte Tactile Studio Light/Dark themes | verified by `internal/overlay/herdr.go`, `internal/overlay/themes_herdr_test.go`, and `herdr-overlay.md` |
 
 ## Evidence
 

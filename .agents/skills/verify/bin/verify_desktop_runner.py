@@ -1160,9 +1160,10 @@ def inspect_png(png_path: Path) -> dict[str, Any]:
 class HubTelemetryProxy:
     """Loopback HTTP forwarder that logs every real Hub API call from mixtape-desktop-ui.
 
-    Also detects (and transparently bridges for local HTTP verification) the cookie-name
-    mismatch when Mixtape Hub runs on http://localhost:<port> (`mixtape=`) while
-    `desktop/internal/nativeui/hubclient.go` sends `__Host-mixtape=`.
+    Also guards against (and flags in summary.json) any regression where a client
+    sends `__Host-mixtape=` to a local `http://localhost:<port>` Hub (which expects
+    `mixtape=`; `desktop/internal/nativeui/session_store.go` already selects `mixtape`
+    for loopback HTTP origins).
     """
 
     def __init__(self, target_host: str, target_port: int, log_path: Path) -> None:
@@ -3043,9 +3044,8 @@ def main() -> int:
             )
             if proxy.cookie_mismatch_detected:
                 log(
-                    "NOTE: detected local-HTTP cookie mismatch (Hub uses 'mixtape=' on http://localhost, "
-                    "while desktop/internal/nativeui/hubclient.go sends '__Host-mixtape='); "
-                    "bridged by telemetry proxy and recorded in summary.json."
+                    "NOTE: detected local-HTTP cookie mismatch regression (Hub uses 'mixtape=' on http://localhost, "
+                    "but client sent '__Host-mixtape='); bridged by telemetry proxy and recorded in summary.json."
                 )
         else:
             log(
