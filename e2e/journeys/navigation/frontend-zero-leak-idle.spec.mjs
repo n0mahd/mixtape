@@ -190,6 +190,86 @@ test("topic=board SSE never reloads non-Board pages and refreshes Overview in pl
   expect(await owner.evaluate(() => window.__homeAlive)).toBe("yes");
 });
 
+test("topic=update_status SSE updates #rail-update in place without reloading Home", async ({ owner }) => {
+  let sseGets = 0;
+  let updateStatusFetches = 0;
+  let settingsGets = 0;
+  let skillsGets = 0;
+  let releaseUpdateTick;
+  const updateTickGate = new Promise((resolve) => { releaseUpdateTick = resolve; });
+  owner.on("request", (req) => {
+    try {
+      if (req.method() !== "GET") return;
+      const p = new URL(req.url()).pathname;
+      if (p === "/updates/status") updateStatusFetches++;
+      else if (p === "/settings") settingsGets++;
+      else if (p === "/skills") skillsGets++;
+    } catch {}
+  });
+
+  // Intercept /ui/events so the first connect adopts gen=900001 during the initial
+  // settle window and the reconnect (2s later, past the 1500ms load settle guard)
+  // delivers a live topic="update_status" tick (gen=900002).
+  await owner.route("**/ui/events", async (route) => {
+    const req = route.request();
+    if (req.method() === "HEAD") {
+      return route.fulfill({ status: 200, body: "" });
+    }
+    sseGets++;
+    if (sseGets === 1) {
+      return route.fulfill({
+        status: 200,
+        headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store" },
+        body: 'event: state\ndata: {"gen":900001}\n\n',
+      });
+    }
+    if (sseGets === 2) {
+      await updateTickGate;
+      return route.fulfill({
+        status: 200,
+        headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store" },
+        body: 'event: state\ndata: {"gen":900002,"topic":"update_status"}\n\n',
+      });
+    }
+    return route.continue();
+  });
+
+  await owner.goto("/");
+  await owner.evaluate(() => { window.__homeUpdateAlive = "yes"; });
+  await expect.poll(() => sseGets, { timeout: 5000 }).toBeGreaterThanOrEqual(1);
+
+  // On desktop (visible rail), warm PJAX prefetch cache for /settings (must be evicted)
+  // and /skills (must stay warm).
+  const settingsLink = owner.locator('#nav-rail a[href="/settings"]').first();
+  const skillsLink = owner.locator('#nav-rail a[href="/skills"]').first();
+  const canHoverRail = await settingsLink.isVisible();
+  if (canHoverRail) {
+    await settingsLink.hover();
+    await expect.poll(() => settingsGets, { timeout: 5000 }).toBe(1);
+    await skillsLink.hover();
+    await expect.poll(() => skillsGets, { timeout: 5000 }).toBe(1);
+  }
+
+  // Release the post-settle update_status tick and verify in-place refresh without reload.
+  releaseUpdateTick();
+  await expect.poll(() => sseGets, { timeout: 8000 }).toBeGreaterThanOrEqual(2);
+  await expect.poll(() => updateStatusFetches, { timeout: 5000 }).toBeGreaterThanOrEqual(2);
+  // Wait past mixtape.js's 250ms reload debounce to prove zero full-page reload occurred.
+  await owner.waitForTimeout(600);
+  expect(await owner.evaluate(() => window.__homeUpdateAlive)).toBe("yes");
+
+  if (canHoverRail) {
+    // /skills should still be warm in PJAX cache, while /settings was selectively evicted.
+    await skillsLink.click();
+    await expect(owner).toHaveURL(/\/skills$/);
+    expect(skillsGets).toBe(1);
+    await settingsLink.click();
+    await expect(owner).toHaveURL(/\/settings$/);
+    expect(settingsGets).toBe(2);
+    expect(await owner.evaluate(() => window.__homeUpdateAlive)).toBe("yes");
+  }
+});
+
 test("Work Board iframe dehydration, unsaved-state contract, <time data-ts-unix>, and visual proof", async ({ owner, world }) => {
   if (PROOF_DIR) fs.mkdirSync(PROOF_DIR, { recursive: true });
   const snap = async (name) => {

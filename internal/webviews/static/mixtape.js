@@ -1702,6 +1702,14 @@
         }
         return;
       }
+      // Update-status ticks refresh the persistent #rail-update widget (and Settings panel)
+      // in place via the mixtape:ui-event listener, so they must never hard-reload the page.
+      if (topic === "update_status") {
+        currentGen = gen;
+        pendingRefresh = false;
+        cancelReload();
+        return;
+      }
       // Pages with [data-poll] (such as /machines) refresh in place without a full reload.
       if (document.querySelector("[data-poll]")) {
         currentGen = gen;
@@ -4091,15 +4099,17 @@
     if (gen !== null && (hubRestarted || lastKnownGen === null || gen > lastKnownGen)) {
       lastKnownGen = gen;
     }
-    if (!hubRestarted && topic === "board") {
+    if (!hubRestarted && (topic === "update_status" || topic === "board")) {
       var base = readBase();
       var homePath = base ? base + "/" : "/";
-      var boardPath = base ? base + "/board" : "/board";
+      var topicPath = base
+        ? base + (topic === "board" ? "/board" : "/settings")
+        : (topic === "board" ? "/board" : "/settings");
       var keysToDrop = [];
       cache.forEach(function (_val, key) {
         if (
           key === homePath || key.indexOf(homePath + "?") === 0 || (base && key === base) ||
-          key === boardPath || key.indexOf(boardPath + "?") === 0 || key.indexOf(boardPath + "/") === 0
+          key === topicPath || key.indexOf(topicPath + "?") === 0 || key.indexOf(topicPath + "/") === 0
         ) {
           keysToDrop.push(key);
         }
