@@ -190,6 +190,54 @@ test("topic=board SSE never reloads non-Board pages and refreshes Overview in pl
   expect(await owner.evaluate(() => window.__homeAlive)).toBe("yes");
 });
 
+test("topic=update_status SSE updates #rail-update in place without reloading Home", async ({ owner }) => {
+  let sseGets = 0;
+  let updateStatusFetches = 0;
+  owner.on("request", (req) => {
+    try {
+      if (req.method() === "GET" && new URL(req.url()).pathname === "/updates/status") {
+        updateStatusFetches++;
+      }
+    } catch {}
+  });
+
+  // Intercept /ui/events so the first connect adopts gen=900001 during the initial
+  // settle window and the reconnect (2s later, past the 1500ms load settle guard)
+  // delivers a live topic="update_status" tick (gen=900002).
+  await owner.route("**/ui/events", async (route) => {
+    const req = route.request();
+    if (req.method() === "HEAD") {
+      return route.fulfill({ status: 200, body: "" });
+    }
+    sseGets++;
+    if (sseGets === 1) {
+      return route.fulfill({
+        status: 200,
+        headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store" },
+        body: 'event: state\ndata: {"gen":900001}\n\n',
+      });
+    }
+    if (sseGets === 2) {
+      return route.fulfill({
+        status: 200,
+        headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-store" },
+        body: 'event: state\ndata: {"gen":900002,"topic":"update_status"}\n\n',
+      });
+    }
+    return route.continue();
+  });
+
+  await owner.goto("/");
+  await owner.evaluate(() => { window.__homeUpdateAlive = "yes"; });
+  // Wait for initial /updates/status fetch + first SSE connect + post-settle update_status tick.
+  await expect.poll(() => sseGets, { timeout: 8000 }).toBeGreaterThanOrEqual(2);
+  const fetchesBeforeCheck = updateStatusFetches;
+  await expect.poll(() => updateStatusFetches, { timeout: 5000 }).toBeGreaterThanOrEqual(Math.max(2, fetchesBeforeCheck));
+  // Wait past mixtape.js's 250ms reload debounce to prove zero full-page reload occurred.
+  await owner.waitForTimeout(600);
+  expect(await owner.evaluate(() => window.__homeUpdateAlive)).toBe("yes");
+});
+
 test("Work Board iframe dehydration, unsaved-state contract, <time data-ts-unix>, and visual proof", async ({ owner, world }) => {
   if (PROOF_DIR) fs.mkdirSync(PROOF_DIR, { recursive: true });
   const snap = async (name) => {
